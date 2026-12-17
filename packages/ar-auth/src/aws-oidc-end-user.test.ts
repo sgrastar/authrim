@@ -14,7 +14,12 @@ const context = {} as ExecutionContext;
 
 describe('the end-user allow-set', () => {
   it('is the consent statement read and its preflight', () => {
-    expect(AWS_OIDC_END_USER_ROUTES).toEqual(['GET /api/v1/consent-statements/:slug']);
+    expect(AWS_OIDC_END_USER_ROUTES).toEqual([
+      'GET /api/v1/consent-statements/:slug',
+      'POST /api/v1/auth/passkey-enrolment/options',
+      'POST /api/v1/auth/passkey-enrolment/verify',
+      'POST /api/v1/auth/passkey-enrolment/status',
+    ]);
     for (const slug of ['terms_of_service', 'privacy.v2', 'a~b-c']) {
       const path = `/api/v1/consent-statements/${slug}`;
       expect(isAwsOidcEndUserRoute('GET', path)).toBe(true);
@@ -22,6 +27,24 @@ describe('the end-user allow-set', () => {
       for (const method of ['POST', 'PUT', 'PATCH', 'DELETE', 'HEAD'])
         expect(isAwsOidcEndUserRoute(method, path)).toBe(false);
     }
+  });
+
+  it('allows the passkey enrolment calls as POST only, and nothing else under that path', () => {
+    for (const step of ['options', 'verify', 'status']) {
+      const path = `/api/v1/auth/passkey-enrolment/${step}`;
+      expect(isAwsOidcEndUserRoute('POST', path)).toBe(true);
+      expect(isAwsOidcEndUserRoute('OPTIONS', path)).toBe(true);
+      for (const method of ['GET', 'PUT', 'PATCH', 'DELETE', 'HEAD'])
+        expect(isAwsOidcEndUserRoute(method, path)).toBe(false);
+    }
+    for (const path of [
+      '/api/v1/auth/passkey-enrolment',
+      '/api/v1/auth/passkey-enrolment/',
+      '/api/v1/auth/passkey-enrolment/finish',
+      '/api/v1/auth/passkey-enrolment/options/x',
+      '/api/v1/auth/passkey-enrolment/%6Fptions',
+    ])
+      expect(isAwsOidcEndUserRoute('POST', path), path).toBe(false);
   });
 
   it('refuses other paths, other shapes and encoded or multi-segment slugs', () => {

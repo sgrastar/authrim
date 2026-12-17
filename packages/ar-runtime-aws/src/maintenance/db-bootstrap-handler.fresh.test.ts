@@ -120,6 +120,30 @@ function freshEnv(overrides: Record<string, string | undefined> = {}) {
 
 const state: { seed: unknown; runtime?: string } = { seed: SEED };
 
+/** The runtime secret's keys of the tenant runtime's five roles (generated with the Lookup database). */
+const TENANT_ROLE_KEYS = [
+  'tenantCoreEndUserDatabaseUrl',
+  'adminSettingsReaderDatabaseUrl',
+  'tenantPiiEndUserDatabaseUrl',
+  'tenantCoreEndUserPublicationDatabaseUrl',
+  'tenantLookupEndUserPublicationDatabaseUrl',
+] as const;
+const TENANT_ROLE_NAMES = [
+  'authrim_dr_runtime_core_end_user',
+  'authrim_dr_runtime_admin_settings_reader',
+  'authrim_dr_runtime_pii_end_user',
+  'authrim_dr_runtime_core_end_user_route',
+  'authrim_dr_runtime_lookup_end_user_route',
+];
+/** A stored secret without the tenant runtime's roles (as one written before they existed). */
+function withoutTenantRoles(secret: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(
+    Object.entries(secret).filter(([key]) => !(TENANT_ROLE_KEYS as readonly string[]).includes(key))
+  );
+}
+/** The tenant runtime's roles come with the Lookup database, which comes with the audit store. */
+const WITH_LOOKUP = { AUTHRIM_AWS_ADMIN_AUDIT_STORE: 'enabled' };
+
 beforeEach(async () => {
   vi.resetModules();
   for (const fn of Object.values(h)) if (vi.isMockFunction(fn)) fn.mockReset();
@@ -258,9 +282,6 @@ describe('fresh environment actions', () => {
       'authrim_dr_runtime_admin_runtime',
       'authrim_dr_runtime_core_reader',
       'authrim_dr_runtime_pii_reader',
-      'authrim_dr_runtime_core_end_user',
-      'authrim_dr_runtime_admin_settings_reader',
-      'authrim_dr_runtime_pii_end_user',
     ]);
     const initialized = h.initDatabases.mock.calls[0][0] as {
       adminRuntime?: { profile: string };
@@ -277,6 +298,9 @@ describe('fresh environment actions', () => {
     // Generated, never taken from the input secret.
     expect(stored.backupPassphrase).toMatch(/^[A-Za-z0-9_-]{43}$/u);
     expect(stored).not.toHaveProperty('replicationWriterSecret');
+    // No Lookup database without the audit store, so none of the tenant runtime's roles either.
+    for (const key of TENANT_ROLE_KEYS) expect(stored).not.toHaveProperty(key);
+    expect(initialized).not.toHaveProperty('tenantRuntimeReaders');
     expect(state.runtime).toBe(canonicalRestoreJson(stored));
     // A resumed initialize reads the stored version back for the same tenant.
     await expect(run({ action: 'initialize' })).resolves.toMatchObject({ status: 'initialized' });
@@ -381,29 +405,56 @@ describe('fresh environment actions', () => {
     expect(state.runtime).toBeUndefined();
   });
 
-  it('generates the tenant runtime readers once and hands them to every initialise', async () => {
-    await run({ action: 'initialize' });
+  it('generates the tenant runtime roles once and hands them to every initialise', async () => {
+    await run({ action: 'initialize' }, freshEnv(WITH_LOOKUP));
+    expect(h.inspectTargets.mock.calls[0][1]).toEqual([
+      'authrim_dr_runtime_core',
+      'authrim_dr_runtime_pii',
+      'authrim_dr_runtime_state',
+      'authrim_dr_runtime_admin',
+      'authrim_dr_runtime_lookup',
+      'authrim_dr_runtime_admin_runtime',
+      'authrim_dr_runtime_core_reader',
+      'authrim_dr_runtime_pii_reader',
+      'authrim_dr_runtime_core_admin_writer',
+      'authrim_dr_runtime_lookup_admin_writer',
+      'authrim_dr_runtime_pii_admin_writer',
+      ...TENANT_ROLE_NAMES,
+    ]);
     const first = state.runtime ?? '';
     const stored = JSON.parse(first) as Record<string, string>;
     const endUser = new URL(stored.tenantCoreEndUserDatabaseUrl);
     const settings = new URL(stored.adminSettingsReaderDatabaseUrl);
     const piiEndUser = new URL(stored.tenantPiiEndUserDatabaseUrl);
+    const corePublication = new URL(stored.tenantCoreEndUserPublicationDatabaseUrl);
+    const lookupPublication = new URL(stored.tenantLookupEndUserPublicationDatabaseUrl);
+    expect(decodeURIComponent(corePublication.username)).toBe(
+      'authrim_dr_runtime_core_end_user_route'
+    );
+    expect(corePublication.pathname).toBe('/authrim_dr_runtime_core');
+    expect(decodeURIComponent(lookupPublication.username)).toBe(
+      'authrim_dr_runtime_lookup_end_user_route'
+    );
+    expect(lookupPublication.pathname).toBe('/authrim_dr_runtime_lookup');
     expect(decodeURIComponent(piiEndUser.username)).toBe('authrim_dr_runtime_pii_end_user');
     expect(piiEndUser.pathname).toBe('/authrim_dr_runtime_pii');
     expect(decodeURIComponent(endUser.username)).toBe('authrim_dr_runtime_core_end_user');
     expect(endUser.pathname).toBe('/authrim_dr_runtime_core');
     expect(decodeURIComponent(settings.username)).toBe('authrim_dr_runtime_admin_settings_reader');
     expect(settings.pathname).toBe('/authrim_dr_runtime_admin');
-    for (const reader of [endUser, settings, piiEndUser]) {
+    const all = [endUser, settings, piiEndUser, corePublication, lookupPublication];
+    for (const reader of all) {
       expect(reader.searchParams.get('sslmode')).toBe('verify-full');
       expect(decodeURIComponent(reader.password)).toMatch(/^[A-Za-z0-9_-]{43}$/u);
     }
-    expect(new Set([endUser.password, settings.password, piiEndUser.password]).size).toBe(3);
+    expect(new Set(all.map((reader) => reader.password)).size).toBe(5);
     const passed = h.initDatabases.mock.calls[0][0] as {
       tenantRuntimeReaders?: {
         coreEndUser: { user: string; connectionString: string };
         settingsReader: { user: string; connectionString: string };
         piiEndUser: { user: string; connectionString: string };
+        coreEndUserPublication: { user: string; connectionString: string };
+        lookupEndUserPublication: { user: string; connectionString: string };
       };
     };
     expect(passed.tenantRuntimeReaders?.coreEndUser).toMatchObject({
@@ -418,8 +469,16 @@ describe('fresh environment actions', () => {
       user: 'authrim_dr_runtime_pii_end_user',
       connectionString: stored.tenantPiiEndUserDatabaseUrl,
     });
+    expect(passed.tenantRuntimeReaders?.coreEndUserPublication).toMatchObject({
+      user: 'authrim_dr_runtime_core_end_user_route',
+      connectionString: stored.tenantCoreEndUserPublicationDatabaseUrl,
+    });
+    expect(passed.tenantRuntimeReaders?.lookupEndUserPublication).toMatchObject({
+      user: 'authrim_dr_runtime_lookup_end_user_route',
+      connectionString: stored.tenantLookupEndUserPublicationDatabaseUrl,
+    });
     // The response names no role, password or URL.
-    const result = await run({ action: 'initialize' });
+    const result = await run({ action: 'initialize' }, freshEnv(WITH_LOOKUP));
     const response = JSON.stringify(result);
     for (const name of [
       'end_user',
@@ -427,6 +486,8 @@ describe('fresh environment actions', () => {
       endUser.password,
       settings.password,
       piiEndUser.password,
+      corePublication.password,
+      lookupPublication.password,
     ])
       expect(response).not.toContain(name);
     expect(
@@ -436,18 +497,22 @@ describe('fresh environment actions', () => {
     expect(state.runtime).toBe(first);
   });
 
-  it('keeps a secret stored before the tenant runtime readers existed, and refuses a partial set', async () => {
-    await run({ action: 'initialize' });
+  it('keeps a secret stored before the tenant runtime roles existed, and refuses a partial set', async () => {
+    await run({ action: 'initialize' }, freshEnv(WITH_LOOKUP));
     const stored = JSON.parse(state.runtime ?? '{}') as Record<string, unknown>;
     const {
       tenantCoreEndUserDatabaseUrl: endUser,
       adminSettingsReaderDatabaseUrl: settings,
       tenantPiiEndUserDatabaseUrl: piiEndUser,
+      tenantCoreEndUserPublicationDatabaseUrl: corePublication,
+      tenantLookupEndUserPublicationDatabaseUrl: lookupPublication,
       ...earlier
     } = stored;
     state.runtime = canonicalRestoreJson(earlier);
     h.initDatabases.mockClear();
-    await expect(run({ action: 'initialize' })).resolves.toMatchObject({ status: 'initialized' });
+    await expect(run({ action: 'initialize' }, freshEnv(WITH_LOOKUP))).resolves.toMatchObject({
+      status: 'initialized',
+    });
     expect(
       (h.initDatabases.mock.calls[0][0] as Record<string, unknown>).tenantRuntimeReaders
     ).toBeUndefined();
@@ -456,17 +521,32 @@ describe('fresh environment actions', () => {
     const { tenantPiiEndUserDatabaseUrl: _omitted, ...withoutPii } = stored;
     const otherPiiUser = new URL(String(piiEndUser));
     otherPiiUser.username = 'authrim_dr_runtime_pii_reader';
+    const { tenantLookupEndUserPublicationDatabaseUrl: _lookup, ...withoutLookupRole } = stored;
+    const otherLookupUser = new URL(String(lookupPublication));
+    otherLookupUser.username = 'authrim_dr_runtime_lookup_admin_writer';
+    // The five without the Lookup database they need.
+    const {
+      lookupDatabaseOwnerUrl: _owner,
+      adminLookupWriterDatabaseUrl: _writer,
+      adminPiiWriterDatabaseUrl: _piiWriter,
+      tombstoneHmacKeyring: _keyring,
+      ...withoutLookup
+    } = stored;
     for (const secret of [
       { ...earlier, tenantCoreEndUserDatabaseUrl: endUser },
       { ...earlier, adminSettingsReaderDatabaseUrl: settings },
       { ...earlier, tenantPiiEndUserDatabaseUrl: piiEndUser },
+      { ...earlier, tenantCoreEndUserPublicationDatabaseUrl: corePublication },
       withoutPii,
+      withoutLookupRole,
       { ...stored, tenantCoreEndUserDatabaseUrl: otherUser.toString() },
       { ...stored, tenantPiiEndUserDatabaseUrl: otherPiiUser.toString() },
+      { ...stored, tenantLookupEndUserPublicationDatabaseUrl: otherLookupUser.toString() },
+      withoutLookup,
     ]) {
       state.runtime = canonicalRestoreJson(secret);
       h.initDatabases.mockClear();
-      await expect(run({ action: 'initialize' })).rejects.toThrow(
+      await expect(run({ action: 'initialize' }, freshEnv(WITH_LOOKUP))).rejects.toThrow(
         /^aws_database_maintenance_failed:/u
       );
       expect(h.initDatabases).not.toHaveBeenCalled();
@@ -650,9 +730,6 @@ describe('fresh environment with the Control database', () => {
       'authrim_dr_runtime_core_reader',
       'authrim_dr_runtime_pii_reader',
       'authrim_dr_runtime_control_runtime',
-      'authrim_dr_runtime_core_end_user',
-      'authrim_dr_runtime_admin_settings_reader',
-      'authrim_dr_runtime_pii_end_user',
     ]);
     expect(h.loadMigrations.mock.calls.map(([family]) => family as string)).toEqual([
       'core',
@@ -936,7 +1013,7 @@ describe('fresh environment with the admin audit log store and settings writes',
       adminPiiWriterDatabaseUrl: _piiWriter,
       tombstoneHmacKeyring: _keyring,
       ...earlier
-    } = JSON.parse(state.runtime ?? '{}') as Record<string, unknown>;
+    } = withoutTenantRoles(JSON.parse(state.runtime ?? '{}') as Record<string, unknown>);
     state.runtime = canonicalRestoreJson(earlier);
     h.initDatabases.mockClear();
     // Still fine at the profiles that do not need it.
@@ -1009,14 +1086,15 @@ describe('fresh environment with the admin audit log store and settings writes',
 
   it('keeps a secret stored before the Lookup database without it, and refuses the clients profile there', async () => {
     await run({ action: 'initialize' }, freshEnv(SETTINGS));
-    // Nor the PII writer and tombstone keyring, generated after the Lookup writer.
+    // Nor the PII writer and tombstone keyring, generated after the Lookup writer, nor the tenant
+    // runtime's roles, generated with the Lookup database.
     const {
       lookupDatabaseOwnerUrl: _owner,
       adminLookupWriterDatabaseUrl: _writer,
       adminPiiWriterDatabaseUrl: _piiWriter,
       tombstoneHmacKeyring: _keyring,
       ...earlier
-    } = JSON.parse(state.runtime ?? '{}') as Record<string, unknown>;
+    } = withoutTenantRoles(JSON.parse(state.runtime ?? '{}') as Record<string, unknown>);
     state.runtime = canonicalRestoreJson(earlier);
     h.initDatabases.mockClear();
     await expect(

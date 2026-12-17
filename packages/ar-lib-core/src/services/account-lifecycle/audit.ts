@@ -61,7 +61,14 @@ export type AccountLifecycleAuditAction =
    * An administrator's update of an existing user's profile (CanonicalRuntimeUserWriter
    * `updateExistingUser`): two phases under one operation, Core first (the marker), then PII.
    */
-  | 'user.updated';
+  | 'user.updated'
+  /**
+   * An administrator's issue or revocation of an end user's passkey enrolment link: one Core
+   * batch writes the link row and the marker together (selected from the link row as that batch
+   * leaves it), so the marker proves the whole change.
+   */
+  | 'user.passkey_enrolment.issued'
+  | 'user.passkey_enrolment.revoked';
 
 export const ACCOUNT_LIFECYCLE_OUTCOME_PREFIX = 'account-lifecycle-outcome:';
 const MARKER_PREFIX = '__authrim_internal_account_lifecycle_write_v1__:';
@@ -457,6 +464,8 @@ const AUDIT_ACTIONS: Readonly<Record<AccountLifecycleAuditAction, true>> = {
   'user.deleted.finalized': true,
   'user.anonymized.finalized': true,
   'user.updated': true,
+  'user.passkey_enrolment.issued': true,
+  'user.passkey_enrolment.revoked': true,
 };
 
 /**
@@ -475,6 +484,10 @@ const MARKER_PROVES: Readonly<Record<AccountLifecycleAuditAction, 'whole_change'
     'user.deleted.finalized': 'whole_change',
     'user.anonymized.finalized': 'whole_change',
     'user.updated': 'core_phase',
+    // Unlike `user.updated` there is no PII phase: the link row is the whole change, and its
+    // marker commits in the same batch, so a settled marker is a success.
+    'user.passkey_enrolment.issued': 'whole_change',
+    'user.passkey_enrolment.revoked': 'whole_change',
   };
 
 /**

@@ -624,7 +624,44 @@ const vi = createTranslation({
 	credentialConsent_refusal_claims_changed:
 		'Your details changed while this screen was open. Go back to the wallet and start again to see the current details.',
 	credentialConsent_refusal_unavailable:
-		'The credential cannot be prepared right now. Go back to the wallet and try again later.'
+		'The credential cannot be prepared right now. Go back to the wallet and try again later.',
+	enrol_register: 'Đăng ký khóa truy cập',
+	enrol_checking: 'Đang kiểm tra liên kết của bạn.',
+	enrol_readyBody:
+		'Khóa truy cập cho phép bạn đăng nhập bằng vân tay, khuôn mặt hoặc khóa màn hình thay cho mật khẩu. Khóa được giữ trên thiết bị này.',
+	enrol_registering: 'Làm theo hướng dẫn trên thiết bị để tạo khóa truy cập.',
+	enrol_doneTitle: 'Khóa truy cập của bạn đã sẵn sàng',
+	enrol_doneBody: 'Giờ bạn có thể đăng nhập bằng khóa truy cập.',
+	enrol_signIn: 'Đến trang đăng nhập',
+	enrol_finishingTitle: 'Sắp xong',
+	enrol_finishingBody:
+		'Khóa truy cập đã được đăng ký và tài khoản của bạn đang được chuẩn bị để đăng nhập. Việc này có thể mất một lúc. Bạn có thể để trang này mở.',
+	enrol_checkAgain: 'Kiểm tra lại',
+	enrol_usedTitle: 'Liên kết này đã được dùng',
+	enrol_usedBody: 'Hãy đăng nhập bằng khóa truy cập hoặc nhờ quản trị viên cấp liên kết mới.',
+	enrol_expiredTitle: 'Liên kết này đã hết hạn',
+	enrol_expiredBody: 'Hãy nhờ quản trị viên cấp liên kết mới.',
+	enrol_revokedTitle: 'Liên kết này không còn hiệu lực',
+	enrol_revokedBody: 'Quản trị viên đã thu hồi liên kết. Nếu vẫn cần, hãy nhờ họ cấp liên kết mới.',
+	enrol_invalidTitle: 'Liên kết này không hoạt động',
+	enrol_invalidBody:
+		'Hãy mở liên kết đúng như bạn nhận được, hoặc nhờ quản trị viên cấp liên kết mới.',
+	enrol_alreadyTitle: 'Bạn đã có khóa truy cập',
+	enrol_alreadyBody:
+		'Bạn có thể đăng nhập bằng khóa đó. Để thêm khóa khác, hãy dùng trang tài khoản của bạn.',
+	enrol_unavailableTitle: 'Tài khoản này hiện không thể đăng ký khóa truy cập',
+	enrol_unavailableBody:
+		'Tài khoản không hoạt động hoặc đang được thay đổi. Hãy thử lại sau hoặc liên hệ quản trị viên.',
+	enrol_unsupportedTitle: 'Trình duyệt này không thể tạo khóa truy cập',
+	enrol_unsupportedBody:
+		'Hãy mở liên kết này bằng trình duyệt mới trên thiết bị hỗ trợ khóa truy cập.',
+	enrol_cancelledTitle: 'Khóa truy cập chưa được tạo',
+	enrol_cancelledBody: 'Yêu cầu đã bị hủy hoặc hết thời gian. Bạn có thể thử lại.',
+	enrol_rateLimitedTitle: 'Quá nhiều lần thử',
+	enrol_rateLimitedBody: 'Hãy đợi một lát rồi thử lại.',
+	enrol_errorTitle: 'Đã xảy ra lỗi',
+	enrol_errorBody: 'Không thể đăng ký khóa truy cập. Vui lòng thử lại.',
+	enrol_tryAgain: 'Thử lại'
 });
 
 export default vi;

@@ -129,6 +129,7 @@ const FAIL_CLOSED_RULES: readonly AuditEventClassificationRule[] = [
       'user.anonymized',
       'user.pii_',
       'user.assurance.',
+      'user.passkey_enrolment.',
     ],
   },
 ] as const;

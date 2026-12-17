@@ -1170,6 +1170,14 @@ const accountCanonicalHostHandle: Handle = async ({ event, resolve }) => {
 	return resolve(event);
 };
 
+/**
+ * The pages under `/enroll` carry a one-time secret in their address, so they never send the
+ * address on as a referrer (not even the origin).
+ */
+export function isEnrolmentPath(pathname: string): boolean {
+	return pathname === '/enroll' || pathname.startsWith('/enroll/');
+}
+
 export const securityHeadersHandle: Handle = async ({ event, resolve }) => {
 	const platformEnv = getPlatformEnv(event);
 	const response = await resolve(event);
@@ -1184,7 +1192,10 @@ export const securityHeadersHandle: Handle = async ({ event, resolve }) => {
 		'Content-Security-Policy',
 		framedBySelf ? csp.replace("frame-ancestors 'none'", "frame-ancestors 'self'") : csp
 	);
-	response.headers.set('Referrer-Policy', 'strict-origin-when-cross-origin');
+	response.headers.set(
+		'Referrer-Policy',
+		isEnrolmentPath(event.url.pathname) ? 'no-referrer' : 'strict-origin-when-cross-origin'
+	);
 	response.headers.set('X-Content-Type-Options', 'nosniff');
 	response.headers.set('X-Frame-Options', framedBySelf ? 'SAMEORIGIN' : 'DENY');
 	response.headers.set('Cross-Origin-Opener-Policy', 'same-origin');

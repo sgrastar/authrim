@@ -2821,6 +2821,190 @@ paths:
         '403':
           $ref: '#/components/responses/Error'
       security: []
+  /api/v1/auth/passkey-enrolment/options:
+    post:
+      tags:
+        - Passkeys
+      operationId: postApiV1AuthPasskeyEnrolmentOptions
+      summary: Start registering a passkey with an enrolment link.
+      description: >-
+        Returns the WebAuthn registration options for the user an administrator's enrolment link
+        was issued for, and the id of the challenge to finish with (valid for five minutes).
+        The link's token is the only credential: no session is read or created. An unknown user,
+        a missing or unreadable link and a wrong token all answer the same 404
+        (`enrolment_link_invalid`); a used, expired or revoked link (410) is told only to the
+        holder of its token. A link issued before a lifecycle change of the account (a suspension
+        followed by a re-activation, for example) answers 410 `enrolment_link_revoked`. Browser
+        calls are accepted only from the tenant's login page origin. Once the token matched, a link
+        allows 10 attempts per 10 minutes (429); a re-issued link starts afresh.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PasskeyEnrolmentLinkRequest'
+      responses:
+        '200':
+          description: The registration options.
+          headers:
+            Cache-Control:
+              description: Always `no-store`, on every answer of these endpoints.
+              schema:
+                type: string
+                const: no-store
+            Referrer-Policy:
+              schema:
+                type: string
+                const: no-referrer
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PasskeyEnrolmentOptions'
+        '400':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+        '410':
+          $ref: '#/components/responses/Error'
+        '413':
+          $ref: '#/components/responses/Error'
+        '429':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+      security: []
+  /api/v1/auth/passkey-enrolment/verify:
+    post:
+      tags:
+        - Passkeys
+      operationId: postApiV1AuthPasskeyEnrolmentVerify
+      summary: Register the passkey and use the enrolment link.
+      description: >-
+        Verifies the registration response, stores the passkey and marks the link used, in one
+        write. `ready` (201) once the passkey can sign in; `pending` (202) while its sign-in route
+        is still being published, which completes without the user (poll `status`).
+        The link's token is the only credential: no session is read or created. An unknown user,
+        a missing or unreadable link and a wrong token all answer the same 404
+        (`enrolment_link_invalid`); a used, expired or revoked link (410) is told only to the
+        holder of its token. A link issued before a lifecycle change of the account (a suspension
+        followed by a re-activation, for example) answers 410 `enrolment_link_revoked`. Browser
+        calls are accepted only from the tenant's login page origin. Once the token matched, a link
+        allows 10 attempts per 10 minutes (429); a re-issued link starts afresh.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PasskeyEnrolmentVerifyRequest'
+      responses:
+        '201':
+          description: The passkey is registered and can sign in.
+          headers:
+            Cache-Control:
+              description: Always `no-store`, on every answer of these endpoints.
+              schema:
+                type: string
+                const: no-store
+            Referrer-Policy:
+              schema:
+                type: string
+                const: no-referrer
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PasskeyEnrolmentStatus'
+        '202':
+          description: The passkey is registered; its sign-in route is still being published.
+          headers:
+            Cache-Control:
+              description: Always `no-store`, on every answer of these endpoints.
+              schema:
+                type: string
+                const: no-store
+            Referrer-Policy:
+              schema:
+                type: string
+                const: no-referrer
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PasskeyEnrolmentStatus'
+        '400':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+        '410':
+          $ref: '#/components/responses/Error'
+        '413':
+          $ref: '#/components/responses/Error'
+        '429':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+      security: []
+  /api/v1/auth/passkey-enrolment/status:
+    post:
+      tags:
+        - Passkeys
+      operationId: postApiV1AuthPasskeyEnrolmentStatus
+      summary: Read an enrolment link's state.
+      description: >-
+        `issued` while the link can be used, `pending` after it was used until the passkey can sign
+        in (each call publishes the route once more), then `ready`.
+        The link's token is the only credential: no session is read or created. An unknown user,
+        a missing or unreadable link and a wrong token all answer the same 404
+        (`enrolment_link_invalid`); a used, expired or revoked link (410) is told only to the
+        holder of its token. A link issued before a lifecycle change of the account (a suspension
+        followed by a re-activation, for example) answers 410 `enrolment_link_revoked`. Browser
+        calls are accepted only from the tenant's login page origin.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PasskeyEnrolmentLinkRequest'
+      responses:
+        '200':
+          description: The link's state.
+          headers:
+            Cache-Control:
+              description: Always `no-store`, on every answer of these endpoints.
+              schema:
+                type: string
+                const: no-store
+            Referrer-Policy:
+              schema:
+                type: string
+                const: no-referrer
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PasskeyEnrolmentStatus'
+        '400':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+        '410':
+          $ref: '#/components/responses/Error'
+        '413':
+          $ref: '#/components/responses/Error'
+        '429':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+      security: []
   /api/v1/consent-statements/{slug}:
     get:
       tags:
@@ -4641,6 +4825,66 @@ components:
           description: Epoch milliseconds.
         is_current:
           type: boolean
+    PasskeyEnrolmentLinkRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - userId
+        - token
+      properties:
+        userId:
+          type: string
+          maxLength: 128
+        token:
+          type: string
+          description: The token from the link's fragment. Never logged.
+    PasskeyEnrolmentVerifyRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - userId
+        - token
+        - challengeId
+        - credential
+      properties:
+        userId:
+          type: string
+          maxLength: 128
+        token:
+          type: string
+        challengeId:
+          type: string
+          format: uuid
+        credential:
+          type: object
+          description: The WebAuthn registration response (RegistrationResponseJSON).
+          additionalProperties: true
+    PasskeyEnrolmentOptions:
+      type: object
+      required:
+        - options
+        - challengeId
+      properties:
+        challengeId:
+          type: string
+          format: uuid
+        options:
+          type: object
+          description: >-
+            PublicKeyCredentialCreationOptions (JSON): resident key and user verification
+            required, attestation none, the user's existing passkeys excluded.
+          additionalProperties: true
+    PasskeyEnrolmentStatus:
+      type: object
+      required:
+        - status
+      properties:
+        status:
+          type: string
+          enum:
+            - issued
+            - pending
+            - ready
     PublicConsentStatement:
       type: object
       additionalProperties: false

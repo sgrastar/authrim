@@ -266,6 +266,7 @@ export * from './services/identifier-algorithms';
 export * from './services/mapped-identifiers';
 export * from './services/identifier-salt-refs';
 export * from './utils/ui-config';
+export * from './utils/tenant-login-origin';
 export * from './utils/conformance-config';
 export * from './utils/custom-redirect';
 export * from './utils/ui-url-validator';
@@ -990,6 +991,7 @@ export * from './services/dynamic-groups';
 export * from './services/statement-consent-writes';
 
 export * from './services/statement-consent-generations';
+export * from './services/passkey-enrolment-link';
 export * from './services/default-consent-statements';
 export * from './db/account-governance-mutations';
 export * from './db/group-input-mutations';

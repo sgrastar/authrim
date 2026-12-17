@@ -625,7 +625,44 @@ const translation = {
 	credentialConsent_refusal_claims_changed:
 		'Your details changed while this screen was open. Go back to the wallet and start again to see the current details.',
 	credentialConsent_refusal_unavailable:
-		'The credential cannot be prepared right now. Go back to the wallet and try again later.'
+		'The credential cannot be prepared right now. Go back to the wallet and try again later.',
+	enrol_register: 'Zarejestruj klucz dostępu',
+	enrol_checking: 'Sprawdzamy Twój link.',
+	enrol_readyBody:
+		'Klucz dostępu pozwala logować się odciskiem palca, twarzą lub blokadą ekranu zamiast hasła. Pozostaje na tym urządzeniu.',
+	enrol_registering: 'Postępuj zgodnie z instrukcjami na urządzeniu, aby utworzyć klucz dostępu.',
+	enrol_doneTitle: 'Twój klucz dostępu jest gotowy',
+	enrol_doneBody: 'Możesz teraz zalogować się kluczem dostępu.',
+	enrol_signIn: 'Przejdź do logowania',
+	enrol_finishingTitle: 'Prawie gotowe',
+	enrol_finishingBody:
+		'Klucz dostępu został zarejestrowany, a Twoje konto jest przygotowywane do logowania. To może chwilę potrwać. Możesz zostawić tę stronę otwartą.',
+	enrol_checkAgain: 'Sprawdź ponownie',
+	enrol_usedTitle: 'Ten link został już użyty',
+	enrol_usedBody: 'Zaloguj się kluczem dostępu lub poproś administratora o nowy link.',
+	enrol_expiredTitle: 'Ten link wygasł',
+	enrol_expiredBody: 'Poproś administratora o nowy link.',
+	enrol_revokedTitle: 'Ten link nie jest już ważny',
+	enrol_revokedBody: 'Administrator go wycofał. Jeśli nadal go potrzebujesz, poproś o nowy.',
+	enrol_invalidTitle: 'Ten link nie działa',
+	enrol_invalidBody:
+		'Otwórz link dokładnie tak, jak go otrzymałeś(-aś), albo poproś administratora o nowy.',
+	enrol_alreadyTitle: 'Masz już klucz dostępu',
+	enrol_alreadyBody:
+		'Możesz się nim zalogować. Aby dodać kolejny, skorzystaj ze strony swojego konta.',
+	enrol_unavailableTitle: 'To konto nie może teraz zarejestrować klucza dostępu',
+	enrol_unavailableBody:
+		'Konto jest nieaktywne lub trwa jego zmiana. Spróbuj później lub skontaktuj się z administratorem.',
+	enrol_unsupportedTitle: 'Ta przeglądarka nie może tworzyć kluczy dostępu',
+	enrol_unsupportedBody:
+		'Otwórz ten link w aktualnej przeglądarce na urządzeniu obsługującym klucze dostępu.',
+	enrol_cancelledTitle: 'Klucz dostępu nie został utworzony',
+	enrol_cancelledBody: 'Żądanie zostało anulowane lub upłynął czas. Możesz spróbować ponownie.',
+	enrol_rateLimitedTitle: 'Zbyt wiele prób',
+	enrol_rateLimitedBody: 'Poczekaj chwilę i spróbuj ponownie.',
+	enrol_errorTitle: 'Coś poszło nie tak',
+	enrol_errorBody: 'Nie udało się zarejestrować klucza dostępu. Spróbuj ponownie.',
+	enrol_tryAgain: 'Spróbuj ponownie'
 } satisfies Translation;
 
 export default translation;

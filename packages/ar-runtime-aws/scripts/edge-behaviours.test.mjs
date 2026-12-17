@@ -53,7 +53,7 @@ const ADMIN_GROUP = [
 ];
 
 test('the build stage is read from the stage constant', () => {
-  assert.equal(buildStage(), 'B1');
+  assert.equal(buildStage(), 'B2');
   assert.deepEqual(STAGES, ['A', 'B1', 'B2', 'C', 'D']);
   assert.equal(EDGE_BEHAVIOUR_QUOTA, 25);
 });
@@ -164,6 +164,43 @@ test('stage B1 per layout: the login UI on its host, the public reads forwarded 
       assert.ok(!BOOTSTRAP_API.includes(item.pathPattern), `${name} ${item.pathPattern}`);
 });
 
+test('stage B2 per layout: the enrolment page on the login host, its API calls forwarded from a separate login host', () => {
+  const expected = {
+    allEqual: [['id.test', 'api', 18]],
+    issuerIsLogin: [
+      ['id.test', 'api', 11],
+      ['console.test', 'console-lambda', 3],
+    ],
+    issuerIsAdmin: [
+      ['id.test', 'api', 7],
+      ['login.test', 'login-lambda', 16],
+    ],
+    allSeparate: [
+      ['id.test', 'api', 0],
+      ['login.test', 'login-lambda', 16],
+      ['console.test', 'console-lambda', 3],
+    ],
+  };
+  for (const [name, layout] of Object.entries(LAYOUTS))
+    assert.deepEqual(
+      bySummary(generateEdgeBehaviours({ layout, stage: 'B2' })),
+      expected[name],
+      name
+    );
+  // A separate login host sends the enrolment calls to the API, with every method and uncached.
+  const login = generateEdgeBehaviours({ layout: LAYOUTS.allSeparate, stage: 'B2' }).find(
+    (item) => item.host === 'login.test'
+  );
+  assert.deepEqual(
+    login.behaviours.find((item) => item.pathPattern === ENROLMENT_API),
+    { pathPattern: ENROLMENT_API, origin: 'api' }
+  );
+  // On a host that is also the issuer the API is the default origin: the calls need no behaviour.
+  for (const name of ['allEqual', 'issuerIsLogin'])
+    for (const item of generateEdgeBehaviours({ layout: LAYOUTS[name], stage: 'B2' })[0].behaviours)
+      assert.notEqual(item.pathPattern, ENROLMENT_API, name);
+});
+
 test('an API path a broader behaviour of the same origin covers gets none of its own, unless another origin would take it', () => {
   const entry = (pattern, match, origin, role = 'api') => ({
     pattern,
@@ -218,6 +255,8 @@ test('stage D end-state totals: 18 on the busiest host, 15 on a separate login h
   );
 });
 
+const ENROLMENT_API = '/api/v1/auth/passkey-enrolment/*';
+
 const BOOTSTRAP_API = [
   '/api/auth/authentication-methods',
   '/api/auth/tenant-status',
@@ -240,9 +279,11 @@ test('the login origins appear with their stage: none before B1, the enrolment p
   assert.equal(patterns('B1').length, 14);
   assert.ok(!patterns('B1').some((item) => item.pathPattern === '/enroll*'));
   assert.ok(patterns('B2').some((item) => item.pathPattern === '/enroll*'));
-  // Before C the login host forwards only the login UI's public reads to the API.
+  // Before C the login host forwards only the login UI's own API calls to the API.
   assert.deepEqual(apiPatterns('B1'), [...BOOTSTRAP_API].sort());
-  assert.deepEqual(apiPatterns('B2'), [...BOOTSTRAP_API].sort());
+  // From B2 it also forwards the passkey enrolment calls.
+  assert.deepEqual(apiPatterns('B2'), [...BOOTSTRAP_API, ENROLMENT_API].sort());
+  assert.equal(patterns('B2').length, 16);
   // From C the broader API patterns cover them, so they need no behaviour of their own.
   assert.deepEqual(apiPatterns('C'), ['/api/*', '/auth/*', '/authorize', '/logout']);
   assert.equal(patterns('C').length, 15);
@@ -375,7 +416,8 @@ const committed = await readFile(TEMPLATE_PATH, 'utf8');
 
 test('the committed template equals the generator output', () => {
   assert.equal(generatePublicHostEdgeTemplate(), committed);
-  assert.equal(generatePublicHostEdgeTemplate({ stage: 'B1' }), committed);
+  assert.equal(generatePublicHostEdgeTemplate({ stage: 'B2' }), committed);
+  assert.notEqual(generatePublicHostEdgeTemplate({ stage: 'B1' }), committed);
   assert.notEqual(generatePublicHostEdgeTemplate({ stage: 'A' }), committed);
   assert.notEqual(generatePublicHostEdgeTemplate({ stage: 'D' }), committed);
 });
@@ -462,6 +504,7 @@ test('every layout at the build stage resolves to the generated behaviours of it
   for (const [stage, withLogin] of [
     ['A', false],
     ['B1', true],
+    ['B2', true],
     ['D', true],
   ]) {
     const body = parse(generatePublicHostEdgeTemplate({ stage }));
@@ -664,6 +707,30 @@ test('each kind of behaviour uses the policies the console distribution used for
     resources.StaticResponseHeadersPolicy.Properties.ResponseHeadersPolicyConfig
       .CustomHeadersConfig,
     undefined
+  );
+});
+
+test('a separate login host sends the enrolment calls to the API: POST with a body, the API policies, never cached', () => {
+  const { reduce } = evaluator(parametersFor(LAYOUTS.allSeparate, true));
+  const login = reduce(resources.LoginDistribution.Properties.DistributionConfig);
+  const policy = (item, key) => item[key]['Fn::FindInMap'][2];
+  const enrolment = login.CacheBehaviors.find((item) => item.PathPattern === ENROLMENT_API);
+  const statement = login.CacheBehaviors.find(
+    (item) => item.PathPattern === '/api/v1/consent-statements/*'
+  );
+  assert.equal(enrolment.TargetOriginId, 'api');
+  assert.ok(enrolment.AllowedMethods.includes('POST'));
+  assert.ok(enrolment.AllowedMethods.includes('OPTIONS'));
+  assert.equal(enrolment.CachedMethods, undefined);
+  assert.equal(enrolment.ViewerProtocolPolicy, 'https-only');
+  assert.equal(policy(enrolment, 'CachePolicyId'), 'CachingDisabled');
+  // The same origin request policy as the other API behaviours: Origin, the login UI's signed
+  // statement headers and CloudFront-Viewer-Address reach the API.
+  assert.equal(policy(enrolment, 'OriginRequestPolicyId'), 'AllViewerAndCloudFrontHeaders');
+  assert.deepEqual(enrolment.OriginRequestPolicyId, statement.OriginRequestPolicyId);
+  assert.ok(
+    login.Origins.some((item) => item.Id === 'api'),
+    'the login distribution has the API origin'
   );
 });
 

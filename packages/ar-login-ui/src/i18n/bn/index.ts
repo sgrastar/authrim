@@ -629,7 +629,42 @@ const translation = {
 	credentialConsent_refusal_claims_changed:
 		'Your details changed while this screen was open. Go back to the wallet and start again to see the current details.',
 	credentialConsent_refusal_unavailable:
-		'The credential cannot be prepared right now. Go back to the wallet and try again later.'
+		'The credential cannot be prepared right now. Go back to the wallet and try again later.',
+	enrol_register: 'পাসকি নিবন্ধন করুন',
+	enrol_checking: 'আপনার লিংক যাচাই করা হচ্ছে।',
+	enrol_readyBody:
+		'পাসকি দিয়ে পাসওয়ার্ডের বদলে আঙুলের ছাপ, মুখ বা স্ক্রিন লক দিয়ে সাইন ইন করা যায়। এটি এই ডিভাইসেই থাকে।',
+	enrol_registering: 'পাসকি তৈরি করতে আপনার ডিভাইসের নির্দেশনা অনুসরণ করুন।',
+	enrol_doneTitle: 'আপনার পাসকি প্রস্তুত',
+	enrol_doneBody: 'এখন আপনি পাসকি দিয়ে সাইন ইন করতে পারবেন।',
+	enrol_signIn: 'সাইন ইনে যান',
+	enrol_finishingTitle: 'প্রায় শেষ',
+	enrol_finishingBody:
+		'আপনার পাসকি নিবন্ধিত হয়েছে এবং আপনার অ্যাকাউন্ট সাইন ইনের জন্য প্রস্তুত করা হচ্ছে। একটু সময় লাগতে পারে। পেজটি খোলা রাখতে পারেন।',
+	enrol_checkAgain: 'আবার যাচাই করুন',
+	enrol_usedTitle: 'এই লিংক আগেই ব্যবহার করা হয়েছে',
+	enrol_usedBody: 'পাসকি দিয়ে সাইন ইন করুন, অথবা অ্যাডমিনের কাছে নতুন লিংক চান।',
+	enrol_expiredTitle: 'এই লিংকের মেয়াদ শেষ হয়ে গেছে',
+	enrol_expiredBody: 'অ্যাডমিনের কাছে নতুন লিংক চান।',
+	enrol_revokedTitle: 'এই লিংক আর বৈধ নয়',
+	enrol_revokedBody: 'অ্যাডমিন এটি বাতিল করেছেন। এখনও প্রয়োজন হলে তাঁর কাছে নতুন লিংক চান।',
+	enrol_invalidTitle: 'এই লিংক কাজ করছে না',
+	enrol_invalidBody: 'লিংকটি যেভাবে পেয়েছেন ঠিক সেভাবে খুলুন, অথবা অ্যাডমিনের কাছে নতুন লিংক চান।',
+	enrol_alreadyTitle: 'আপনার ইতিমধ্যে পাসকি আছে',
+	enrol_alreadyBody:
+		'এটি দিয়ে সাইন ইন করতে পারবেন। আরেকটি যোগ করতে আপনার অ্যাকাউন্ট পেজ ব্যবহার করুন।',
+	enrol_unavailableTitle: 'এই অ্যাকাউন্টে এখন পাসকি নিবন্ধন করা যাচ্ছে না',
+	enrol_unavailableBody:
+		'অ্যাকাউন্ট সক্রিয় নয় বা পরিবর্তন করা হচ্ছে। পরে আবার চেষ্টা করুন বা অ্যাডমিনের সঙ্গে যোগাযোগ করুন।',
+	enrol_unsupportedTitle: 'এই ব্রাউজার পাসকি তৈরি করতে পারে না',
+	enrol_unsupportedBody: 'পাসকি সমর্থন করে এমন ডিভাইসে হালনাগাদ ব্রাউজারে এই লিংক খুলুন।',
+	enrol_cancelledTitle: 'পাসকি তৈরি হয়নি',
+	enrol_cancelledBody: 'অনুরোধ বাতিল হয়েছে বা সময় শেষ হয়েছে। আপনি আবার চেষ্টা করতে পারেন।',
+	enrol_rateLimitedTitle: 'অনেক বেশি চেষ্টা',
+	enrol_rateLimitedBody: 'একটু অপেক্ষা করে আবার চেষ্টা করুন।',
+	enrol_errorTitle: 'কিছু ভুল হয়েছে',
+	enrol_errorBody: 'পাসকি নিবন্ধন করা যায়নি। আবার চেষ্টা করুন।',
+	enrol_tryAgain: 'আবার চেষ্টা করুন'
 } satisfies Translation;
 
 export default translation;

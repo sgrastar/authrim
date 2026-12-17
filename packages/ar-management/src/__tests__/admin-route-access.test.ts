@@ -58,6 +58,11 @@ function createHarness(permissions: string[], roles: string[] = []) {
   app.post('/api/admin/users/user-1/assurance/evidence', (c) => c.json({ ok: true }));
   app.post('/api/admin/users/user-1/assurance/evidence/ev-1/revoke', (c) => c.json({ ok: true }));
   app.delete('/api/admin/users/user-1', (c) => c.json({ ok: true }));
+  app.post('/api/admin/users/user-1/passkey-enrolment-links', (c) => c.json({ ok: true }));
+  app.get('/api/admin/users/user-1/passkey-enrolment-links/current', (c) => c.json({ ok: true }));
+  app.delete('/api/admin/users/user-1/passkey-enrolment-links/current', (c) =>
+    c.json({ ok: true })
+  );
   app.post('/api/admin/users/user-1/totp/reset', (c) => c.json({ ok: true }));
   app.delete('/api/admin/users/user-1/roles/assignment-1', (c) => c.json({ ok: true }));
   app.put('/api/admin/settings', (c) => c.json({ ok: true }));
@@ -290,6 +295,25 @@ describe('declared admin route access', () => {
     expect(allowedTotpReset.status).toBe(200);
     expect(deniedUpdateSettings.status).toBe(403);
     expect(allowedUpdateSettings.status).toBe(200);
+  });
+
+  it('opens passkey enrolment links with the users write permission, never the delete permission', async () => {
+    const links = '/api/admin/users/user-1/passkey-enrolment-links';
+    const reader = createHarness([ADMIN_PERMISSIONS.USERS_READ]);
+    const writer = createHarness([ADMIN_PERMISSIONS.USERS_WRITE]);
+    const deleter = createHarness([ADMIN_PERMISSIONS.USERS_DELETE]);
+
+    // Reading the state needs the read permission.
+    expect((await reader.request(`${links}/current`)).status).toBe(200);
+    expect((await writer.request(`${links}/current`)).status).toBe(403);
+    expect((await deleter.request(`${links}/current`)).status).toBe(403);
+    // Issuing and revoking need write; read alone and delete alone are refused.
+    expect((await reader.request(links, { method: 'POST' })).status).toBe(403);
+    expect((await deleter.request(links, { method: 'POST' })).status).toBe(403);
+    expect((await writer.request(links, { method: 'POST' })).status).toBe(200);
+    expect((await reader.request(`${links}/current`, { method: 'DELETE' })).status).toBe(403);
+    expect((await deleter.request(`${links}/current`, { method: 'DELETE' })).status).toBe(403);
+    expect((await writer.request(`${links}/current`, { method: 'DELETE' })).status).toBe(200);
   });
 
   it('keeps support context and legal holds behind their dedicated permissions', async () => {

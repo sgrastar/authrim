@@ -12,6 +12,7 @@ import {
   buildPostgresAdminDirectoryWriterGrantStatements,
   buildPostgresRuntimeGrantStatements,
   buildPostgresSelectOnlyGrantStatements,
+  buildPostgresTenantRuntimeRoleGrantStatements,
 } from '../../../ar-lib-core/src/db/runtime-role-permissions';
 import { AWS_RUNTIME_SCHEMA_FILES } from '../import/aws-schema-bootstrap';
 import { CONTROL_ROLLOUT_READER_TABLES } from '../control/control-rollout-tables';
@@ -212,19 +213,46 @@ export function controlRuntimeGrantStatements(role: string): string[] {
   return buildPostgresSelectOnlyGrantStatements(CONTROL_ROLLOUT_READER_MANIFEST, role);
 }
 /**
- * The Core database narrowed to its manifest tables, with no view: what the tenant runtime's
- * end-user role reads. Never `migration_metadata` (buildPostgresSelectOnlyGrantStatements refuses
- * the manifest's migration tables).
- */
-const TENANT_CORE_END_USER_MANIFEST = { ...CORE_RUNTIME_PERMISSION_MANIFEST, views: [] };
-/**
  * The statements that set the tenant runtime's Core end-user role's rights
- * (`<core database>_end_user`): revoke everything, then SELECT on every Core manifest table and
- * nothing else. No write of any kind.
+ * (`<core database>_end_user`): revoke everything, then SELECT on every Core manifest table (no
+ * view, never `migration_metadata`) and exactly the writes of consuming a passkey enrolment link,
+ * as the Core manifest lists them (`endUserWriteExceptions`). The readiness check reads the same
+ * list, so the two cannot drift.
  */
 export function tenantCoreEndUserGrantStatements(role: string): string[] {
   identifier(role);
-  return buildPostgresSelectOnlyGrantStatements(TENANT_CORE_END_USER_MANIFEST, role);
+  return buildPostgresTenantRuntimeRoleGrantStatements(
+    CORE_RUNTIME_PERMISSION_MANIFEST,
+    role,
+    'end_user'
+  );
+}
+/**
+ * The statements that set the rights of the Core role that publishes an enrolled passkey's Lookup
+ * route (`<core database>_end_user_route`): revoke everything, then the reads and the route
+ * row's status moves the Core manifest lists (`endUserPublicationReadTables`,
+ * `endUserPublicationWriteExceptions`). Nothing else.
+ */
+export function tenantCorePublicationGrantStatements(role: string): string[] {
+  identifier(role);
+  return buildPostgresTenantRuntimeRoleGrantStatements(
+    CORE_RUNTIME_PERMISSION_MANIFEST,
+    role,
+    'end_user_publication'
+  );
+}
+/**
+ * The statements that set the rights of the Lookup role that publishes an enrolled passkey's route
+ * (`<lookup database>_end_user_route`): revoke everything, then the identifier claim, the
+ * identifier row and the bucket counter writes the Lookup manifest lists. No DELETE, no alias.
+ */
+export function tenantLookupPublicationGrantStatements(role: string): string[] {
+  identifier(role);
+  return buildPostgresTenantRuntimeRoleGrantStatements(
+    LOOKUP_RUNTIME_PERMISSION_MANIFEST,
+    role,
+    'end_user_publication'
+  );
 }
 /** The settings reader's Admin tables (tenant/tenant-reader-tables.ts), re-exported. */
 export { ADMIN_SETTINGS_READER_TABLES };
@@ -268,7 +296,10 @@ export function tenantPiiEndUserGrantStatements(role: string): string[] {
   identifier(role);
   return buildPostgresSelectOnlyGrantStatements(PII_END_USER_MANIFEST, role);
 }
-/** The tenant runtime's three SELECT-only login roles; given together or not at all. */
+/**
+ * The tenant runtime's five login roles; given together or not at all. The two publication roles
+ * need the Lookup database.
+ */
 export interface MaintenanceTenantRuntimeReaders {
   /** `<core database>_end_user`, on the Core database. */
   coreEndUser: MaintenanceReaderRole;
@@ -276,6 +307,10 @@ export interface MaintenanceTenantRuntimeReaders {
   settingsReader: MaintenanceReaderRole;
   /** `<pii database>_end_user`, on the PII database. */
   piiEndUser: MaintenanceReaderRole;
+  /** `<core database>_end_user_route`, on the Core database. */
+  coreEndUserPublication: MaintenanceReaderRole;
+  /** `<lookup database>_end_user_route`, on the Lookup database. */
+  lookupEndUserPublication: MaintenanceReaderRole;
 }
 export interface MaintenanceSqlClient {
   connect(this: void): Promise<void>;
@@ -492,8 +527,9 @@ export async function initializeMaintenanceDatabases(input: {
   /** The Control database's SELECT-only runtime role; required exactly when control takes part. */
   controlRuntime?: MaintenanceReaderRole;
   /**
-   * The tenant runtime's SELECT-only roles (a fresh environment's Core end-user role and Admin
-   * settings reader); only with adminRuntime. Absent: neither is created nor granted.
+   * The tenant runtime's roles (a fresh environment's Core and PII end-user roles, Admin settings
+   * reader and the two passkey route publication roles); only with adminRuntime and the Lookup
+   * family. Absent: none is created nor granted.
    */
   tenantRuntimeReaders?: MaintenanceTenantRuntimeReaders;
   clientFactory?: MaintenanceSqlFactory;
@@ -618,6 +654,16 @@ export async function initializeMaintenanceDatabases(input: {
           suffix: '_settings_reader',
         },
         { family: 'pii' as const, role: tenantReaders.piiEndUser, suffix: '_end_user' },
+        {
+          family: 'core' as const,
+          role: tenantReaders.coreEndUserPublication,
+          suffix: '_end_user_route',
+        },
+        {
+          family: 'lookup' as const,
+          role: tenantReaders.lookupEndUserPublication,
+          suffix: '_end_user_route',
+        },
       ]
     : [];
   const otherRoles = [
@@ -851,18 +897,22 @@ export async function initializeMaintenanceDatabases(input: {
       exists: before.roles.some((row) => row.name === control.user),
       factory,
     });
-  // The tenant runtime's readers: created once, their SELECT-only rights re-applied on every run.
-  for (const { family, role } of tenantReaderRoles)
+  // The tenant runtime's roles: created once, their rights re-applied on every run.
+  for (const { family, role, suffix } of tenantReaderRoles)
     await applyRuntimeRole({
       master: input.master,
       owner: target(family),
       runtime: role,
       statements:
-        family === 'core'
-          ? tenantCoreEndUserGrantStatements(role.user)
-          : family === 'pii'
-            ? tenantPiiEndUserGrantStatements(role.user)
-            : adminSettingsReaderGrantStatements(role.user),
+        family === 'lookup'
+          ? tenantLookupPublicationGrantStatements(role.user)
+          : family === 'core'
+            ? suffix === '_end_user'
+              ? tenantCoreEndUserGrantStatements(role.user)
+              : tenantCorePublicationGrantStatements(role.user)
+            : family === 'pii'
+              ? tenantPiiEndUserGrantStatements(role.user)
+              : adminSettingsReaderGrantStatements(role.user),
       marker,
       exists: before.roles.some((row) => row.name === role.user),
       factory,

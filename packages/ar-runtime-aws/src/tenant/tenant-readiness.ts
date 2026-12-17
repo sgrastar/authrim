@@ -20,7 +20,10 @@ import { tokenFamilyIds } from '@authrim/ar-lib-core/utils/token-family';
 import { assertAwsEventPolicyReady } from '../event-runtime';
 import { assertPasskeyOnlyOidcFlowReady } from '../ui/passkey-flow-profile';
 import { KMS_PROBE_UNAVAILABLE, type KmsProbe } from '../keys/kms-probe';
-import { assertAwsFreshEndUserGrantsReady } from './end-user-grants';
+import {
+  assertAwsFreshEndUserGrantsReady,
+  type AwsFreshEndUserGrantRoles,
+} from './end-user-grants';
 import {
   assertLoginFlowFeaturesReady,
   assertLoginUiProfileReady,
@@ -83,6 +86,9 @@ export interface AwsTenantReadinessInput {
   coreEndUserDb: DatabaseAdapter;
   settingsReaderDb: DatabaseAdapter;
   piiEndUserDb: DatabaseAdapter;
+  /** The two roles that publish an enrolled passkey's Lookup route (`_end_user_route`). */
+  coreEndUserPublicationDb: DatabaseAdapter;
+  lookupEndUserPublicationDb: DatabaseAdapter;
   loginUiOrigin: string;
   /** The state database's AWS runtime schema check (assertAwsRuntimeSchemaReady). */
   assertStateReady(this: void): Promise<void>;
@@ -93,11 +99,7 @@ export interface AwsTenantReadinessInput {
    * Default: assertAwsFreshEndUserGrantsReady (PostgreSQL only). A test over another engine,
    * which has no privilege catalogue, passes its own.
    */
-  assertGrantsReady?: (input: {
-    coreEndUser: DatabaseAdapter;
-    settingsReader: DatabaseAdapter;
-    piiEndUser: DatabaseAdapter;
-  }) => Promise<void>;
+  assertGrantsReady?: (input: AwsFreshEndUserGrantRoles) => Promise<void>;
 }
 
 /** Run `check`; a failure whose message is one of `codes` keeps it, any other becomes `fallback`. */
@@ -137,12 +139,16 @@ export async function assertAwsFreshTenantReady(input: AwsTenantReadinessInput):
       'aws_end_user_grants_invalid',
       'aws_settings_reader_grants_invalid',
       'aws_end_user_grants_pii_invalid',
+      'aws_end_user_grants_core_publication_invalid',
+      'aws_end_user_grants_lookup_publication_invalid',
     ],
     () =>
       (input.assertGrantsReady ?? assertAwsFreshEndUserGrantsReady)({
         coreEndUser: input.coreEndUserDb,
         settingsReader: input.settingsReaderDb,
         piiEndUser: input.piiEndUserDb,
+        coreEndUserPublication: input.coreEndUserPublicationDb,
+        lookupEndUserPublication: input.lookupEndUserPublicationDb,
       })
   );
   await step('aws_runtime_schema_incomplete', ['aws_runtime_schema_incomplete'], () =>

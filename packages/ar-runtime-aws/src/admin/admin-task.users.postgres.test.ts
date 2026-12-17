@@ -508,8 +508,10 @@ const folded = (sql: string) => sql.replace(/\s+/gu, ' ').trim();
     async function settle(times = 2) {
       for (let index = 0; index < times; index += 1) {
         const result = completed(await tick());
-        for (const stage of ['prune', 'recovery', 'routing'])
+        for (const stage of ['prune', 'recovery', 'credential-publication', 'routing']) {
+          expect(result, stage).toHaveProperty([stage]);
           expect(result[stage]?.error, `${stage} ${JSON.stringify(result)}`).toBeUndefined();
+        }
       }
     }
 

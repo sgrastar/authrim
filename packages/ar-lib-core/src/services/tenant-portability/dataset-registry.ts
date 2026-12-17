@@ -253,6 +253,9 @@ export const TENANT_DATASET_ROW_PARTITIONS: readonly TenantDatasetRowPartition[]
       // copied; key state travels as the portable credentials.key_manager_tenant_state dataset
       // and the target seals it again under its own key.
       { value: 'key_manager_state', kind: 'rebuild' },
+      // A passkey enrolment link is a short-lived, single-use secret bound to the environment
+      // that issued it; it is never copied, and an administrator issues a new one after a move.
+      { value: 'end_user_credential_enrolment', kind: 'ephemeral' },
     ],
   },
   {

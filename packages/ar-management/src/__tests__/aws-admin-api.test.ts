@@ -351,6 +351,9 @@ describe('AWS Admin API M5 (users) surface', () => {
     ['POST', '/api/admin/users/user-1/suspend'],
     ['POST', '/api/admin/users/user-1/lock'],
     ['POST', '/api/admin/users/user-1/activate'],
+    ['POST', '/api/admin/users/user-1/passkey-enrolment-links'],
+    ['GET', '/api/admin/users/user-1/passkey-enrolment-links/current'],
+    ['DELETE', '/api/admin/users/user-1/passkey-enrolment-links/current'],
   ];
 
   it.each(USERS)('reaches %s %s under m5_users only', (method, path) => {
@@ -376,6 +379,11 @@ describe('AWS Admin API M5 (users) surface', () => {
     ['POST', '/api/admin/users/operations/lock'],
     ['POST', '/api/admin/users/operations/activate'],
     ['GET', '/api/admin/users/user-1/suspend'],
+    ['GET', '/api/admin/users/user-1/passkey-enrolment-links'],
+    ['PUT', '/api/admin/users/user-1/passkey-enrolment-links/current'],
+    ['POST', '/api/admin/users/user-1/passkey-enrolment-links/current'],
+    ['DELETE', '/api/admin/users/user-1/passkey-enrolment-links'],
+    ['POST', '/api/admin/users/operations/passkey-enrolment-links'],
     ['PATCH', '/api/admin/users/user-1'],
     ['POST', '/api/admin/users/'],
     ['GET', '/api/admin/users/operations/'],

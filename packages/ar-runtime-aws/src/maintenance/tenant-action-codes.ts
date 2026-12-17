@@ -23,6 +23,8 @@ export const AWS_TENANT_READINESS_CODES = [
   'aws_end_user_grants_invalid',
   'aws_settings_reader_grants_invalid',
   'aws_end_user_grants_pii_invalid',
+  'aws_end_user_grants_core_publication_invalid',
+  'aws_end_user_grants_lookup_publication_invalid',
   'aws_runtime_schema_incomplete',
   'oidc_protocol_surface_invalid',
   'token_family_id_invalid',

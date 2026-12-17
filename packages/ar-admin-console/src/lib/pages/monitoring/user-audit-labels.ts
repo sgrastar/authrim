@@ -66,7 +66,10 @@ export const USER_AUDIT_EVENTS: Readonly<Record<UserAuditGroup, readonly string[
 		'user.suspend',
 		'user.lock',
 		'user.anonymized',
-		'user.pii_deleted'
+		'user.pii_deleted',
+		'user.passkey_enrolment.issued',
+		'user.passkey_enrolment.revoked',
+		'user.passkey_enrolment.consumed'
 	],
 	security: [
 		'security.rate_limit.exceeded',

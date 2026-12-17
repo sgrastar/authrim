@@ -188,18 +188,20 @@ describe('the AWS Admin API profiles against every registered route', () => {
     expect(reachable(reads, 'm4_clients')).toEqual(expect.arrayContaining([...before]));
   });
 
-  // `m5_users` is `m4_clients` plus the user create, update, suspend, lock, activate and delete and
-  // a creation's state, nothing else.
-  it('reaches under m5_users the writes of m4_clients plus exactly the user create, update, lifecycle and delete', () => {
+  // `m5_users` is `m4_clients` plus the user create, update, suspend, lock, activate and delete,
+  // a creation's state and a user's passkey enrolment link, nothing else.
+  it('reaches under m5_users the writes of m4_clients plus exactly the user create, update, lifecycle, delete and enrolment link', () => {
     expect(
       reachable(writes, 'm5_users').filter(
         (entry) => !reachable(writes, 'm4_clients').includes(entry)
       )
     ).toEqual([
       'DELETE /api/admin/users/id-1',
+      'DELETE /api/admin/users/id-1/passkey-enrolment-links/current',
       'POST /api/admin/users',
       'POST /api/admin/users/id-1/activate',
       'POST /api/admin/users/id-1/lock',
+      'POST /api/admin/users/id-1/passkey-enrolment-links',
       'POST /api/admin/users/id-1/suspend',
       'PUT /api/admin/users/id-1',
     ]);
@@ -208,10 +210,11 @@ describe('the AWS Admin API profiles against every registered route', () => {
     );
   });
 
-  it('reaches under m5_users the reads of m4_clients plus exactly a creation operation', () => {
+  it('reaches under m5_users the reads of m4_clients plus exactly a creation operation and an enrolment link', () => {
     const reads = registered(READS);
     const before = new Set(reachable(reads, 'm4_clients'));
     expect(reachable(reads, 'm5_users').filter((entry) => !before.has(entry))).toEqual([
+      'GET /api/admin/users/id-1/passkey-enrolment-links/current',
       'GET /api/admin/users/operations/operationId-1',
     ]);
     expect(reachable(reads, 'm5_users')).toEqual(expect.arrayContaining([...before]));

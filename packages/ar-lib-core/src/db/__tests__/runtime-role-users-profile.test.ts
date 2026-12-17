@@ -117,7 +117,7 @@ describe('the Admin API Core writer role at the users level', () => {
     'users'
   );
 
-  it('is the clients grant set plus the user create, update, lifecycle and delete writes', () => {
+  it('is the clients grant set plus the user create, update, lifecycle, delete and enrolment link writes', () => {
     expect(users.slice(0, clients.length)).toEqual(clients);
     expect(users.slice(clients.length)).toEqual([
       `GRANT INSERT ON TABLE "identity_onboarding_operations" TO "${CORE_WRITER}"`,
@@ -130,8 +130,10 @@ describe('the Admin API Core writer role at the users level', () => {
       `GRANT INSERT ON TABLE "contact_points" TO "${CORE_WRITER}"`,
       `GRANT UPDATE ("subject_id", "account_id", "contact_type", "purpose", "normalized_hash", "value_storage_ref", "display_label", "is_primary", "verification_state", "lifecycle_state", "updated_at", "deleted_at") ON TABLE "contact_points" TO "${CORE_WRITER}"`,
       `GRANT INSERT ON TABLE "subject_verifications" TO "${CORE_WRITER}"`,
-      `GRANT INSERT ON TABLE "core_event_outbox" TO "${CORE_WRITER}"`,
+      `GRANT INSERT, DELETE ON TABLE "core_event_outbox" TO "${CORE_WRITER}"`,
       `GRANT UPDATE ("status", "attempt_count", "lease_owner", "lease_expires_at", "next_attempt_at", "last_error_code", "completed_at", "dead_lettered_at", "metadata_json", "updated_at") ON TABLE "core_event_outbox" TO "${CORE_WRITER}"`,
+      `GRANT INSERT ON TABLE "core_coordination_state" TO "${CORE_WRITER}"`,
+      `GRANT UPDATE ("status", "epoch_or_version", "correlation_id", "value_json", "expires_at", "created_at", "updated_at") ON TABLE "core_coordination_state" TO "${CORE_WRITER}"`,
       `GRANT DELETE ON TABLE "role_assignments" TO "${CORE_WRITER}"`,
       `GRANT DELETE ON TABLE "group_memberships" TO "${CORE_WRITER}"`,
       `GRANT INSERT, DELETE ON TABLE "dynamic_group_evaluations" TO "${CORE_WRITER}"`,
@@ -143,6 +145,9 @@ describe('the Admin API Core writer role at the users level', () => {
     expect(writes).not.toMatch(
       /password_hash|external_id|"sessions"|"passkeys"|core_audit_events/u
     );
+    // The enrolment link row is never deleted, and its namespace columns are never rewritten.
+    expect(writes).not.toMatch(/DELETE[^\n]*"core_coordination_state"/u);
+    expect(writes).not.toMatch(/"(scope_id|namespace|state_key|fencing_token)"/u);
     expect(
       adminDirectoryWriterPrivileges(CORE_RUNTIME_PERMISSION_MANIFEST, 'users').slice(
         0,

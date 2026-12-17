@@ -531,6 +531,14 @@ function maintenanceFamilies(
   ];
 }
 /** Whether a written runtime secret has the Lookup database (its owner URL). */
+/** The runtime secret's keys of the tenant runtime's five login roles: all present or none. */
+const TENANT_RUNTIME_SECRET_KEYS = [
+  'tenantCoreEndUserDatabaseUrl',
+  'adminSettingsReaderDatabaseUrl',
+  'tenantPiiEndUserDatabaseUrl',
+  'tenantCoreEndUserPublicationDatabaseUrl',
+  'tenantLookupEndUserPublicationDatabaseUrl',
+] as const;
 function lookupFor(secret: AwsSamlDeploymentSecrets): boolean {
   return Object.hasOwn(secret, 'lookupDatabaseOwnerUrl');
 }
@@ -566,14 +574,14 @@ function databases(
       (!Object.hasOwn(secret, 'adminLookupWriterDatabaseUrl') || !config.freshEnvironment)) ||
     // The ingress secret exists exactly in a fresh environment's runtime secret.
     Boolean(config.freshEnvironment) !== Object.hasOwn(secret, 'adminIngressVerifySecret') ||
-    // The tenant runtime's three readers are generated together, in a fresh environment with the
-    // Admin database only, or not at all (a secret written before they existed has none).
-    Object.hasOwn(secret, 'tenantCoreEndUserDatabaseUrl') !==
-      Object.hasOwn(secret, 'adminSettingsReaderDatabaseUrl') ||
-    Object.hasOwn(secret, 'tenantCoreEndUserDatabaseUrl') !==
-      Object.hasOwn(secret, 'tenantPiiEndUserDatabaseUrl') ||
+    // The tenant runtime's five roles are generated together, in a fresh environment with the
+    // Admin database and the Lookup database only, or not at all (a secret written before they
+    // existed has none).
+    TENANT_RUNTIME_SECRET_KEYS.some(
+      (key) => Object.hasOwn(secret, key) !== Object.hasOwn(secret, 'tenantCoreEndUserDatabaseUrl')
+    ) ||
     (Object.hasOwn(secret, 'tenantCoreEndUserDatabaseUrl') &&
-      (!config.freshEnvironment || !config.adminDatabase))
+      (!config.freshEnvironment || !config.adminDatabase || !lookupFor(secret)))
   )
     invalid();
   const urls: Partial<Record<MaintenanceDatabaseFamily, string>> = {
@@ -798,27 +806,26 @@ function controlRuntimeRole(
   };
 }
 /**
- * The tenant runtime's SELECT-only roles stored as tenantCoreEndUserDatabaseUrl (the Core
- * database, `<database>_end_user` user) and adminSettingsReaderDatabaseUrl (the Admin database,
- * `<database>_settings_reader` user) and tenantPiiEndUserDatabaseUrl (the PII database,
- * `<database>_end_user` user). A fresh environment's secret written before they existed has none:
- * nothing is created for it.
+ * The tenant runtime's roles stored as tenantCoreEndUserDatabaseUrl (the Core database,
+ * `<database>_end_user` user), adminSettingsReaderDatabaseUrl (the Admin database,
+ * `<database>_settings_reader` user), tenantPiiEndUserDatabaseUrl (the PII database,
+ * `<database>_end_user` user), tenantCoreEndUserPublicationDatabaseUrl (the Core database,
+ * `<database>_end_user_route` user) and tenantLookupEndUserPublicationDatabaseUrl (the
+ * Lookup database, `<database>_end_user_route` user). A fresh environment's secret written
+ * before they existed has none: nothing is created for it.
  */
 function tenantRuntimeReaderRoles(
   config: MaintenanceConfiguration,
   secret: AwsSamlDeploymentSecrets
 ): MaintenanceTenantRuntimeReaders | undefined {
-  const stored = {
-    core: secret.tenantCoreEndUserDatabaseUrl,
-    admin: secret.adminSettingsReaderDatabaseUrl,
-    pii: secret.tenantPiiEndUserDatabaseUrl,
-  };
-  if (stored.core === undefined && stored.admin === undefined && stored.pii === undefined)
-    return undefined;
-  if (!config.freshEnvironment || !config.adminDatabase) invalid();
-  const role = (family: 'core' | 'admin' | 'pii', suffix: string): MaintenanceReaderRole => {
+  if (TENANT_RUNTIME_SECRET_KEYS.every((key) => secret[key] === undefined)) return undefined;
+  if (!config.freshEnvironment || !config.adminDatabase || !lookupFor(secret)) invalid();
+  const role = (
+    family: 'core' | 'admin' | 'pii' | 'lookup',
+    suffix: string,
+    connectionString: string | undefined
+  ): MaintenanceReaderRole => {
     const name = `${config.databasePrefix}_${family}`;
-    const connectionString = stored[family];
     if (typeof connectionString !== 'string') invalid();
     const url = new URL(connectionString);
     if (
@@ -836,9 +843,19 @@ function tenantRuntimeReaderRoles(
     };
   };
   return {
-    coreEndUser: role('core', '_end_user'),
-    settingsReader: role('admin', '_settings_reader'),
-    piiEndUser: role('pii', '_end_user'),
+    coreEndUser: role('core', '_end_user', secret.tenantCoreEndUserDatabaseUrl),
+    settingsReader: role('admin', '_settings_reader', secret.adminSettingsReaderDatabaseUrl),
+    piiEndUser: role('pii', '_end_user', secret.tenantPiiEndUserDatabaseUrl),
+    coreEndUserPublication: role(
+      'core',
+      '_end_user_route',
+      secret.tenantCoreEndUserPublicationDatabaseUrl
+    ),
+    lookupEndUserPublication: role(
+      'lookup',
+      '_end_user_route',
+      secret.tenantLookupEndUserPublicationDatabaseUrl
+    ),
   };
 }
 const sdkConfiguration = () => ({
@@ -986,11 +1003,13 @@ export async function handler(event: unknown) {
               ]
             : []),
           ...(config.controlDatabase ? [`${config.databasePrefix}_control_runtime`] : []),
-          ...(config.freshEnvironment && config.adminDatabase
+          ...(config.freshEnvironment && config.adminDatabase && config.adminAuditStore
             ? [
                 `${config.databasePrefix}_core_end_user`,
                 `${config.databasePrefix}_admin_settings_reader`,
                 `${config.databasePrefix}_pii_end_user`,
+                `${config.databasePrefix}_core_end_user_route`,
+                `${config.databasePrefix}_lookup_end_user_route`,
               ]
             : []),
         ]);
@@ -1059,10 +1078,11 @@ export async function handler(event: unknown) {
                   }),
                   // The Admin API's cursor HMAC key: 256 random bits, base64url (43 characters).
                   loggingCursorHmacSecret: password(),
-                  // A fresh environment's tenant runtime readers: SELECT on the Core manifest
-                  // tables, on the Admin settings documents and coordination rows, and on the
-                  // PII account record and identifier tables.
-                  ...(config.freshEnvironment
+                  // A fresh environment's tenant runtime roles: the Core end-user role (reads, and
+                  // consuming a passkey enrolment link), the Admin settings reader, the PII
+                  // end-user reader and the two roles that publish an enrolled passkey's Lookup
+                  // route. The Lookup database exists beside the audit store only.
+                  ...(config.freshEnvironment && config.adminAuditStore
                     ? {
                         tenantCoreEndUserDatabaseUrl: maintenanceDatabaseUrl({
                           host: config.host,
@@ -1083,6 +1103,20 @@ export async function handler(event: unknown) {
                           port: config.port,
                           database: `${config.databasePrefix}_pii`,
                           username: `${config.databasePrefix}_pii_end_user`,
+                          password: password(),
+                        }),
+                        tenantCoreEndUserPublicationDatabaseUrl: maintenanceDatabaseUrl({
+                          host: config.host,
+                          port: config.port,
+                          database: `${config.databasePrefix}_core`,
+                          username: `${config.databasePrefix}_core_end_user_route`,
+                          password: password(),
+                        }),
+                        tenantLookupEndUserPublicationDatabaseUrl: maintenanceDatabaseUrl({
+                          host: config.host,
+                          port: config.port,
+                          database: `${config.databasePrefix}_lookup`,
+                          username: `${config.databasePrefix}_lookup_end_user_route`,
                           password: password(),
                         }),
                       }
@@ -1224,8 +1258,9 @@ export async function handler(event: unknown) {
       if (TENANT_BOOTSTRAP_ACTION_SET.has(action.action)) {
         stage = action.action;
         const input = action.tenant ?? invalid();
-        // As the owners of the Core, Admin and PII databases (writes, and the readers' grants), and the tenant runtime's own
-        // SELECT-only roles (its readiness, checked exactly as the serving runtime checks it).
+        // As the owners of the Core, Admin, PII and Lookup databases (writes, and the tenant
+        // roles' grants), and the tenant runtime's own roles (its readiness, checked exactly as the
+        // serving runtime checks it).
         if (!targets.admin || !runtime.adminAuditLogStore || !tenantRuntimeReaders)
           throw new TenantBootstrapError('aws_tenant_bootstrap_prerequisites_missing');
         const opened = openTenantBootstrapContext({
@@ -1233,6 +1268,7 @@ export async function handler(event: unknown) {
           coreOwnerUrl: targets.core.connectionString,
           adminOwnerUrl: targets.admin.connectionString,
           piiOwnerUrl: targets.pii.connectionString,
+          lookupOwnerUrl: (targets.lookup ?? invalid()).connectionString,
           readers: tenantRuntimeReaders,
           runtime,
           adminAuditLogStore: runtime.adminAuditLogStore,

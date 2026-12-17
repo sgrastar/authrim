@@ -103,6 +103,11 @@ export const ADMIN_STEP_UP_OPERATIONS = {
   // Naming a protected tenant (one a machine's all-tenants scope does not include) in a machine
   // principal's or credential's tenant scope, and creating or changing a platform principal.
   'machine.protected_grant': 'L2',
+  // Issuing an end user's passkey enrolment link (the link lets whoever holds it add a passkey to
+  // the account), and the variant that adds a passkey to a user who already has one.
+  'user.passkey_enrolment.issue': 'L1',
+  'user.passkey_enrolment.issue_additional': 'L2',
+  'user.passkey_enrolment.revoke': 'L1',
 } as const satisfies Record<string, Exclude<AdminStepUpLevel, 'L0'>>;
 
 /**
@@ -127,6 +132,11 @@ export const ADMIN_STEP_UP_ALWAYS_ENFORCED: ReadonlySet<AdminStepUpOperation> = 
   'machine_access.excluded_tenants.relax',
   // Never switched off, never exempt: these grants are made by a signed-in platform admin only.
   'machine.protected_grant',
+  // The link is a bearer credential for adding a passkey to an account: a machine can never
+  // issue or revoke one on enforcement being off or on an exemption.
+  'user.passkey_enrolment.issue',
+  'user.passkey_enrolment.issue_additional',
+  'user.passkey_enrolment.revoke',
 ]);
 
 /** The platform setting that turns route enforcement on (default) or, during a migration, off. */

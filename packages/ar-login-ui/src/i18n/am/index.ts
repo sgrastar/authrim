@@ -575,7 +575,40 @@ const translation = {
 	credentialConsent_refusal_claims_changed:
 		'Your details changed while this screen was open. Go back to the wallet and start again to see the current details.',
 	credentialConsent_refusal_unavailable:
-		'The credential cannot be prepared right now. Go back to the wallet and try again later.'
+		'The credential cannot be prepared right now. Go back to the wallet and try again later.',
+	enrol_register: 'የይለፍ ቁልፍ (passkey) ይመዝግቡ',
+	enrol_checking: 'አገናኝዎ እየተረጋገጠ ነው።',
+	enrol_readyBody:
+		'የይለፍ ቁልፍ ከይለፍ ቃል ይልቅ በጣት አሻራ፣ በፊት ወይም በማያ ገጽ መቆለፊያ እንዲገቡ ያስችልዎታል። በዚህ መሣሪያ ላይ ይቆያል።',
+	enrol_registering: 'የይለፍ ቁልፍዎን ለመፍጠር በመሣሪያዎ ላይ ያለውን መመሪያ ይከተሉ።',
+	enrol_doneTitle: 'የይለፍ ቁልፍዎ ዝግጁ ነው',
+	enrol_doneBody: 'አሁን በይለፍ ቁልፍዎ መግባት ይችላሉ።',
+	enrol_signIn: 'ወደ መግቢያ ይሂዱ',
+	enrol_finishingTitle: 'ሊጠናቀቅ ነው',
+	enrol_finishingBody:
+		'የይለፍ ቁልፍዎ ተመዝግቧል፤ መለያዎም ለመግባት እየተዘጋጀ ነው። ይህ ጥቂት ጊዜ ሊወስድ ይችላል። ይህን ገጽ ክፍት አድርገው ማቆየት ይችላሉ።',
+	enrol_checkAgain: 'እንደገና ይፈትሹ',
+	enrol_usedTitle: 'ይህ አገናኝ ቀድሞ ጥቅም ላይ ውሏል',
+	enrol_usedBody: 'በይለፍ ቁልፍዎ ይግቡ፣ ወይም አስተዳዳሪዎን አዲስ አገናኝ ይጠይቁ።',
+	enrol_expiredTitle: 'የዚህ አገናኝ ጊዜ አልፏል',
+	enrol_expiredBody: 'አስተዳዳሪዎን አዲስ አገናኝ ይጠይቁ።',
+	enrol_revokedTitle: 'ይህ አገናኝ ከእንግዲህ ትክክል አይደለም',
+	enrol_revokedBody: 'አስተዳዳሪዎ ሰርዞታል። አሁንም ካስፈለገዎት አዲስ አገናኝ ይጠይቁ።',
+	enrol_invalidTitle: 'ይህ አገናኝ አይሰራም',
+	enrol_invalidBody: 'አገናኙን እንደደረስዎት በትክክል ይክፈቱ፣ ወይም አስተዳዳሪዎን አዲስ ይጠይቁ።',
+	enrol_alreadyTitle: 'አስቀድሞ የይለፍ ቁልፍ አለዎት',
+	enrol_alreadyBody: 'በእሱ መግባት ይችላሉ። ሌላ ለማከል የመለያ ገጽዎን ይጠቀሙ።',
+	enrol_unavailableTitle: 'ይህ መለያ አሁን የይለፍ ቁልፍ መመዝገብ አይችልም',
+	enrol_unavailableBody: 'መለያው ንቁ አይደለም ወይም እየተቀየረ ነው። ቆይተው እንደገና ይሞክሩ ወይም አስተዳዳሪዎን ያነጋግሩ።',
+	enrol_unsupportedTitle: 'ይህ አሳሽ የይለፍ ቁልፍ መፍጠር አይችልም',
+	enrol_unsupportedBody: 'ይህን አገናኝ የይለፍ ቁልፍን በሚደግፍ መሣሪያ ላይ በዘመናዊ አሳሽ ይክፈቱት።',
+	enrol_cancelledTitle: 'የይለፍ ቁልፍ አልተፈጠረም',
+	enrol_cancelledBody: 'ጥያቄው ተሰርዟል ወይም ጊዜው አልቋል። እንደገና መሞከር ይችላሉ።',
+	enrol_rateLimitedTitle: 'በጣም ብዙ ሙከራዎች',
+	enrol_rateLimitedBody: 'ትንሽ ይጠብቁ፣ ከዚያ እንደገና ይሞክሩ።',
+	enrol_errorTitle: 'የሆነ ችግር ተፈጥሯል',
+	enrol_errorBody: 'የይለፍ ቁልፉን መመዝገብ አልተቻለም። እባክዎ እንደገና ይሞክሩ።',
+	enrol_tryAgain: 'እንደገና ይሞክሩ'
 } satisfies Translation;
 
 export default translation;

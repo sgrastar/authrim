@@ -448,7 +448,46 @@ const fr = createTranslation({
 	credentialConsent_refusal_claims_changed:
 		'Your details changed while this screen was open. Go back to the wallet and start again to see the current details.',
 	credentialConsent_refusal_unavailable:
-		'The credential cannot be prepared right now. Go back to the wallet and try again later.'
+		'The credential cannot be prepared right now. Go back to the wallet and try again later.',
+	enrol_register: 'Enregistrer une clé d’accès',
+	enrol_checking: 'Vérification de votre lien.',
+	enrol_readyBody:
+		'Une clé d’accès vous permet de vous connecter avec votre empreinte, votre visage ou le verrouillage de l’écran, sans mot de passe. Elle reste sur cet appareil.',
+	enrol_registering: 'Suivez les instructions sur votre appareil pour créer votre clé d’accès.',
+	enrol_doneTitle: 'Votre clé d’accès est prête',
+	enrol_doneBody: 'Vous pouvez maintenant vous connecter avec votre clé d’accès.',
+	enrol_signIn: 'Aller à la connexion',
+	enrol_finishingTitle: 'Presque terminé',
+	enrol_finishingBody:
+		'Votre clé d’accès est enregistrée et votre compte est en cours de préparation pour la connexion. Cela peut prendre un moment. Vous pouvez laisser cette page ouverte.',
+	enrol_checkAgain: 'Vérifier à nouveau',
+	enrol_usedTitle: 'Ce lien a déjà été utilisé',
+	enrol_usedBody:
+		'Connectez-vous avec votre clé d’accès ou demandez un nouveau lien à votre administrateur.',
+	enrol_expiredTitle: 'Ce lien a expiré',
+	enrol_expiredBody: 'Demandez un nouveau lien à votre administrateur.',
+	enrol_revokedTitle: 'Ce lien n’est plus valide',
+	enrol_revokedBody:
+		'Votre administrateur l’a retiré. Demandez-lui un nouveau lien si vous en avez encore besoin.',
+	enrol_invalidTitle: 'Ce lien ne fonctionne pas',
+	enrol_invalidBody:
+		'Ouvrez le lien exactement tel que vous l’avez reçu, ou demandez-en un nouveau à votre administrateur.',
+	enrol_alreadyTitle: 'Vous avez déjà une clé d’accès',
+	enrol_alreadyBody:
+		'Vous pouvez vous connecter avec elle. Pour en ajouter une autre, utilisez la page de votre compte.',
+	enrol_unavailableTitle: 'Ce compte ne peut pas enregistrer de clé d’accès pour le moment',
+	enrol_unavailableBody:
+		'Le compte n’est pas actif ou est en cours de modification. Réessayez plus tard ou contactez votre administrateur.',
+	enrol_unsupportedTitle: 'Ce navigateur ne peut pas créer de clés d’accès',
+	enrol_unsupportedBody:
+		'Ouvrez ce lien dans un navigateur à jour, sur un appareil compatible avec les clés d’accès.',
+	enrol_cancelledTitle: 'La clé d’accès n’a pas été créée',
+	enrol_cancelledBody: 'La demande a été annulée ou a expiré. Vous pouvez réessayer.',
+	enrol_rateLimitedTitle: 'Trop de tentatives',
+	enrol_rateLimitedBody: 'Patientez un instant, puis réessayez.',
+	enrol_errorTitle: 'Une erreur s’est produite',
+	enrol_errorBody: 'La clé d’accès n’a pas pu être enregistrée. Veuillez réessayer.',
+	enrol_tryAgain: 'Réessayer'
 });
 
 export default fr;

@@ -13,11 +13,12 @@ import {
   type AccountDirectoryServiceBinding,
   type AccountRouteProjection,
   type DatabaseAdapter,
+  type DatabaseSource,
   type Env,
   runTenantBackupCoveredEffect,
 } from '@authrim/ar-lib-core';
 import { InitialAccountIdentifierReservationService } from './account-directory-reservation';
-import { createLookupBucketWriteResolver } from './lookup-bucket-write-route';
+import { lookupWriteRouteFromEnv } from './account-store-resolver';
 import { loadLookupHmacRuntimeKeys } from './lookup-hmac-runtime';
 
 export interface AccountExternalSubjectAdditionInput {
@@ -40,9 +41,14 @@ export interface AccountEmailAdditionInput {
 
 export type AccountExternalSubjectRemovalInput = AccountExternalSubjectAdditionInput;
 
-interface IdentifierAdditionDependencies {
+export interface IdentifierAdditionDependencies {
   tenantCoreUsers: DatabaseAdapter;
   directory: AccountDirectoryServiceBinding;
+  /**
+   * The Lookup write route per virtual bucket (lookupWriteRouteFromEnv). Without it, the route is
+   * built from `env` when the reservation needs it, as lookupWriteRouteFromEnv builds it.
+   */
+  lookupForBucket?: (virtualBucket: number) => Promise<DatabaseSource>;
   now?: () => number;
   preparedPublication?: AccountDirectoryPublication;
 }
@@ -288,14 +294,18 @@ async function publishAccountIdentifierAddition(
     };
   }
 
-  const lookupForBucket = await createLookupBucketWriteResolver(env);
+  const lookupForBucket = dependencies.lookupForBucket ?? (await lookupWriteRouteFromEnv(env));
   await new InitialAccountIdentifierReservationService({
     lookupForBucket,
     now: () => now,
   }).reserve(publication);
 
-  await dependencies.tenantCoreUsers.execute(
-    `INSERT INTO core_event_outbox (
+  // A row already written for this very publication (prepared with the credential it routes, or
+  // left part way by an earlier attempt) is this addition's own: it is not written again. A row
+  // with another payload was refused above and is never overwritten.
+  if (!finished) {
+    await dependencies.tenantCoreUsers.execute(
+      `INSERT INTO core_event_outbox (
        id, tenant_id, outbox_kind, topic, event_type, subject_type, subject_id,
        operation_id, route_generation, route_schema_version, hmac_key_generation,
        payload_json, status, attempt_count, created_at, updated_at
@@ -308,20 +318,21 @@ async function publishAccountIdentifierAddition(
         AND account.lifecycle_state = 'active'
         AND account.directory_publication_state = 'active'
      ON CONFLICT (id) DO NOTHING`,
-    [
-      outboxId,
-      publication.operationId,
-      publication.routeProjection.accountRouteGeneration,
-      publication.routeProjection.schemaVersion,
-      Math.max(...publication.indexes.map((index) => index.hmacKeyGeneration)),
-      payload,
-      now,
-      now,
-      publication.tenantId,
-      publication.accountId,
-      publication.routeProjection.accountRouteGeneration,
-    ]
-  );
+      [
+        outboxId,
+        publication.operationId,
+        publication.routeProjection.accountRouteGeneration,
+        publication.routeProjection.schemaVersion,
+        Math.max(...publication.indexes.map((index) => index.hmacKeyGeneration)),
+        payload,
+        now,
+        now,
+        publication.tenantId,
+        publication.accountId,
+        publication.routeProjection.accountRouteGeneration,
+      ]
+    );
+  }
   const reflected = await dependencies.tenantCoreUsers.queryOne<OutboxReflection>(
     `SELECT payload_json, status FROM core_event_outbox
       WHERE id = ? AND tenant_id = ? AND outbox_kind = 'account_routing'
@@ -385,7 +396,7 @@ export async function publishAccountEmailAddition(
   });
 }
 
-async function validatePreparedAddition(
+export async function validatePreparedAddition(
   value: AccountDirectoryPublication,
   input: AccountEmailAdditionInput | AccountExternalSubjectAdditionInput
 ): Promise<AccountDirectoryPublication> {

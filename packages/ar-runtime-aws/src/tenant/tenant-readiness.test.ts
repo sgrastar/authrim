@@ -41,6 +41,8 @@ function input(overrides: Partial<AwsTenantReadinessInput> = {}): AwsTenantReadi
     coreEndUserDb: databases.coreEndUser,
     settingsReaderDb: databases.settingsReader,
     piiEndUserDb: databases.piiEndUser,
+    coreEndUserPublicationDb: databases.coreEndUserPublication,
+    lookupEndUserPublicationDb: databases.lookupEndUserPublication,
     loginUiOrigin: LOGIN,
     assertStateReady: fixture.assertStateReady,
     kmsProbe: createKmsProbe({
@@ -102,7 +104,21 @@ describe('tenant readiness', () => {
       coreEndUser: databases.coreEndUser,
       settingsReader: databases.settingsReader,
       piiEndUser: databases.piiEndUser,
+      coreEndUserPublication: databases.coreEndUserPublication,
+      lookupEndUserPublication: databases.lookupEndUserPublication,
     });
+  });
+
+  it.each([
+    'aws_end_user_grants_core_publication_invalid',
+    'aws_end_user_grants_lookup_publication_invalid',
+  ])('names a passkey route publication role whose grants are invalid: %s', async (code) => {
+    const grants = vi.fn(async () => {
+      throw new Error(code);
+    });
+    expect(await codeOf(assertAwsFreshTenantReady(input({ assertGrantsReady: grants })))).toBe(
+      code
+    );
   });
 
   it('names the PII end-user role when its grants are invalid', async () => {
@@ -114,7 +130,7 @@ describe('tenant readiness', () => {
     );
   });
 
-  it('checks the three reader roles (the real check refuses a role it cannot verify)', async () => {
+  it('checks the tenant runtime roles (the real check refuses a role it cannot verify)', async () => {
     const grants = vi.fn(async () => {
       throw new Error('aws_settings_reader_grants_invalid');
     });

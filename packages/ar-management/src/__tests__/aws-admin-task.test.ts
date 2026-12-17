@@ -42,12 +42,18 @@ function simulation(input: {
   routingRows: number;
   /** Lifecycle intents without an outcome (0 when not given). */
   settlementIntents?: number;
+  /** Passkey route rows left prepared (0 when not given). */
+  credentialRows?: number;
 }) {
   let now = START;
   const clock = () => now;
   const s = input.statementMs;
-  const backlog = { ...input, settlementIntents: input.settlementIntents ?? 0 };
-  const done = { prune: 0, recovery: 0, routing: 0, settlement: 0 };
+  const backlog = {
+    ...input,
+    settlementIntents: input.settlementIntents ?? 0,
+    credentialRows: input.credentialRows ?? 0,
+  };
+  const done = { prune: 0, recovery: 0, 'credential-publication': 0, routing: 0, settlement: 0 };
   let events_ = 1;
   const calls: Array<{ stage: string; startedAt: number; deadlineMs: number }> = [];
   const stages: AwsAdminTaskStages = {
@@ -80,6 +86,23 @@ function simulation(input: {
       }
       done.recovery += units;
       return { units, failed: 0, more: now >= deadlineMs && backlog.recoveryItems > 0 };
+    },
+    async 'credential-publication'({ deadlineMs }) {
+      calls.push({
+        stage: 'credential-publication',
+        startedAt: now - START,
+        deadlineMs: deadlineMs - START,
+      });
+      now += s; // the page read
+      let units = 0;
+      while (backlog.credentialRows > 0 && now < deadlineMs && units < 50) {
+        now += 9 * s; // ≈ 9 statements of one row (left pending for routing)
+        backlog.credentialRows -= 1;
+        backlog.routingRows += 1;
+        units += 1;
+      }
+      done['credential-publication'] += units;
+      return { units, failed: 0, more: backlog.credentialRows > 0 };
     },
     async routing({ deadlineMs }) {
       calls.push({ stage: 'routing', startedAt: now - START, deadlineMs: deadlineMs - START });
@@ -168,6 +191,7 @@ describe('one AWS admin task tick', () => {
     expect(sim.calls.map((call) => [call.stage, call.deadlineMs])).toEqual([
       ['prune', AWS_ADMIN_TASK_BOUNDS_MS.pruneRows],
       ['recovery', AWS_ADMIN_TASK_BOUNDS_MS.recoveryItems],
+      ['credential-publication', AWS_ADMIN_TASK_BOUNDS_MS.credentialPublicationRows],
       ['routing', AWS_ADMIN_TASK_BOUNDS_MS.routingRows],
       // The routing call found work: called again (the published rows' lifecycle events) until a
       // call finds none left.
@@ -175,7 +199,13 @@ describe('one AWS admin task tick', () => {
       ['routing', AWS_ADMIN_TASK_BOUNDS_MS.routingRows],
       ['settlement', AWS_ADMIN_TASK_BOUNDS_MS.settlementItems],
     ]);
-    expect(sim.done).toEqual({ prune: 3, recovery: 1, routing: 2, settlement: 2 });
+    expect(sim.done).toEqual({
+      prune: 3,
+      recovery: 1,
+      'credential-publication': 0,
+      routing: 2,
+      settlement: 2,
+    });
     expect(result).toMatchObject({
       prune: { units: 3, skipped_for_time: false },
       recovery: { units: 1, skipped_for_time: false },
@@ -228,6 +258,7 @@ describe('one AWS admin task tick', () => {
     expect(sim.calls.map((call) => call.stage)).toEqual([
       'prune',
       'recovery',
+      'credential-publication',
       'routing',
       // Leftover: routing again (its call found one lifecycle event), settlement's first chance,
       // no recovery left, then prune takes pages until its pass ends.
@@ -236,7 +267,7 @@ describe('one AWS admin task tick', () => {
       'prune',
       'prune',
     ]);
-    expect(sim.calls.slice(5).map((call) => call.deadlineMs)).toEqual([
+    expect(sim.calls.slice(6).map((call) => call.deadlineMs)).toEqual([
       AWS_ADMIN_TASK_BOUNDS_MS.leftoverPruneRows,
       AWS_ADMIN_TASK_BOUNDS_MS.leftoverPruneRows,
     ]);
@@ -249,6 +280,7 @@ describe('one AWS admin task tick', () => {
     expect(sim.calls.map((call) => [call.stage, call.deadlineMs])).toEqual([
       ['prune', AWS_ADMIN_TASK_BOUNDS_MS.pruneRows],
       ['recovery', AWS_ADMIN_TASK_BOUNDS_MS.recoveryItems],
+      ['credential-publication', AWS_ADMIN_TASK_BOUNDS_MS.credentialPublicationRows],
       ['routing', AWS_ADMIN_TASK_BOUNDS_MS.routingRows],
       ['routing', AWS_ADMIN_TASK_BOUNDS_MS.routingRows],
       ['settlement', AWS_ADMIN_TASK_BOUNDS_MS.settlementItems],
@@ -261,6 +293,71 @@ describe('one AWS admin task tick', () => {
     expect(result.recovery.skipped_for_time).toBe(true);
   });
 
+  it('readies prepared passkey routes before routing, which publishes them in the same tick', async () => {
+    const sim = simulation({
+      statementMs: 10,
+      pruneRows: 0,
+      recoveryItems: 0,
+      routingRows: 0,
+      credentialRows: 3,
+    });
+    const result = await tick(sim.stages, sim.clock);
+    expect(sim.done['credential-publication']).toBe(3);
+    expect(sim.done.routing).toBe(3);
+    const stages = sim.calls.map((call) => call.stage);
+    expect(stages.indexOf('credential-publication')).toBeLessThan(stages.indexOf('routing'));
+    expect(result['credential-publication']).toMatchObject({ units: 3, skipped_for_time: false });
+  });
+
+  it("keeps routing's first chance: credential publication never starts a row it cannot end before 467 s", async () => {
+    for (const statementMs of [6_875, 6_500]) {
+      const sim = simulation({
+        statementMs,
+        pruneRows: 0,
+        recoveryItems: 5,
+        routingRows: 500,
+        credentialRows: 500,
+      });
+      await tick(sim.stages, sim.clock);
+      const routing = sim.calls.find((call) => call.stage === 'routing');
+      expect(routing?.startedAt).toBeLessThan(AWS_ADMIN_TASK_BOUNDS_MS.routingStart);
+      const credential = sim.calls.find((call) => call.stage === 'credential-publication');
+      if (credential) {
+        expect(credential.startedAt).toBeLessThan(
+          AWS_ADMIN_TASK_BOUNDS_MS.credentialPublicationStart
+        );
+      }
+    }
+    // The bounds leave one row (62 s) and the unit record's clearing (7 s) before routing starts,
+    // and the stage's bookkeeping and page read (21 s) before its first row.
+    expect(AWS_ADMIN_TASK_BOUNDS_MS.credentialPublicationRows + 62 * S + 7 * S).toBeLessThanOrEqual(
+      AWS_ADMIN_TASK_BOUNDS_MS.routingStart
+    );
+    expect(AWS_ADMIN_TASK_BOUNDS_MS.credentialPublicationStart + 21 * S).toBeLessThanOrEqual(
+      AWS_ADMIN_TASK_BOUNDS_MS.credentialPublicationRows
+    );
+  });
+
+  it('does not start credential publication at or after 377 s, and marks it skipped for time', async () => {
+    let now = START;
+    const credential = vi.fn();
+    const stages: AwsAdminTaskStages = {
+      prune: async () => ({ units: 0, failed: 0, more: false }),
+      recovery: async () => {
+        now = START + AWS_ADMIN_TASK_BOUNDS_MS.credentialPublicationStart;
+        return { units: 1, failed: 0, more: false };
+      },
+      'credential-publication': credential,
+      routing: async () => ({ units: 0, failed: 0, more: false }),
+      settlement: async () => ({ units: 0, failed: 0, more: false }),
+      position: async () => '',
+    };
+    const result = await tick(stages, () => now);
+    expect(credential).not.toHaveBeenCalled();
+    expect(result['credential-publication'].skipped_for_time).toBe(true);
+    expect(result.routing.skipped_for_time).toBe(false);
+  });
+
   it('does not start routing at or after 467 s, and marks it skipped for time', async () => {
     let now = START;
     const routing = vi.fn();
@@ -270,6 +367,7 @@ describe('one AWS admin task tick', () => {
         now = START + AWS_ADMIN_TASK_BOUNDS_MS.routingStart;
         return { units: 1, failed: 0, more: false };
       },
+      'credential-publication': async () => ({ units: 0, failed: 0, more: false }),
       routing,
       settlement: async () => ({ units: 0, failed: 0, more: false }),
       position: async () => '',
@@ -285,6 +383,7 @@ describe('one AWS admin task tick', () => {
     const stages: AwsAdminTaskStages = {
       prune: async () => ({ units: 0, failed: 0, more: false }),
       recovery: async () => ({ units: 0, failed: 0, more: false }),
+      'credential-publication': async () => ({ units: 0, failed: 0, more: false }),
       routing: async () => {
         now = START + AWS_ADMIN_TASK_BOUNDS_MS.settlementStart;
         return { units: 1, failed: 0, more: false };
@@ -308,6 +407,10 @@ describe('one AWS admin task tick', () => {
         order.push('recovery');
         throw new Error('account_deletion_recovery_binding_unavailable');
       },
+      'credential-publication': async () => {
+        order.push('credential-publication');
+        throw new Error('passkey_route_recovery_options_invalid');
+      },
       routing: async () => {
         order.push('routing');
         throw new Error('directory_routing_unavailable');
@@ -320,7 +423,8 @@ describe('one AWS admin task tick', () => {
     };
     const state = memoryState();
     const result = await tick(stages, () => START, state);
-    expect(order).toEqual(['prune', 'recovery', 'routing', 'settlement']);
+    expect(order).toEqual(['prune', 'recovery', 'credential-publication', 'routing', 'settlement']);
+    expect(result['credential-publication'].error).toBe('passkey_route_recovery_options_invalid');
     expect(result.routing.error).toBe('directory_routing_unavailable');
     expect(result.settlement).toMatchObject({ units: 1 });
     expect(result.prune.error).toBe('admin_task_stage_failed');
@@ -336,6 +440,7 @@ describe('one AWS admin task tick', () => {
     const hanging: AwsAdminTaskStages = {
       prune: async () => ({ units: 0, failed: 0, more: false }),
       recovery: () => never,
+      'credential-publication': async () => ({ units: 0, failed: 0, more: false }),
       routing: async () => ({ units: 0, failed: 0, more: false }),
       settlement: async () => ({ units: 0, failed: 0, more: false }),
       position: async (stage) => (stage === 'recovery' ? 'cursor-at-item-7' : ''),
@@ -374,6 +479,7 @@ describe('one AWS admin task tick', () => {
     const stages: AwsAdminTaskStages = {
       prune: async () => ({ units: 0, failed: 0, more: false }),
       recovery: () => new Promise<never>(() => undefined),
+      'credential-publication': async () => ({ units: 0, failed: 0, more: false }),
       routing: async () => ({ units: 0, failed: 0, more: false }),
       settlement: async () => ({ units: 0, failed: 0, more: false }),
       position: async (stage) => (stage === 'recovery' ? position : ''),
@@ -410,6 +516,7 @@ describe('one AWS admin task tick', () => {
     const stages: AwsAdminTaskStages = {
       prune: ok('prune'),
       recovery: ok('recovery'),
+      'credential-publication': ok('credential-publication'),
       routing: ok('routing'),
       settlement: ok('settlement'),
       position: async (stage) => {
@@ -436,7 +543,7 @@ describe('one AWS admin task tick', () => {
       nowMs: () => START,
       stages,
     });
-    expect(order).toEqual(['recovery', 'settlement']);
+    expect(order).toEqual(['recovery', 'credential-publication', 'settlement']);
     expect(result.prune).toMatchObject({ units: 0, error: 'aws_state_statement_timeout' });
     expect(result.recovery).toMatchObject({ units: 1 });
     expect(result.recovery.error).toBeUndefined();
@@ -452,6 +559,7 @@ describe('one AWS admin task tick', () => {
     const hanging: AwsAdminTaskStages = {
       prune: async () => ({ units: 0, failed: 0, more: false }),
       recovery: async () => ({ units: 0, failed: 0, more: false }),
+      'credential-publication': async () => ({ units: 0, failed: 0, more: false }),
       routing: () => new Promise<never>(() => undefined),
       settlement: async () => ({ units: 0, failed: 0, more: false }),
       position: async () => '',
@@ -488,6 +596,7 @@ describe('one AWS admin task tick', () => {
         return { units: 0, failed: 0, more: false };
       },
       recovery: async () => ({ units: 0, failed: 0, more: false }),
+      'credential-publication': async () => ({ units: 0, failed: 0, more: false }),
       routing: async () => ({ units: 0, failed: 0, more: false }),
       settlement: async () => ({ units: 0, failed: 0, more: false }),
       position: async () => {

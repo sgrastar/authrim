@@ -440,7 +440,42 @@ const pt = createTranslation({
 	credentialConsent_refusal_claims_changed:
 		'Your details changed while this screen was open. Go back to the wallet and start again to see the current details.',
 	credentialConsent_refusal_unavailable:
-		'The credential cannot be prepared right now. Go back to the wallet and try again later.'
+		'The credential cannot be prepared right now. Go back to the wallet and try again later.',
+	enrol_register: 'Registrar uma passkey',
+	enrol_checking: 'Verificando o seu link.',
+	enrol_readyBody:
+		'Uma passkey permite entrar com impressão digital, rosto ou bloqueio de tela, em vez de uma senha. Ela fica neste dispositivo.',
+	enrol_registering: 'Siga as instruções no seu dispositivo para criar a passkey.',
+	enrol_doneTitle: 'Sua passkey está pronta',
+	enrol_doneBody: 'Agora você pode entrar com a sua passkey.',
+	enrol_signIn: 'Ir para o login',
+	enrol_finishingTitle: 'Quase pronto',
+	enrol_finishingBody:
+		'Sua passkey foi registrada e sua conta está sendo preparada para o login. Isso pode levar um momento. Você pode manter esta página aberta.',
+	enrol_checkAgain: 'Verificar novamente',
+	enrol_usedTitle: 'Este link já foi usado',
+	enrol_usedBody: 'Entre com a sua passkey ou peça um novo link ao administrador.',
+	enrol_expiredTitle: 'Este link expirou',
+	enrol_expiredBody: 'Peça um novo link ao administrador.',
+	enrol_revokedTitle: 'Este link não é mais válido',
+	enrol_revokedBody: 'O administrador o cancelou. Peça um novo link se ainda precisar.',
+	enrol_invalidTitle: 'Este link não funciona',
+	enrol_invalidBody: 'Abra o link exatamente como o recebeu ou peça um novo ao administrador.',
+	enrol_alreadyTitle: 'Você já tem uma passkey',
+	enrol_alreadyBody: 'Você pode entrar com ela. Para adicionar outra, use a página da sua conta.',
+	enrol_unavailableTitle: 'Esta conta não pode registrar uma passkey agora',
+	enrol_unavailableBody:
+		'A conta não está ativa ou está sendo alterada. Tente novamente mais tarde ou fale com o administrador.',
+	enrol_unsupportedTitle: 'Este navegador não consegue criar passkeys',
+	enrol_unsupportedBody:
+		'Abra este link em um navegador atualizado, em um dispositivo compatível com passkeys.',
+	enrol_cancelledTitle: 'A passkey não foi criada',
+	enrol_cancelledBody: 'A solicitação foi cancelada ou expirou. Você pode tentar novamente.',
+	enrol_rateLimitedTitle: 'Tentativas demais',
+	enrol_rateLimitedBody: 'Aguarde um momento e tente novamente.',
+	enrol_errorTitle: 'Algo deu errado',
+	enrol_errorBody: 'Não foi possível registrar a passkey. Tente novamente.',
+	enrol_tryAgain: 'Tentar novamente'
 });
 
 export default pt;

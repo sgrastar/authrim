@@ -49,6 +49,16 @@ export interface LoadAwsFreshTenantInput {
   settingsReaderDatabaseUrl: string;
   /** `<pii database>_end_user` (deployment secret tenantPiiEndUserDatabaseUrl). */
   piiEndUserDatabaseUrl: string;
+  /**
+   * `<core database>_end_user_route` (deployment secret
+   * tenantCoreEndUserPublicationDatabaseUrl).
+   */
+  coreEndUserPublicationDatabaseUrl: string;
+  /**
+   * `<lookup database>_end_user_route` (deployment secret
+   * tenantLookupEndUserPublicationDatabaseUrl).
+   */
+  lookupEndUserPublicationDatabaseUrl: string;
   flowHmacSecret: string;
   loginUiProxySecret: string;
 }
@@ -177,6 +187,8 @@ export async function loadAwsFreshEnvironment(
       ...(input.control ? { controlDatabaseUrl: input.control.connectionString } : {}),
       loggingCursorHmacSecret: input.adminApi.loggingCursorHmacSecret,
       ...(input.adminAuditLogStore ? { adminAuditLogStore: input.adminAuditLogStore } : {}),
+      // The origin a passkey enrolment link is issued for, from the manifest's `oidc` block.
+      ...(input.tenant ? { loginUiOrigin: input.tenant.manifest.loginUiOrigin } : {}),
       assertStateReady: () => assertAwsRuntimeSchemaReady(stateDb),
       ...(dependencies.createDatabase ? { createDatabase: dependencies.createDatabase } : {}),
     });
@@ -223,12 +235,18 @@ function openTenant(
   cleanup.push(() => settingsReaderDb.close());
   const piiEndUserDb = openDatabase(tenant.piiEndUserDatabaseUrl);
   cleanup.push(() => piiEndUserDb.close());
+  const coreEndUserPublicationDb = openDatabase(tenant.coreEndUserPublicationDatabaseUrl);
+  cleanup.push(() => coreEndUserPublicationDb.close());
+  const lookupEndUserPublicationDb = openDatabase(tenant.lookupEndUserPublicationDatabaseUrl);
+  cleanup.push(() => lookupEndUserPublicationDb.close());
   return createAwsFreshTenantRuntime({
     manifest: tenant.manifest,
     environmentName: input.environmentName,
     coreEndUserDb,
     settingsReaderDb,
     piiEndUserDb,
+    coreEndUserPublicationDb,
+    lookupEndUserPublicationDb,
     stateStores: createAwsStateStores({ backend: 'postgresql', db: stateDb }),
     audit: createPostgresAuditRuntimePorts(stateDb, [tenant.manifest.tenantId]),
     assertStateReady: () => assertAwsRuntimeSchemaReady(stateDb),

@@ -20,6 +20,8 @@
 		error?: string;
 		/** `wide`: for a list to choose from, whose rows carry a name, a key and marks side by side. */
 		size?: 'default' | 'wide' | 'xwide';
+		/** For a last step that only closes: the one button left is the submit button. */
+		hideCancel?: boolean;
 		onsubmit: () => void;
 		oncancel: () => void;
 		children: Snippet;
@@ -34,6 +36,7 @@
 		submitDisabled = false,
 		error,
 		size = 'default',
+		hideCancel = false,
 		onsubmit,
 		oncancel,
 		children
@@ -76,7 +79,9 @@
 			{#if error}<Callout tone="danger" live>{error}</Callout>{/if}
 		</div>
 		<div class="dialog__actions">
-			<Button variant="ghost" onclick={oncancel}>{t('common.cancel')}</Button>
+			{#if !hideCancel}
+				<Button variant="ghost" onclick={oncancel}>{t('common.cancel')}</Button>
+			{/if}
 			<Button variant="primary" type="submit" loading={busy} disabled={submitDisabled}
 				>{submitLabel}</Button
 			>

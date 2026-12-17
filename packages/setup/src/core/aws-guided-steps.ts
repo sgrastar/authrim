@@ -158,6 +158,8 @@ const TENANT_CODES = [
   'tenant_phase_unavailable',
   'aws_end_user_grants_invalid',
   'aws_end_user_grants_pii_invalid',
+  'aws_end_user_grants_core_publication_invalid',
+  'aws_end_user_grants_lookup_publication_invalid',
   'aws_settings_reader_grants_invalid',
 ];
 

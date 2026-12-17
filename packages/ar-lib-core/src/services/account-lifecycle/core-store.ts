@@ -123,11 +123,13 @@ export interface LifecycleCasPredicate {
 }
 
 /**
- * Where a statement co-committed with the transition reads its gate: it must select from
- * `identity_accounts` with this WHERE (it matches exactly when the CAS applied).
+ * Where a statement co-committed with the transition reads its gate: it must select from `table`
+ * with this WHERE (it matches exactly when the CAS applied). A lifecycle transition gates on
+ * `identity_accounts`; a passkey enrolment link write gates on its own `core_coordination_state`
+ * row.
  */
 export interface CoreLifecycleCommitGate {
-  table: 'identity_accounts';
+  table: 'identity_accounts' | 'core_coordination_state';
   where: string;
   params: readonly unknown[];
 }

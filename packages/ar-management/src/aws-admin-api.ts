@@ -284,6 +284,9 @@ const M4_CLIENTS: AwsAdminApiProfile = {
  * - `POST /api/admin/users/:id/suspend`, `/lock`, `/activate`: lifecycle transitions.
  * - `DELETE /api/admin/users/:id`: delete (200 when it completed, 202 when accepted).
  * - `GET /api/admin/users/operations/:operationId`: a pending creation's state.
+ * - `POST /api/admin/users/:id/passkey-enrolment-links`, `GET` and `DELETE` on `.../current`: a
+ *   passkey enrolment link for an existing user. The issuing answer carries the link, so it is
+ *   forwarded as it is, never through a wrapper that stores or logs a response body.
  *
  * Narrower than on Cloudflare, refused before the handler (awsUsersRequestRefusal): no custom
  * claim field (the deployment grants none of their writes), no `user_type` other than `end_user`
@@ -304,6 +307,9 @@ const M5_USERS: AwsAdminApiProfile = {
     shape('POST', '/api/admin/users/:id/suspend', USERS_STATIC),
     shape('POST', '/api/admin/users/:id/lock', USERS_STATIC),
     shape('POST', '/api/admin/users/:id/activate', USERS_STATIC),
+    shape('POST', '/api/admin/users/:id/passkey-enrolment-links', USERS_STATIC),
+    shape('GET', '/api/admin/users/:id/passkey-enrolment-links/current', USERS_STATIC),
+    shape('DELETE', '/api/admin/users/:id/passkey-enrolment-links/current', USERS_STATIC),
   ],
 };
 

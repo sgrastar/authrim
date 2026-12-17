@@ -441,7 +441,45 @@ const ru = createTranslation({
 	credentialConsent_refusal_claims_changed:
 		'Your details changed while this screen was open. Go back to the wallet and start again to see the current details.',
 	credentialConsent_refusal_unavailable:
-		'The credential cannot be prepared right now. Go back to the wallet and try again later.'
+		'The credential cannot be prepared right now. Go back to the wallet and try again later.',
+	enrol_register: 'Зарегистрировать ключ доступа',
+	enrol_checking: 'Проверяем вашу ссылку.',
+	enrol_readyBody:
+		'Ключ доступа позволяет входить по отпечатку пальца, лицу или блокировке экрана вместо пароля. Он остаётся на этом устройстве.',
+	enrol_registering: 'Следуйте подсказкам на устройстве, чтобы создать ключ доступа.',
+	enrol_doneTitle: 'Ваш ключ доступа готов',
+	enrol_doneBody: 'Теперь вы можете входить с помощью ключа доступа.',
+	enrol_signIn: 'Перейти ко входу',
+	enrol_finishingTitle: 'Почти готово',
+	enrol_finishingBody:
+		'Ключ доступа зарегистрирован, ваша учётная запись готовится ко входу. Это может занять некоторое время. Страницу можно не закрывать.',
+	enrol_checkAgain: 'Проверить снова',
+	enrol_usedTitle: 'Эта ссылка уже использована',
+	enrol_usedBody:
+		'Войдите с помощью ключа доступа или попросите администратора выдать новую ссылку.',
+	enrol_expiredTitle: 'Срок действия ссылки истёк',
+	enrol_expiredBody: 'Попросите администратора выдать новую ссылку.',
+	enrol_revokedTitle: 'Эта ссылка больше не действует',
+	enrol_revokedBody: 'Администратор отозвал её. Если она всё ещё нужна, попросите новую ссылку.',
+	enrol_invalidTitle: 'Эта ссылка не работает',
+	enrol_invalidBody:
+		'Откройте ссылку в том виде, в каком её получили, или попросите у администратора новую.',
+	enrol_alreadyTitle: 'У вас уже есть ключ доступа',
+	enrol_alreadyBody:
+		'Вы можете войти с его помощью. Чтобы добавить ещё один, откройте страницу своей учётной записи.',
+	enrol_unavailableTitle: 'Сейчас для этой учётной записи нельзя зарегистрировать ключ доступа',
+	enrol_unavailableBody:
+		'Учётная запись неактивна или изменяется. Повторите попытку позже или обратитесь к администратору.',
+	enrol_unsupportedTitle: 'Этот браузер не может создавать ключи доступа',
+	enrol_unsupportedBody:
+		'Откройте ссылку в актуальном браузере на устройстве, которое поддерживает ключи доступа.',
+	enrol_cancelledTitle: 'Ключ доступа не создан',
+	enrol_cancelledBody: 'Запрос был отменён или истекло время ожидания. Можно попробовать снова.',
+	enrol_rateLimitedTitle: 'Слишком много попыток',
+	enrol_rateLimitedBody: 'Подождите немного и повторите попытку.',
+	enrol_errorTitle: 'Что-то пошло не так',
+	enrol_errorBody: 'Не удалось зарегистрировать ключ доступа. Повторите попытку.',
+	enrol_tryAgain: 'Повторить'
 });
 
 export default ru;

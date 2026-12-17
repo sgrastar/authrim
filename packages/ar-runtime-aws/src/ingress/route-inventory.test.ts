@@ -83,9 +83,12 @@ describe('route inventory against the Cloudflare router', () => {
       '/callback',
     ])
       expect(byPattern.get(path)).toMatchObject({ aws: 'refused', refusedUntil: 'F' });
-    // Enrolment is not a router login path yet; it is listed with the stage that adds it.
-    expect(byPattern.get('/enroll')).toMatchObject({ aws: 'supported', servedFrom: 'B2' });
-    expect(byPattern.get('/enroll')?.cloudflareRouterList).toBeUndefined();
+    // Passkey enrolment is a login UI path of the router, served from the second login stage.
+    expect(byPattern.get('/enroll')).toMatchObject({
+      aws: 'supported',
+      servedFrom: 'B2',
+      cloudflareRouterList: 'LOGIN_UI_PATHS',
+    });
     expect(loginUiRefusedPath('/signup/step')?.pattern).toBe('/signup');
     expect(loginUiRefusedPath('/login')).toBeUndefined();
   });
@@ -242,6 +245,7 @@ describe('route inventory document', () => {
       '/api/auth/tenant-status',
       '/api/auth/discovery',
       '/api/v1/consent-statements/*',
+      '/api/v1/auth/passkey-enrolment/*',
     ]);
     expect(adminBehaviours).toBe(7);
     expect(loginBehaviours).toBe(11);

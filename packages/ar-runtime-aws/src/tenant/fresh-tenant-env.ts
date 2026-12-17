@@ -3,14 +3,16 @@
  * its Env, its preparation phase, its readiness and the `/health/ready` answer that aggregates the
  * console's readiness with the tenant's.
  *
- * Connections: the Core end-user role and the Admin settings reader (both SELECT-only) and the
- * state stores. Never an owner, never the Admin runtime role, never a writer. Nothing here opens a
- * connection: the adapters are given, and they connect on first use.
+ * Connections: the Core end-user role (reads, and the writes of consuming a passkey enrolment
+ * link), the Admin settings reader and the PII end-user role (both SELECT-only), the two roles that
+ * publish an enrolled passkey's Lookup route, and the state stores. Never an owner, never the Admin
+ * runtime role, never an Admin API writer. Nothing here opens a connection: the adapters are given,
+ * and they connect on first use.
  *
- * Not available at this stage, each refusing by name rather than answering empty: account PII
- * (`account_pii_unavailable`), account lookup (`account_lookup_unavailable`), the persistent KV
- * store (`tenant_kv_unavailable`) and sealing new key state from the serving path
- * (`key_state_seal_unavailable`; the serving path only ever opens key state).
+ * Not available at this stage, each refusing by name rather than answering empty: the PII audit
+ * port (`account_pii_unavailable`), the persistent KV store (`tenant_kv_unavailable`) and sealing
+ * new key state from the serving path (`key_state_seal_unavailable`; the serving path only ever
+ * opens key state).
  */
 import type { Env } from '@authrim/ar-lib-core';
 import type { DatabaseAdapter } from '@authrim/ar-lib-core/db/adapter';
@@ -19,10 +21,19 @@ import type { RuntimeDataPorts } from '@authrim/ar-lib-core/types/runtime-data-p
 import type { LookupBlindIndexKey } from '@authrim/ar-lib-core/services/lookup-directory/blind-index';
 import { createAuthRuntimePorts } from '../auth-runtime';
 import { createConfigKv } from '../config-kv';
-import { createAwsRuntimeDataPorts, type LookupMembershipReader } from '../data-runtime';
+import {
+  createAwsLiveLookupMembershipReader,
+  createAwsRuntimeDataPorts,
+  type LookupMembershipReader,
+} from '../data-runtime';
 import { createAwsEventRuntimePorts } from '../event-runtime';
 import { createAwsAdminSettingsStore } from '../admin/admin-settings-store';
-import { AWS_ACCOUNT_CORE_STORE, AWS_ACCOUNT_PII_STORE } from '../admin/admin-account-stores';
+import {
+  AWS_ACCOUNT_CORE_STORE,
+  AWS_ACCOUNT_PII_STORE,
+  createAwsSingleStoreAccountResolver,
+} from '../admin/admin-account-stores';
+import { createAwsLookupHmacKeyProvider } from '../admin/admin-lookup-keys';
 import { fetchAwsAdminReadiness } from '../admin/admin-http';
 import type { AwsFreshIngressOptions, AwsFreshReadiness, AwsTenantRuntime } from '../http-runtime';
 import type { AwsHostLayout } from '../ingress/host-map';
@@ -49,7 +60,6 @@ import {
 } from './tenant-readiness';
 
 export const ACCOUNT_PII_UNAVAILABLE = 'account_pii_unavailable';
-export const ACCOUNT_LOOKUP_UNAVAILABLE = 'account_lookup_unavailable';
 export const TENANT_KV_UNAVAILABLE = 'tenant_kv_unavailable';
 export const KEY_STATE_SEAL_UNAVAILABLE = 'key_state_seal_unavailable';
 
@@ -83,8 +93,18 @@ export interface CreateAwsFreshTenantRuntimeInput {
    */
   piiEndUserDb: DatabaseAdapter;
   /**
-   * Test seam; default: no membership reader (every lookup refuses by name). The tenant has no
-   * Lookup database role yet, so nothing else can name an account's stores.
+   * `<core database>_end_user_route`: reads the account, its passkeys and the route rows,
+   * and moves an enrolled passkey's route row on. Only the passkey route publication uses it.
+   */
+  coreEndUserPublicationDb: DatabaseAdapter;
+  /**
+   * `<lookup database>_end_user_route`: the identifier claim, identifier row and bucket
+   * counter writes of that publication, and the reads of the account membership reader.
+   */
+  lookupEndUserPublicationDb: DatabaseAdapter;
+  /**
+   * Test seam; default: the live Lookup membership reader (Lookup rows over the Lookup publication
+   * role, the account's route generation over the Core end-user role; PostgreSQL only).
    */
   lookupMembershipReader?: LookupMembershipReader;
   /** The tenant's own state stores (its own pool on the state database). */
@@ -119,19 +139,12 @@ function refuse(code: string): never {
   throw new Error(code);
 }
 
-/** Lookup memberships have no reader at this stage: every account lookup refuses by name. */
-const UNAVAILABLE_LOOKUP: LookupMembershipReader = {
-  activeRows: () => Promise.reject(new Error(ACCOUNT_LOOKUP_UNAVAILABLE)),
-  coreRouteGeneration: () => Promise.reject(new Error(ACCOUNT_LOOKUP_UNAVAILABLE)),
-};
-
 /**
  * The data ports over the Core and PII end-user roles. Tenant metadata, Core account reads and
- * account PII reads are real; the PII audit port refuses (`account_pii_unavailable`), because it
- * hands out the database an audit row is written through and this role can only read. Which
- * account a request names comes from a Lookup membership, and the tenant has no Lookup role, so
- * resolving an account refuses (`account_lookup_unavailable`) until it has one. The account
- * directory (an admin port) is not offered.
+ * account PII reads are real, and which account a request names comes from the live Lookup
+ * membership; the PII audit port refuses (`account_pii_unavailable`), because it hands out the
+ * database an audit row is written through and this role can only read. The account directory
+ * (an admin port) is not offered.
  */
 function tenantDataPorts(input: CreateAwsFreshTenantEnvInput) {
   const ports = createAwsRuntimeDataPorts([
@@ -145,7 +158,12 @@ function tenantDataPorts(input: CreateAwsFreshTenantEnvInput) {
       lookupRows: [],
       coreAccountRouteGenerations: {},
       lookupReadKeys: input.lookupReadKeys,
-      lookupMembershipReader: input.lookupMembershipReader ?? UNAVAILABLE_LOOKUP,
+      lookupMembershipReader:
+        input.lookupMembershipReader ??
+        createAwsLiveLookupMembershipReader({
+          lookup: input.lookupEndUserPublicationDb,
+          core: input.coreEndUserDb,
+        }),
     },
   ]);
   return {
@@ -159,6 +177,51 @@ function tenantDataPorts(input: CreateAwsFreshTenantEnvInput) {
       ports.resolveAccount(request),
     resolveAccountPiiForAudit: () => Promise.reject(new Error(ACCOUNT_PII_UNAVAILABLE)),
   } satisfies RuntimeDataPorts & Pick<typeof ports, 'resolveAccountCoreForLifecycleGate'>;
+}
+
+/** How long an enrolment's route publication may wait for the account directory. */
+export const AWS_PASSKEY_ENROLMENT_DIRECTORY_BUDGET_MS = 5_000;
+
+/**
+ * The route publication of a passkey enrolled through a link (`PASSKEY_ENROLMENT_PUBLICATION`):
+ * the route row and the Lookup rows over the two publication roles, the account resolved through
+ * the tenant's own data ports. Loaded on first use; the Lookup keys are built then too, so a key
+ * set the publication cannot use refuses the enrolment rather than the runtime's start.
+ */
+function passkeyEnrolmentPublication(input: CreateAwsFreshTenantEnvInput, tenantEnv: () => Env) {
+  const accountStores = createAwsSingleStoreAccountResolver({
+    core: input.coreEndUserPublicationDb,
+    pii: input.piiEndUserDb,
+    lookup: input.lookupEndUserPublicationDb,
+  });
+  type Publication =
+    import('@authrim/ar-management/aws-passkey-enrolment-publication').AwsPasskeyEnrolmentPublication;
+  let loaded: Promise<Publication> | undefined;
+  const publication = () =>
+    (loaded ??= import('@authrim/ar-management/aws-passkey-enrolment-publication')
+      .then(({ createAwsPasskeyEnrolmentPublication }) =>
+        createAwsPasskeyEnrolmentPublication({
+          env: tenantEnv(),
+          tenantCoreUsers: input.coreEndUserPublicationDb,
+          accountStores,
+          lookupHmacKeys: createAwsLookupHmacKeyProvider({
+            environmentId: input.environmentName,
+            lookupReadKeys: input.lookupReadKeys,
+          }),
+          directoryBudgetMs: AWS_PASSKEY_ENROLMENT_DIRECTORY_BUDGET_MS,
+          ...(input.now ? { nowMs: input.now } : {}),
+        })
+      )
+      .catch((error: unknown) => {
+        loaded = undefined;
+        throw error;
+      }));
+  return {
+    prepare: async (route: Parameters<Publication['prepare']>[0]) =>
+      (await publication()).prepare(route),
+    publish: async (route: Parameters<Publication['publish']>[0]) =>
+      (await publication()).publish(route),
+  };
 }
 
 /** No persistent KV key is reached by the routes this stage serves. */
@@ -199,11 +262,18 @@ function validEnvInput(input: CreateAwsFreshTenantEnvInput): boolean {
     input.lookupReadKeys.length >= 1 &&
     typeof input.audit?.append === 'function' &&
     typeof input.assertStateReady === 'function' &&
-    // Three roles on three databases: one connection serving two of them would hide a role that
-    // holds more than the others.
-    input.coreEndUserDb !== input.settingsReaderDb &&
-    input.piiEndUserDb !== input.coreEndUserDb &&
-    input.piiEndUserDb !== input.settingsReaderDb
+    // Five roles, each over its own connection: one connection serving two of them would hide a
+    // role that holds more than the others.
+    new Set([
+      input.coreEndUserDb,
+      input.settingsReaderDb,
+      input.piiEndUserDb,
+      input.coreEndUserPublicationDb,
+      input.lookupEndUserPublicationDb,
+    ]).size === 5 &&
+    [input.coreEndUserPublicationDb, input.lookupEndUserPublicationDb].every(
+      (db) => typeof db?.query === 'function'
+    )
   );
 }
 
@@ -276,6 +346,7 @@ export function createAwsFreshTenantEnv(input: CreateAwsFreshTenantEnvInput): {
     STATE_STORE: createSAMLTransientStateKV(stores.state),
     KV: UNAVAILABLE_KV,
     OIDC_PROTOCOL_SURFACE: surface,
+    PASSKEY_ENROLMENT_PUBLICATION: passkeyEnrolmentPublication(input, () => env),
   } as unknown as Env;
   const kmsProbe = createKmsProbe({
     store: keyStore,
@@ -321,6 +392,8 @@ export function createAwsFreshTenantRuntime(
     coreEndUserDb: input.coreEndUserDb,
     settingsReaderDb: input.settingsReaderDb,
     piiEndUserDb: input.piiEndUserDb,
+    coreEndUserPublicationDb: input.coreEndUserPublicationDb,
+    lookupEndUserPublicationDb: input.lookupEndUserPublicationDb,
     loginUiOrigin: manifest.loginUiOrigin,
     assertStateReady: input.assertStateReady,
     kmsProbe,

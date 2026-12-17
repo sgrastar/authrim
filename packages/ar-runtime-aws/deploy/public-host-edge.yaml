@@ -770,6 +770,24 @@ Resources:
               - *a1
           - Fn::If:
               - IssuerHostServesLogin
+              - PathPattern: /enroll*
+                TargetOriginId: login
+                ViewerProtocolPolicy: redirect-to-https
+                AllowedMethods: *a2
+                Compress: true
+                CachePolicyId:
+                  Fn::FindInMap:
+                    - ManagedPolicies
+                    - Ids
+                    - CachingDisabled
+                OriginRequestPolicyId:
+                  Fn::FindInMap:
+                    - ManagedPolicies
+                    - Ids
+                    - AllViewerExceptHostHeader
+              - *a1
+          - Fn::If:
+              - IssuerHostServesLogin
               - PathPattern: /reauth*
                 TargetOriginId: login
                 ViewerProtocolPolicy: redirect-to-https
@@ -1131,6 +1149,21 @@ Resources:
                 - ManagedPolicies
                 - Ids
                 - AllViewerExceptHostHeader
+          - PathPattern: /api/v1/auth/passkey-enrolment/*
+            TargetOriginId: api
+            ViewerProtocolPolicy: https-only
+            AllowedMethods: *a2
+            Compress: false
+            CachePolicyId:
+              Fn::FindInMap:
+                - ManagedPolicies
+                - Ids
+                - CachingDisabled
+            OriginRequestPolicyId:
+              Fn::FindInMap:
+                - ManagedPolicies
+                - Ids
+                - AllViewerAndCloudFrontHeaders
           - PathPattern: /api/v1/consent-statements/*
             TargetOriginId: api
             ViewerProtocolPolicy: https-only
@@ -1220,6 +1253,21 @@ Resources:
                 - Ids
                 - AllViewerExceptHostHeader
           - PathPattern: /consent*
+            TargetOriginId: login
+            ViewerProtocolPolicy: redirect-to-https
+            AllowedMethods: *a2
+            Compress: true
+            CachePolicyId:
+              Fn::FindInMap:
+                - ManagedPolicies
+                - Ids
+                - CachingDisabled
+            OriginRequestPolicyId:
+              Fn::FindInMap:
+                - ManagedPolicies
+                - Ids
+                - AllViewerExceptHostHeader
+          - PathPattern: /enroll*
             TargetOriginId: login
             ViewerProtocolPolicy: redirect-to-https
             AllowedMethods: *a2

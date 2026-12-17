@@ -47,6 +47,7 @@ export * from './login-entry';
 export * from './tenant-discovery-ui';
 export * from './support-ops';
 export * from './self-service';
+export * from './credential-enrolment';
 export * from './service-site';
 export * from './groups';
 export * from './identity-mapping';

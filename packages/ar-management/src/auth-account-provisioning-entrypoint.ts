@@ -53,6 +53,12 @@ import {
   publishAccountExternalSubjectAddition,
   publishAccountExternalSubjectRemoval,
 } from './account-identifier-addition';
+import {
+  buildPasskeyRouteOutboxInput,
+  lookupWriteRouteOnFirstUse,
+  publishPasskeyRoute,
+  type PasskeyRouteOutboxInput,
+} from './passkey-route-publication';
 
 const SAFE_ID = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,255}$/u;
 const SAFE_FIELD = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/u;
@@ -1460,6 +1466,7 @@ export class AuthAccountProvisioningEntrypoint extends WorkerEntrypoint<
         },
         {
           tenantCoreUsers,
+          lookupForBucket: lookupWriteRouteOnFirstUse(env),
           directory: internalDirectoryBinding(this.ctx, environmentId),
         }
       );
@@ -1506,48 +1513,22 @@ export class AuthAccountProvisioningEntrypoint extends WorkerEntrypoint<
         context.coreDb,
         'auth-passkey-route-tenant-core-users'
       );
-      const passkey = await tenantCoreUsers.queryOne<{
-        id: string;
-        user_id: string;
-        credential_id: string;
-        rp_id: string | null;
-      }>(
-        `SELECT id, user_id, credential_id, rp_id FROM passkeys
-          WHERE id = ? AND tenant_id = ? AND user_id = ?`,
-        [validated.passkeyId, validated.tenantId, validated.userId]
-      );
-      if (
-        !passkey ||
-        passkey.id !== validated.passkeyId ||
-        passkey.user_id !== validated.userId ||
-        passkey.credential_id !== validated.credentialId ||
-        !passkey.rp_id ||
-        passkeyCredentialLookupSubject({
-          rpId: passkey.rp_id,
-          credentialId: passkey.credential_id,
-        }).issuer !==
-          passkeyCredentialLookupSubject({
-            rpId: validated.rpId,
-            credentialId: validated.credentialId,
-          }).issuer
-      ) {
-        throw new Error('auth_passkey_route_authority_not_found');
-      }
-      const result = await publishAccountExternalSubjectAddition(
+      const result = await publishPasskeyRoute(
         env,
         {
           operationId: validated.operationId,
           idempotencyKey: validated.idempotencyKey,
           tenantId: validated.tenantId,
           accountId: validated.accountId,
-          externalSubject: passkeyCredentialLookupSubject({
-            rpId: validated.rpId,
-            credentialId: validated.credentialId,
-          }),
+          userId: validated.userId,
+          passkeyId: validated.passkeyId,
+          credentialId: validated.credentialId,
+          rpId: validated.rpId,
           routeProjection: context.membership.routeProjection,
         },
         {
           tenantCoreUsers,
+          lookupForBucket: lookupWriteRouteOnFirstUse(env),
           directory: internalDirectoryBinding(this.ctx, environmentId),
         }
       );
@@ -1561,6 +1542,54 @@ export class AuthAccountProvisioningEntrypoint extends WorkerEntrypoint<
       if (
         error instanceof Error &&
         /^(auth_account_provisioning_rpc_caller_unauthorized|auth_passkey_route_(input_invalid|account_mismatch|authority_not_found)|passkey_route_[a-z0-9_]+|account_identifier_addition_[a-z0-9_]+|directory_[a-z0-9_]+)$/u.test(
+          error.message
+        )
+      ) {
+        throw new Error(error.message);
+      }
+      throw new Error('auth_passkey_route_internal_error');
+    }
+  }
+
+  /**
+   * The route row a passkey registration writes `prepared` together with the passkey (the same
+   * input as publishAuthPasskeyRoute, whose later call then takes the row as its own). Reads only:
+   * the account's route and the Lookup keys.
+   */
+  async prepareAuthPasskeyRoute(input: unknown): Promise<PasskeyRouteOutboxInput> {
+    try {
+      authorized(this.ctx.props, this.env);
+      const validated = validatePasskeyRouteInput(input);
+      if (validated.operationId !== `passkey-route-${validated.passkeyId}`) {
+        throw new Error('auth_passkey_route_input_invalid');
+      }
+      const context = await resolveAccountDataContext(this.env, {
+        tenantId: validated.tenantId,
+        accountId: validated.accountId,
+      });
+      if (context.accountId !== validated.accountId || context.legacyUserId !== validated.userId) {
+        throw new Error('auth_passkey_route_account_mismatch');
+      }
+      return await buildPasskeyRouteOutboxInput(
+        this.env,
+        {
+          tenantId: validated.tenantId,
+          accountId: validated.accountId,
+          userId: validated.userId,
+          passkeyId: validated.passkeyId,
+          credentialId: validated.credentialId,
+          rpId: validated.rpId,
+          idempotencyKey: validated.idempotencyKey,
+          routeProjection: context.membership.routeProjection,
+          accountRouteGeneration: context.accountRouteGeneration,
+          now: Date.now(),
+        },
+        ensureDatabaseAdapter(context.coreDb, 'auth-passkey-route-prepare-tenant-core-users')
+      );
+    } catch (error) {
+      if (
+        error instanceof Error &&
+        /^(auth_account_provisioning_rpc_caller_unauthorized|auth_passkey_route_(input_invalid|account_mismatch)|passkey_route_[a-z0-9_]+|account_identifier_addition_[a-z0-9_]+|account_data_[a-z0-9_]+|lookup_[a-z0-9_]+)$/u.test(
           error.message
         )
       ) {
@@ -1618,6 +1647,7 @@ export class AuthAccountProvisioningEntrypoint extends WorkerEntrypoint<
         },
         {
           tenantCoreUsers,
+          lookupForBucket: lookupWriteRouteOnFirstUse(env),
           directory: internalDirectoryBinding(this.ctx, environmentId),
         }
       );
@@ -1701,6 +1731,7 @@ export class AuthAccountProvisioningEntrypoint extends WorkerEntrypoint<
         },
         {
           tenantCoreUsers,
+          lookupForBucket: lookupWriteRouteOnFirstUse(env),
           directory: internalDirectoryBinding(this.ctx, environmentId),
         }
       );

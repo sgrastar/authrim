@@ -621,7 +621,44 @@ const translation = {
 	credentialConsent_refusal_claims_changed:
 		'Your details changed while this screen was open. Go back to the wallet and start again to see the current details.',
 	credentialConsent_refusal_unavailable:
-		'The credential cannot be prepared right now. Go back to the wallet and try again later.'
+		'The credential cannot be prepared right now. Go back to the wallet and try again later.',
+	enrol_register: 'पासकी रजिस्टर करें',
+	enrol_checking: 'आपका लिंक जाँचा जा रहा है।',
+	enrol_readyBody:
+		'पासकी से आप पासवर्ड की जगह फ़िंगरप्रिंट, चेहरे या स्क्रीन लॉक से साइन इन कर सकते हैं। यह इसी डिवाइस पर रहती है।',
+	enrol_registering: 'पासकी बनाने के लिए अपने डिवाइस पर दिए निर्देशों का पालन करें।',
+	enrol_doneTitle: 'आपकी पासकी तैयार है',
+	enrol_doneBody: 'अब आप अपनी पासकी से साइन इन कर सकते हैं।',
+	enrol_signIn: 'साइन इन पर जाएँ',
+	enrol_finishingTitle: 'लगभग पूरा हो गया',
+	enrol_finishingBody:
+		'आपकी पासकी रजिस्टर हो गई है और आपका खाता साइन इन के लिए तैयार किया जा रहा है। इसमें थोड़ा समय लग सकता है। आप यह पेज खुला रख सकते हैं।',
+	enrol_checkAgain: 'फिर से जाँचें',
+	enrol_usedTitle: 'यह लिंक पहले ही इस्तेमाल हो चुका है',
+	enrol_usedBody: 'अपनी पासकी से साइन इन करें, या व्यवस्थापक से नया लिंक माँगें।',
+	enrol_expiredTitle: 'इस लिंक की अवधि समाप्त हो गई है',
+	enrol_expiredBody: 'व्यवस्थापक से नया लिंक माँगें।',
+	enrol_revokedTitle: 'यह लिंक अब मान्य नहीं है',
+	enrol_revokedBody: 'व्यवस्थापक ने इसे रद्द कर दिया है। ज़रूरत हो तो उनसे नया लिंक माँगें।',
+	enrol_invalidTitle: 'यह लिंक काम नहीं करता',
+	enrol_invalidBody:
+		'लिंक को ठीक वैसे ही खोलें जैसा आपको मिला था, या व्यवस्थापक से नया लिंक माँगें।',
+	enrol_alreadyTitle: 'आपके पास पहले से पासकी है',
+	enrol_alreadyBody:
+		'आप उससे साइन इन कर सकते हैं। दूसरी जोड़ने के लिए अपने खाते का पेज इस्तेमाल करें।',
+	enrol_unavailableTitle: 'इस खाते के लिए अभी पासकी रजिस्टर नहीं की जा सकती',
+	enrol_unavailableBody:
+		'खाता सक्रिय नहीं है या बदला जा रहा है। बाद में फिर कोशिश करें या व्यवस्थापक से संपर्क करें।',
+	enrol_unsupportedTitle: 'यह ब्राउज़र पासकी नहीं बना सकता',
+	enrol_unsupportedBody:
+		'इस लिंक को ऐसे डिवाइस पर, जो पासकी सपोर्ट करता है, नए ब्राउज़र में खोलें।',
+	enrol_cancelledTitle: 'पासकी नहीं बनी',
+	enrol_cancelledBody: 'अनुरोध रद्द हो गया या समय समाप्त हो गया। आप फिर कोशिश कर सकते हैं।',
+	enrol_rateLimitedTitle: 'बहुत ज़्यादा कोशिशें',
+	enrol_rateLimitedBody: 'थोड़ी देर रुकें, फिर कोशिश करें।',
+	enrol_errorTitle: 'कुछ गड़बड़ हो गई',
+	enrol_errorBody: 'पासकी रजिस्टर नहीं हो सकी। कृपया फिर कोशिश करें।',
+	enrol_tryAgain: 'फिर कोशिश करें'
 } satisfies Translation;
 
 export default translation;

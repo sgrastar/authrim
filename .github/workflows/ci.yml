@@ -518,6 +518,15 @@ jobs:
           pnpm exec vitest run --fileParallelism=false --reporter=default --reporter=json \
             --outputFile="$RUNNER_TEMP/pg-vitest.json" "${files[@]}"
 
+      # The passkey enrolment link's PostgreSQL test lives in the shared library, outside the
+      # runtime's selection above; it runs against the same server.
+      - name: Run the passkey enrolment link PostgreSQL tests
+        working-directory: packages/ar-lib-core
+        run: |
+          pnpm exec vitest run --fileParallelism=false --reporter=default --reporter=json \
+            --outputFile="$RUNNER_TEMP/pg-vitest-enrolment.json" \
+            src/services/passkey-enrolment-link/__tests__/passkey-enrolment-link.postgres.test.ts
+
       # These tests prove that an unencrypted connection to the same database cannot initialize
       # it. They open that connection with `ssl: false`, which node-pg overrides with the URL's
       # `sslmode`, so they must get the URL without `sslmode` (and their own CA file) and must not
@@ -538,6 +547,7 @@ jobs:
         run: |
           node scripts/ci-assert-no-skipped.mjs "$RUNNER_TEMP/pg-vitest.json" "dynamodb state contract"
           node scripts/ci-assert-no-skipped.mjs "$RUNNER_TEMP/pg-vitest-initialize.json"
+          node scripts/ci-assert-no-skipped.mjs "$RUNNER_TEMP/pg-vitest-enrolment.json"
 
   coverage-summary:
     name: Repository Test Suites Summary

@@ -118,7 +118,7 @@ describe('login UI request gate', () => {
       '/logout',
       '/token',
       '/health/ready',
-      '/enroll',
+      '/enrollx',
       '/loginx',
       '/',
       '/favicon.ico',
@@ -150,6 +150,10 @@ describe('login UI request gate', () => {
       expect(ask(path).kind, path).toBe('forward');
     expect(routeLoginUiPath('/api/set-language')).toBe('serve');
     expect(routeLoginUiPath('/api/set-language/x')).toBe('unknown');
+    // The enrolment link's page, from the stage that serves its calls on.
+    expect(ask('/enroll').kind).toBe('forward');
+    expect(routeLoginUiPath('/enroll', 'B2')).toBe('serve');
+    expect(routeLoginUiPath('/enroll', 'B1')).toBe('unknown');
   });
 
   it('strips every trust header and hands over only the verified context', () => {

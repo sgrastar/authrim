@@ -9,6 +9,7 @@ const RESOLVED_TENANT_AUTH_ROUTES = new Set([
 	'/consent',
 	'/device',
 	'/device/authorize',
+	'/enroll/passkey',
 	'/error',
 	'/login',
 	'/logged-out',

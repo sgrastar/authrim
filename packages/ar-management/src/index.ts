@@ -124,7 +124,11 @@ import {
 import { processScheduledAgentTokenRevocations } from './agent-token-revocation';
 import { processScheduledAgentPayloadRetention } from './agent-payload-retention';
 import { processControlPlaneDriftNotifications } from './control-plane-drift-notifications';
-import { isDirectoryScheduledCron, processScheduledDirectoryJobs } from './directory-scheduled';
+import {
+  isDirectoryScheduledCron,
+  processScheduledDirectoryJobs,
+  processScheduledPasskeyRouteRecovery,
+} from './directory-scheduled';
 import { sweepExpiredBulkApplyRecords } from './routes/settings-v2/bulk-apply-idempotency';
 import {
   isLookupScaleOutObservationDue,
@@ -448,6 +452,11 @@ import {
   adminUserActivityLogHandler,
   adminUserSendEmailHandler,
 } from './admin';
+import {
+  adminUserPasskeyEnrolmentLinkGetHandler,
+  adminUserPasskeyEnrolmentLinkIssueHandler,
+  adminUserPasskeyEnrolmentLinkRevokeHandler,
+} from './admin-user-passkey-enrolment-links';
 import { adminInvestigationSubjectStatusHandler } from './admin-investigations';
 import scimApp from './scim';
 import {
@@ -1810,6 +1819,33 @@ app.use('/api/admin/users/:id/activate', async (c, next) => {
 });
 app.use('/api/admin/users/:id/activate', requireAnyRole(ADMIN_ROLE_GROUPS.tenantAdmin));
 app.post('/api/admin/users/:id/activate', adminUserActivateHandler);
+// Passkey enrolment links: an administrator issues a single-use link for an existing user.
+// Strict rate limit like suspend/lock. No idempotency middleware: it stores response bodies, and
+// the issuing response carries the link.
+for (const path of [
+  '/api/admin/users/:id/passkey-enrolment-links',
+  '/api/admin/users/:id/passkey-enrolment-links/current',
+]) {
+  // Typed as the middleware takes it: the loop's `path` is a plain string, not a route literal.
+  app.use(path, async (c: Context<{ Bindings: Env }>, next: Next) => {
+    const profile = await getRateLimitProfileAsync(c.env, 'strict');
+    return rateLimitMiddleware({
+      ...profile,
+      endpoints: [path],
+      endpointClass: 'mgmt_admin_user_passkey_enrolment_link',
+    })(c, next);
+  });
+  app.use(path, requireAnyRole(ADMIN_ROLE_GROUPS.tenantAdmin));
+}
+app.post('/api/admin/users/:id/passkey-enrolment-links', adminUserPasskeyEnrolmentLinkIssueHandler);
+app.get(
+  '/api/admin/users/:id/passkey-enrolment-links/current',
+  adminUserPasskeyEnrolmentLinkGetHandler
+);
+app.delete(
+  '/api/admin/users/:id/passkey-enrolment-links/current',
+  adminUserPasskeyEnrolmentLinkRevokeHandler
+);
 app.use('/api/admin/users/:id/anonymize', idempotencyMiddleware());
 app.post('/api/admin/users/:id/anonymize', adminUserAnonymizeHandler);
 // Phase 3: User activity log and send-email
@@ -4678,6 +4714,16 @@ async function handleCoveredScheduled(
         ...schedulerErrorMeta(error),
       });
     }
+    try {
+      // Passkey routes whose registration ended before publishing them.
+      await processScheduledPasskeyRouteRecovery(env, log.module('PASSKEY-ROUTE-RECOVERY'), {
+        scheduledTimeMs: event.scheduledTime,
+      });
+    } catch (error) {
+      log.warn('Passkey route recovery failed', {
+        ...schedulerErrorMeta(error),
+      });
+    }
     await processScheduledDirectoryJobs(env, log.module('DIRECTORY'));
     return;
   }
@@ -5100,6 +5146,7 @@ export const SAML_DR_COORDINATOR_SURFACES = [
 ] as const;
 export const SAML_DR_READ_ONLY_SURFACES = [
   'AdminCredentialEligibilityEntrypoint.checkAdminCredentialEligibility',
+  'AuthAccountProvisioningEntrypoint.prepareAuthPasskeyRoute',
   'GuestUpgradeReadinessEntrypoint.read',
 ] as const;
 

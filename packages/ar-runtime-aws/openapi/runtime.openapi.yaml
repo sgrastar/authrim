@@ -36,6 +36,14 @@ info:
     browser it acts for, which is used only when it verifies, and the request is otherwise
     answered for the address CloudFront saw. Their answers are the ones the Management and
     Auth APIs describe.
+    The three calls of a passkey enrolment link (options, verify and status, POST only) are
+    served on the same hosts under the same conditions, wherever the login UI is: on a
+    separate login host, and on the issuer host when the login UI shares it. They are browser
+    calls of the login UI's enrolment page (/enroll, served on the login host): a request
+    whose Origin is not the login UI's origin, or that has no Origin, is refused with 403
+    before any rate limit or data is read. A registered passkey is stored with the link's
+    consumption; publishing its sign-in route may finish later (the verify answer says so),
+    and the console's background task publishes what remains.
 servers:
   - url: /
 security: []
@@ -44,6 +52,7 @@ tags:
   - name: Browser login
   - name: Discovery
   - name: Login UI public reads
+  - name: Passkey enrolment link
 paths:
   /health/ready:
     get:
@@ -369,6 +378,111 @@ paths:
           $ref: '#/components/responses/TenantUnavailable'
         '403':
           $ref: '#/components/responses/UntrustedIngress'
+  /api/v1/auth/passkey-enrolment/options:
+    post:
+      operationId: postAwsPasskeyEnrolmentOptions
+      tags: [Passkey enrolment link]
+      summary: Start registering a passkey with an enrolment link
+      description: >-
+        Returns the WebAuthn registration options for the user the link was issued for. The link's token is the only credential; no session is read or created. Served where /api/auth/authentication-methods is, POST only (other methods
+        return 404; the CORS preflight is answered). The request and answer are the ones the
+        Auth API describes for this route; every answer carries Cache-Control no-store.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        '200':
+          $ref: '#/components/responses/SharedPublicRead'
+        '400':
+          $ref: '#/components/responses/SharedPublicRead'
+        '403':
+          $ref: '#/components/responses/EnrolmentOriginRefused'
+        '404':
+          $ref: '#/components/responses/SharedPublicRead'
+        '409':
+          $ref: '#/components/responses/SharedPublicRead'
+        '410':
+          $ref: '#/components/responses/SharedPublicRead'
+        '413':
+          $ref: '#/components/responses/SharedPublicRead'
+        '429':
+          $ref: '#/components/responses/SharedPublicRead'
+        '503':
+          $ref: '#/components/responses/SharedPublicRead'
+  /api/v1/auth/passkey-enrolment/verify:
+    post:
+      operationId: postAwsPasskeyEnrolmentVerify
+      tags: [Passkey enrolment link]
+      summary: Finish registering a passkey with an enrolment link
+      description: >-
+        Verifies the registration, stores the passkey and consumes the link in one change. The answer tells whether the passkey can already be used to sign in or its route is still being published. Served where /api/auth/authentication-methods is, POST only (other methods
+        return 404; the CORS preflight is answered). The request and answer are the ones the
+        Auth API describes for this route; every answer carries Cache-Control no-store.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        '200':
+          $ref: '#/components/responses/SharedPublicRead'
+        '400':
+          $ref: '#/components/responses/SharedPublicRead'
+        '403':
+          $ref: '#/components/responses/EnrolmentOriginRefused'
+        '404':
+          $ref: '#/components/responses/SharedPublicRead'
+        '409':
+          $ref: '#/components/responses/SharedPublicRead'
+        '410':
+          $ref: '#/components/responses/SharedPublicRead'
+        '413':
+          $ref: '#/components/responses/SharedPublicRead'
+        '429':
+          $ref: '#/components/responses/SharedPublicRead'
+        '503':
+          $ref: '#/components/responses/SharedPublicRead'
+  /api/v1/auth/passkey-enrolment/status:
+    post:
+      operationId: postAwsPasskeyEnrolmentStatus
+      tags: [Passkey enrolment link]
+      summary: Return whether a registered passkey can be used to sign in
+      description: >-
+        Reads the publication state of the passkey a link's consumption stored. Limited less strictly than the other two calls, which the page asks repeatedly while a registration is finished. Served where /api/auth/authentication-methods is, POST only (other methods
+        return 404; the CORS preflight is answered). The request and answer are the ones the
+        Auth API describes for this route; every answer carries Cache-Control no-store.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        '200':
+          $ref: '#/components/responses/SharedPublicRead'
+        '400':
+          $ref: '#/components/responses/SharedPublicRead'
+        '403':
+          $ref: '#/components/responses/EnrolmentOriginRefused'
+        '404':
+          $ref: '#/components/responses/SharedPublicRead'
+        '409':
+          $ref: '#/components/responses/SharedPublicRead'
+        '410':
+          $ref: '#/components/responses/SharedPublicRead'
+        '413':
+          $ref: '#/components/responses/SharedPublicRead'
+        '429':
+          $ref: '#/components/responses/SharedPublicRead'
+        '503':
+          $ref: '#/components/responses/SharedPublicRead'
   /login:
     get:
       operationId: getAwsSamlPasskeyLoginPage
@@ -582,6 +696,23 @@ components:
                   - oidc_protocol_surface_invalid
                   - runtime_data_ports_unavailable
                   - auth_runtime_ports_unavailable
+    EnrolmentOriginRefused:
+      description: >-
+        Refused with 403: the request did not come through the environment's CloudFront
+        distribution (error untrusted_ingress), or its Origin is not the login UI's origin or
+        is missing (the Auth API's CSRF refusal).
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/json:
+          schema:
+            type: object
+            additionalProperties: true
+            required: [error]
+            properties:
+              error:
+                type: string
     UntrustedIngress:
       description: >-
         The request did not come through the environment's CloudFront distribution (403), or

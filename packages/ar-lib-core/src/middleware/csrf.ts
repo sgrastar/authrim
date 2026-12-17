@@ -170,6 +170,72 @@ export function awsPresentedOrigin(c: Context<{ Bindings: Env }>): PresentedBrow
   return { kind: 'absent' };
 }
 
+/** An http(s) origin of a header value, or null when it names none. */
+function webOriginOf(value: string | undefined): string | null {
+  if (!value) return null;
+  try {
+    const url = new URL(value);
+    return url.protocol === 'https:' || url.protocol === 'http:' ? url.origin : null;
+  } catch {
+    return null;
+  }
+}
+
+function isLoopbackHostname(hostname: string): boolean {
+  return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1';
+}
+
+/**
+ * The origins the request itself was addressed to: its URL's origin and the hosts the login UI's
+ * proxy and the edge forward (https, and http for a loopback host).
+ */
+function requestOwnOrigins(c: Context<{ Bindings: Env }>): Set<string> {
+  const origins = new Set<string>();
+  const own = webOriginOf(c.req.url);
+  if (own) origins.add(own);
+  for (const name of ['x-authrim-forwarded-host', 'x-forwarded-host', 'host']) {
+    const host = c.req.header(name)?.split(',')[0]?.trim().toLowerCase();
+    if (!host) continue;
+    origins.add(`https://${host}`);
+    if (isLoopbackHostname(host.split(':')[0] ?? '')) origins.add(`http://${host}`);
+  }
+  return origins;
+}
+
+/**
+ * The browser origin of a request that reached a Worker directly (Cloudflare), in order:
+ *
+ * 1. the Origin header, unless it is the request's own origin: the login UI's proxy rewrites the
+ *    browser's Origin to the host it forwards to, so an Origin equal to the request's own origin
+ *    is not taken as the browser's;
+ * 2. for exactly that rewrite (the proxy marker present and the Origin the request's own), the
+ *    browser origin the proxy recorded;
+ * 3. the Referer's origin, only when the request carries no Origin header at all;
+ * 4. otherwise absent.
+ *
+ * The runtime-only presented-origin header is never read: on Cloudflare a client can send it.
+ */
+export function cloudflarePresentedOrigin(c: Context<{ Bindings: Env }>): PresentedBrowserOrigin {
+  const originHeader = c.req.header('Origin');
+  if (originHeader !== undefined) {
+    const origin = webOriginOf(originHeader);
+    if (!origin) return { kind: 'absent' };
+    if (!requestOwnOrigins(c).has(origin)) return { kind: 'present', origin, source: 'origin' };
+    if (c.req.header('x-authrim-ui-proxy') === 'login-ui') {
+      const browserOrigin = webOriginOf(c.req.header('x-authrim-browser-origin'));
+      if (browserOrigin) return { kind: 'present', origin: browserOrigin, source: 'origin' };
+      // The proxy rewrote Origin and left nothing to say what the browser sent.
+      return { kind: 'absent' };
+    }
+    // No proxy in between: the browser itself is on this host (the login UI and the API share
+    // it), and a browser never lets a page choose its Origin.
+    return { kind: 'present', origin, source: 'origin' };
+  }
+  const refererOrigin = webOriginOf(c.req.header('Referer'));
+  if (refererOrigin) return { kind: 'present', origin: refererOrigin, source: 'referer' };
+  return { kind: 'absent' };
+}
+
 /**
  * Default function to resolve allowed origins from environment
  */

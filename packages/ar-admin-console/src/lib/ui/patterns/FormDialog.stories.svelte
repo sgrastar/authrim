@@ -80,3 +80,20 @@
 		</FormDialog>
 	{/snippet}
 </Story>
+
+<!-- `hideCancel`: a last step that only closes, so one button is enough. -->
+<Story name="Last step, close only">
+	{#snippet template()}
+		<FormDialog
+			open
+			hideCancel
+			title={t('usr.pl.issue.title')}
+			description={t('usr.pl.done.body')}
+			submitLabel={t('usr.pl.done.close')}
+			onsubmit={() => {}}
+			oncancel={() => {}}
+		>
+			<p>https://login.example.test/enroll/passkey</p>
+		</FormDialog>
+	{/snippet}
+</Story>

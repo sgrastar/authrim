@@ -149,9 +149,21 @@ describe('the tenant runtime readers of the maintenance grants', () => {
     `GRANT SELECT ON TABLE ${quoted(tables)} TO "${role}"`,
   ];
 
-  it('gives the Core end-user role SELECT on every Core manifest table, no view, nothing else', () => {
+  /** The writes of consuming a passkey enrolment link: the only ones the role holds. */
+  const ENROLMENT_WRITES = [
+    'GRANT UPDATE ("updated_at") ON TABLE "identity_accounts" TO "p_core_end_user"',
+    'GRANT UPDATE ("status", "epoch_or_version", "correlation_id", "updated_at") ON TABLE "core_coordination_state" TO "p_core_end_user"',
+    'GRANT INSERT ON TABLE "passkeys" TO "p_core_end_user"',
+    'GRANT INSERT ON TABLE "core_event_outbox" TO "p_core_end_user"',
+    'GRANT INSERT ON TABLE "core_audit_events" TO "p_core_end_user"',
+  ];
+
+  it('gives the Core end-user role SELECT on every Core manifest table, the enrolment writes, no view, nothing else', () => {
     const grants = tenantCoreEndUserGrantStatements('p_core_end_user');
-    expect(grants).toEqual(selectOnly('p_core_end_user', CORE_RUNTIME_PERMISSION_MANIFEST.tables));
+    expect(grants).toEqual([
+      ...selectOnly('p_core_end_user', CORE_RUNTIME_PERMISSION_MANIFEST.tables),
+      ...ENROLMENT_WRITES,
+    ]);
     for (const table of [
       'core_coordination_state',
       'custom_claim_schemas',
@@ -178,9 +190,11 @@ describe('the tenant runtime readers of the maintenance grants', () => {
       expect(ADMIN_RUNTIME_PERMISSION_MANIFEST.tables).toContain(table);
   });
 
-  it('never grants a write, DDL, a view or a migration table', () => {
+  it('never grants another write, DDL, a view or a migration table', () => {
     for (const sql of [
-      ...tenantCoreEndUserGrantStatements('p_core_end_user'),
+      ...tenantCoreEndUserGrantStatements('p_core_end_user').filter(
+        (statement) => !ENROLMENT_WRITES.includes(statement)
+      ),
       ...adminSettingsReaderGrantStatements('p_admin_settings_reader'),
     ]) {
       expect(sql).not.toMatch(

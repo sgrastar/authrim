@@ -596,7 +596,40 @@ const ar = createTranslation({
 	credentialConsent_refusal_claims_changed:
 		'تغيّرت بياناتك أثناء فتح هذه الشاشة. ارجع إلى المحفظة وابدأ من جديد لرؤية البيانات الحالية.',
 	credentialConsent_refusal_unavailable:
-		'تعذّر تجهيز الوثيقة الآن. ارجع إلى المحفظة وحاول مرة أخرى لاحقًا.'
+		'تعذّر تجهيز الوثيقة الآن. ارجع إلى المحفظة وحاول مرة أخرى لاحقًا.',
+	enrol_register: 'تسجيل مفتاح مرور',
+	enrol_checking: 'جارٍ التحقق من الرابط.',
+	enrol_readyBody:
+		'يتيح لك مفتاح المرور تسجيل الدخول ببصمة الإصبع أو الوجه أو قفل الشاشة بدلاً من كلمة المرور. ويبقى على هذا الجهاز.',
+	enrol_registering: 'اتبع التعليمات على جهازك لإنشاء مفتاح المرور.',
+	enrol_doneTitle: 'مفتاح المرور جاهز',
+	enrol_doneBody: 'يمكنك الآن تسجيل الدخول باستخدام مفتاح المرور.',
+	enrol_signIn: 'الانتقال إلى تسجيل الدخول',
+	enrol_finishingTitle: 'أوشكنا على الانتهاء',
+	enrol_finishingBody:
+		'تم تسجيل مفتاح المرور ويجري تجهيز حسابك لتسجيل الدخول. قد يستغرق ذلك لحظات. يمكنك إبقاء هذه الصفحة مفتوحة.',
+	enrol_checkAgain: 'تحقق مرة أخرى',
+	enrol_usedTitle: 'سبق استخدام هذا الرابط',
+	enrol_usedBody: 'سجّل الدخول باستخدام مفتاح المرور أو اطلب رابطًا جديدًا من المسؤول.',
+	enrol_expiredTitle: 'انتهت صلاحية هذا الرابط',
+	enrol_expiredBody: 'اطلب رابطًا جديدًا من المسؤول.',
+	enrol_revokedTitle: 'لم يعد هذا الرابط صالحًا',
+	enrol_revokedBody: 'سحبه المسؤول. اطلب منه رابطًا جديدًا إذا كنت لا تزال بحاجة إليه.',
+	enrol_invalidTitle: 'هذا الرابط لا يعمل',
+	enrol_invalidBody: 'افتح الرابط تمامًا كما وصلك، أو اطلب رابطًا جديدًا من المسؤول.',
+	enrol_alreadyTitle: 'لديك مفتاح مرور بالفعل',
+	enrol_alreadyBody: 'يمكنك تسجيل الدخول به. لإضافة مفتاح آخر، استخدم صفحة حسابك.',
+	enrol_unavailableTitle: 'لا يمكن تسجيل مفتاح مرور لهذا الحساب الآن',
+	enrol_unavailableBody: 'الحساب غير نشط أو قيد التعديل. حاول لاحقًا أو تواصل مع المسؤول.',
+	enrol_unsupportedTitle: 'لا يستطيع هذا المتصفح إنشاء مفاتيح مرور',
+	enrol_unsupportedBody: 'افتح هذا الرابط في متصفح حديث على جهاز يدعم مفاتيح المرور.',
+	enrol_cancelledTitle: 'لم يتم إنشاء مفتاح المرور',
+	enrol_cancelledBody: 'أُلغي الطلب أو انتهت مهلته. يمكنك المحاولة مرة أخرى.',
+	enrol_rateLimitedTitle: 'محاولات كثيرة جدًا',
+	enrol_rateLimitedBody: 'انتظر قليلاً ثم حاول مرة أخرى.',
+	enrol_errorTitle: 'حدث خطأ ما',
+	enrol_errorBody: 'تعذّر تسجيل مفتاح المرور. حاول مرة أخرى.',
+	enrol_tryAgain: 'حاول مرة أخرى'
 });
 
 export default ar;

@@ -453,7 +453,47 @@ const de = createTranslation({
 	credentialConsent_refusal_claims_changed:
 		'Ihre Angaben haben sich geändert, während dieser Bildschirm geöffnet war. Gehen Sie zurück zur Wallet und beginnen Sie erneut, um die aktuellen Angaben zu sehen.',
 	credentialConsent_refusal_unavailable:
-		'Der Nachweis kann gerade nicht vorbereitet werden. Gehen Sie zurück zur Wallet und versuchen Sie es später erneut.'
+		'Der Nachweis kann gerade nicht vorbereitet werden. Gehen Sie zurück zur Wallet und versuchen Sie es später erneut.',
+	enrol_register: 'Passkey registrieren',
+	enrol_checking: 'Ihr Link wird geprüft.',
+	enrol_readyBody:
+		'Mit einem Passkey melden Sie sich per Fingerabdruck, Gesicht oder Bildschirmsperre statt mit einem Passwort an. Er bleibt auf diesem Gerät.',
+	enrol_registering: 'Folgen Sie der Aufforderung auf Ihrem Gerät, um Ihren Passkey zu erstellen.',
+	enrol_doneTitle: 'Ihr Passkey ist bereit',
+	enrol_doneBody: 'Sie können sich jetzt mit Ihrem Passkey anmelden.',
+	enrol_signIn: 'Zur Anmeldung',
+	enrol_finishingTitle: 'Fast geschafft',
+	enrol_finishingBody:
+		'Ihr Passkey ist registriert und Ihr Konto wird für die Anmeldung eingerichtet. Das kann einen Moment dauern. Sie können diese Seite geöffnet lassen.',
+	enrol_checkAgain: 'Erneut prüfen',
+	enrol_usedTitle: 'Dieser Link wurde bereits verwendet',
+	enrol_usedBody:
+		'Melden Sie sich mit Ihrem Passkey an oder bitten Sie Ihre Administration um einen neuen Link.',
+	enrol_expiredTitle: 'Dieser Link ist abgelaufen',
+	enrol_expiredBody: 'Bitten Sie Ihre Administration um einen neuen Link.',
+	enrol_revokedTitle: 'Dieser Link ist nicht mehr gültig',
+	enrol_revokedBody:
+		'Ihre Administration hat ihn zurückgezogen. Fragen Sie nach einem neuen Link, falls Sie noch einen brauchen.',
+	enrol_invalidTitle: 'Dieser Link funktioniert nicht',
+	enrol_invalidBody:
+		'Öffnen Sie den Link genau so, wie Sie ihn erhalten haben, oder bitten Sie Ihre Administration um einen neuen.',
+	enrol_alreadyTitle: 'Sie haben bereits einen Passkey',
+	enrol_alreadyBody:
+		'Sie können sich damit anmelden. Weitere Passkeys fügen Sie auf Ihrer Kontoseite hinzu.',
+	enrol_unavailableTitle: 'Für dieses Konto kann derzeit kein Passkey registriert werden',
+	enrol_unavailableBody:
+		'Das Konto ist nicht aktiv oder wird gerade geändert. Versuchen Sie es später erneut oder wenden Sie sich an Ihre Administration.',
+	enrol_unsupportedTitle: 'Dieser Browser kann keine Passkeys erstellen',
+	enrol_unsupportedBody:
+		'Öffnen Sie diesen Link in einem aktuellen Browser auf einem Gerät, das Passkeys unterstützt.',
+	enrol_cancelledTitle: 'Der Passkey wurde nicht erstellt',
+	enrol_cancelledBody:
+		'Die Anfrage wurde abgebrochen oder ist abgelaufen. Sie können es erneut versuchen.',
+	enrol_rateLimitedTitle: 'Zu viele Versuche',
+	enrol_rateLimitedBody: 'Warten Sie einen Moment und versuchen Sie es dann erneut.',
+	enrol_errorTitle: 'Etwas ist schiefgelaufen',
+	enrol_errorBody: 'Der Passkey konnte nicht registriert werden. Bitte versuchen Sie es erneut.',
+	enrol_tryAgain: 'Erneut versuchen'
 });
 
 export default de;

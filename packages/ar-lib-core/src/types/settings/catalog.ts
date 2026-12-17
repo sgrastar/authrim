@@ -44,6 +44,7 @@ import { LOGIN_ENTRY_CATEGORY_META } from './login-entry';
 import { TENANT_DISCOVERY_UI_CATEGORY_META } from './tenant-discovery-ui';
 import { SUPPORT_OPS_CATEGORY_META } from './support-ops';
 import { SELF_SERVICE_CATEGORY_META } from './self-service';
+import { CREDENTIAL_ENROLMENT_CATEGORY_META } from './credential-enrolment';
 import { SERVICE_SITE_CATEGORY_META } from './service-site';
 import { GROUPS_CATEGORY_META } from './groups';
 import { IDENTITY_MAPPING_CATEGORY_META } from './identity-mapping';
@@ -115,6 +116,8 @@ export const ALL_CATEGORY_META = {
   'tenant-discovery-ui': TENANT_DISCOVERY_UI_CATEGORY_META,
   'support-ops': SUPPORT_OPS_CATEGORY_META,
   'self-service': SELF_SERVICE_CATEGORY_META,
+  // Passkey enrolment links issued by administrators
+  'credential-enrolment': CREDENTIAL_ENROLMENT_CATEGORY_META,
   'service-site': SERVICE_SITE_CATEGORY_META,
   // End-user groups (dynamic membership freshness)
   groups: GROUPS_CATEGORY_META,
@@ -297,6 +300,10 @@ export const CATEGORY_SCOPE_CONFIG: Record<
   'self-service': {
     // The platform sets defaults (the re-authentication window); account page placement stays
     // per tenant (each such setting is limited to the tenant scope).
+    allowedScopes: ['platform', 'tenant'],
+  },
+  'credential-enrolment': {
+    // The platform sets defaults (link lifetime, the issue-time fence); a tenant may override them.
     allowedScopes: ['platform', 'tenant'],
   },
   'service-site': {

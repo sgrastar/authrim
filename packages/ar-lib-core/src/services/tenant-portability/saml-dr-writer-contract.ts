@@ -472,6 +472,7 @@ const SURFACES: Partial<Record<SamlDrWriterComponent, readonly string[]>> = {
     'guarded:scheduled.maintenance',
     'guarded:scheduled.ordinary',
     'read-only:AdminCredentialEligibilityEntrypoint.checkAdminCredentialEligibility',
+    'read-only:AuthAccountProvisioningEntrypoint.prepareAuthPasskeyRoute',
     'read-only:GuestUpgradeReadinessEntrypoint.read',
   ],
 };

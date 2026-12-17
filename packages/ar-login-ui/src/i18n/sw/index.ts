@@ -624,7 +624,42 @@ const translation = {
 	credentialConsent_refusal_claims_changed:
 		'Your details changed while this screen was open. Go back to the wallet and start again to see the current details.',
 	credentialConsent_refusal_unavailable:
-		'The credential cannot be prepared right now. Go back to the wallet and try again later.'
+		'The credential cannot be prepared right now. Go back to the wallet and try again later.',
+	enrol_register: 'Sajili ufunguo wa siri (passkey)',
+	enrol_checking: 'Inakagua kiungo chako.',
+	enrol_readyBody:
+		'Passkey hukuruhusu kuingia kwa alama ya kidole, uso au kufuli ya skrini badala ya nenosiri. Hubaki kwenye kifaa hiki.',
+	enrol_registering: 'Fuata maelekezo kwenye kifaa chako ili kuunda passkey yako.',
+	enrol_doneTitle: 'Passkey yako iko tayari',
+	enrol_doneBody: 'Sasa unaweza kuingia kwa kutumia passkey yako.',
+	enrol_signIn: 'Nenda kuingia',
+	enrol_finishingTitle: 'Karibu tumemaliza',
+	enrol_finishingBody:
+		'Passkey yako imesajiliwa na akaunti yako inaandaliwa kwa ajili ya kuingia. Hii inaweza kuchukua muda kidogo. Unaweza kuacha ukurasa huu wazi.',
+	enrol_checkAgain: 'Angalia tena',
+	enrol_usedTitle: 'Kiungo hiki kimeshatumika',
+	enrol_usedBody: 'Ingia kwa passkey yako, au mwombe msimamizi wako kiungo kipya.',
+	enrol_expiredTitle: 'Kiungo hiki kimeisha muda',
+	enrol_expiredBody: 'Mwombe msimamizi wako kiungo kipya.',
+	enrol_revokedTitle: 'Kiungo hiki hakifai tena',
+	enrol_revokedBody: 'Msimamizi wako amekibatilisha. Mwombe kiungo kipya ukikihitaji bado.',
+	enrol_invalidTitle: 'Kiungo hiki hakifanyi kazi',
+	enrol_invalidBody: 'Fungua kiungo kama ulivyokipokea, au mwombe msimamizi wako kipya.',
+	enrol_alreadyTitle: 'Tayari una passkey',
+	enrol_alreadyBody: 'Unaweza kuingia nayo. Ili kuongeza nyingine, tumia ukurasa wa akaunti yako.',
+	enrol_unavailableTitle: 'Akaunti hii haiwezi kusajili passkey sasa',
+	enrol_unavailableBody:
+		'Akaunti haitumiki au inabadilishwa. Jaribu tena baadaye au wasiliana na msimamizi wako.',
+	enrol_unsupportedTitle: 'Kivinjari hiki hakiwezi kuunda passkey',
+	enrol_unsupportedBody:
+		'Fungua kiungo hiki kwenye kivinjari cha kisasa kwenye kifaa kinachosaidia passkey.',
+	enrol_cancelledTitle: 'Passkey haikuundwa',
+	enrol_cancelledBody: 'Ombi lilighairiwa au muda ulikwisha. Unaweza kujaribu tena.',
+	enrol_rateLimitedTitle: 'Majaribio mengi mno',
+	enrol_rateLimitedBody: 'Subiri kidogo, kisha jaribu tena.',
+	enrol_errorTitle: 'Kuna tatizo',
+	enrol_errorBody: 'Passkey haikuweza kusajiliwa. Tafadhali jaribu tena.',
+	enrol_tryAgain: 'Jaribu tena'
 } satisfies Translation;
 
 export default translation;

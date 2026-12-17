@@ -106,6 +106,20 @@ export interface RuntimeRolePermissionManifest {
    * the identifier rows and claims of the account directory). Only beside `adminWriterReadTables`.
    */
   adminUserWriterReadTables?: readonly string[];
+  /**
+   * The writes the tenant runtime's end-user login role (`<database>_end_user`) holds besides
+   * SELECT on every manifest table (Core: the consumption of a passkey enrolment link). Absent: the
+   * role reads and writes nothing else. Read through `tenantRuntimeRoleGrant`.
+   */
+  endUserWriteExceptions?: readonly StandbyWriteException[];
+  /**
+   * The tables the tenant runtime's publication login role (`<database>_end_user_route`)
+   * may SELECT: what publishing a passkey's Lookup route reads on this database. A family without
+   * the list has no such role.
+   */
+  endUserPublicationReadTables?: readonly string[];
+  /** The writes of that publication role, beside its reads. */
+  endUserPublicationWriteExceptions?: readonly StandbyWriteException[];
 }
 
 const PG_IDENTIFIER = /^[a-zA-Z_][a-zA-Z0-9_]*$/u;
@@ -414,6 +428,95 @@ export function adminDirectoryWriterPrivileges(
       privileges.push({ table: exception.table, privilege });
     for (const column of exception.updatableColumns ?? [])
       privileges.push({ table: exception.table, privilege: 'UPDATE', column });
+  }
+  return privileges;
+}
+
+/** The tenant runtime's login roles whose grants a manifest lists (tenantRuntimeRoleGrant). */
+export type TenantRuntimeRoleKind = 'end_user' | 'end_user_publication';
+
+/** What a tenant runtime login role may do: SELECT on `readTables`, plus `writes`. */
+export interface TenantRuntimeRoleGrant {
+  readTables: readonly string[];
+  writes: readonly StandbyWriteException[];
+}
+
+/**
+ * The grant of a tenant runtime login role, read from its manifest's lists: the end-user role reads
+ * every manifest table and holds `endUserWriteExceptions`; the publication role reads
+ * `endUserPublicationReadTables` and holds `endUserPublicationWriteExceptions`. The one source for
+ * the role's GRANT statements and for the readiness check of the connected role, so the two cannot
+ * drift. A family without a publication list, a read table that is not one of the family's, a
+ * write on a table the role may not read, or a migration table refuses.
+ */
+export function tenantRuntimeRoleGrant(
+  manifest: RuntimeRolePermissionManifest,
+  kind: TenantRuntimeRoleKind
+): TenantRuntimeRoleGrant {
+  const fail = (): never => {
+    throw new Error(`runtime_role_permission_invalid_profile:${kind}`);
+  };
+  const grant =
+    kind === 'end_user'
+      ? { readTables: manifest.tables, writes: manifest.endUserWriteExceptions ?? [] }
+      : kind === 'end_user_publication'
+        ? {
+            readTables: manifest.endUserPublicationReadTables ?? fail(),
+            writes: manifest.endUserPublicationWriteExceptions ?? [],
+          }
+        : fail();
+  const migration = new Set(manifest.migrationTables ?? []);
+  if (
+    grant.readTables.length === 0 ||
+    grant.readTables.some((table) => !manifest.tables.includes(table) || migration.has(table)) ||
+    grant.writes.some(
+      (write) =>
+        !grant.readTables.includes(write.table) ||
+        (!write.tablePrivileges?.length && !write.updatableColumns?.length)
+    )
+  )
+    fail();
+  return grant;
+}
+
+/**
+ * The statements that set a tenant runtime login role's rights (tenantRuntimeRoleGrant): revoke
+ * everything, SELECT on its read tables only (as buildPostgresSelectOnlyGrantStatements, so never
+ * a migration table), then its writes and nothing else.
+ */
+export function buildPostgresTenantRuntimeRoleGrantStatements(
+  manifest: RuntimeRolePermissionManifest,
+  granteeRole: string,
+  kind: TenantRuntimeRoleKind
+): string[] {
+  const grant = tenantRuntimeRoleGrant(manifest, kind);
+  return [
+    ...buildPostgresSelectOnlyGrantStatements(
+      { ...manifest, tables: grant.readTables, views: [] },
+      granteeRole
+    ),
+    ...exceptionGrantStatements(grant.writes, pgIdentifier(granteeRole)),
+  ];
+}
+
+/**
+ * Every privilege a tenant runtime login role holds (one per table, or per column), read from the
+ * same lists as its grants: for the readiness check of the connected role.
+ */
+export function tenantRuntimeRolePrivileges(
+  manifest: RuntimeRolePermissionManifest,
+  kind: TenantRuntimeRoleKind
+): RuntimeRolePrivilege[] {
+  const grant = tenantRuntimeRoleGrant(manifest, kind);
+  const privileges: RuntimeRolePrivilege[] = grant.readTables.map((table) => ({
+    table,
+    privilege: 'SELECT',
+  }));
+  for (const write of grant.writes) {
+    for (const privilege of write.tablePrivileges ?? [])
+      privileges.push({ table: write.table, privilege });
+    for (const column of write.updatableColumns ?? [])
+      privileges.push({ table: write.table, privilege: 'UPDATE', column });
   }
   return privileges;
 }
@@ -849,6 +952,70 @@ export const LOOKUP_RUNTIME_PERMISSION_MANIFEST = {
       updatableColumns: ['estimated_active_identifier_count'],
     },
   ],
+  // The tenant runtime's publication role (`<lookup database>_end_user_route`): publishing
+  // the Lookup route of a passkey registered through an enrolment link, and reading an account's
+  // route by its account id (the live membership reader). It reads the identifier rows and claims
+  // the reservation and the publication check, and the bucket counter row the publication updates
+  // (account-directory-reservation.ts, account-directory-coordinator.ts, data-runtime.ts); nothing
+  // of the tenant aliases, the coordination rows or the discovery challenges.
+  endUserPublicationReadTables: [
+    'lookup_bucket_counters',
+    'lookup_identifier_claims',
+    'lookup_identifiers',
+  ],
+  // Each ON CONFLICT DO UPDATE needs the UPDATE right on every column it sets. Not granted: DELETE
+  // anywhere, the release of a reservation (InitialAccountIdentifierReservationService.release,
+  // which an enrolment never runs), the removal's disable and retirement (`disabled_at` is set back
+  // to NULL by the revival only), and the bucket's alias counters.
+  endUserPublicationWriteExceptions: [
+    {
+      // InitialAccountIdentifierReservationService.reserve: the reservation (INSERT ... ON CONFLICT
+      // DO UPDATE of the columns below) and its lease extension (lease_expires_at, updated_at);
+      // AccountDirectoryCoordinator.publish: its commit (claim_state, committed_at, updated_at).
+      table: 'lookup_identifier_claims',
+      tablePrivileges: ['INSERT'],
+      updatableColumns: [
+        'account_id',
+        'claim_state',
+        'operation_id',
+        'lease_expires_at',
+        'committed_at',
+        'released_at',
+        'created_at',
+        'updated_at',
+      ],
+    },
+    {
+      // AccountDirectoryCoordinator.publish: the pending route (INSERT ... ON CONFLICT DO NOTHING),
+      // the revival of a route this account's identifier left disabled, and the activation.
+      table: 'lookup_identifiers',
+      tablePrivileges: ['INSERT'],
+      updatableColumns: [
+        'route_schema_version',
+        'account_route_generation',
+        'required_binding_route_generation',
+        'residency_policy_id',
+        'route_projection_json',
+        'tenant_lifecycle_state',
+        'runtime_route_status',
+        'lifecycle_state',
+        'disabled_at',
+        'updated_at',
+      ],
+    },
+    {
+      // AccountDirectoryCoordinator.publish: the bucket's identifier and publication counters.
+      table: 'lookup_bucket_counters',
+      updatableColumns: [
+        'estimated_active_identifier_count',
+        'reconciliation_cursor',
+        'reconciliation_error_code',
+        'updated_at',
+        'successful_route_publication_count',
+        'publication_counter_updated_at',
+      ],
+    },
+  ],
 } as const satisfies RuntimeRolePermissionManifest;
 
 export const PLUGIN_RUNNER_RUNTIME_PERMISSION_MANIFEST = {
@@ -1202,8 +1369,11 @@ export const CORE_RUNTIME_PERMISSION_MANIFEST = {
     {
       // The routing, removal, webhook and lifecycle rows, and their processing (lease, outcome,
       // retry, dead letter, the lifecycle event's metadata).
+      // DELETE: the admin task's removal of a passkey route row left `prepared` whose passkey no
+      // longer exists (recoverPreparedPasskeyRoutes; the statement deletes nothing while the row is
+      // past `prepared` or the passkey exists).
       table: 'core_event_outbox',
-      tablePrivileges: ['INSERT'],
+      tablePrivileges: ['INSERT', 'DELETE'],
       updatableColumns: [
         'status',
         'attempt_count',
@@ -1214,6 +1384,24 @@ export const CORE_RUNTIME_PERMISSION_MANIFEST = {
         'completed_at',
         'dead_lettered_at',
         'metadata_json',
+        'updated_at',
+      ],
+    },
+    {
+      // A user's passkey enrolment link (passkey-enrolment-link/issue.ts and revoke.ts): the issue
+      // inserts the user's row or rewrites it at the version read; the revocation sets status,
+      // epoch_or_version, correlation_id and updated_at. Its audit marker is the directory level's
+      // `idempotency_records` INSERT; the account hold is `identity_accounts.updated_at` above. No
+      // DELETE: a link row stays as the record of the last link.
+      table: 'core_coordination_state',
+      tablePrivileges: ['INSERT'],
+      updatableColumns: [
+        'status',
+        'epoch_or_version',
+        'correlation_id',
+        'value_json',
+        'expires_at',
+        'created_at',
         'updated_at',
       ],
     },
@@ -1249,6 +1437,46 @@ export const CORE_RUNTIME_PERMISSION_MANIFEST = {
         'lease_token',
         'lease_until',
         'error_code',
+        'updated_at',
+      ],
+    },
+  ],
+  // The tenant runtime's end-user role (`<core database>_end_user`): SELECT on every table, and
+  // exactly the writes of consuming a passkey enrolment link (passkey-enrolment-link/consume.ts),
+  // one batch: the account hold (S1, `identity_accounts.updated_at = updated_at`), the link row
+  // `issued` -> `consumed` (S2), the passkey (S3), its route publication row `prepared` (S4) and
+  // the audit event (S5), each an INSERT ... SELECT. No DELETE anywhere, no other column, and no
+  // INSERT into `core_coordination_state` (only an administrator issues a link).
+  endUserWriteExceptions: [
+    { table: 'identity_accounts', updatableColumns: ['updated_at'] },
+    {
+      table: 'core_coordination_state',
+      updatableColumns: ['status', 'epoch_or_version', 'correlation_id', 'updated_at'],
+    },
+    { table: 'passkeys', tablePrivileges: ['INSERT'] },
+    { table: 'core_event_outbox', tablePrivileges: ['INSERT'] },
+    { table: 'core_audit_events', tablePrivileges: ['INSERT'] },
+  ],
+  // The tenant runtime's publication role (`<core database>_end_user_route`): publishing the
+  // Lookup route of a passkey the end-user role registered. It reads the passkey
+  // (publishPasskeyRoute), the account's route generation and state (AccountDirectoryCoordinator)
+  // and the route row (account-identifier-addition.ts, publication.ts).
+  endUserPublicationReadTables: ['core_event_outbox', 'identity_accounts', 'passkeys'],
+  // The route row's move to `pending` (markAccountDirectoryPublicationReady: status,
+  // next_attempt_at, updated_at) and its completion (AccountDirectoryCoordinator.publish: status,
+  // completed_at, lease_owner, lease_expires_at, next_attempt_at, last_error_code, updated_at).
+  // No INSERT: the consumption wrote the row, so the publication finds it and never inserts one.
+  // No DELETE: the admin task removes a row whose passkey is gone.
+  endUserPublicationWriteExceptions: [
+    {
+      table: 'core_event_outbox',
+      updatableColumns: [
+        'status',
+        'next_attempt_at',
+        'completed_at',
+        'lease_owner',
+        'lease_expires_at',
+        'last_error_code',
         'updated_at',
       ],
     },
