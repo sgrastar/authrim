@@ -3466,11 +3466,17 @@ app.post(
   requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_READ]),
   adminPlatformIdentityMappingPreviewDefaultHandler
 );
+// The reads (the list, one set) are what a screen makes each time it opens, several at once: the
+// moderate profile. The writes and the change preview search every place that names the set: the
+// strict one. Each has a counter of its own, so opening screens does not spend the writes' limit
+// (without a class, every limited route of a caller shares one counter).
 app.use('/api/admin/identity-mapping/sets/*', async (c, next) => {
-  const profile = await getRateLimitProfileAsync(c.env, 'strict');
+  const read = c.req.method === 'GET' || c.req.method === 'HEAD';
+  const profile = await getRateLimitProfileAsync(c.env, read ? 'moderate' : 'strict');
   return rateLimitMiddleware({
     ...profile,
     endpoints: ['/api/admin/identity-mapping/sets'],
+    endpointClass: read ? 'mgmt_mapping_sets_read' : 'mgmt_mapping_sets_write',
   })(c, next);
 });
 app.get(
