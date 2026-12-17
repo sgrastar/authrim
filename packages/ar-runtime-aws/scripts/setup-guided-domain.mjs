@@ -1,5 +1,9 @@
 /**
- * The console host's DNS and certificates on the guided path, as the bootstrap identity.
+ * The public hosts' DNS and certificates on the guided path, as the bootstrap identity: the
+ * console host (`domain` in guided.json) and, when the layout has them, a separate issuer host and
+ * a separate login host (`hosts.issuer`, `hosts.login`; setup-guided-hosts.mjs). Each host is
+ * handled exactly as the console host: its own zone or the manual mode, its own transports scoped
+ * to that host and zone only, its own certificates. Nothing below is shared between hosts.
  *
  * Why the bootstrap identity: the regional certificate's ARN is part of the config and the plan
  * (the workload's API custom domain), so it must exist before the first stack, when only the
@@ -158,25 +162,115 @@ export async function prepareGuidedDomain({
   const host = consoleHost(answers.consoleOrigin);
   if (record.domain && record.domain.host !== host) fail('domain_changed');
   if (!record.domain) {
-    const lookup = createAws({
-      region: answers.region,
-      profile: answers.bootstrapProfile,
-      scope: { host },
-    });
-    const zone = await findHostedZone(lookup, host);
-    record.domain = { host, mode: zone ? 'route53' : 'manual', ...(zone ?? {}), certificates: {} };
+    record.domain = await lookupHostDomain({ host, answers, createAws });
     await save();
   }
-  const domain = record.domain;
+  return prepareHostCertificates({
+    domain: record.domain,
+    kinds: CERTIFICATES,
+    given: { regional: answers.certificateArn, global: answers.consoleCertificateArn },
+    save,
+    answers,
+    accountId,
+    createAws,
+    now,
+  });
+}
+
+/** The zone lookup of a host, once: `{ host, mode, hostedZoneId?, zoneName?, certificates: {} }`. */
+async function lookupHostDomain({ host, answers, createAws }) {
+  const lookup = createAws({
+    region: answers.region,
+    profile: answers.bootstrapProfile,
+    scope: { host },
+  });
+  const zone = await findHostedZone(lookup, host);
+  return { host, mode: zone ? 'route53' : 'manual', ...(zone ?? {}), certificates: {} };
+}
+
+/**
+ * The hosts other than the console host (`layout.hosts` after the first), each recorded once in
+ * guided.json under `hosts.issuer` / `hosts.login` exactly as the console host is under `domain`:
+ * its own zone (or the manual mode), its own transports scoped to it, and the certificates it
+ * needs (`kinds`). A given ARN comes from `answers.certificates[<host>]`. Returns
+ * `{ issuer?: {regional, global}, login?: {global} }`.
+ */
+export async function prepareGuidedHosts({
+  record,
+  save,
+  answers,
+  layout,
+  accountId,
+  createAws,
+  now = Date.now,
+}) {
+  const others = layout.hosts.filter((item) => item.host !== layout.admin);
+  const wanted = Object.fromEntries(
+    others.map((item) => [item.host === layout.issuer ? 'issuer' : 'login', item])
+  );
+  const recorded = record.hosts ?? {};
+  if (
+    Object.keys(recorded).some(
+      (key) => wanted[key] === undefined || recorded[key]?.host !== wanted[key].host
+    )
+  )
+    fail('domain_changed');
+  const result = {};
+  for (const [key, item] of Object.entries(wanted)) {
+    if (!recorded[key]) {
+      record.hosts = {
+        ...(record.hosts ?? {}),
+        [key]: {
+          ...(await lookupHostDomain({ host: item.host, answers, createAws })),
+          kinds: item.certificates,
+        },
+      };
+      await save();
+    }
+    const domain = record.hosts[key];
+    if (domain.kinds.join() !== item.certificates.join()) fail('domain_changed');
+    result[key] = await prepareHostCertificates({
+      domain,
+      kinds: item.certificates,
+      given: answers.certificates?.[item.host] ?? {},
+      save,
+      answers,
+      accountId,
+      createAws,
+      now,
+    });
+  }
+  return result;
+}
+
+/** Every host's domain record of an environment: the console host's first. */
+export const guidedDomains = (record) => [
+  ...(record.domain ? [record.domain] : []),
+  ...['issuer', 'login'].flatMap((key) => (record.hosts?.[key] ? [record.hosts[key]] : [])),
+];
+
+/** The certificate kinds a domain record carries (the console host: both). */
+export const domainKinds = (domain) => domain.kinds ?? CERTIFICATES;
+
+async function prepareHostCertificates({
+  domain,
+  kinds,
+  given,
+  save,
+  answers,
+  accountId,
+  createAws,
+  now,
+}) {
+  const host = domain.host;
   const transports = domainTransports({
     createAws,
     profile: answers.bootstrapProfile,
     region: answers.region,
     domain,
   });
-  const given = { regional: answers.certificateArn, global: answers.consoleCertificateArn };
   const arns = {};
-  for (const which of CERTIFICATES) {
+  for (const which of kinds) {
     const region = which === 'global' ? GLOBAL_CERTIFICATE_REGION : answers.region;
     const pattern = new RegExp(
       `^arn:aws:acm:${region}:${accountId}:certificate/[A-Za-z0-9-]{1,64}$`,
@@ -254,7 +348,7 @@ export async function prepareGuidedDomain({
 /** Each certificate's status and, once ACM gives it, its validation record. */
 export async function readCertificates(transports, domain) {
   const result = {};
-  for (const which of CERTIFICATES) {
+  for (const which of domainKinds(domain)) {
     const entry = domain.certificates?.[which];
     if (!entry?.arn) fail('domain_not_prepared');
     const certificate = (
@@ -295,7 +389,7 @@ export function validationRecords(certificates) {
   const records = new Map();
   for (const which of CERTIFICATES) {
     const item = certificates[which];
-    if (!item.managed || !item.validation) continue;
+    if (!item?.managed || !item.validation) continue;
     const key = `${item.validation.name}|${item.validation.value}`;
     const existing = records.get(key);
     if (existing) existing.certificates.push(which);
@@ -309,10 +403,10 @@ export function validationRecords(certificates) {
   return [...records.values()];
 }
 
-/** The records that point the host at the distribution. */
-export function aliasRecords(host, distributionDomain) {
+/** The records that point the host at the distribution (`purpose`: which host it is). */
+export function aliasRecords(host, distributionDomain, purpose = 'console-host') {
   return ['A', 'AAAA'].map((type) => ({
-    purpose: 'console-host',
+    purpose,
     name: host,
     type,
     alias: plain(distributionDomain),
@@ -401,13 +495,13 @@ export async function zoneChangeInSync(aws, changeId) {
 }
 
 /** The manual mode's list: validation CNAMEs, then the host's record once the target exists. */
-export function manualRecords(certificates, host, distributionDomain) {
+export function manualRecords(certificates, host, distributionDomain, purpose = 'console-host') {
   return [
     ...validationRecords(certificates),
     ...(distributionDomain
       ? [
           {
-            purpose: 'console-host',
+            purpose,
             name: host,
             type: 'CNAME',
             value: plain(distributionDomain),
@@ -514,7 +608,8 @@ export function freshLookup(
   });
 }
 
-export function httpsGet(url) {
+/** GET over HTTPS (no redirect followed, 10 s); the body is capped at `maxBytes` (4 KiB). */
+export function httpsGet(url, { maxBytes = 4096 } = {}) {
   return new Promise((resolve) => {
     const req = request(
       url,
@@ -529,7 +624,7 @@ export function httpsGet(url) {
         response.setEncoding('utf8');
         response.on('data', (chunk) => {
           body += chunk;
-          if (body.length > 4096) req.destroy();
+          if (body.length > maxBytes) req.destroy();
         });
         response.on('end', () => resolve({ statusCode: response.statusCode, body }));
         response.on('error', () => resolve({ statusCode: 0, body: '' }));

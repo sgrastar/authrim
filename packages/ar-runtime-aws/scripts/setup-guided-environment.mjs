@@ -3,13 +3,14 @@
  * account) and `configure` (a small answers object to the strict execution configuration, and the
  * maintenance job's input secret).
  *
- * The input secret: the job reads exactly three values from it (db-bootstrap-handler.ts
- * freshEnvironmentSeed). The guided path generates them with node:crypto and the bootstrap
+ * The input secret: the job reads exactly the values generateInputSecretValues makes
+ * (db-bootstrap-handler.ts freshEnvironmentSeed): the flow HMAC, the lookup read keys, the
+ * CloudFront origin-verify value and the login UI's proxy and origin-verify values. The guided path generates them with node:crypto and the bootstrap
  * identity creates the secret once (`secretsmanager create-secret`, version id = the client
  * request token chosen here), before the plan: the config pins its ARN and version, and the
  * access stage binds that ARN into the job and operator policies. The operator role cannot create
  * secrets and the bootstrap roles template has no room left to give it that right; no stack that
- * exists before planning could generate this three-key shape.
+ * exists before planning could generate this shape.
  *
  * The console origin-verify secret: the console stack's CloudFront distribution sends the
  * `awsAdminIngressVerifySecret` value to the Admin API origin, and CloudFormation resolves it with
@@ -33,6 +34,7 @@ import {
   OPERATOR_ASSUME_ROLE,
 } from './setup-execution-plan.mjs';
 import { ENVIRONMENT_NAME } from './setup-guided-layout.mjs';
+import { EDGE_STACK, GUIDED_TENANT_ID, guidedHostLayout } from './setup-guided-hosts.mjs';
 import {
   CONSOLE_ROLES_STACK,
   CONSOLE_STACK,
@@ -116,9 +118,17 @@ export async function deriveGuidedTarget({ bootstrapProfile, region }, dependenc
  * The answers object: exact keys, plain values; everything else is a fresh environment's default.
  *
  * `certificateArn` (target Region, for the API custom domain) and `consoleCertificateArn`
- * (us-east-1, for CloudFront) are optional: absent, `configure` requests them in ACM. Given, they
- * are used as is. `webAdapterLayerVersion` is the exact Lambda Web Adapter arm64 layer version the
- * console runs on; there is no default on purpose (the console template's rule).
+ * (us-east-1, for CloudFront) are the console host's and optional: absent, `configure` requests
+ * them in ACM. Given, they are used as is. `webAdapterLayerVersion` is the exact Lambda Web Adapter
+ * arm64 layer version the console runs on; there is no default on purpose (the console template's
+ * rule).
+ *
+ * The hosts (setup-guided-hosts.mjs): `consoleOrigin` is the console (admin) origin;
+ * `issuerOrigin` defaults to it and `loginUiOrigin` to the issuer origin. The result always
+ * carries both, so a re-run compares equal whether they were given or defaulted. `certificates`
+ * optionally gives a host other than the console host its ARNs (`{ regional?, global? }`;
+ * `regional` only where the host needs one). `tenantId`, when given, must be `default`: a new
+ * environment serves exactly that tenant.
  */
 export function normalizeGuidedAnswers(answers) {
   const allowed = [
@@ -126,8 +136,12 @@ export function normalizeGuidedAnswers(answers) {
     'region',
     'bootstrapProfile',
     'consoleOrigin',
+    'issuerOrigin',
+    'loginUiOrigin',
     'certificateArn',
     'consoleCertificateArn',
+    'certificates',
+    'tenantId',
     'webAdapterLayerVersion',
     'database',
     'aurora',
@@ -140,9 +154,16 @@ export function normalizeGuidedAnswers(answers) {
       new RegExp(`^arn:aws:acm:${region}:\\d{12}:certificate/[A-Za-z0-9-]{1,64}$`, 'u').test(
         value
       ));
+  const plain = (value) => value && Object.getPrototypeOf(value) === Object.prototype;
+  // Anything that names more than the one tenant is refused by its own name.
   if (
-    !answers ||
-    Object.getPrototypeOf(answers) !== Object.prototype ||
+    plain(answers) &&
+    (Object.hasOwn(answers, 'tenants') ||
+      (answers.tenantId !== undefined && answers.tenantId !== GUIDED_TENANT_ID))
+  )
+    fail('multi_tenant_unsupported');
+  if (
+    !plain(answers) ||
     Object.keys(answers).some((key) => !allowed.includes(key)) ||
     required.some((key) => typeof answers[key] !== 'string') ||
     !ENVIRONMENT_NAME.test(answers.name) ||
@@ -157,27 +178,58 @@ export function normalizeGuidedAnswers(answers) {
       !['postgresql', 'aurora-postgresql'].includes(answers.database)) ||
     (answers.aurora !== undefined && answers.database !== 'aurora-postgresql') ||
     typeof answers.caBundlePath !== 'string' ||
-    !answers.caBundlePath.startsWith('/')
+    !answers.caBundlePath.startsWith('/') ||
+    (answers.issuerOrigin !== undefined && typeof answers.issuerOrigin !== 'string') ||
+    (answers.loginUiOrigin !== undefined && typeof answers.loginUiOrigin !== 'string')
   )
     fail('answers_invalid');
-  let origin;
-  try {
-    origin = new URL(answers.consoleOrigin);
-  } catch {
-    fail('answers_invalid');
+  const issuerOrigin = answers.issuerOrigin ?? answers.consoleOrigin;
+  const loginUiOrigin = answers.loginUiOrigin ?? issuerOrigin;
+  // https origins without a port, in an accepted layout (hosts_ui_without_issuer otherwise).
+  const layout = guidedHostLayout({
+    consoleOrigin: answers.consoleOrigin,
+    issuerOrigin,
+    loginUiOrigin,
+  });
+  if (answers.certificates !== undefined) {
+    if (!plain(answers.certificates)) fail('answers_invalid');
+    for (const [host, given] of Object.entries(answers.certificates)) {
+      const item = layout.hosts.find((entry) => entry.host === host);
+      if (
+        !item ||
+        host === layout.admin ||
+        !plain(given) ||
+        Object.keys(given).some((which) => !item.certificates.includes(which)) ||
+        !arn(given.regional, answers.region) ||
+        !arn(given.global, 'us-east-1')
+      )
+        fail('answers_invalid');
+    }
   }
-  if (origin.protocol !== 'https:' || origin.origin !== answers.consoleOrigin || origin.port)
-    fail('answers_invalid');
-  return { ...answers, database: answers.database ?? 'postgresql' };
+  return {
+    ...answers,
+    issuerOrigin,
+    loginUiOrigin,
+    database: answers.database ?? 'postgresql',
+  };
 }
 
 /**
  * The strict configuration of a fresh environment whose first phase is open enrolment, with the
  * operator by assume-role (OPERATOR_ASSUME_ROLE, no profile) and the console as part of the plan.
  * `derived` is deriveGuidedTarget's result; `inputSecret` the created secret's
- * `{ arn, versionId }`; `certificates` the `{ regional, global }` ARNs (prepareGuidedDomain);
- * `consoleInputs` `{ originVerifySecret: { arn, versionId }, package }` (ensureGuidedSecrets and
- * the console package pins).
+ * `{ arn, versionId }`; `certificates` the console host's `{ regional, global }` ARNs
+ * (prepareGuidedDomain); `consoleInputs` `{ originVerifySecret: { arn, versionId }, package }`
+ * (ensureGuidedSecrets and the console package pins); `oidcInputs` `{ tokenFamilyId, hosts }`,
+ * the family id kept in guided.json and the other hosts' ARNs (prepareGuidedHosts:
+ * `{ issuer?: {regional, global}, login?: {global} }`).
+ *
+ * The hosts go into `freshEnvironment.oidc` (setup-guided-hosts.mjs); the workload's custom domain
+ * (`freshEnvironment.certificateArn`) is the issuer host's. The signing-key store is always on: the
+ * serving function reads its keys through the foundation's private KMS endpoint, which the store
+ * turns on (`aws_kms_endpoint_required` otherwise). The login UI stays `disabled` in the config:
+ * nothing of this runtime stage serves it, and the runtime takes the login origin from the
+ * manifest's `oidc` block.
  */
 export function guidedConfiguration(
   answers,
@@ -185,9 +237,18 @@ export function guidedConfiguration(
   inputSecret,
   certificates,
   outputPath,
-  consoleInputs
+  consoleInputs,
+  oidcInputs
 ) {
   if (derived.region !== answers.region) fail('region_mismatch');
+  const layout = guidedHostLayout(answers);
+  const hosts = oidcInputs?.hosts ?? {};
+  const separateAdmin = layout.admin !== layout.issuer;
+  const oidcCertificates = {
+    issuer: separateAdmin ? hosts.issuer : certificates,
+    ...(separateAdmin ? { admin: certificates } : {}),
+    ...(hosts.login ? { login: hosts.login } : {}),
+  };
   const config = createSetupConfiguration(
     {
       database: answers.database,
@@ -212,7 +273,7 @@ export function guidedConfiguration(
       adminApi: { enabled: true, setupEnrolment: 'open' },
       freshEnvironment: {
         environmentName: answers.name,
-        certificateArn: certificates.regional,
+        certificateArn: oidcCertificates.issuer?.regional,
         inputSecretArn: inputSecret.arn,
         inputSecretVersionId: inputSecret.versionId,
       },
@@ -222,6 +283,7 @@ export function guidedConfiguration(
     },
     outputPath
   );
+  if (config.signingKeyStore === undefined) throw new AwsSetupError('aws_kms_endpoint_required');
   return normalizeExecutionConfig({
     ...config,
     identities: {
@@ -235,6 +297,7 @@ export function guidedConfiguration(
       ...config.stacks,
       [CONSOLE_STACK]: { name: `${answers.name}-console`, disposition: 'create' },
       [CONSOLE_ROLES_STACK]: { name: `${answers.name}-console-roles`, disposition: 'create' },
+      [EDGE_STACK]: { name: `${answers.name}-edge`, disposition: 'create' },
     },
     freshEnvironment: {
       ...config.freshEnvironment,
@@ -245,17 +308,37 @@ export function guidedConfiguration(
         originVerifySecretVersionId: consoleInputs?.originVerifySecret?.versionId,
         package: normalizeConsolePackage(consoleInputs?.package),
       },
+      oidc: {
+        issuerOrigin: answers.issuerOrigin,
+        loginUiOrigin: answers.loginUiOrigin,
+        adminUiOrigin: answers.consoleOrigin,
+        tokenFamilyId: oidcInputs?.tokenFamilyId,
+        certificates: oidcCertificates,
+      },
     },
   });
 }
 
-/** The three values in the shapes the job accepts: 256 random bits each, base64url. */
+/**
+ * The values in the shapes the job accepts: 256 random bits each, base64url. The three ingress
+ * secrets (CloudFront to the API, the login UI's proxy and origin-verify values) must all differ;
+ * the runtime refuses a secret where two are equal.
+ */
 export function generateInputSecretValues() {
-  return {
+  const values = {
     awsFlowRuntimeHmacSecret: base64url(randomBytes(32)),
     awsLookupReadKeys: [{ generation: 1, secret: base64url(randomBytes(32)) }],
     awsAdminIngressVerifySecret: base64url(randomBytes(32)),
+    awsLoginUiProxySecret: base64url(randomBytes(32)),
+    awsLoginUiOriginVerifySecret: base64url(randomBytes(32)),
   };
+  const ingress = [
+    values.awsAdminIngressVerifySecret,
+    values.awsLoginUiProxySecret,
+    values.awsLoginUiOriginVerifySecret,
+  ];
+  if (new Set(ingress).size !== ingress.length) fail('input_secret_values_invalid');
+  return values;
 }
 
 export const inputSecretName = (name) => `${name}-db-input`;
@@ -337,7 +420,7 @@ export async function ensureGuidedSecrets({ aws, record, save, target, name }) {
     save,
     target,
     secretName: inputSecretName(name),
-    description: 'Authrim new environment: maintenance job input (three generated values)',
+    description: 'Authrim new environment: maintenance job input (generated values)',
     value: async () => JSON.stringify((values = generateInputSecretValues())),
   });
   const originVerify = await ensureGuidedSecret({

@@ -14,7 +14,7 @@ Metadata:
       foundation, database and workload stacks.
     must:
       - Every right names the console stack, its resources' exact names or an exact parameter value.
-      - Ids that exist only once created (API, distribution) are bound by the stack tag; tags are
+      - Ids that exist only once created (the API) are bound by the stack tag; tags are
         written only on creation requests that carry the stack tag.
       - The operator cannot import resources into the console stack, and its change sets carry
         exactly the console template's resource types; so the service role only ever acts on
@@ -54,9 +54,6 @@ Parameters:
     Type: String
     AllowedPattern: '^arn:(aws|aws-cn|aws-us-gov):lambda:[a-z0-9-]+:753240598075:layer:LambdaAdapterLayerArm64:[0-9]+$'
     Description: The exact Lambda Web Adapter layer version the console function may use.
-  ConsoleCertificateArn:
-    Type: String
-    AllowedPattern: '^arn:(aws|aws-cn|aws-us-gov):acm:us-east-1:[0-9]{12}:certificate/[0-9a-fA-F-]+$'
   OriginVerifySecretVersionId:
     Type: String
     AllowedPattern: '^[A-Za-z0-9-]{32,64}$'
@@ -114,7 +111,7 @@ Resources:
           creates it, so it cannot be bound here; creating a stage also needs POST on the API,
           which is bound by the stack tag.
       com.aws.cloudformation.Context:
-        why: Builds the console stack (HTTP API, function, static bucket, distribution).
+        why: Builds the console stack (HTTP API, function, static bucket); no CloudFront or certificate right (the edge stack, deployed by the bootstrap identity, serves the hosts).
         must:
           - No IAM writes; only passing the console function's role (created here) to Lambda.
           - Operator change sets restricted to ConsoleStackName.
@@ -238,54 +235,6 @@ Resources:
                 Condition:
                   StringEquals:
                     aws:ResourceTag/authrim:stack: !Ref ConsoleStackName
-              - Sid: CreateConsoleDistribution
-                Effect: Allow
-                # A new distribution has no tags yet: TagResource must match the request's tags.
-                # prettier-ignore
-                Action:
-                  [cloudfront:CreateDistribution, cloudfront:CreateDistributionWithTags,
-                   cloudfront:TagResource]
-                Resource: !Sub 'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/*'
-                Condition:
-                  StringEquals:
-                    aws:RequestTag/authrim:stack: !Ref ConsoleStackName
-                  ForAllValues:StringLike:
-                    # The stack tag only (and CloudFormation's own aws:cloudformation:* tags, should
-                    # they appear in the request): no other tag key another policy may trust.
-                    aws:TagKeys: ['authrim:stack', 'aws:cloudformation:*']
-              - Sid: ManageOnlyConsoleTaggedDistribution
-                Effect: Allow
-                # prettier-ignore
-                Action:
-                  [cloudfront:GetDistribution, cloudfront:GetDistributionConfig,
-                   cloudfront:UpdateDistribution, cloudfront:DeleteDistribution,
-                   cloudfront:TagResource, cloudfront:UntagResource,
-                   cloudfront:ListTagsForResource]
-                Resource: !Sub 'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/*'
-                Condition:
-                  StringEquals:
-                    aws:ResourceTag/authrim:stack: !Ref ConsoleStackName
-              # Not narrower than the account: neither type takes tags on creation (the API model has
-              # no Tags member for CreateOriginAccessControl or CreateResponseHeadersPolicy), and
-              # their ARNs carry the generated id, not the name the template sets. What keeps this
-              # to the console's own two: the service role acts only through this stack, the
-              # operator may not import into it (NoResourceImportIntoConsoleStack), and a template
-              # can only update or delete what the stack itself created.
-              - Sid: ManageConsoleOriginAccessAndHeaders
-                Effect: Allow
-                # prettier-ignore
-                Action:
-                  [cloudfront:CreateOriginAccessControl, cloudfront:GetOriginAccessControl,
-                   cloudfront:UpdateOriginAccessControl, cloudfront:DeleteOriginAccessControl,
-                   cloudfront:CreateResponseHeadersPolicy, cloudfront:GetResponseHeadersPolicy,
-                   cloudfront:UpdateResponseHeadersPolicy, cloudfront:DeleteResponseHeadersPolicy]
-                Resource:
-                  - !Sub 'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:origin-access-control/*'
-                  - !Sub 'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:response-headers-policy/*'
-              - Sid: UseOnlyTheConsoleCertificate
-                Effect: Allow
-                Action: acm:DescribeCertificate
-                Resource: !Ref ConsoleCertificateArn
               - Sid: ResolveOnlyThePinnedOriginVerifySecret
                 Effect: Allow
                 Action: secretsmanager:GetSecretValue
@@ -326,10 +275,8 @@ Resources:
                 # prettier-ignore
                 cloudformation:ResourceTypes:
                   [AWS::ApiGatewayV2::Api, AWS::ApiGatewayV2::Integration, AWS::ApiGatewayV2::Route,
-                 AWS::ApiGatewayV2::Stage, AWS::CloudFront::Distribution,
-                 AWS::CloudFront::OriginAccessControl, AWS::CloudFront::ResponseHeadersPolicy,
-                 AWS::Lambda::Function, AWS::Lambda::Permission, AWS::Logs::LogGroup,
-                 AWS::S3::Bucket, AWS::S3::BucketPolicy]
+                 AWS::ApiGatewayV2::Stage, AWS::Lambda::Function, AWS::Lambda::Permission,
+                 AWS::Logs::LogGroup, AWS::S3::Bucket]
           - Sid: NoResourceImportIntoConsoleStack
             # An IMPORT change set would adopt an existing resource (an origin access control, a
             # headers policy, anything not owned by a stack) and let the service role change or

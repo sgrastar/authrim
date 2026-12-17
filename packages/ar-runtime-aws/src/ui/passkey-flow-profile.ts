@@ -35,11 +35,18 @@ function empty(value: unknown): boolean {
   return value === undefined || (item !== null && Object.keys(item).length === 0);
 }
 
+/** The protocol a login Flow's completion step may name: the one the caller serves. */
+export type LoginFlowCompletion = 'saml' | 'oidc';
+
 /**
- * The small DR login page executes the published Flow, but renders only a passkey selector.
- * Reject anything whose policy or user-visible input it cannot represent.
+ * The small login page executes the published Flow, but renders only a passkey selector.
+ * Reject anything whose policy or user-visible input it cannot represent. The completion step may
+ * carry a completion block only for `options.completion`'s protocol (or none at all).
  */
-export function assertPasskeyOnlySamlRuntimeProfile(value: unknown): void {
+export function assertPasskeyOnlyLoginRuntimeProfile(
+  value: unknown,
+  options: { completion: LoginFlowCompletion }
+): void {
   const runtime = record(value);
   const ui = record(runtime?.ui);
   const steps = ui?.steps;
@@ -87,9 +94,18 @@ export function assertPasskeyOnlySamlRuntimeProfile(value: unknown): void {
 
   const authConfig = record(auth.config);
   const handles = authConfig?.output_handles;
+  // The OpenID Connect completion is served by the login UI, which also reads the selector's method
+  // profile; only the tenant's own (`default`: its methods as they are) is accepted. The SAML page
+  // reads none.
+  const configKeys =
+    options.completion === 'oidc'
+      ? ['output_handles', 'on_cancel', 'authentication_profile_ref']
+      : ['output_handles', 'on_cancel'];
   if (
     !authConfig ||
-    Object.keys(authConfig).some((key) => key !== 'output_handles' && key !== 'on_cancel') ||
+    Object.keys(authConfig).some((key) => !configKeys.includes(key)) ||
+    (authConfig.authentication_profile_ref !== undefined &&
+      authConfig.authentication_profile_ref !== 'default') ||
     // "Back to the app" (the embedded page offers it when the interaction says it is available).
     (authConfig.on_cancel !== undefined &&
       authConfig.on_cancel !== 'stay' &&
@@ -107,7 +123,7 @@ export function assertPasskeyOnlySamlRuntimeProfile(value: unknown): void {
   }
   if (completionConfig?.completion_block !== undefined) {
     const block = record(completionConfig.completion_block);
-    if (!block || block.protocol !== 'saml') unsupported();
+    if (!block || block.protocol !== options.completion) unsupported();
   }
 
   const ids = parsed.map((step) => step?.id);
@@ -120,6 +136,11 @@ export function assertPasskeyOnlySamlRuntimeProfile(value: unknown): void {
   ) {
     unsupported();
   }
+}
+
+/** The SAML login page's profile: assertPasskeyOnlyLoginRuntimeProfile for SAML completion. */
+export function assertPasskeyOnlySamlRuntimeProfile(value: unknown): void {
+  assertPasskeyOnlyLoginRuntimeProfile(value, { completion: 'saml' });
 }
 
 function assertEditorMatchesProfile(runtime: RecordValue, value: unknown): void {
@@ -156,69 +177,73 @@ function assertEditorMatchesProfile(runtime: RecordValue, value: unknown): void 
   }
 }
 
-/** Assert every imported SAML SP resolves to a published Flow the DR UI can execute. */
-export async function assertPasskeyOnlySamlFlowReady(
-  db: Pick<DatabaseAdapter, 'queryOne'>,
-  tenantId: string,
-  spEntityIds: readonly string[],
-  origin: string,
-  clientId = 'login-ui'
-): Promise<void> {
+type QueryOne = Pick<DatabaseAdapter, 'queryOne'>;
+
+/** The login origin and client id a check names, before anything is read. */
+function validLoginTarget(origin: string, clientId: string): boolean {
   let parsedOrigin: URL;
   try {
     parsedOrigin = new URL(origin);
   } catch {
     throw new Error('aws_login_origin_invalid');
   }
-  if (
-    !tenantId ||
-    spEntityIds.length === 0 ||
-    new Set(spEntityIds).size !== spEntityIds.length ||
-    parsedOrigin.protocol !== 'https:' ||
-    parsedOrigin.origin !== origin ||
-    !/^[A-Za-z0-9_.:-]{1,128}$/u.test(clientId)
-  ) {
-    throw new Error('aws_login_flow_inventory_invalid');
-  }
-  for (const spEntityId of spEntityIds) {
-    if (!spEntityId || spEntityId.length > 512) throw new Error('aws_login_flow_inventory_invalid');
-    const specific = await db.queryOne<AssignedFlow>(
-      `SELECT a.flow_id, f.published_version_id FROM flow_assignments a
-       JOIN flows f ON f.id = a.flow_id AND f.tenant_id = a.tenant_id
-       WHERE a.tenant_id = ? AND a.target_type = 'saml_sp' AND a.target_id = ?
-         AND a.flow_kind = 'login' AND a.enabled = 1
-         AND f.status = 'published' AND f.deleted_at IS NULL`,
-      [tenantId, spEntityId]
-    );
-    const assignment =
-      specific ??
-      (await db.queryOne<AssignedFlow>(
-        `SELECT a.flow_id, f.published_version_id FROM flow_assignments a
+  return (
+    parsedOrigin.protocol === 'https:' &&
+    parsedOrigin.origin === origin &&
+    /^[A-Za-z0-9_.:-]{1,128}$/u.test(clientId)
+  );
+}
+
+/** The tenant's own login Flow assignment (no SP or client target), when published. */
+function tenantDefaultAssignment(db: QueryOne, tenantId: string): Promise<AssignedFlow | null> {
+  return db.queryOne<AssignedFlow>(
+    `SELECT a.flow_id, f.published_version_id FROM flow_assignments a
        JOIN flows f ON f.id = a.flow_id AND f.tenant_id = a.tenant_id
        WHERE a.tenant_id = ? AND a.target_type = 'tenant' AND a.target_id IS NULL
          AND a.flow_kind = 'login' AND a.enabled = 1
          AND f.status = 'published' AND f.deleted_at IS NULL`,
-        [tenantId]
-      ));
-    if (!assignment?.published_version_id) throw new Error('aws_login_flow_assignment_missing');
-    const version = await db.queryOne<FlowVersion>(
-      `SELECT runtime_snapshot_json, editor_snapshot_json FROM flow_versions
-       WHERE tenant_id = ? AND flow_id = ? AND id = ?`,
-      [tenantId, assignment.flow_id, assignment.published_version_id]
-    );
-    if (!version) throw new Error('aws_login_flow_version_missing');
-    let runtime: unknown;
-    let editor: unknown = null;
-    try {
-      runtime = JSON.parse(version.runtime_snapshot_json);
-      if (version.editor_snapshot_json) editor = JSON.parse(version.editor_snapshot_json);
-    } catch {
-      unsupported();
-    }
-    assertPasskeyOnlySamlRuntimeProfile(runtime);
-    assertEditorMatchesProfile(runtime as RecordValue, editor);
-  }
+    [tenantId]
+  );
+}
 
+/** The assigned Flow's published version: the profile, and its editor graph matching it. */
+async function assertPublishedProfile(
+  db: QueryOne,
+  tenantId: string,
+  assignment: AssignedFlow | null,
+  completion: LoginFlowCompletion
+): Promise<void> {
+  if (!assignment?.published_version_id) throw new Error('aws_login_flow_assignment_missing');
+  const version = await db.queryOne<FlowVersion>(
+    `SELECT runtime_snapshot_json, editor_snapshot_json FROM flow_versions
+       WHERE tenant_id = ? AND flow_id = ? AND id = ?`,
+    [tenantId, assignment.flow_id, assignment.published_version_id]
+  );
+  if (!version) throw new Error('aws_login_flow_version_missing');
+  let runtime: unknown;
+  let editor: unknown = null;
+  try {
+    runtime = JSON.parse(version.runtime_snapshot_json);
+    if (version.editor_snapshot_json) editor = JSON.parse(version.editor_snapshot_json);
+  } catch {
+    unsupported();
+  }
+  assertPasskeyOnlyLoginRuntimeProfile(runtime, { completion });
+  assertEditorMatchesProfile(runtime as RecordValue, editor);
+}
+
+/**
+ * The login client (`clientId`: a web client, enabled, with no secret, allowed on the browser
+ * channel) and its approved origin (`origin`, handoff allowed and active), in the tenant's Core
+ * database. Throws `aws_login_client_unavailable`, `aws_login_client_channel_unavailable`,
+ * `aws_login_client_channels_invalid` or `aws_login_origin_unavailable`.
+ */
+export async function assertLoginClientAndOrigin(
+  db: QueryOne,
+  tenantId: string,
+  origin: string,
+  clientId: string
+): Promise<void> {
   const client = await db.queryOne<LoginClient>(
     `SELECT client_id, application_type, allowed_channels, client_secret_hash, enabled FROM oauth_clients
      WHERE tenant_id = ? AND client_id = ?`,
@@ -254,4 +279,56 @@ export async function assertPasskeyOnlySamlFlowReady(
   if (approvedOrigin?.origin !== origin) {
     throw new Error('aws_login_origin_unavailable');
   }
+}
+
+/** Assert every imported SAML SP resolves to a published Flow the DR UI can execute. */
+export async function assertPasskeyOnlySamlFlowReady(
+  db: QueryOne,
+  tenantId: string,
+  spEntityIds: readonly string[],
+  origin: string,
+  clientId = 'login-ui'
+): Promise<void> {
+  if (
+    !validLoginTarget(origin, clientId) ||
+    !tenantId ||
+    spEntityIds.length === 0 ||
+    new Set(spEntityIds).size !== spEntityIds.length
+  ) {
+    throw new Error('aws_login_flow_inventory_invalid');
+  }
+  for (const spEntityId of spEntityIds) {
+    if (!spEntityId || spEntityId.length > 512) throw new Error('aws_login_flow_inventory_invalid');
+    const specific = await db.queryOne<AssignedFlow>(
+      `SELECT a.flow_id, f.published_version_id FROM flow_assignments a
+       JOIN flows f ON f.id = a.flow_id AND f.tenant_id = a.tenant_id
+       WHERE a.tenant_id = ? AND a.target_type = 'saml_sp' AND a.target_id = ?
+         AND a.flow_kind = 'login' AND a.enabled = 1
+         AND f.status = 'published' AND f.deleted_at IS NULL`,
+      [tenantId, spEntityId]
+    );
+    const assignment = specific ?? (await tenantDefaultAssignment(db, tenantId));
+    await assertPublishedProfile(db, tenantId, assignment, 'saml');
+  }
+  await assertLoginClientAndOrigin(db, tenantId, origin, clientId);
+}
+
+/**
+ * Assert the tenant's default login Flow (the tenant-wide assignment) is published and passkey
+ * only, with no completion block or an OpenID Connect one, and that the login client and its
+ * approved origin are usable (assertLoginClientAndOrigin). Reads `flow_assignments`, `flows`,
+ * `flow_versions`, `oauth_clients` and `web_origin_registry` only, so a SELECT-only connection
+ * on the Core database is enough.
+ */
+export async function assertPasskeyOnlyOidcFlowReady(
+  db: QueryOne,
+  tenantId: string,
+  origin: string,
+  clientId = 'login-ui'
+): Promise<void> {
+  if (!validLoginTarget(origin, clientId) || !tenantId) {
+    throw new Error('aws_login_flow_inventory_invalid');
+  }
+  await assertPublishedProfile(db, tenantId, await tenantDefaultAssignment(db, tenantId), 'oidc');
+  await assertLoginClientAndOrigin(db, tenantId, origin, clientId);
 }

@@ -31,7 +31,9 @@ import {
 } from './load-activated-tenant';
 import { loadAwsFreshEnvironment, type LoadedAwsFreshEnvironment } from './load-fresh-environment';
 import {
+  AWS_RUNTIME_STAGE_MISMATCH,
   MAX_AWS_STARTUP_MANIFEST_BYTES,
+  TOKEN_FAMILY_ID_INVALID,
   parseAwsFreshEnvironmentManifest,
   parseAwsSamlDeploymentManifest,
   type AwsFreshEnvironmentLocation,
@@ -287,6 +289,9 @@ export async function loadAwsSamlDeployment(input: {
       // Nor the PII writer and tombstone keyring of a fresh environment's user writes.
       config.adminPiiWriterDatabaseUrl !== undefined ||
       config.tombstoneHmacKeyring !== undefined ||
+      // Nor the tenant runtime readers of a fresh environment.
+      config.tenantCoreEndUserDatabaseUrl !== undefined ||
+      config.adminSettingsReaderDatabaseUrl !== undefined ||
       (manifest.adminApi !== undefined && awsAdminApiComposesWrites(manifest.adminApi))
     )
       invalid();
@@ -373,7 +378,8 @@ function databaseTarget(url: string): string {
 
 /**
  * Download and check a fresh environment's inputs (no backup, nothing restored), then build its
- * console-only runtime. The secret has the same shape a restored tenant's has, for the platform
+ * console runtime, and with the manifest's `oidc` block its tenant runtime too (the tenant's two
+ * SELECT-only readers, the flow secret and the login UI's shared secret are handed on for it). The secret has the same shape a restored tenant's has, for the platform
  * tenant `default`; of its URLs only the Admin runtime role's, the Core and PII readers' and the
  * state database's are handed on. There is no issuer, so the console-host rule of
  * assertAwsAdminApiDeployment has nothing to compare with: only its secret half applies.
@@ -532,6 +538,45 @@ export async function loadAwsFreshEnvironmentDeployment(input: {
       invalid();
     if (controlDatabaseUrl && databaseUser(controlDatabaseUrl) === databaseUser(adminDatabaseUrl))
       invalid();
+    // The tenant runtime of the manifest's `oidc` block needs its two readers and the login UI
+    // secrets; without the block they may be stored but nothing connects with them.
+    if (
+      manifest.oidc !== undefined &&
+      (config.tenantCoreEndUserDatabaseUrl === undefined ||
+        config.adminSettingsReaderDatabaseUrl === undefined ||
+        config.loginUiProxySecret === undefined ||
+        config.loginUiOriginVerifySecret === undefined)
+    )
+      invalid();
+    // The tenant runtime readers (both or neither, checked with the secret): each its own role,
+    // never an owner nor any other stored role, on the Core reader's and the Admin runtime role's
+    // database.
+    const tenantReaders = [
+      { url: config.tenantCoreEndUserDatabaseUrl, database: adminCoreDatabaseUrl },
+      { url: config.adminSettingsReaderDatabaseUrl, database: adminDatabaseUrl },
+    ].filter((entry): entry is { url: string; database: string } => entry.url !== undefined);
+    const storedUsers = [
+      ...owners,
+      ...[
+        adminDatabaseUrl,
+        adminCoreDatabaseUrl,
+        adminPiiDatabaseUrl,
+        controlDatabaseUrl,
+        adminCoreWriterDatabaseUrl,
+        adminLookupWriterDatabaseUrl,
+        adminPiiWriterDatabaseUrl,
+      ].map(databaseUser),
+    ];
+    for (const { url, database } of tenantReaders) {
+      const user = databaseUser(url);
+      if (!user || storedUsers.includes(user) || databaseTarget(url) !== databaseTarget(database))
+        invalid();
+    }
+    if (
+      tenantReaders.length === 2 &&
+      databaseUser(tenantReaders[0].url) === databaseUser(tenantReaders[1].url)
+    )
+      invalid();
     const targets = [
       adminDatabaseUrl,
       adminCoreDatabaseUrl,
@@ -567,6 +612,17 @@ export async function loadAwsFreshEnvironmentDeployment(input: {
       ingress: { originVerifySecret: config.adminIngressVerifySecret },
       ...(controlDatabaseUrl ? { control: { connectionString: controlDatabaseUrl } } : {}),
       ...(config.adminAuditLogStore ? { adminAuditLogStore: config.adminAuditLogStore } : {}),
+      ...(manifest.oidc !== undefined
+        ? {
+            tenant: {
+              manifest: manifest.oidc,
+              coreEndUserDatabaseUrl: config.tenantCoreEndUserDatabaseUrl as string,
+              settingsReaderDatabaseUrl: config.adminSettingsReaderDatabaseUrl as string,
+              flowHmacSecret: config.flowHmacSecret,
+              loginUiProxySecret: config.loginUiProxySecret as string,
+            },
+          }
+        : {}),
     });
   } catch (error) {
     // The composition rules' refusals carry no secret and name the inconsistency.
@@ -580,6 +636,8 @@ export async function loadAwsFreshEnvironmentDeployment(input: {
         AWS_ADMIN_API_LOOKUP_WRITER_DATABASE_URL_REQUIRED,
         AWS_ADMIN_API_PII_WRITER_DATABASE_URL_REQUIRED,
         AWS_ADMIN_API_USERS_LOOKUP_KEY_ROTATION_UNSUPPORTED,
+        TOKEN_FAMILY_ID_INVALID,
+        AWS_RUNTIME_STAGE_MISMATCH,
       ].includes(error.message)
     )
       throw error;

@@ -18,7 +18,9 @@ export {
 export function blockedMessage(code: string): string {
   const group = guidedBlockedGroup(code);
   if (group === undefined) return t('awsGuided.blocked.generic', { code });
-  return group === 'sourceMissing' ? t('awsGuided.sourceMissing') : t(`awsGuided.blocked.${group}`);
+  return group === 'sourceMissing'
+    ? t('awsGuided.sourceMissing')
+    : t(`awsGuided.blocked.${group}`, { code });
 }
 
 /** The translated phase for an engine stage, or the stage name when it has no translation. */

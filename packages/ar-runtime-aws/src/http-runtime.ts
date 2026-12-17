@@ -8,13 +8,37 @@ import { fetchAwsPasskeyIdpAuth, isAwsPasskeyIdpAuthRoute } from '@authrim/ar-au
 import { normalizeAwsRuntimeUiConfig, type AwsRuntimeUiConfig } from './ui/runtime-ui-config';
 import type { AwsAdminRuntime } from './admin/admin-env';
 import {
+  ADMIN_ORIGIN_VERIFY_HEADER,
+  ADMIN_ORIGIN_VERIFY_SECRET,
+  VIEWER_ADDRESS_HEADER,
   fetchAwsAdminReadiness,
   fetchAwsAdminRequest,
   indexAwsAdminHosts,
   indexAwsPlatformAdminHost,
+  parseViewerAddress,
+  verifyOriginSecret,
   type AwsAdminHost,
 } from './admin/admin-http';
+import { PLATFORM_TENANT_ID } from './admin/admin-setup-state';
 import { runSamlDrCoveredOperation } from '@authrim/ar-lib-core/services/tenant-portability/saml-dr-writer';
+import { AWS_RUNTIME_STAGE } from './stage';
+import {
+  buildAwsHostMap,
+  dispatchAwsRequest,
+  lookupAwsPublicHost,
+  type AwsHostLayout,
+  type AwsPublicHost,
+} from './ingress/host-map';
+import {
+  rebuildTenantRequest,
+  resolveAwsBrowserContext,
+  stripIngressHeaders,
+} from './ingress/browser-context';
+import {
+  TENANT_BOOTSTRAP_INCOMPLETE,
+  isTenantEnabled,
+  type TenantPhaseReader,
+} from './tenant/tenant-phase';
 
 declare const AUTHRIM_AWS_EMBEDDED_UI: boolean;
 
@@ -29,6 +53,16 @@ export interface AwsTenantRuntime {
   admin?: AwsAdminRuntime;
   /** Verify imported data/key generations and database availability before serving traffic. */
   assertReady(this: void): Promise<void>;
+  /**
+   * Set on the tenant a fresh environment creates (tenant `default`), as opposed to a restored
+   * tenant. It is served only together with `platformAdmin` and `freshIngress`.
+   */
+  fresh?: true;
+  /**
+   * A fresh tenant's preparation phase (tenant/tenant-phase.ts). Where set, its routes answer
+   * 503 `tenant_bootstrap_incomplete` until the phase is `enabled`, before anything else runs.
+   */
+  phase?: TenantPhaseReader;
 }
 
 /**
@@ -45,6 +79,231 @@ export interface AwsSamlRuntimeOptions {
    * `GET /health/ready`) and nothing else: every other host is refused as an unknown host is.
    */
   platformAdmin?: AwsPlatformAdminRuntime;
+  /**
+   * Fresh environment with its tenant only (one `fresh` tenant in `tenants`, and `platformAdmin`):
+   * the public hosts and the login UI's shared secret. Every request then goes through the
+   * CloudFront provenance check and the host map (see `fetchFreshEnvironment`).
+   */
+  freshIngress?: AwsFreshIngressOptions;
+}
+
+/** What answers `GET /health/ready` on a host with the issuer role in a fresh environment. */
+export type AwsFreshReadiness = (input: {
+  /** The request with tenant headers removed; the CloudFront hop's headers are kept. */
+  request: Request;
+  host: AwsPublicHost;
+  tenant: AwsTenantRuntime;
+  platformAdmin: AwsPlatformAdminRuntime;
+}) => Promise<Response>;
+
+export interface AwsFreshIngressOptions {
+  layout: AwsHostLayout;
+  /** Verifies the login UI server's signed statements (base64url, 256 bits or more). */
+  loginUiProxySecret: string;
+  /** Readiness on the issuer host. Default: `defaultFreshReadiness`. */
+  readiness?: AwsFreshReadiness;
+}
+
+function refuseFresh(error: string, status: number): Response {
+  return Response.json({ error }, { status, headers: { 'Cache-Control': 'no-store' } });
+}
+
+/**
+ * A failure answered on a fresh environment is never stored by a cache: a response other than
+ * 2xx gets `Cache-Control: no-store` unless whoever answered it already chose a Cache-Control.
+ * A successful response is returned as it is.
+ */
+function noStoreUnlessSuccessful(response: Response): Response {
+  if (response.ok || response.headers.has('Cache-Control')) return response;
+  const headers = new Headers(response.headers);
+  headers.set('Cache-Control', 'no-store');
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
+/**
+ * Readiness as a fresh environment has answered it so far: the console's own readiness where the
+ * host is also the console's, otherwise the tenant's.
+ */
+export const defaultFreshReadiness: AwsFreshReadiness = async ({
+  request,
+  host,
+  tenant,
+  platformAdmin,
+}) => {
+  if (host.roles.has('admin')) return fetchAwsAdminReadiness(request, platformAdmin);
+  try {
+    await tenant.assertReady();
+  } catch {
+    return refuseFresh('temporarily_unavailable', 503);
+  }
+  return Response.json({ status: 'ready' }, { headers: { 'Cache-Control': 'no-store' } });
+};
+
+/** The ports a fresh tenant serves with (SAML is not one of them) and its identity. */
+function assertFreshTenantEnvironment(
+  tenant: AwsTenantRuntime,
+  platformAdmin: AwsPlatformAdminRuntime,
+  ingress: AwsFreshIngressOptions
+): void {
+  const env = tenant.env;
+  if (
+    !env.AUTH_RUNTIME_PORTS ||
+    !env.RUNTIME_DATA_PORTS ||
+    !env.AUDIT_RUNTIME_PORTS ||
+    !env.EVENT_RUNTIME_PORTS ||
+    !env.KEY_RUNTIME_PORTS ||
+    !env.OIDC_PROTOCOL_SURFACE
+  ) {
+    throw new Error('aws_runtime_ports_required');
+  }
+  if (
+    env.SAML_RUNTIME_PORTS ||
+    tenant.tenantId !== PLATFORM_TENANT_ID ||
+    tenant.origin !== ingress.layout.issuerOrigin ||
+    env.DEFAULT_TENANT_ID !== tenant.tenantId ||
+    env.ISSUER_URL !== tenant.origin ||
+    platformAdmin.admin.config.origin !== ingress.layout.adminUiOrigin
+  ) {
+    throw new Error('aws_tenant_environment_conflict');
+  }
+  if (!ADMIN_ORIGIN_VERIFY_SECRET.test(ingress.loginUiProxySecret)) {
+    throw new Error('aws_tenant_inventory_invalid');
+  }
+}
+
+/**
+ * Run a tenant handler inside the DR covered operation. Lambda must await background writes
+ * before the invocation ends: each `waitUntil` promise gets its rejection handler when it is
+ * registered, and all of them are awaited before the response is returned.
+ */
+async function runTenantOperation(
+  env: Env,
+  operation: (env: Env, context: ExecutionContext) => Response | Promise<Response>
+): Promise<Response> {
+  const pending: Promise<PromiseSettledResult<unknown>>[] = [];
+  const execution = {
+    waitUntil(promise: Promise<unknown>) {
+      pending.push(
+        promise.then(
+          (value) => ({ status: 'fulfilled' as const, value }),
+          (reason: unknown) => ({ status: 'rejected' as const, reason })
+        )
+      );
+    },
+    passThroughOnException() {
+      throw new Error('aws_pass_through_not_supported');
+    },
+    props: {},
+  } as unknown as ExecutionContext;
+  try {
+    return await runSamlDrCoveredOperation(env, execution, async (covered, tracked) => {
+      try {
+        if (!tracked) throw new Error('aws_execution_context_missing');
+        const response = await operation(covered, tracked);
+        for (let index = 0; index < pending.length; index += 1) {
+          const result = await pending[index];
+          if (result.status === 'rejected') throw result.reason;
+        }
+        return response;
+      } finally {
+        await Promise.allSettled(pending);
+      }
+    });
+  } catch {
+    await Promise.allSettled(pending);
+    return refuseFresh('temporarily_unavailable', 503);
+  }
+}
+
+/**
+ * A fresh environment with its tenant, in this order: the CloudFront provenance check (before any
+ * other header is read), the viewer address, the browser context (from the raw headers, before
+ * anything is removed), the host map, then the admin side with the original request or the
+ * tenant side with the request rebuilt from the context.
+ */
+function fetchFreshEnvironment(
+  tenant: AwsTenantRuntime,
+  platformAdmin: AwsPlatformAdminRuntime,
+  ingress: AwsFreshIngressOptions
+): (raw: Request) => Promise<Response> {
+  const hosts = buildAwsHostMap(ingress.layout);
+  const verify = platformAdmin.ingress;
+  if (!verify) throw new Error('aws_tenant_inventory_invalid');
+  const readiness = ingress.readiness ?? defaultFreshReadiness;
+  const answer = async (raw: Request): Promise<Response> => {
+    if (!verifyOriginSecret(raw, verify)) return refuseFresh('untrusted_ingress', 403);
+    const viewerIp = parseViewerAddress(raw.headers.get(VIEWER_ADDRESS_HEADER));
+    if (!viewerIp) return refuseFresh('untrusted_ingress', 400);
+    const url = new URL(raw.url);
+    const host = lookupAwsPublicHost(hosts, url.host);
+    const hostHeader = raw.headers.get('host');
+    if (
+      !host ||
+      url.origin !== host.origin ||
+      (hostHeader !== null && hostHeader.toLowerCase() !== url.host)
+    ) {
+      return refuseFresh('not_found', 404);
+    }
+    const context = await resolveAwsBrowserContext({
+      raw,
+      host,
+      layout: ingress.layout,
+      clientIp: viewerIp,
+      captured: { origin: raw.headers.get('origin'), referer: raw.headers.get('referer') },
+      loginUiProxySecret: ingress.loginUiProxySecret,
+      nowMs: Date.now(),
+    });
+    const route = dispatchAwsRequest(host, raw.method, url.pathname, AWS_RUNTIME_STAGE);
+    if (route === 'not_found') return refuseFresh('not_found', 404);
+    const isReadyRoute = url.pathname === '/health/ready';
+    if (route === 'admin' || isReadyRoute) {
+      // The admin side checks the CloudFront hop again itself, so its two headers stay.
+      const adminRequest = new Request(raw, {
+        headers: stripIngressHeaders(raw.headers, [
+          ADMIN_ORIGIN_VERIFY_HEADER,
+          VIEWER_ADDRESS_HEADER,
+        ]),
+      });
+      if (isReadyRoute) {
+        if (raw.method !== 'GET') return refuseFresh('not_found', 404);
+        return route === 'admin'
+          ? fetchAwsAdminReadiness(adminRequest, platformAdmin)
+          : readiness({ request: adminRequest, host, tenant, platformAdmin });
+      }
+      return fetchAwsAdminRequest(adminRequest, platformAdmin, undefined);
+    }
+    // Loaded on the first tenant request only, as the admin entry points are.
+    let discovery;
+    try {
+      discovery = await import('@authrim/ar-discovery/aws-discovery');
+    } catch {
+      return refuseFresh('temporarily_unavailable', 503);
+    }
+    if (!discovery.isAwsDiscoveryRoute(raw.method, url.pathname))
+      return refuseFresh('not_found', 404);
+    // The phase gate: before the tenant's readiness, rate limit, keys or data are touched. A
+    // phase that cannot be read is not `enabled`.
+    if (tenant.phase && !(await isTenantEnabled(tenant.phase))) {
+      return Response.json(
+        { error: 'temporarily_unavailable', error_description: TENANT_BOOTSTRAP_INCOMPLETE },
+        { status: 503, headers: { 'Cache-Control': 'no-store' } }
+      );
+    }
+    try {
+      await tenant.assertReady();
+    } catch {
+      return refuseFresh('temporarily_unavailable', 503);
+    }
+    const request = rebuildTenantRequest(raw, context, ingress.layout);
+    return runTenantOperation(tenant.env, (env, execution) =>
+      discovery.fetchAwsDiscovery(request, env, execution)
+    );
+  };
+  return async (raw) => noStoreUnlessSuccessful(await answer(raw));
 }
 
 const PROTOCOL_PATHS = new Set([
@@ -58,13 +317,21 @@ const PROTOCOL_PATHS = new Set([
 
 /** Compose real handlers; this factory does not create or seed authenticated sessions. */
 export function createAwsSamlRuntime(options: AwsSamlRuntimeOptions) {
+  const freshTenants = options.tenants.filter((tenant) => tenant.fresh === true);
+  const restoredTenants = options.tenants.filter((tenant) => tenant.fresh !== true);
   if (options.platformAdmin !== undefined) {
-    if (options.tenants.length !== 0) throw new Error('aws_tenant_inventory_invalid');
+    if (restoredTenants.length !== 0 || freshTenants.length > 1)
+      throw new Error('aws_tenant_inventory_invalid');
   } else if (options.tenants.length === 0) {
     throw new Error('aws_tenant_inventory_required');
+  } else if (freshTenants.length !== 0) {
+    throw new Error('aws_tenant_inventory_invalid');
+  }
+  if ((freshTenants.length === 1) !== (options.freshIngress !== undefined)) {
+    throw new Error('aws_tenant_inventory_invalid');
   }
   const tenants = new Map<string, AwsTenantRuntime>();
-  for (const tenant of options.tenants) {
+  for (const tenant of restoredTenants) {
     const ui = normalizeAwsRuntimeUiConfig(tenant.ui);
     if (
       typeof AUTHRIM_AWS_EMBEDDED_UI !== 'undefined' &&
@@ -103,6 +370,11 @@ export function createAwsSamlRuntime(options: AwsSamlRuntimeOptions) {
     platformAdmin === undefined
       ? indexAwsAdminHosts(tenants)
       : indexAwsPlatformAdminHost(platformAdmin);
+  let fresh: ((raw: Request) => Promise<Response>) | undefined;
+  if (platformAdmin !== undefined && freshTenants.length === 1 && options.freshIngress) {
+    assertFreshTenantEnvironment(freshTenants[0], platformAdmin, options.freshIngress);
+    fresh = fetchFreshEnvironment(freshTenants[0], platformAdmin, options.freshIngress);
+  }
 
   const idp = createSAMLIdPApp({
     tenantMiddleware: async (c, next) => {
@@ -124,6 +396,7 @@ export function createAwsSamlRuntime(options: AwsSamlRuntimeOptions) {
 
   const app = new Hono<{ Bindings: { requestContext?: { http?: { sourceIp?: string } } } }>();
   app.all('*', async (c) => {
+    if (fresh) return fresh(c.req.raw);
     const url = new URL(c.req.url);
     const adminTenant = adminHosts.get(url.host);
     if (adminTenant) {

@@ -1,0 +1,392 @@
+/**
+ * The tenant runtime of a new environment (tenant `default`, created with it, nothing restored):
+ * its Env, its preparation phase, its readiness and the `/health/ready` answer that aggregates the
+ * console's readiness with the tenant's.
+ *
+ * Connections: the Core end-user role and the Admin settings reader (both SELECT-only) and the
+ * state stores. Never an owner, never the Admin runtime role, never a writer. Nothing here opens a
+ * connection: the adapters are given, and they connect on first use.
+ *
+ * Not available at this stage, each refusing by name rather than answering empty: account PII
+ * (`account_pii_unavailable`), account lookup (`account_lookup_unavailable`), the persistent KV
+ * store (`tenant_kv_unavailable`) and sealing new key state from the serving path
+ * (`key_state_seal_unavailable`; the serving path only ever opens key state).
+ */
+import type { Env } from '@authrim/ar-lib-core';
+import type { DatabaseAdapter } from '@authrim/ar-lib-core/db/adapter';
+import type { AuditRuntimePorts } from '@authrim/ar-lib-core/types/audit-runtime-ports';
+import type { RuntimeDataPorts } from '@authrim/ar-lib-core/types/runtime-data-ports';
+import type { LookupBlindIndexKey } from '@authrim/ar-lib-core/services/lookup-directory/blind-index';
+import { createAuthRuntimePorts } from '../auth-runtime';
+import { createConfigKv } from '../config-kv';
+import { createAwsRuntimeDataPorts, type LookupMembershipReader } from '../data-runtime';
+import { createAwsEventRuntimePorts } from '../event-runtime';
+import { createAwsAdminSettingsStore } from '../admin/admin-settings-store';
+import { AWS_ACCOUNT_CORE_STORE } from '../admin/admin-account-stores';
+import { fetchAwsAdminReadiness } from '../admin/admin-http';
+import type { AwsFreshIngressOptions, AwsFreshReadiness, AwsTenantRuntime } from '../http-runtime';
+import type { AwsHostLayout } from '../ingress/host-map';
+import { createAwsKeyRuntimePorts } from '../keys/key-runtime-ports';
+import { createKeyStateStore } from '../keys/key-state-store';
+import { createKmsProbe, type KmsProbe } from '../keys/kms-probe';
+import type { AbortableKeyStateDataKeyPort } from '../keys/kms-data-keys';
+import { createSAMLTransientStateKV } from '../saml-runtime';
+import type { AwsFreshOidcManifest } from '../startup/deployment-config';
+import type { AwsStateStores } from '../storage/state-ports';
+import { awsOidcSurface } from './oidc-surface';
+import { createTenantRuntimeConfigLoader } from './tenant-config-kv';
+import {
+  TENANT_BOOTSTRAP_INCOMPLETE,
+  createTenantPhaseReader,
+  type TenantPhase,
+  type TenantPhaseReader,
+} from './tenant-phase';
+import {
+  createAwsTenantReadiness,
+  type AwsTenantLoginFlowCheck,
+  type AwsTenantReadinessInput,
+  type TenantReadiness,
+} from './tenant-readiness';
+
+export const ACCOUNT_PII_UNAVAILABLE = 'account_pii_unavailable';
+export const ACCOUNT_LOOKUP_UNAVAILABLE = 'account_lookup_unavailable';
+export const TENANT_KV_UNAVAILABLE = 'tenant_kv_unavailable';
+export const KEY_STATE_SEAL_UNAVAILABLE = 'key_state_seal_unavailable';
+
+/** Cache lifetimes and probe bounds; each has a default (see the modules named). */
+export interface AwsFreshTenantRuntimeOptions {
+  /** tenant-phase.ts; default 5 s. */
+  phaseCacheTtlMs?: number;
+  /** tenant-readiness.ts; default 5 s, failures at most 5 s. */
+  readinessCacheTtlMs?: number;
+  readinessFailureTtlMs?: number;
+  /** keys/key-runtime-ports.ts; default 30 s. */
+  keyStateCacheTtlMs?: number;
+  /** config-kv.ts; default 5 s. */
+  configCacheTtlMs?: number;
+  /** keys/kms-probe.ts; defaults 2 s, 30 s, 5 s. */
+  kmsProbeTimeoutMs?: number;
+  kmsProbeSuccessTtlMs?: number;
+  kmsProbeFailureTtlMs?: number;
+}
+
+export interface CreateAwsFreshTenantRuntimeInput {
+  manifest: AwsFreshOidcManifest;
+  environmentName: string;
+  /** `<core database>_end_user`: SELECT on the Core manifest tables. */
+  coreEndUserDb: DatabaseAdapter;
+  /** `<admin database>_settings_reader`: SELECT on settings documents and coordination rows. */
+  settingsReaderDb: DatabaseAdapter;
+  /** The tenant's own state stores (its own pool on the state database). */
+  stateStores: AwsStateStores;
+  audit: AuditRuntimePorts;
+  /** The state database's AWS runtime schema check (assertAwsRuntimeSchemaReady). */
+  assertStateReady(this: void): Promise<void>;
+  lookupReadKeys: readonly LookupBlindIndexKey[];
+  /** The KMS data key port of the manifest's key; only its unwrap is ever used here. */
+  dataKeys: AbortableKeyStateDataKeyPort;
+  flowHmacSecret: string;
+  /** Verifies the login UI server's signed statements (base64url, 43-128 characters). */
+  loginUiProxySecret: string;
+  /** See tenant-readiness.ts; default: the passkey-only tenant-default Flow check. */
+  loginFlow?: AwsTenantLoginFlowCheck;
+  /** Test seam; default: the PostgreSQL grant check (tenant/end-user-grants.ts). */
+  assertGrantsReady?: AwsTenantReadinessInput['assertGrantsReady'];
+  options?: AwsFreshTenantRuntimeOptions;
+  now?: () => number;
+}
+
+export interface AwsFreshTenantRuntime extends AwsTenantRuntime {
+  fresh: true;
+  phase: TenantPhaseReader;
+  readiness: TenantReadiness;
+  layout: AwsHostLayout;
+  /** What createAwsSamlRuntime needs to serve this tenant (layout, login UI secret, readiness). */
+  freshIngress: AwsFreshIngressOptions;
+}
+
+function refuse(code: string): never {
+  throw new Error(code);
+}
+
+/** Lookup memberships have no reader at this stage: every account lookup refuses by name. */
+const UNAVAILABLE_LOOKUP: LookupMembershipReader = {
+  activeRows: () => Promise.reject(new Error(ACCOUNT_LOOKUP_UNAVAILABLE)),
+  coreRouteGeneration: () => Promise.reject(new Error(ACCOUNT_LOOKUP_UNAVAILABLE)),
+};
+
+/**
+ * The data ports over the Core end-user role. Tenant metadata and Core account reads are real;
+ * anything that needs the PII database refuses (`account_pii_unavailable`), and the account
+ * directory (an admin port) is not offered.
+ */
+function tenantDataPorts(input: CreateAwsFreshTenantEnvInput) {
+  const ports = createAwsRuntimeDataPorts([
+    {
+      tenantId: input.manifest.tenantId,
+      // The isolation policy the Core baseline seeds for the platform tenant.
+      allocationScope: 'tenant_exclusive',
+      metadataCoreDb: input.coreEndUserDb,
+      accountCoreByBindingRef: { [AWS_ACCOUNT_CORE_STORE.bindingRef]: input.coreEndUserDb },
+      accountPiiByBindingRef: {},
+      lookupRows: [],
+      coreAccountRouteGenerations: {},
+      lookupReadKeys: input.lookupReadKeys,
+      lookupMembershipReader: UNAVAILABLE_LOOKUP,
+    },
+  ]);
+  return {
+    resolveTenant: (tenantId: string) => ports.resolveTenant(tenantId),
+    resolveAccountCore: (request: Parameters<RuntimeDataPorts['resolveAccountCore']>[0]) =>
+      ports.resolveAccountCore(request),
+    resolveAccountCoreForLifecycleGate: (
+      request: Parameters<typeof ports.resolveAccountCoreForLifecycleGate>[0]
+    ) => ports.resolveAccountCoreForLifecycleGate(request),
+    resolveAccount: () => Promise.reject(new Error(ACCOUNT_PII_UNAVAILABLE)),
+    resolveAccountPiiForAudit: () => Promise.reject(new Error(ACCOUNT_PII_UNAVAILABLE)),
+  } satisfies RuntimeDataPorts & Pick<typeof ports, 'resolveAccountCoreForLifecycleGate'>;
+}
+
+/** No persistent KV key is reached by the routes this stage serves. */
+const UNAVAILABLE_KV = Object.freeze({
+  get: () => Promise.reject(new Error(TENANT_KV_UNAVAILABLE)),
+  put: () => Promise.reject(new Error(TENANT_KV_UNAVAILABLE)),
+  delete: () => Promise.reject(new Error(TENANT_KV_UNAVAILABLE)),
+  list: () => Promise.reject(new Error(TENANT_KV_UNAVAILABLE)),
+});
+
+/** Opening key state only: the serving path never seals (never asks KMS for a new data key). */
+export function unwrapOnlyDataKeys(
+  dataKeys: AbortableKeyStateDataKeyPort
+): AbortableKeyStateDataKeyPort {
+  return {
+    generateDataKey: () => Promise.reject(new Error(KEY_STATE_SEAL_UNAVAILABLE)),
+    unwrapDataKey: (unwrap) => dataKeys.unwrapDataKey(unwrap),
+  };
+}
+
+/** What the tenant's Env is built from: the runtime's input without its ingress parts. */
+export type CreateAwsFreshTenantEnvInput = Omit<
+  CreateAwsFreshTenantRuntimeInput,
+  'manifest' | 'loginUiProxySecret' | 'loginFlow' | 'assertGrantsReady'
+> & {
+  manifest: Pick<
+    AwsFreshOidcManifest,
+    'tenantId' | 'issuerOrigin' | 'loginUiOrigin' | 'tokenFamilyId' | 'keyState' | 'stage'
+  >;
+};
+
+function validEnvInput(input: CreateAwsFreshTenantEnvInput): boolean {
+  return (
+    input.manifest.tenantId === 'default' &&
+    /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/u.test(input.environmentName) &&
+    typeof input.flowHmacSecret === 'string' &&
+    input.flowHmacSecret.length >= 32 &&
+    input.lookupReadKeys.length >= 1 &&
+    typeof input.audit?.append === 'function' &&
+    typeof input.assertStateReady === 'function' &&
+    input.coreEndUserDb !== input.settingsReaderDb
+  );
+}
+
+/**
+ * The tenant's Env and the KMS probe of its key state, as the tenant runtime uses them (and as
+ * environment maintenance checks the tenant's readiness before enabling it). Pure: opens nothing,
+ * reads nothing.
+ */
+export function createAwsFreshTenantEnv(input: CreateAwsFreshTenantEnvInput): {
+  env: Env;
+  kmsProbe: KmsProbe;
+} {
+  if (!validEnvInput(input)) refuse('aws_fresh_tenant_input_invalid');
+  const options = input.options ?? {};
+  const now = input.now;
+  const { manifest } = input;
+  const tenantId = manifest.tenantId;
+  const surface = awsOidcSurface(manifest.stage);
+  const keyStore = createKeyStateStore(input.coreEndUserDb);
+  const servingDataKeys = unwrapOnlyDataKeys(input.dataKeys);
+  const data = tenantDataPorts(input);
+  const stores = input.stateStores;
+  const loginOnIssuer = manifest.loginUiOrigin === manifest.issuerOrigin;
+  const env = {
+    DEFAULT_TENANT_ID: tenantId,
+    ISSUER_URL: manifest.issuerOrigin,
+    UI_URL: manifest.loginUiOrigin,
+    ALLOWED_ORIGINS: loginOnIssuer
+      ? manifest.issuerOrigin
+      : `${manifest.issuerOrigin},${manifest.loginUiOrigin}`,
+    LOGIN_UI_ENABLED: 'true',
+    LOGIN_UI_EXECUTION_HOST_MODE: loginOnIssuer ? 'issuer' : 'dedicated',
+    ENABLE_LOGIN_RUNTIME_FLOW: 'true',
+    FLOW_RUNTIME_HMAC_SECRET: input.flowHmacSecret,
+    ENVIRONMENT: 'production',
+    AUTHRIM_ENVIRONMENT_NAME: input.environmentName,
+    AUTHRIM_TOKEN_FAMILY_ID: manifest.tokenFamilyId,
+    RUNTIME_DATA_PORTS: data,
+    AUTH_RUNTIME_PORTS: createAuthRuntimePorts({
+      state: stores.state,
+      accountAuthentication: stores.accountAuthentication,
+      authorizationCodes: stores.authorizationCodes,
+      rateLimit: stores.rateLimit,
+      replayGuard: stores.replayGuard,
+      lifecycleCore: (accountTenantId, accountId) =>
+        data.resolveAccountCoreForLifecycleGate({ tenantId: accountTenantId, accountId }),
+    }),
+    KEY_RUNTIME_PORTS: createAwsKeyRuntimePorts({
+      store: keyStore,
+      dataKeys: servingDataKeys,
+      ...(options.keyStateCacheTtlMs !== undefined
+        ? { cacheTtlMs: options.keyStateCacheTtlMs }
+        : {}),
+      ...(now ? { now } : {}),
+      // Request object encryption keys are published only where the surface mounts the feature.
+      publicSetFilter: surface.features.includes('request_object_encryption')
+        ? 'none'
+        : 'exclude_request_object_encryption',
+    }),
+    AUDIT_RUNTIME_PORTS: input.audit,
+    EVENT_RUNTIME_PORTS: createAwsEventRuntimePorts({ tenantId, audit: input.audit }),
+    SETTINGS: createAwsAdminSettingsStore(input.settingsReaderDb),
+    AUTHRIM_CONFIG: createConfigKv({
+      binding: 'AUTHRIM_CONFIG',
+      loadTenantConfig: createTenantRuntimeConfigLoader(input.settingsReaderDb),
+      transient: stores.state,
+      ...(options.configCacheTtlMs !== undefined ? { cacheTtlMs: options.configCacheTtlMs } : {}),
+      ...(now ? { now } : {}),
+    }),
+    STATE_STORE: createSAMLTransientStateKV(stores.state),
+    KV: UNAVAILABLE_KV,
+    OIDC_PROTOCOL_SURFACE: surface,
+  } as unknown as Env;
+  const kmsProbe = createKmsProbe({
+    store: keyStore,
+    dataKeys: servingDataKeys,
+    ...(options.kmsProbeTimeoutMs !== undefined ? { timeoutMs: options.kmsProbeTimeoutMs } : {}),
+    ...(options.kmsProbeSuccessTtlMs !== undefined
+      ? { successTtlMs: options.kmsProbeSuccessTtlMs }
+      : {}),
+    ...(options.kmsProbeFailureTtlMs !== undefined
+      ? { failureTtlMs: options.kmsProbeFailureTtlMs }
+      : {}),
+    ...(now ? { now } : {}),
+  });
+  return { env, kmsProbe };
+}
+
+/** Pure: opens nothing, reads nothing. */
+export function createAwsFreshTenantRuntime(
+  input: CreateAwsFreshTenantRuntimeInput
+): AwsFreshTenantRuntime {
+  if (!/^[A-Za-z0-9_-]{43,128}$/u.test(input.loginUiProxySecret))
+    refuse('aws_fresh_tenant_input_invalid');
+  const { env, kmsProbe } = createAwsFreshTenantEnv(input);
+  const options = input.options ?? {};
+  const now = input.now;
+  const { manifest } = input;
+  const tenantId = manifest.tenantId;
+  const layout: AwsHostLayout = {
+    issuerOrigin: manifest.issuerOrigin,
+    loginUiOrigin: manifest.loginUiOrigin,
+    adminUiOrigin: manifest.adminUiOrigin,
+  };
+
+  const phase = createTenantPhaseReader({
+    db: input.settingsReaderDb,
+    tenantId,
+    ...(options.phaseCacheTtlMs !== undefined ? { cacheTtlMs: options.phaseCacheTtlMs } : {}),
+    ...(now ? { now } : {}),
+  });
+  const readiness = createAwsTenantReadiness({
+    tenantId,
+    env,
+    coreEndUserDb: input.coreEndUserDb,
+    settingsReaderDb: input.settingsReaderDb,
+    loginUiOrigin: manifest.loginUiOrigin,
+    assertStateReady: input.assertStateReady,
+    kmsProbe,
+    ...(input.loginFlow ? { loginFlow: input.loginFlow } : {}),
+    ...(input.assertGrantsReady ? { assertGrantsReady: input.assertGrantsReady } : {}),
+    ...(options.readinessCacheTtlMs !== undefined
+      ? { cacheTtlMs: options.readinessCacheTtlMs }
+      : {}),
+    ...(options.readinessFailureTtlMs !== undefined
+      ? { failureTtlMs: options.readinessFailureTtlMs }
+      : {}),
+    ...(now ? { now } : {}),
+  });
+
+  const runtime: AwsFreshTenantRuntime = {
+    tenantId,
+    origin: manifest.issuerOrigin,
+    env,
+    fresh: true,
+    phase,
+    readiness,
+    layout,
+    freshIngress: {
+      layout,
+      loginUiProxySecret: input.loginUiProxySecret,
+      readiness: createAwsFreshHealthReadiness({ phase, readiness }),
+    },
+    // Served only once enabled, and only while ready.
+    async assertReady() {
+      if ((await phase.read()) !== 'enabled') throw new Error(TENANT_BOOTSTRAP_INCOMPLETE);
+      await readiness.check();
+    },
+  };
+  return runtime;
+}
+
+function health(status: number, body: Record<string, string>): Response {
+  return Response.json(body, { status, headers: { 'Cache-Control': 'no-store' } });
+}
+
+/**
+ * `GET /health/ready` on a host with the issuer role: the console's readiness first (its own
+ * answer where the host is also the console's; a failure answers 503 as before), then the
+ * tenant's:
+ * - `bootstrapping` (no phase row yet): 200, `tenant: 'bootstrapping'`;
+ * - a phase that cannot be read: 503, `tenant: 'unavailable'` (its routes refuse as not enabled);
+ * - `prepared` and ready: 200, `tenant: 'bootstrapping'` (its routes still refuse);
+ * - `enabled` and ready: 200, `tenant: 'ready'`;
+ * - `prepared` or `enabled` and not ready: 503, `tenant: 'unavailable'`.
+ * The body never says why; the reason is the readiness code, kept out of public answers.
+ */
+export function createAwsFreshHealthReadiness(tenant: {
+  phase: TenantPhaseReader;
+  readiness: TenantReadiness;
+}): AwsFreshReadiness {
+  return async ({ request, host, platformAdmin }) => {
+    if (host.roles.has('admin')) {
+      const admin = await fetchAwsAdminReadiness(request, platformAdmin);
+      if (!admin.ok) return admin;
+    } else {
+      try {
+        await platformAdmin.admin.assertReady();
+      } catch {
+        return health(503, { error: 'temporarily_unavailable' });
+      }
+    }
+    let phase: TenantPhase;
+    try {
+      phase = await tenant.phase.read();
+    } catch {
+      // No row reads as `bootstrapping`; only a failed read lands here. The reader never keeps a
+      // failure, so the next request reads again.
+      return health(503, { status: 'unavailable', admin: 'ready', tenant: 'unavailable' });
+    }
+    if (phase === 'bootstrapping')
+      return health(200, { status: 'ready', admin: 'ready', tenant: 'bootstrapping' });
+    try {
+      await tenant.readiness.check();
+    } catch {
+      return health(503, { status: 'unavailable', admin: 'ready', tenant: 'unavailable' });
+    }
+    return health(200, {
+      status: 'ready',
+      admin: 'ready',
+      tenant: phase === 'enabled' ? 'ready' : 'bootstrapping',
+    });
+  };
+}

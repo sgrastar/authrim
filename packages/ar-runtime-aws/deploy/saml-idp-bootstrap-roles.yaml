@@ -25,9 +25,7 @@ Parameters:
   OperatorPrincipalMode:
     Type: String
     Default: iam-user
-    AllowedValues:
-      - iam-user
-      - federated-role
+    AllowedValues: [iam-user, federated-role]
     Description: Federated roles require identity-provider MFA.
   FoundationStackName:
     Type: String
@@ -60,6 +58,10 @@ Parameters:
     Default: ''
     AllowedPattern: '^$|^sg-[0-9a-f]+$'
   SecretsEndpointSecurityGroupId:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^sg-[0-9a-f]+$'
+  KmsEndpointSecurityGroupId:
     Type: String
     Default: ''
     AllowedPattern: '^$|^sg-[0-9a-f]+$'
@@ -138,6 +140,7 @@ Conditions:
   HasFoundationVpcId: !Not [!Equals [!Ref FoundationVpcId, '']]
   HasDatabaseSecurityGroup: !Not [!Equals [!Ref DatabaseSecurityGroupId, '']]
   HasSecretsEndpointSecurityGroup: !Not [!Equals [!Ref SecretsEndpointSecurityGroupId, '']]
+  HasKmsEndpointSecurityGroup: !Not [!Equals [!Ref KmsEndpointSecurityGroupId, '']]
   HasHttpApiId: !Not [!Equals [!Ref HttpApiId, '']]
   HasIssuerHost: !Not [!Equals [!Ref IssuerHost, '']]
   HasFoundationIngressBinding: !And
@@ -183,10 +186,7 @@ Resources:
               - Sid: SelectedAuthState
                 Effect: Allow
                 # prettier-ignore
-                Action:
-                  [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem,
-                   dynamodb:ConditionCheckItem, dynamodb:Query, dynamodb:Scan,
-                   dynamodb:DescribeTable]
+                Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:ConditionCheckItem, dynamodb:Query, dynamodb:Scan, dynamodb:DescribeTable]
                 Resource:
                   Ref: AuthStateTableArn
               - Ref: AWS::NoValue
@@ -197,10 +197,7 @@ Resources:
           - Sid: LambdaVpcSetupOnly
             Effect: Allow
             # prettier-ignore
-            Action:
-              [ec2:CreateNetworkInterface, ec2:DescribeNetworkInterfaces, ec2:DescribeSubnets,
-               ec2:DeleteNetworkInterface, ec2:AssignPrivateIpAddresses,
-               ec2:UnassignPrivateIpAddresses]
+            Action: [ec2:CreateNetworkInterface, ec2:DescribeNetworkInterfaces, ec2:DescribeSubnets, ec2:DeleteNetworkInterface, ec2:AssignPrivateIpAddresses, ec2:UnassignPrivateIpAddresses]
             Resource: '*'
           - !If
             - HasSnapshotBinding
@@ -222,10 +219,8 @@ Resources:
               Effect: Allow
               Action: kms:Decrypt
               Resource: !Ref RuntimeSecretKmsKeyArn
-              Condition:
-                StringEquals:
-                  kms:ViaService: !Sub 'secretsmanager.${AWS::Region}.${AWS::URLSuffix}'
-                  kms:EncryptionContext:SecretARN: !Ref RuntimeSecretArn
+              # prettier-ignore
+              Condition: { StringEquals: { kms:ViaService: !Sub 'secretsmanager.${AWS::Region}.${AWS::URLSuffix}', kms:EncryptionContext:SecretARN: !Ref RuntimeSecretArn } }
             - !Ref 'AWS::NoValue'
           - !If
             - HasSnapshotKmsKey
@@ -237,13 +232,20 @@ Resources:
                 StringEquals:
                   kms:ViaService: !Sub 's3.${AWS::Region}.${AWS::URLSuffix}'
             - !Ref 'AWS::NoValue'
+          # The serving function opens the sealed signing-key state (RuntimeKmsPolicy, same context).
+          - !If
+            - HasDbBootstrapSigningKey
+            - Sid: BoundSigningKeyStateDecrypt
+              Effect: Allow
+              Action: kms:Decrypt
+              Resource: !Ref DbBootstrapSigningKeyKmsKeyArn
+              # prettier-ignore
+              Condition: { StringEquals: { kms:EncryptionContext:purpose: authrim-key-manager-state, kms:EncryptionContext:tenant: default } }
+            - !Ref 'AWS::NoValue'
           - Sid: DenyFunctionCodeVpcManagement
             Effect: Deny
             # prettier-ignore
-            Action:
-              [ec2:CreateNetworkInterface, ec2:DescribeNetworkInterfaces, ec2:DescribeSubnets,
-               ec2:DeleteNetworkInterface, ec2:AssignPrivateIpAddresses,
-               ec2:UnassignPrivateIpAddresses]
+            Action: [ec2:CreateNetworkInterface, ec2:DescribeNetworkInterfaces, ec2:DescribeSubnets, ec2:DeleteNetworkInterface, ec2:AssignPrivateIpAddresses, ec2:UnassignPrivateIpAddresses]
             Resource: '*'
             Condition:
               ArnLike:
@@ -277,76 +279,41 @@ Resources:
               - Sid: CreateTaggedFoundationNetwork
                 Effect: Allow
                 # prettier-ignore
-                Action:
-                  [ec2:CreateVpc, ec2:CreateSubnet, ec2:CreateRouteTable, ec2:CreateVpcEndpoint,
-                   ec2:CreateSecurityGroup]
+                Action: [ec2:CreateVpc, ec2:CreateSubnet, ec2:CreateRouteTable, ec2:CreateVpcEndpoint, ec2:CreateSecurityGroup]
                 Resource: '*'
-                Condition:
-                  StringEquals:
-                    aws:RequestedRegion: !Ref 'AWS::Region'
-                    aws:RequestTag/authrim:stack: !Ref FoundationStackName
+                # prettier-ignore
+                Condition: { StringEquals: { aws:RequestedRegion: !Ref 'AWS::Region', aws:RequestTag/authrim:stack: !Ref FoundationStackName } }
               - Sid: CreateOnlyWithinTaggedFoundationNetwork
                 Effect: Allow
                 # prettier-ignore
-                Action:
-                  [ec2:CreateSubnet, ec2:CreateRouteTable, ec2:CreateSecurityGroup,
-                   ec2:CreateVpcEndpoint]
-                Resource:
-                  - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:vpc/*'
-                  - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:subnet/*'
-                  - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:route-table/*'
-                  - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/*'
-                Condition:
-                  StringEquals:
-                    aws:RequestedRegion: !Ref 'AWS::Region'
-                    aws:ResourceTag/authrim:stack: !Ref FoundationStackName
+                Action: [ec2:CreateSubnet, ec2:CreateRouteTable, ec2:CreateSecurityGroup, ec2:CreateVpcEndpoint]
+                # prettier-ignore
+                Resource: [!Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:vpc/*', !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:subnet/*', !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:route-table/*', !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/*']
+                # prettier-ignore
+                Condition: { StringEquals: { aws:RequestedRegion: !Ref 'AWS::Region', aws:ResourceTag/authrim:stack: !Ref FoundationStackName } }
               - Sid: ManageOnlyTaggedFoundationNetwork
                 Effect: Allow
                 # prettier-ignore
-                Action:
-                  [ec2:DeleteVpc, ec2:ModifyVpcAttribute, ec2:DeleteSubnet,
-                   ec2:ModifySubnetAttribute, ec2:DeleteRouteTable, ec2:AssociateRouteTable,
-                   ec2:DisassociateRouteTable, ec2:CreateRoute, ec2:DeleteRoute,
-                   ec2:DeleteVpcEndpoints, ec2:ModifyVpcEndpoint, ec2:DeleteSecurityGroup,
-                   ec2:AuthorizeSecurityGroupIngress, ec2:RevokeSecurityGroupIngress,
-                   ec2:AuthorizeSecurityGroupEgress, ec2:RevokeSecurityGroupEgress]
-                Resource:
-                  - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:vpc/*'
-                  - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:subnet/*'
-                  - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:route-table/*'
-                  - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:vpc-endpoint/*'
-                  - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/*'
-                Condition:
-                  StringEquals:
-                    aws:RequestedRegion: !Ref 'AWS::Region'
-                    aws:ResourceTag/authrim:stack: !Ref FoundationStackName
+                Action: [ec2:DeleteVpc, ec2:ModifyVpcAttribute, ec2:DeleteSubnet, ec2:ModifySubnetAttribute, ec2:DeleteRouteTable, ec2:AssociateRouteTable, ec2:DisassociateRouteTable, ec2:CreateRoute, ec2:DeleteRoute, ec2:DeleteVpcEndpoints, ec2:ModifyVpcEndpoint, ec2:DeleteSecurityGroup, ec2:AuthorizeSecurityGroupIngress, ec2:RevokeSecurityGroupIngress, ec2:AuthorizeSecurityGroupEgress, ec2:RevokeSecurityGroupEgress]
+                # prettier-ignore
+                Resource: [!Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:vpc/*', !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:subnet/*', !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:route-table/*', !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:vpc-endpoint/*', !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/*']
+                # prettier-ignore
+                Condition: { StringEquals: { aws:RequestedRegion: !Ref 'AWS::Region', aws:ResourceTag/authrim:stack: !Ref FoundationStackName } }
               - Sid: TagFoundationResourcesDuringCreation
                 Effect: Allow
                 Action: ec2:CreateTags
-                Resource:
-                  - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:vpc/*'
-                  - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:subnet/*'
-                  - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:route-table/*'
-                  - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:vpc-endpoint/*'
-                  - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/*'
+                # prettier-ignore
+                Resource: [!Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:vpc/*', !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:subnet/*', !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:route-table/*', !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:vpc-endpoint/*', !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/*']
                 Condition:
                   StringEquals:
                     aws:RequestTag/authrim:stack: !Ref FoundationStackName
-                    ec2:CreateAction:
-                      - CreateVpc
-                      - CreateSubnet
-                      - CreateRouteTable
-                      - CreateVpcEndpoint
-                      - CreateSecurityGroup
+                    # prettier-ignore
+                    ec2:CreateAction: [CreateVpc, CreateSubnet, CreateRouteTable, CreateVpcEndpoint, CreateSecurityGroup]
               - Sid: MaintainOnlyOwnNetworkTags
                 Effect: Allow
                 Action: [ec2:CreateTags, ec2:DeleteTags]
-                Resource:
-                  - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:vpc/*'
-                  - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:subnet/*'
-                  - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:route-table/*'
-                  - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:vpc-endpoint/*'
-                  - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/*'
+                # prettier-ignore
+                Resource: [!Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:vpc/*', !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:subnet/*', !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:route-table/*', !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:vpc-endpoint/*', !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/*']
                 Condition:
                   StringEquals:
                     aws:ResourceTag/authrim:stack: !Ref FoundationStackName
@@ -354,43 +321,25 @@ Resources:
                 Effect: Deny
                 Action: ec2:DeleteTags
                 Resource: '*'
-                Condition:
-                  ForAnyValue:StringEqualsIgnoreCase:
-                    aws:TagKeys: authrim:stack
+                Condition: { ForAnyValue:StringEqualsIgnoreCase: { aws:TagKeys: authrim:stack } }
               - Sid: DenyFoundationOwnershipRetag
                 Effect: Deny
                 Action: ec2:CreateTags
                 Resource: '*'
-                Condition:
-                  StringNotEquals:
-                    aws:RequestTag/authrim:stack: !Ref FoundationStackName
-                  'Null':
-                    aws:RequestTag/authrim:stack: 'false'
+                # prettier-ignore
+                Condition: { StringNotEquals: { aws:RequestTag/authrim:stack: !Ref FoundationStackName }, 'Null': { aws:RequestTag/authrim:stack: 'false' } }
               - Sid: InspectRegionalNetwork
                 Effect: Allow
                 # prettier-ignore
-                Action:
-                  [ec2:DescribeVpcs, ec2:DescribeSubnets, ec2:DescribeRouteTables,
-                   ec2:DescribeVpcEndpoints, ec2:DescribeSecurityGroups,
-                   ec2:DescribeAvailabilityZones, ec2:DescribePrefixLists,
-                   ec2:DescribeManagedPrefixLists, ec2:DescribeVpcAttribute,
-                   ec2:DescribeVpcEncryptionControls, ec2:DescribeNetworkAcls,
-                   ec2:DescribeSecurityGroupRules, ec2:DescribeAccountAttributes,
-                   ec2:DescribeInternetGateways]
+                Action: [ec2:DescribeVpcs, ec2:DescribeSubnets, ec2:DescribeRouteTables, ec2:DescribeVpcEndpoints, ec2:DescribeSecurityGroups, ec2:DescribeAvailabilityZones, ec2:DescribePrefixLists, ec2:DescribeManagedPrefixLists, ec2:DescribeVpcAttribute, ec2:DescribeVpcEncryptionControls, ec2:DescribeNetworkAcls, ec2:DescribeSecurityGroupRules, ec2:DescribeAccountAttributes, ec2:DescribeInternetGateways]
                 Resource: '*'
-                Condition:
-                  StringEquals:
-                    aws:RequestedRegion: !Ref 'AWS::Region'
+                Condition: { StringEquals: { aws:RequestedRegion: !Ref 'AWS::Region' } }
               - Sid: CreateOnlyTaggedPrivateFoundationApi
                 Effect: Allow
                 Action: apigateway:POST
                 Resource: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}::/apis'
-                Condition:
-                  StringEquals:
-                    aws:RequestTag/authrim:stack: !Ref FoundationStackName
-                    apigateway:Request/ApiName: !Sub '${FoundationStackName}-saml-idp'
-                  Bool:
-                    apigateway:Request/DisableExecuteApiEndpoint: 'true'
+                # prettier-ignore
+                Condition: { StringEquals: { aws:RequestTag/authrim:stack: !Ref FoundationStackName, apigateway:Request/ApiName: !Sub '${FoundationStackName}-saml-idp' }, Bool: { apigateway:Request/DisableExecuteApiEndpoint: 'true' } }
               - Sid: TagOnlyRegionalFoundationApiOnCreation
                 Effect: Allow
                 Action: apigateway:POST
@@ -408,45 +357,23 @@ Resources:
               - Sid: ManageExactFoundationBucket
                 Effect: Allow
                 # prettier-ignore
-                Action:
-                  [s3:CreateBucket, s3:DeleteBucket, s3:GetBucketLocation, s3:GetBucketPolicy,
-                   s3:PutBucketPolicy, s3:DeleteBucketPolicy, s3:GetBucketVersioning,
-                   s3:PutBucketVersioning, s3:GetEncryptionConfiguration,
-                   s3:PutEncryptionConfiguration, s3:GetBucketPublicAccessBlock,
-                   s3:PutBucketPublicAccessBlock, s3:GetBucketOwnershipControls,
-                   s3:PutBucketOwnershipControls, s3:GetBucketTagging, s3:PutBucketTagging,
-                   s3:ListBucket, s3:ListTagsForResource]
+                Action: [s3:CreateBucket, s3:DeleteBucket, s3:GetBucketLocation, s3:GetBucketPolicy, s3:PutBucketPolicy, s3:DeleteBucketPolicy, s3:GetBucketVersioning, s3:PutBucketVersioning, s3:GetEncryptionConfiguration, s3:PutEncryptionConfiguration, s3:GetBucketPublicAccessBlock, s3:PutBucketPublicAccessBlock, s3:GetBucketOwnershipControls, s3:PutBucketOwnershipControls, s3:GetBucketTagging, s3:PutBucketTagging, s3:ListBucket, s3:ListTagsForResource]
                 Resource: !Sub 'arn:${AWS::Partition}:s3:::${FoundationStackName}-${AWS::AccountId}-${AWS::Region}-assets'
               - Sid: ManageNamedFoundationAuthState
                 Effect: Allow
                 # prettier-ignore
-                Action:
-                  [dynamodb:CreateTable, dynamodb:DeleteTable, dynamodb:UpdateTable,
-                   dynamodb:DescribeTable, dynamodb:DescribeContinuousBackups,
-                   dynamodb:UpdateContinuousBackups, dynamodb:DescribeTimeToLive,
-                   dynamodb:UpdateTimeToLive, dynamodb:ListTagsOfResource, dynamodb:TagResource,
-                   dynamodb:UntagResource]
+                Action: [dynamodb:CreateTable, dynamodb:DeleteTable, dynamodb:UpdateTable, dynamodb:DescribeTable, dynamodb:DescribeContinuousBackups, dynamodb:UpdateContinuousBackups, dynamodb:DescribeTimeToLive, dynamodb:UpdateTimeToLive, dynamodb:ListTagsOfResource, dynamodb:TagResource, dynamodb:UntagResource]
                 Resource: !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${FoundationStackName}-auth-state'
               - Sid: ManageNamedFoundationDatabase
                 Effect: Allow
                 # prettier-ignore
-                Action:
-                  [rds:CreateDBInstance, rds:DeleteDBInstance, rds:ModifyDBInstance,
-                   rds:DescribeDBInstances, rds:CreateDBSubnetGroup, rds:DeleteDBSubnetGroup,
-                   rds:ModifyDBSubnetGroup, rds:DescribeDBSubnetGroups, rds:CreateDBParameterGroup,
-                   rds:DeleteDBParameterGroup, rds:ModifyDBParameterGroup,
-                   rds:DescribeDBParameterGroups, rds:DescribeDBParameters, rds:AddTagsToResource,
-                   rds:RemoveTagsFromResource, rds:ListTagsForResource]
-                Resource:
-                  - !Sub 'arn:${AWS::Partition}:rds:${AWS::Region}:${AWS::AccountId}:db:${FoundationStackName}-postgres'
-                  - !Sub 'arn:${AWS::Partition}:rds:${AWS::Region}:${AWS::AccountId}:subgrp:${FoundationStackName}-db-subnets'
-                  - !Sub 'arn:${AWS::Partition}:rds:${AWS::Region}:${AWS::AccountId}:pg:${FoundationStackName}-*'
+                Action: [rds:CreateDBInstance, rds:DeleteDBInstance, rds:ModifyDBInstance, rds:DescribeDBInstances, rds:CreateDBSubnetGroup, rds:DeleteDBSubnetGroup, rds:ModifyDBSubnetGroup, rds:DescribeDBSubnetGroups, rds:CreateDBParameterGroup, rds:DeleteDBParameterGroup, rds:ModifyDBParameterGroup, rds:DescribeDBParameterGroups, rds:DescribeDBParameters, rds:AddTagsToResource, rds:RemoveTagsFromResource, rds:ListTagsForResource]
+                # prettier-ignore
+                Resource: [!Sub 'arn:${AWS::Partition}:rds:${AWS::Region}:${AWS::AccountId}:db:${FoundationStackName}-postgres', !Sub 'arn:${AWS::Partition}:rds:${AWS::Region}:${AWS::AccountId}:subgrp:${FoundationStackName}-db-subnets', !Sub 'arn:${AWS::Partition}:rds:${AWS::Region}:${AWS::AccountId}:pg:${FoundationStackName}-*']
               - Sid: DescribeDatabaseCreationDependencies
                 Effect: Allow
-                Action:
-                  - rds:DescribeDBEngineVersions
-                  - rds:DescribeOrderableDBInstanceOptions
-                  - rds:DescribeEngineDefaultParameters
+                # prettier-ignore
+                Action: [rds:DescribeDBEngineVersions, rds:DescribeOrderableDBInstanceOptions, rds:DescribeEngineDefaultParameters]
                 Resource: '*'
               - Sid: CreateRdsManagedMasterSecretOnly
                 Effect: Allow
@@ -460,23 +387,17 @@ Resources:
                 Effect: Deny
                 Action: rds:CreateDBInstance
                 Resource: !Sub 'arn:${AWS::Partition}:rds:${AWS::Region}:${AWS::AccountId}:db:${FoundationStackName}-postgres'
-                Condition:
-                  BoolIfExists:
-                    rds:ManageMasterUserPassword: 'false'
+                Condition: { BoolIfExists: { rds:ManageMasterUserPassword: 'false' } }
               - Sid: DenyDisablingManagedMasterPassword
                 Effect: Deny
                 Action: rds:ModifyDBInstance
                 Resource: !Sub 'arn:${AWS::Partition}:rds:${AWS::Region}:${AWS::AccountId}:db:${FoundationStackName}-postgres'
-                Condition:
-                  Bool:
-                    rds:ManageMasterUserPassword: 'false'
+                Condition: { Bool: { rds:ManageMasterUserPassword: 'false' } }
               - Sid: InitialRdsServiceLinkedRoleOnly
                 Effect: Allow
                 Action: iam:CreateServiceLinkedRole
                 Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aws-service-role/rds.amazonaws.com/AWSServiceRoleForRDS'
-                Condition:
-                  StringEquals:
-                    iam:AWSServiceName: rds.amazonaws.com
+                Condition: { StringEquals: { iam:AWSServiceName: rds.amazonaws.com } }
 
   WorkloadCfnServiceRole:
     Type: AWS::IAM::Role
@@ -521,62 +442,41 @@ Resources:
                 Effect: Allow
                 Action: iam:PassRole
                 Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/authrim-dr/workload/${WorkloadStackName}-runtime'
-                Condition:
-                  StringEquals:
-                    iam:PassedToService: lambda.amazonaws.com
+                Condition: { StringEquals: { iam:PassedToService: lambda.amazonaws.com } }
               - Sid: ManageStackLambda
                 Effect: Allow
                 # prettier-ignore
-                Action:
-                  [lambda:CreateFunction, lambda:DeleteFunction, lambda:GetFunction,
-                   lambda:GetFunctionConfiguration, lambda:GetFunctionCodeSigningConfig,
-                   lambda:GetFunctionRecursionConfig, lambda:GetRuntimeManagementConfig,
-                   lambda:GetFunctionScalingConfig, lambda:GetPolicy, lambda:UpdateFunctionCode,
-                   lambda:UpdateFunctionConfiguration, lambda:PutFunctionConcurrency,
-                   lambda:DeleteFunctionConcurrency, lambda:GetFunctionConcurrency,
-                   lambda:AddPermission, lambda:RemovePermission, lambda:TagResource,
-                   lambda:UntagResource]
+                Action: [lambda:CreateFunction, lambda:DeleteFunction, lambda:GetFunction, lambda:GetFunctionConfiguration, lambda:GetFunctionCodeSigningConfig, lambda:GetFunctionRecursionConfig, lambda:GetRuntimeManagementConfig, lambda:GetFunctionScalingConfig, lambda:GetPolicy, lambda:UpdateFunctionCode, lambda:UpdateFunctionConfiguration, lambda:PutFunctionConcurrency, lambda:DeleteFunctionConcurrency, lambda:GetFunctionConcurrency, lambda:AddPermission, lambda:RemovePermission, lambda:TagResource, lambda:UntagResource]
                 Resource: !Sub 'arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${WorkloadStackName}-*'
               - Sid: ManageOnlyStackLogs
                 Effect: Allow
                 # prettier-ignore
-                Action:
-                  [logs:CreateLogGroup, logs:DeleteLogGroup, logs:PutRetentionPolicy,
-                   logs:DescribeLogStreams, logs:TagResource, logs:UntagResource,
-                   logs:ListTagsForResource]
+                Action: [logs:CreateLogGroup, logs:DeleteLogGroup, logs:PutRetentionPolicy, logs:DescribeLogStreams, logs:TagResource, logs:UntagResource, logs:ListTagsForResource]
                 Resource: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/authrim/aws-saml/${WorkloadStackName}/*'
               - Sid: DescribeAndDeliverLogs
                 Effect: Allow
                 # prettier-ignore
-                Action:
-                  [logs:DescribeLogGroups, 'logs:*LogDelivery', logs:ListLogDeliveries,
-                   logs:DescribeResourcePolicies, logs:PutResourcePolicy]
+                Action: [logs:DescribeLogGroups, 'logs:*LogDelivery', logs:ListLogDeliveries, logs:DescribeResourcePolicies, logs:PutResourcePolicy]
                 Resource: '*'
               - Sid: CreateTaggedWorkloadSecurityGroup
                 Effect: Allow
                 Action: ec2:CreateSecurityGroup
                 Resource: '*'
-                Condition:
-                  StringEquals:
-                    aws:RequestedRegion: !Ref 'AWS::Region'
-                    aws:RequestTag/authrim:stack: !Ref WorkloadStackName
+                # prettier-ignore
+                Condition: { StringEquals: { aws:RequestedRegion: !Ref 'AWS::Region', aws:RequestTag/authrim:stack: !Ref WorkloadStackName } }
               - !If
                 - HasFoundationVpcId
                 - Sid: CreateWorkloadGroupOnlyInBoundFoundationVpc
                   Effect: Allow
                   Action: ec2:CreateSecurityGroup
                   Resource: !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:vpc/${FoundationVpcId}'
-                  Condition:
-                    StringEquals:
-                      aws:RequestedRegion: !Ref 'AWS::Region'
-                      aws:ResourceTag/authrim:stack: !Ref FoundationStackName
+                  # prettier-ignore
+                  Condition: { StringEquals: { aws:RequestedRegion: !Ref 'AWS::Region', aws:ResourceTag/authrim:stack: !Ref FoundationStackName } }
                 - !Ref 'AWS::NoValue'
               - Sid: ManageOnlyTaggedWorkloadSecurityGroup
                 Effect: Allow
-                Action:
-                  - ec2:DeleteSecurityGroup
-                  - ec2:AuthorizeSecurityGroupEgress
-                  - ec2:RevokeSecurityGroupEgress
+                # prettier-ignore
+                Action: [ec2:DeleteSecurityGroup, ec2:AuthorizeSecurityGroupEgress, ec2:RevokeSecurityGroupEgress]
                 Resource: !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/*'
                 Condition:
                   StringEquals:
@@ -585,10 +485,8 @@ Resources:
                 Effect: Allow
                 Action: ec2:CreateTags
                 Resource: !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/*'
-                Condition:
-                  StringEquals:
-                    aws:RequestTag/authrim:stack: !Ref WorkloadStackName
-                    ec2:CreateAction: CreateSecurityGroup
+                # prettier-ignore
+                Condition: { StringEquals: { aws:RequestTag/authrim:stack: !Ref WorkloadStackName, ec2:CreateAction: CreateSecurityGroup } }
               - Sid: MaintainOnlyOwnWorkloadGroupTags
                 Effect: Allow
                 Action: [ec2:CreateTags, ec2:DeleteTags]
@@ -600,18 +498,13 @@ Resources:
                 Effect: Deny
                 Action: ec2:DeleteTags
                 Resource: '*'
-                Condition:
-                  ForAnyValue:StringEqualsIgnoreCase:
-                    aws:TagKeys: authrim:stack
+                Condition: { ForAnyValue:StringEqualsIgnoreCase: { aws:TagKeys: authrim:stack } }
               - Sid: DenyWorkloadOwnershipRetag
                 Effect: Deny
                 Action: ec2:CreateTags
                 Resource: '*'
-                Condition:
-                  StringNotEquals:
-                    aws:RequestTag/authrim:stack: !Ref WorkloadStackName
-                  'Null':
-                    aws:RequestTag/authrim:stack: 'false'
+                # prettier-ignore
+                Condition: { StringNotEquals: { aws:RequestTag/authrim:stack: !Ref WorkloadStackName }, 'Null': { aws:RequestTag/authrim:stack: 'false' } }
               - !If
                 - HasFoundationIngressBinding
                 - Sid: EditOnlyBoundFoundationIngress
@@ -620,17 +513,17 @@ Resources:
                   Resource:
                     - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/${DatabaseSecurityGroupId}'
                     - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/${SecretsEndpointSecurityGroupId}'
+                    - !If
+                      - HasKmsEndpointSecurityGroup
+                      - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/${KmsEndpointSecurityGroupId}'
+                      - !Ref 'AWS::NoValue'
                 - !Ref 'AWS::NoValue'
               - Sid: InspectWorkloadNetwork
                 Effect: Allow
                 # prettier-ignore
-                Action:
-                  [ec2:DescribeSecurityGroups, ec2:DescribeVpcs, ec2:DescribeSubnets,
-                   ec2:DescribeSecurityGroupRules, ec2:DescribeNetworkInterfaces]
+                Action: [ec2:DescribeSecurityGroups, ec2:DescribeVpcs, ec2:DescribeSubnets, ec2:DescribeSecurityGroupRules, ec2:DescribeNetworkInterfaces]
                 Resource: '*'
-                Condition:
-                  StringEquals:
-                    aws:RequestedRegion: !Ref 'AWS::Region'
+                Condition: { StringEquals: { aws:RequestedRegion: !Ref 'AWS::Region' } }
               - !If
                 - HasHttpApiId
                 - Sid: InspectBoundHttpApi
@@ -665,17 +558,13 @@ Resources:
                   # prettier-ignore
                   Action:
                     [apigateway:GET, apigateway:POST, apigateway:PATCH, apigateway:PUT, apigateway:DELETE, apigateway:AddCertificateToDomain, apigateway:RemoveCertificateFromDomain]
-                  Resource:
-                    - !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}::/domainnames/${IssuerHost}'
-                    - !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}::/domainnames/${IssuerHost}/*'
-                    - !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}::/tags/*%2Fdomainnames%2F${IssuerHost}'
+                  # prettier-ignore
+                  Resource: [!Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}::/domainnames/${IssuerHost}', !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}::/domainnames/${IssuerHost}/*', !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}::/tags/*%2Fdomainnames%2F${IssuerHost}']
                 - !Ref 'AWS::NoValue'
               - Sid: ManageStackAlarms
                 Effect: Allow
                 # prettier-ignore
-                Action:
-                  [cloudwatch:PutMetricAlarm, cloudwatch:DeleteAlarms, cloudwatch:DescribeAlarms,
-                   cloudwatch:TagResource, cloudwatch:UntagResource, cloudwatch:ListTagsForResource]
+                Action: [cloudwatch:PutMetricAlarm, cloudwatch:DeleteAlarms, cloudwatch:DescribeAlarms, cloudwatch:TagResource, cloudwatch:UntagResource, cloudwatch:ListTagsForResource]
                 Resource: !Sub 'arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${WorkloadStackName}-*'
               - Sid: InspectExistingCertificate
                 Effect: Allow
@@ -692,9 +581,7 @@ Resources:
                 Effect: Allow
                 Action: iam:CreateServiceLinkedRole
                 Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aws-service-role/ops.apigateway.amazonaws.com/AWSServiceRoleForAPIGateway'
-                Condition:
-                  StringEquals:
-                    iam:AWSServiceName: ops.apigateway.amazonaws.com
+                Condition: { StringEquals: { iam:AWSServiceName: ops.apigateway.amazonaws.com } }
 
   DbBootstrapPermissionsBoundary:
     Type: AWS::IAM::ManagedPolicy
@@ -717,10 +604,7 @@ Resources:
               - Sid: SelectedAuthState
                 Effect: Allow
                 # prettier-ignore
-                Action:
-                  [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem,
-                   dynamodb:ConditionCheckItem, dynamodb:Query, dynamodb:Scan,
-                   dynamodb:DescribeTable]
+                Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:ConditionCheckItem, dynamodb:Query, dynamodb:Scan, dynamodb:DescribeTable]
                 Resource:
                   Ref: AuthStateTableArn
               - Ref: AWS::NoValue
@@ -729,19 +613,14 @@ Resources:
             Resource: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/authrim/aws-saml/${DbBootstrapStackName}/job:*'
           - Effect: Allow
             # prettier-ignore
-            Action:
-              [ec2:CreateNetworkInterface, ec2:DescribeNetworkInterfaces, ec2:DescribeSubnets,
-               ec2:DeleteNetworkInterface, ec2:AssignPrivateIpAddresses,
-               ec2:UnassignPrivateIpAddresses]
+            Action: [ec2:CreateNetworkInterface, ec2:DescribeNetworkInterfaces, ec2:DescribeSubnets, ec2:DeleteNetworkInterface, ec2:AssignPrivateIpAddresses, ec2:UnassignPrivateIpAddresses]
             Resource: '*'
           - Effect: Allow
             Action: secretsmanager:GetSecretValue
             Resource: [!Ref DbBootstrapMasterSecretArn, !Ref DbBootstrapJobConfigSecretArn]
           - Effect: Allow
-            Action:
-              - secretsmanager:GetSecretValue
-              - secretsmanager:PutSecretValue
-              - secretsmanager:DescribeSecret
+            # prettier-ignore
+            Action: [secretsmanager:GetSecretValue, secretsmanager:PutSecretValue, secretsmanager:DescribeSecret]
             Resource: !Sub 'arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${DbBootstrapStackName}-runtime-??????'
           - Effect: Allow
             Action: s3:GetObjectVersion
@@ -757,10 +636,7 @@ Resources:
               - Ref: AWS::NoValue
           - Effect: Deny
             # prettier-ignore
-            Action:
-              [ec2:CreateNetworkInterface, ec2:DescribeNetworkInterfaces, ec2:DescribeSubnets,
-               ec2:DeleteNetworkInterface, ec2:AssignPrivateIpAddresses,
-               ec2:UnassignPrivateIpAddresses]
+            Action: [ec2:CreateNetworkInterface, ec2:DescribeNetworkInterfaces, ec2:DescribeSubnets, ec2:DeleteNetworkInterface, ec2:AssignPrivateIpAddresses, ec2:UnassignPrivateIpAddresses]
             Resource: '*'
             Condition:
               ArnEquals:
@@ -832,18 +708,15 @@ Resources:
                 Resource: !Sub 'arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${DbBootstrapStackName}-job'
               - Effect: Allow
                 # prettier-ignore
-                Action:
-                  [ec2:DescribeSecurityGroups, ec2:DescribeSubnets, ec2:DescribeVpcs,
-                   ec2:GetSecurityGroupsForVpc, ec2:DescribeNetworkInterfaces]
+                Action: [ec2:DescribeSecurityGroups, ec2:DescribeSubnets, ec2:DescribeVpcs, ec2:GetSecurityGroupsForVpc, ec2:DescribeNetworkInterfaces]
                 Resource: '*'
                 Condition:
                   StringEquals: { 'aws:RequestedRegion': !Ref 'AWS::Region' }
               - Effect: Allow
                 # prettier-ignore
                 Action: [logs:CreateLogGroup, logs:DeleteLogGroup, logs:PutRetentionPolicy, logs:DescribeLogStreams, logs:TagResource, logs:UntagResource, logs:ListTagsForResource, logs:GetDataProtectionPolicy]
-                Resource:
-                  - !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/authrim/aws-saml/${DbBootstrapStackName}/job'
-                  - !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/authrim/aws-saml/${DbBootstrapStackName}/job:*'
+                # prettier-ignore
+                Resource: [!Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/authrim/aws-saml/${DbBootstrapStackName}/job', !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/authrim/aws-saml/${DbBootstrapStackName}/job:*']
               - Effect: Allow
                 Action:
                   [
@@ -856,10 +729,7 @@ Resources:
                   StringEquals: { 'aws:RequestedRegion': !Ref 'AWS::Region' }
               - Effect: Allow
                 # prettier-ignore
-                Action:
-                  [secretsmanager:CreateSecret, secretsmanager:DescribeSecret,
-                   secretsmanager:GetSecretValue, secretsmanager:UpdateSecret,
-                   secretsmanager:TagResource, secretsmanager:UntagResource]
+                Action: [secretsmanager:CreateSecret, secretsmanager:DescribeSecret, secretsmanager:GetSecretValue, secretsmanager:UpdateSecret, secretsmanager:TagResource, secretsmanager:UntagResource]
                 Resource: !Sub 'arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${DbBootstrapStackName}-runtime-??????'
               - Effect: Allow
                 Action: s3:GetObjectVersion
@@ -878,8 +748,7 @@ Resources:
       Path: /authrim-dr/operator/
       RoleName: !Sub '${AWS::StackName}-operator'
       MaxSessionDuration: 3600
-      ManagedPolicyArns:
-        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/SignInLocalDevelopmentAccess'
+      ManagedPolicyArns: [!Sub 'arn:${AWS::Partition}:iam::aws:policy/SignInLocalDevelopmentAccess']
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
         Statement:
@@ -923,15 +792,9 @@ Resources:
               - Sid: ExecuteAndInspectOnlyPinnedStacks
                 Effect: Allow
                 # prettier-ignore
-                Action:
-                  [cloudformation:ExecuteChangeSet, cloudformation:DeleteChangeSet,
-                   cloudformation:DescribeChangeSet, cloudformation:DescribeStacks,
-                   cloudformation:DescribeStackEvents, cloudformation:ListStackResources,
-                   cloudformation:GetTemplate, cloudformation:TagResource,
-                   cloudformation:UntagResource]
-                Resource:
-                  - !Sub 'arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${FoundationStackName}/*'
-                  - !Sub 'arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${WorkloadStackName}/*'
+                Action: [cloudformation:ExecuteChangeSet, cloudformation:DeleteChangeSet, cloudformation:DescribeChangeSet, cloudformation:DescribeStacks, cloudformation:DescribeStackEvents, cloudformation:ListStackResources, cloudformation:GetTemplate, cloudformation:TagResource, cloudformation:UntagResource]
+                # prettier-ignore
+                Resource: [!Sub 'arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${FoundationStackName}/*', !Sub 'arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${WorkloadStackName}/*']
               - Sid: ValidateTemplates
                 Effect: Allow
                 Action: cloudformation:ValidateTemplate
@@ -943,10 +806,8 @@ Resources:
               - Sid: InspectDedicatedRolesForPreflight
                 Effect: Allow
                 Action: iam:GetRole
-                Resource:
-                  - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/authrim-dr/operator/${AWS::StackName}-operator'
-                  - !GetAtt FoundationCfnServiceRole.Arn
-                  - !GetAtt WorkloadCfnServiceRole.Arn
+                # prettier-ignore
+                Resource: [!Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/authrim-dr/operator/${AWS::StackName}-operator', !GetAtt FoundationCfnServiceRole.Arn, !GetAtt WorkloadCfnServiceRole.Arn]
               - Sid: SimulateOnlyOperatorPermissions
                 Effect: Allow
                 Action: iam:SimulatePrincipalPolicy
@@ -961,12 +822,8 @@ Resources:
               - Sid: PassOnlyDedicatedCfnRoles
                 Effect: Allow
                 Action: iam:PassRole
-                Resource:
-                  - !GetAtt FoundationCfnServiceRole.Arn
-                  - !GetAtt WorkloadCfnServiceRole.Arn
-                Condition:
-                  StringEquals:
-                    iam:PassedToService: cloudformation.amazonaws.com
+                Resource: [!GetAtt FoundationCfnServiceRole.Arn, !GetAtt WorkloadCfnServiceRole.Arn]
+                Condition: { StringEquals: { iam:PassedToService: cloudformation.amazonaws.com } }
 
   DbBootstrapOperatorPolicy:
     Type: AWS::IAM::Policy
@@ -974,8 +831,7 @@ Resources:
     Metadata:
       com.aws.cloudformation.Context:
         why: Allows scoped setup inspection and maintenance.
-        must:
-          - No master-secret access or serving changes.
+        must: [No master-secret access or serving changes.]
     Properties:
       PolicyName: private-maintenance-operator
       Roles: [!Ref OperatorRole]
@@ -990,11 +846,7 @@ Resources:
                 cloudformation:RoleArn: !GetAtt DbBootstrapCfnServiceRole.Arn
           - Effect: Allow
             # prettier-ignore
-            Action:
-              [cloudformation:ExecuteChangeSet, cloudformation:DeleteChangeSet,
-               cloudformation:DescribeChangeSet, cloudformation:DescribeStacks,
-               cloudformation:DescribeStackEvents, cloudformation:ListStackResources,
-               cloudformation:GetTemplate, cloudformation:TagResource, cloudformation:UntagResource]
+            Action: [cloudformation:ExecuteChangeSet, cloudformation:DeleteChangeSet, cloudformation:DescribeChangeSet, cloudformation:DescribeStacks, cloudformation:DescribeStackEvents, cloudformation:ListStackResources, cloudformation:GetTemplate, cloudformation:TagResource, cloudformation:UntagResource]
             Resource: !Sub 'arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${DbBootstrapStackName}/*'
           - Effect: Allow
             Action: iam:PassRole

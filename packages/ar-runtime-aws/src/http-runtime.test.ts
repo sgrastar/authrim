@@ -5,7 +5,13 @@ import { fetchAwsPasskeyIdpAuth } from '@authrim/ar-auth/aws-passkey-idp';
 import { fetchAwsAdminApi } from '@authrim/ar-management/aws-admin-api';
 import { fetchAwsAdminSignIn } from '@authrim/ar-auth/aws-admin-sign-in';
 import { runSamlDrCoveredOperation } from '@authrim/ar-lib-core/services/tenant-portability/saml-dr-writer';
-import { createAwsSamlRuntime, type AwsTenantRuntime } from './http-runtime';
+import { fetchAwsDiscovery } from '@authrim/ar-discovery/aws-discovery';
+import {
+  createAwsSamlRuntime,
+  type AwsFreshReadiness,
+  type AwsTenantRuntime,
+} from './http-runtime';
+import type { AwsHostLayout } from './ingress/host-map';
 import type { AwsAdminRuntime } from './admin/admin-env';
 
 vi.mock('@authrim/ar-management/aws-admin-api', () => ({
@@ -369,5 +375,508 @@ describe('AWS admin host routing', () => {
     expect(() => createAwsSamlRuntime({ tenants: [configured] })).toThrow(
       'aws_tenant_inventory_invalid'
     );
+  });
+});
+
+vi.mock('@authrim/ar-discovery/aws-discovery', async (importOriginal) => {
+  const original = await importOriginal<typeof import('@authrim/ar-discovery/aws-discovery')>();
+  return {
+    ...original,
+    fetchAwsDiscovery: vi.fn((request: Request) => {
+      const headers: Record<string, string> = {};
+      request.headers.forEach((value, key) => {
+        headers[key] = value;
+      });
+      return Response.json({ url: request.url, headers });
+    }),
+  };
+});
+
+describe('AWS fresh environment ingress', () => {
+  const VERIFY = 'V'.repeat(43);
+  const PROXY = 'P'.repeat(43);
+  const ISSUER = 'https://id.example.test';
+  const SEPARATE: AwsHostLayout = {
+    issuerOrigin: ISSUER,
+    loginUiOrigin: 'https://login.example.test',
+    adminUiOrigin: 'https://admin.example.test',
+  };
+  const SHARED: AwsHostLayout = {
+    issuerOrigin: ISSUER,
+    loginUiOrigin: ISSUER,
+    adminUiOrigin: ISSUER,
+  };
+  const HOP = {
+    'x-authrim-origin-verify': VERIFY,
+    'cloudfront-viewer-address': '198.51.100.7:4433',
+  };
+
+  function freshTenant(layout: AwsHostLayout = SEPARATE): AwsTenantRuntime {
+    return {
+      tenantId: 'default',
+      origin: layout.issuerOrigin,
+      fresh: true,
+      env: {
+        DEFAULT_TENANT_ID: 'default',
+        ISSUER_URL: layout.issuerOrigin,
+        AUTH_RUNTIME_PORTS: {},
+        RUNTIME_DATA_PORTS: {},
+        AUDIT_RUNTIME_PORTS: {},
+        EVENT_RUNTIME_PORTS: {},
+        KEY_RUNTIME_PORTS: {},
+        OIDC_PROTOCOL_SURFACE: {},
+      } as unknown as Env,
+      assertReady: vi.fn(async () => {}),
+    };
+  }
+
+  function platform(layout: AwsHostLayout = SEPARATE) {
+    const admin: AwsAdminRuntime = {
+      config: { profile: 'm0', mode: 'read_only', origin: layout.adminUiOrigin },
+      assertReady: vi.fn(async () => {}),
+      rateLimit: { check: vi.fn() },
+      env: vi.fn(() => ({ ADMIN_API_MODE: 'read_only' }) as unknown as Env),
+      isSetupClosed: vi.fn(async () => true),
+      close: vi.fn(async () => {}),
+    };
+    return { tenantId: 'default', admin, ingress: { originVerifySecret: VERIFY } };
+  }
+
+  function runtime(
+    layout: AwsHostLayout = SEPARATE,
+    options: { tenant?: AwsTenantRuntime; readiness?: AwsFreshReadiness } = {}
+  ) {
+    return createAwsSamlRuntime({
+      tenants: [options.tenant ?? freshTenant(layout)],
+      platformAdmin: platform(layout),
+      freshIngress: {
+        layout,
+        loginUiProxySecret: PROXY,
+        ...(options.readiness ? { readiness: options.readiness } : {}),
+      },
+    });
+  }
+
+  async function json(response: Response) {
+    return response.json<{ url: string; headers: Record<string, string> }>();
+  }
+
+  beforeEach(() => {
+    vi.mocked(fetchAwsDiscovery).mockClear();
+    vi.mocked(fetchAwsAdminApi).mockClear();
+    vi.mocked(runSamlDrCoveredOperation).mockClear();
+  });
+
+  it('reads the provenance header before any other header', async () => {
+    const { app } = runtime();
+    const read: string[] = [];
+    // Record each header read through a wrapper around the real implementation.
+    const realGet = Headers.prototype.get;
+    const realHas = Headers.prototype.has;
+    const spyGet = vi.spyOn(Headers.prototype, 'get').mockImplementation(function (
+      this: Headers,
+      name: string
+    ) {
+      read.push(name.toLowerCase());
+      return realGet.call(this, name);
+    });
+    const spyHas = vi.spyOn(Headers.prototype, 'has').mockImplementation(function (
+      this: Headers,
+      name: string
+    ) {
+      read.push(name.toLowerCase());
+      return realHas.call(this, name);
+    });
+    try {
+      const refused = new Request(`${ISSUER}/.well-known/jwks.json`, {
+        headers: { 'x-tenant-id': 'default', 'cloudfront-viewer-address': '198.51.100.7:1' },
+      });
+      read.length = 0;
+      const response = await app.fetch(refused);
+      expect(response.status).toBe(403);
+      // No other request header; the second read is the refusal's own Cache-Control.
+      expect(read).toEqual(['x-authrim-origin-verify', 'cache-control']);
+
+      const accepted = new Request(`${ISSUER}/.well-known/jwks.json`, {
+        headers: { ...HOP, 'x-tenant-id': 'other' },
+      });
+      read.length = 0;
+      expect((await app.fetch(accepted)).status).toBe(200);
+      expect(read[0]).toBe('x-authrim-origin-verify');
+      expect(read.indexOf('cloudfront-viewer-address')).toBe(1);
+      // The tenant selector is never consulted: it is removed, not compared.
+      expect(read).not.toContain('x-tenant-id');
+    } finally {
+      spyGet.mockRestore();
+      spyHas.mockRestore();
+    }
+  });
+
+  it('refuses direct API Gateway access and a wrong secret with 403', async () => {
+    const { app } = runtime();
+    for (const headers of [
+      { 'cloudfront-viewer-address': '198.51.100.7:4433' },
+      { ...HOP, 'x-authrim-origin-verify': 'W'.repeat(43) },
+      { ...HOP, 'x-authrim-origin-verify': VERIFY.slice(1) },
+    ]) {
+      const response = await app.request(`${ISSUER}/.well-known/jwks.json`, { headers });
+      expect(response.status).toBe(403);
+      expect(response.headers.get('cache-control')).toBe('no-store');
+      expect(await response.json()).toEqual({ error: 'untrusted_ingress' });
+    }
+    expect(fetchAwsDiscovery).not.toHaveBeenCalled();
+  });
+
+  it('refuses a missing or spoofed viewer address with 400, never falling back to forwarded headers', async () => {
+    const { app } = runtime();
+    for (const viewer of [
+      undefined,
+      '198.51.100.7',
+      'evil',
+      '198.51.100.7:1, 10.0.0.1:2',
+      '[198.51.100.7]:1',
+    ]) {
+      const headers: Record<string, string> = {
+        'x-authrim-origin-verify': VERIFY,
+        'x-forwarded-for': '198.51.100.7',
+      };
+      if (viewer !== undefined) headers['cloudfront-viewer-address'] = viewer;
+      const response = await app.request(`${ISSUER}/.well-known/jwks.json`, { headers });
+      expect(response.status, String(viewer)).toBe(400);
+      expect(response.headers.get('cache-control')).toBe('no-store');
+      expect(await response.json()).toEqual({ error: 'untrusted_ingress' });
+    }
+    expect(fetchAwsDiscovery).not.toHaveBeenCalled();
+  });
+
+  it('never lets a client-sent internal header reach the tenant handler', async () => {
+    const { app } = runtime();
+    const spoofed = {
+      'x-authrim-presented-origin': JSON.stringify({
+        kind: 'present',
+        origin: 'https://evil.example.test',
+        source: 'origin',
+      }),
+      'x-authrim-browser-origin': 'https://evil.example.test',
+      'x-authrim-ui-proxy': 'login-ui',
+      'x-tenant-id': 'default',
+      'x-authrim-mode': 'admin',
+      'x-authrim-mode-test': '1',
+      'x-authrim-login-ui-assertion': 'forged.value',
+      'x-authrim-original-host': 'login.example.test',
+      'x-forwarded-for': '192.0.2.1',
+      'x-forwarded-host': 'login.example.test',
+      'x-real-ip': '192.0.2.1',
+      forwarded: 'for=192.0.2.1',
+    };
+    const response = await app.request(`${ISSUER}/.well-known/openid-configuration`, {
+      headers: { ...HOP, ...spoofed, origin: 'https://rp.example.test' },
+    });
+    expect(response.status).toBe(200);
+    const seen = await json(response);
+    expect(seen.url).toBe(`${ISSUER}/.well-known/openid-configuration`);
+    expect(seen.headers['x-forwarded-for']).toBe('198.51.100.7');
+    expect(seen.headers['x-forwarded-proto']).toBe('https');
+    expect(JSON.parse(seen.headers['x-authrim-presented-origin'])).toEqual({
+      kind: 'present',
+      origin: 'https://rp.example.test',
+      source: 'origin',
+    });
+    for (const name of [
+      'x-authrim-browser-origin',
+      'x-authrim-ui-proxy',
+      'x-tenant-id',
+      'x-authrim-mode',
+      'x-authrim-mode-test',
+      'x-authrim-login-ui-assertion',
+      'x-authrim-original-host',
+      'x-forwarded-host',
+      'x-real-ip',
+      'forwarded',
+      'x-authrim-origin-verify',
+      'cloudfront-viewer-address',
+    ]) {
+      expect(seen.headers[name], name).toBeUndefined();
+    }
+    // The tenant handler runs inside the DR covered operation with the tenant's Env.
+    expect(runSamlDrCoveredOperation).toHaveBeenCalledTimes(1);
+  });
+
+  it('answers 404 for an unknown path or host without touching a handler', async () => {
+    const tenant = freshTenant();
+    const { app } = runtime(SEPARATE, { tenant });
+    for (const url of [
+      `${ISSUER}/unknown`,
+      `${ISSUER}/saml/idp/metadata`,
+      `${ISSUER}/login`,
+      `${ISSUER}/.well-known/jwks.json/extra`,
+      'https://other.example.test/.well-known/jwks.json',
+      'https://id.example.test.evil.test/.well-known/jwks.json',
+      'https://id.example.test:8443/.well-known/jwks.json',
+      'https://login.example.test/.well-known/jwks.json',
+    ]) {
+      const response = await app.request(url, { headers: HOP });
+      expect(response.status, url).toBe(404);
+      expect(response.headers.get('cache-control')).toBe('no-store');
+      expect(await response.json()).toEqual({ error: 'not_found' });
+    }
+    expect(
+      (
+        await app.request(`${ISSUER}/.well-known/jwks.json`, {
+          method: 'POST',
+          headers: HOP,
+        })
+      ).status
+    ).toBe(404);
+    expect(tenant.assertReady).not.toHaveBeenCalled();
+    expect(fetchAwsDiscovery).not.toHaveBeenCalled();
+  });
+
+  it('serves admin paths on the admin host only, without the tenant headers', async () => {
+    const { app } = runtime();
+    for (const host of [ISSUER, 'https://login.example.test']) {
+      expect((await app.request(`${host}/api/admin/users`, { headers: HOP })).status).toBe(404);
+    }
+    expect(fetchAwsAdminApi).not.toHaveBeenCalled();
+    const response = await app.request('https://admin.example.test/api/admin/users', {
+      headers: { ...HOP, 'x-tenant-id': 'other', 'x-authrim-mode': 'x' },
+    });
+    expect(await response.text()).toBe('admin-api');
+    const delegatedRequest = vi.mocked(fetchAwsAdminApi).mock.calls[0][0];
+    expect(delegatedRequest.headers.has('x-tenant-id')).toBe(false);
+    expect(delegatedRequest.headers.has('x-authrim-mode')).toBe(false);
+    expect(delegatedRequest.headers.get('x-forwarded-for')).toBe('198.51.100.7');
+    expect(runSamlDrCoveredOperation).not.toHaveBeenCalled();
+    // On the admin host, the tenant routes are not served.
+    expect(
+      (await app.request('https://admin.example.test/.well-known/jwks.json', { headers: HOP }))
+        .status
+    ).toBe(404);
+  });
+
+  it('serves both sides on a host that has every role', async () => {
+    const { app } = runtime(SHARED);
+    expect(await (await app.request(`${ISSUER}/api/admin/users`, { headers: HOP })).text()).toBe(
+      'admin-api'
+    );
+    expect((await app.request(`${ISSUER}/.well-known/jwks.json`, { headers: HOP })).status).toBe(
+      200
+    );
+  });
+
+  it('answers readiness through the readiness hook on the issuer host and the console on its own host', async () => {
+    const readiness = vi.fn<AwsFreshReadiness>(async () => Response.json({ status: 'hook' }));
+    const { app } = runtime(SEPARATE, { readiness });
+    const issuer = await app.request(`${ISSUER}/health/ready`, {
+      headers: { ...HOP, 'x-tenant-id': 'other' },
+    });
+    expect(await issuer.json()).toEqual({ status: 'hook' });
+    expect(readiness).toHaveBeenCalledTimes(1);
+    const input = readiness.mock.calls[0][0];
+    expect(input.host.origin).toBe(ISSUER);
+    expect(input.request.headers.has('x-tenant-id')).toBe(false);
+    const admin = await app.request('https://admin.example.test/health/ready', { headers: HOP });
+    expect(await admin.json()).toEqual({ status: 'ready' });
+    expect(readiness).toHaveBeenCalledTimes(1);
+    expect(
+      (await app.request(`${ISSUER}/health/ready`, { method: 'POST', headers: HOP })).status
+    ).toBe(404);
+  });
+
+  it('answers readiness by default from the console where it shares the host, else from the tenant', async () => {
+    const shared = runtime(SHARED);
+    expect(
+      await (await shared.app.request(`${ISSUER}/health/ready`, { headers: HOP })).json()
+    ).toEqual({
+      status: 'ready',
+    });
+    const tenant = freshTenant();
+    vi.mocked(tenant.assertReady).mockRejectedValueOnce(new Error('down'));
+    const separate = runtime(SEPARATE, { tenant });
+    const response = await separate.app.request(`${ISSUER}/health/ready`, { headers: HOP });
+    expect(response.status).toBe(503);
+    expect(response.headers.get('cache-control')).toBe('no-store');
+  });
+
+  it('keeps every failure out of caches, delegated ones included, and leaves successes alone', async () => {
+    const actual = await vi.importActual<typeof import('@authrim/ar-discovery/aws-discovery')>(
+      '@authrim/ar-discovery/aws-discovery'
+    );
+    vi.mocked(fetchAwsDiscovery).mockImplementationOnce(actual.fetchAwsDiscovery);
+    const tenant = freshTenant();
+    tenant.env = {
+      ...tenant.env,
+      OIDC_PROTOCOL_SURFACE: {
+        version: 2,
+        endpoints: ['discovery', 'jwks'],
+        grantTypes: [],
+        responseTypes: [],
+        responseModes: [],
+        subjectTypes: ['public'],
+        tokenEndpointAuthMethods: [],
+        requestObjects: { byValue: false },
+        logout: [],
+        features: [],
+      },
+    };
+    const readiness = vi.fn<AwsFreshReadiness>(async () =>
+      Response.json({ status: 'not_ready' }, { status: 503 })
+    );
+    const { app } = runtime(SEPARATE, { tenant, readiness });
+    // The discovery mount's own 404 for an endpoint the surface does not declare.
+    const undeclared = await app.request(`${ISSUER}/.well-known/webfinger`, { headers: HOP });
+    expect(undeclared.status).toBe(404);
+    expect(undeclared.headers.get('cache-control')).toBe('no-store');
+    expect(await undeclared.json()).toEqual({ error: 'not_found' });
+    // A failing readiness answer.
+    const notReady = await app.request(`${ISSUER}/health/ready`, { headers: HOP });
+    expect(notReady.status).toBe(503);
+    expect(notReady.headers.get('cache-control')).toBe('no-store');
+    expect(await notReady.json()).toEqual({ status: 'not_ready' });
+    // An admin handler's failure.
+    vi.mocked(fetchAwsAdminApi).mockImplementationOnce(
+      () => new Response('denied', { status: 401, headers: { 'x-kept': '1' } })
+    );
+    const denied = await app.request('https://admin.example.test/api/admin/users', {
+      headers: HOP,
+    });
+    expect(denied.status).toBe(401);
+    expect(denied.headers.get('cache-control')).toBe('no-store');
+    expect(denied.headers.get('x-kept')).toBe('1');
+    expect(await denied.text()).toBe('denied');
+    // A delegate's own Cache-Control on a failure, and a success, are left as they came.
+    vi.mocked(fetchAwsDiscovery).mockImplementationOnce(
+      () => new Response('gone', { status: 410, headers: { 'Cache-Control': 'max-age=60' } })
+    );
+    const own = await app.request(`${ISSUER}/.well-known/jwks.json`, { headers: HOP });
+    expect(own.status).toBe(410);
+    expect(own.headers.get('cache-control')).toBe('max-age=60');
+    vi.mocked(fetchAwsDiscovery).mockImplementationOnce(() => new Response('served'));
+    const served = await app.request(`${ISSUER}/.well-known/jwks.json`, { headers: HOP });
+    expect(served.status).toBe(200);
+    expect(served.headers.has('cache-control')).toBe(false);
+  });
+
+  it('awaits background work of a tenant route, and an early rejection is never unhandled', async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      vi.mocked(fetchAwsDiscovery).mockImplementationOnce(async (_request, _env, execution) => {
+        execution.waitUntil(Promise.reject(new Error('private write failure')));
+        await new Promise<void>((resolve) => setTimeout(resolve, 5));
+        return new Response('served');
+      });
+      const { app } = runtime();
+      const failed = await app.request(`${ISSUER}/.well-known/jwks.json`, { headers: HOP });
+      expect(failed.status).toBe(503);
+      expect(await failed.text()).not.toContain('private');
+
+      let completed = false;
+      vi.mocked(fetchAwsDiscovery).mockImplementationOnce((_request, _env, execution) => {
+        execution.waitUntil(
+          new Promise<void>((resolve) =>
+            setTimeout(() => {
+              completed = true;
+              resolve();
+            }, 5)
+          )
+        );
+        return new Response('served');
+      });
+      const served = await app.request(`${ISSUER}/.well-known/jwks.json`, { headers: HOP });
+      expect(await served.text()).toBe('served');
+      expect(completed).toBe(true);
+      await new Promise<void>((resolve) => setTimeout(resolve, 10));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
+
+  it('accepts a platform admin with a fresh tenant and refuses every other mix', () => {
+    expect(() => runtime()).not.toThrow();
+    // A restored tenant is never served next to the platform admin.
+    expect(() =>
+      createAwsSamlRuntime({
+        tenants: [tenant()],
+        platformAdmin: platform(),
+        freshIngress: { layout: SEPARATE, loginUiProxySecret: PROXY },
+      })
+    ).toThrow('aws_tenant_inventory_invalid');
+    // A fresh tenant needs the platform admin, and the layout, and vice versa.
+    expect(() =>
+      createAwsSamlRuntime({
+        tenants: [freshTenant()],
+        freshIngress: { layout: SEPARATE, loginUiProxySecret: PROXY },
+      })
+    ).toThrow('aws_tenant_inventory_invalid');
+    expect(() =>
+      createAwsSamlRuntime({ tenants: [freshTenant()], platformAdmin: platform() })
+    ).toThrow('aws_tenant_inventory_invalid');
+    expect(() =>
+      createAwsSamlRuntime({
+        tenants: [],
+        platformAdmin: platform(),
+        freshIngress: { layout: SEPARATE, loginUiProxySecret: PROXY },
+      })
+    ).toThrow('aws_tenant_inventory_invalid');
+    expect(() =>
+      createAwsSamlRuntime({
+        tenants: [freshTenant(), freshTenant()],
+        platformAdmin: platform(),
+        freshIngress: { layout: SEPARATE, loginUiProxySecret: PROXY },
+      })
+    ).toThrow('aws_tenant_inventory_invalid');
+    expect(() =>
+      createAwsSamlRuntime({
+        tenants: [freshTenant()],
+        platformAdmin: platform(),
+        freshIngress: { layout: SEPARATE, loginUiProxySecret: 'short' },
+      })
+    ).toThrow('aws_tenant_inventory_invalid');
+  });
+
+  it('requires the fresh tenant ports and identity', () => {
+    for (const port of [
+      'AUTH_RUNTIME_PORTS',
+      'RUNTIME_DATA_PORTS',
+      'AUDIT_RUNTIME_PORTS',
+      'EVENT_RUNTIME_PORTS',
+      'KEY_RUNTIME_PORTS',
+      'OIDC_PROTOCOL_SURFACE',
+    ] as const) {
+      const missing = freshTenant();
+      delete (missing.env as unknown as Record<string, unknown>)[port];
+      expect(() => runtime(SEPARATE, { tenant: missing }), port).toThrow(
+        'aws_runtime_ports_required'
+      );
+    }
+    const withSaml = freshTenant();
+    withSaml.env.SAML_RUNTIME_PORTS = {} as Env['SAML_RUNTIME_PORTS'];
+    expect(() => runtime(SEPARATE, { tenant: withSaml })).toThrow(
+      'aws_tenant_environment_conflict'
+    );
+    const otherIssuer = freshTenant();
+    otherIssuer.env.ISSUER_URL = 'https://login.example.test';
+    expect(() => runtime(SEPARATE, { tenant: otherIssuer })).toThrow(
+      'aws_tenant_environment_conflict'
+    );
+    const otherId = { ...freshTenant(), tenantId: 'tenant-a' };
+    expect(() => runtime(SEPARATE, { tenant: otherId })).toThrow('aws_tenant_environment_conflict');
+    expect(() =>
+      createAwsSamlRuntime({
+        tenants: [freshTenant()],
+        platformAdmin: platform({ ...SEPARATE, adminUiOrigin: 'https://console.example.test' }),
+        freshIngress: { layout: SEPARATE, loginUiProxySecret: PROXY },
+      })
+    ).toThrow('aws_tenant_environment_conflict');
+    expect(() =>
+      runtime({
+        issuerOrigin: ISSUER,
+        loginUiOrigin: 'https://ui.example.test',
+        adminUiOrigin: 'https://ui.example.test',
+      })
+    ).toThrow('aws_setup_guided_hosts_ui_without_issuer');
   });
 });

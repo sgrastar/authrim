@@ -127,8 +127,15 @@ export async function lockSetupState(path) {
       await handle?.close();
       if (error.code !== 'EEXIST') throw error;
       const previous = await readSetupJson(lockPath, { privateFile: true });
-      if (previous.host !== owner.host || !Number.isSafeInteger(previous.pid) || previous.pid < 1)
-        throw new AwsSetupError('aws_setup_locked');
+      // An owner this host cannot name is never a live holder to wait for: it needs a person.
+      if (
+        typeof previous.host !== 'string' ||
+        previous.host === '' ||
+        !Number.isSafeInteger(previous.pid) ||
+        previous.pid < 1
+      )
+        throw new AwsSetupError('aws_setup_stale_lock_requires_review');
+      if (previous.host !== owner.host) throw new AwsSetupError('aws_setup_locked');
       try {
         process.kill(previous.pid, 0);
       } catch (probe) {

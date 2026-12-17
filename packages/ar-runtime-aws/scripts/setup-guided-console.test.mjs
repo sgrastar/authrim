@@ -1,26 +1,33 @@
 // The guided path's console host against the in-memory AWS (setup-guided.test-fake.mjs): the
 // zone in the account (the tool creates the validation and alias records), no zone (a manual
 // list, `domain-status`, and `run` waiting for the owner), explicit certificate ARNs, resume at
-// every new stage boundary, a conflicting record refused, and the origin-verify secret nowhere.
+// every new stage boundary, a conflicting record refused, the edge stack that serves the host,
+// and the origin-verify secret nowhere.
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { chmod, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { createAwsSetupCli } from './setup-aws-cli.mjs';
-import { readSetupJson } from './setup-execution-state.mjs';
+import { lockSetupState, readSetupJson } from './setup-execution-state.mjs';
 import { CONSOLE_RESOURCE_TYPES, consoleStaticBucketName } from './setup-console-config.mjs';
 import { guidedRunStages, runGuidedCommand } from './setup-guided.mjs';
+import { GUIDED_STAGES } from './setup-guided-console.mjs';
+import { EDGE_RESOURCE_TYPES } from './setup-guided-hosts.mjs';
+import { writeGuidedFile } from './setup-guided-layout.mjs';
 import { ensureZoneRecords, zoneChangeInSync } from './setup-guided-domain.mjs';
 import {
   ACCOUNT,
+  ADMIN_DISTRIBUTION,
   CONSOLE,
   createFakeAws,
   DISTRIBUTION,
   HOST,
   NAME,
   REGION,
+  TOKEN_FAMILY_ID,
   VALIDATION,
   ZONE_ID,
 } from './setup-guided.test-fake.mjs';
@@ -106,6 +113,15 @@ test('zone in the account: certificates, records, the console stack and readines
     await environment(t);
   const configured = await command(['configure', '--answers', answersPath]);
   assert.deepEqual(configured.domain, { host: HOST, mode: 'route53', hostedZoneId: ZONE_ID });
+  // One host serves the console, the issuer and the login UI (the defaults).
+  assert.deepEqual(configured.hosts, [
+    {
+      host: HOST,
+      roles: ['admin', 'issuer', 'login'],
+      mode: 'route53',
+      hostedZoneId: ZONE_ID,
+    },
+  ]);
   const config = await read('config.json');
   // Both certificates requested by the bootstrap identity, one per Region, DNS validation.
   const requests = calls('acm/request-certificate');
@@ -209,7 +225,6 @@ test('zone in the account: certificates, records, the console stack and readines
   assert.deepEqual(rolesParameters, {
     AssetPrefix: `${NAME}/`,
     AssetsBucketName: 'fresh-assets',
-    ConsoleCertificateArn: config.freshEnvironment.console.certificateArn,
     ConsoleStackName: `${NAME}-console`,
     OperatorRoleName: `${NAME}-bootstrap-operator`,
     OriginVerifySecretVersionId: consoleConfig.originVerifySecretVersionId,
@@ -244,15 +259,11 @@ test('zone in the account: certificates, records, the console stack and readines
   const consoleState = await read('console-state.json');
   const upload = consoleState.stages['console-upload'].receipt;
   assert.deepEqual(parameters, {
-    AdminApiDomainName: `d-abc123.execute-api.${REGION}.amazonaws.com`,
-    AdminApiOriginVerifySecretArn: consoleConfig.originVerifySecretArn,
-    AdminApiOriginVerifySecretVersionId: consoleConfig.originVerifySecretVersionId,
     ApiBackendUrl: CONSOLE,
     AssetsBucketName: 'fresh-assets',
     AuthrimIssuer: CONSOLE,
     ConsoleArtifactKey: upload.key,
     ConsoleArtifactObjectVersion: upload.versionId,
-    ConsoleCertificateArn: config.freshEnvironment.console.certificateArn,
     ConsoleOrigin: CONSOLE,
     ConsoleRoleArn: `arn:aws:iam::${ACCOUNT}:role/${NAME}-console-function`,
     StaticBucketName: BUCKET,
@@ -286,8 +297,48 @@ test('zone in the account: certificates, records, the console stack and readines
     ]
   );
   assert.ok(statics.every((call) => call.profile === undefined && call.input.IfNoneMatch === '*'));
-  // Readiness: the plan's own origin, nothing else.
-  assert.deepEqual([...new Set(fake.world.readyRequests)], [`${CONSOLE}/health/ready`]);
+  // The edge: by the bootstrap identity (no role), the edge template's resource types only, the
+  // one host for every role, the console's own origin-verify secret by ARN and version.
+  const [edge] = changeSet('edge');
+  assert.equal(edge.RoleARN, undefined);
+  assert.equal(edge.StackName, `${NAME}-edge`);
+  assert.deepEqual(edge.ResourceTypes, [...EDGE_RESOURCE_TYPES]);
+  assert.deepEqual(
+    Object.fromEntries(edge.Parameters.map((p) => [p.ParameterKey, p.ParameterValue])),
+    {
+      IssuerHost: HOST,
+      LoginHost: HOST,
+      AdminHost: HOST,
+      IssuerCertificateArn: consoleConfig.certificateArn,
+      AdminCertificateArn: '',
+      LoginCertificateArn: '',
+      IssuerApiDomainName: `d-abc123.execute-api.${REGION}.amazonaws.com`,
+      AdminApiDomainName: '',
+      OriginVerifySecretArn: consoleConfig.originVerifySecretArn,
+      OriginVerifySecretVersionId: consoleConfig.originVerifySecretVersionId,
+      ConsoleOriginDomainName: `consoleapi.execute-api.${REGION}.amazonaws.com`,
+      ConsoleStaticBucketName: BUCKET,
+      ConsoleStaticBucketDomainName: `${NAME}-console-static.s3.${REGION}.amazonaws.com`,
+    }
+  );
+  // Readiness: the plan's own origin, nothing else (the issuer is the same host here).
+  assert.deepEqual(
+    [...new Set(fake.world.readyRequests)],
+    [`${CONSOLE}/health/ready`, `${CONSOLE}/.well-known/jwks.json`]
+  );
+  // The tenant: bootstrapped, then enabled, for the layout's origins.
+  assert.equal(fake.world.tenant.phase, 'enabled');
+  assert.deepEqual(JSON.parse(fake.world.tenant.layout), {
+    issuerOrigin: CONSOLE,
+    loginUiOrigin: CONSOLE,
+  });
+  // The token family id the job recorded is guided.json's, the one the serving manifest names.
+  assert.equal(fake.world.tenant.tokenFamilyId, TOKEN_FAMILY_ID);
+  assert.deepEqual(JSON.parse(fake.world.tenant.deployment), {
+    issuerOrigin: CONSOLE,
+    loginUiOrigin: CONSOLE,
+    tokenFamilyId: TOKEN_FAMILY_ID,
+  });
   // Status reports the console; issue-admin now goes ahead.
   const status = await command(['status', '--name', NAME]);
   assert.equal(status.steps.console, 'complete');
@@ -325,14 +376,17 @@ test('zone in the account: certificates, records, the console stack and readines
     consoleBefore
   );
 
-  // The origin-verify secret: never read, so in no file, argv, progress line or error code.
-  const secret = fake.world.secretValues[0].awsAdminIngressVerifySecret;
-  for (const path of await filesUnder(home))
-    assert.ok(!(await readFile(path, 'utf8')).includes(secret), path);
-  for (const call of fake.world.calls) assert.ok(!call.args.join(' ').includes(secret));
-  assert.ok(!JSON.stringify(progress).includes(secret));
+  // The generated secrets: never read, so in no file, argv, progress line or error code.
+  for (const secret of Object.values(fake.world.secretValues[0])) {
+    for (const path of await filesUnder(home))
+      assert.ok(!(await readFile(path, 'utf8')).includes(secret), path);
+    for (const call of fake.world.calls) assert.ok(!call.args.join(' ').includes(secret));
+    assert.ok(!JSON.stringify(progress).includes(secret));
+  }
   assert.ok(!fake.world.calls.some((call) => call.action === 'get-secret-value'));
-  assert.ok(!('AdminApiOriginVerifySecret' in parameters));
+  assert.ok(
+    !('OriginVerifySecret' in Object.fromEntries(edge.Parameters.map((p) => [p.ParameterKey])))
+  );
 });
 
 test('no zone in the account: a manual list, domain-status, and run waiting for the owner', async (t) => {
@@ -364,6 +418,17 @@ test('no zone in the account: a manual list, domain-status, and run waiting for 
     distribution: null,
     resolves: false,
     ready: false,
+    hosts: [
+      {
+        host: HOST,
+        roles: ['admin', 'issuer', 'login'],
+        mode: 'manual',
+        certificates: { regional: 'PENDING_VALIDATION', global: 'PENDING_VALIDATION' },
+        distribution: null,
+        resolves: false,
+        ready: false,
+      },
+    ],
   });
   // run builds everything that does not need the certificates, then waits for them.
   await refused(['run', '--name', NAME], 'aws_setup_guided_run_timeout');
@@ -424,10 +489,10 @@ test('explicit certificate ARNs are used as is: nothing requested, no validation
     changeSet('workload')[0].Parameters.map((p) => [p.ParameterKey, p.ParameterValue])
   );
   assert.equal(workload.CertificateArn, regional);
-  const consoleParameters = Object.fromEntries(
-    changeSet('console')[0].Parameters.map((p) => [p.ParameterKey, p.ParameterValue])
+  const edgeParameters = Object.fromEntries(
+    changeSet('edge')[0].Parameters.map((p) => [p.ParameterKey, p.ParameterValue])
   );
-  assert.equal(consoleParameters.ConsoleCertificateArn, global);
+  assert.equal(edgeParameters.IssuerCertificateArn, global);
 });
 
 test('every new stage boundary is a resumable stopping point', async (t) => {
@@ -436,23 +501,25 @@ test('every new stage boundary is a resumable stopping point', async (t) => {
   const stages = guidedRunStages(await read('config.json'));
   assert.deepEqual(stages.slice(0, 1), ['domain']);
   assert.equal(stages[stages.indexOf('manifest') + 1], 'certificates');
-  assert.deepEqual(stages.slice(-7), [
+  assert.deepEqual(stages.slice(-12), [
     'console-bind',
     'console-package',
     'console-upload',
     'console',
     'console-static',
+    'edge',
     'console-dns',
+    'hosts-dns',
     'console-ready',
+    'tenant-bootstrap',
+    'tenant-enable',
+    'tenant-ready',
   ]);
   // The last stage is the end of the sequence (`complete`).
   for (const stage of stages.slice(0, -1).filter((name) => name !== 'complete')) {
     const result = await command(['run', '--name', NAME, '--through', stage]);
     assert.deepEqual(result, { status: 'inProgress', stage, name: NAME }, stage);
-    const file =
-      ['domain', 'certificates'].includes(stage) || stage.startsWith('console')
-        ? 'console-state.json'
-        : 'state.json';
+    const file = GUIDED_STAGES.includes(stage) ? 'console-state.json' : 'state.json';
     assert.equal((await read(file)).stages[stage].status, 'complete', stage);
   }
   assert.equal((await command(['run', '--name', NAME])).status, 'complete');
@@ -751,10 +818,12 @@ test('the origin-verify secret is its own secret; an interrupted configure reads
   assert.deepEqual(fake.world.secretReads, [configured.inputSecret.arn]);
   const [seed, verify] = fake.world.secretValues;
   assert.deepEqual(verify, { awsAdminIngressVerifySecret: seed.awsAdminIngressVerifySecret });
-  // The input secret keeps the job's three-key shape.
+  // The input secret holds the job's keys, the login UI's two generated values included.
   assert.deepEqual(Object.keys(seed).sort(), [
     'awsAdminIngressVerifySecret',
     'awsFlowRuntimeHmacSecret',
+    'awsLoginUiOriginVerifySecret',
+    'awsLoginUiProxySecret',
     'awsLookupReadKeys',
   ]);
   const config = await read('config.json');
@@ -766,24 +835,31 @@ test('the origin-verify secret is its own secret; an interrupted configure reads
     configured.originVerifySecret.arn,
     config.freshEnvironment.console.originVerifySecretArn
   );
-  // Neither value is on disk or in any argv.
+  // No value is on disk or in any argv.
   for (const path of await filesUnder(home)) {
     const text = await readFile(path, 'utf8');
-    assert.ok(!text.includes(seed.awsAdminIngressVerifySecret), path);
-    assert.ok(!text.includes(seed.awsFlowRuntimeHmacSecret), path);
+    for (const key of [
+      'awsAdminIngressVerifySecret',
+      'awsFlowRuntimeHmacSecret',
+      'awsLoginUiProxySecret',
+      'awsLoginUiOriginVerifySecret',
+    ])
+      assert.ok(!text.includes(seed[key]), `${path} ${key}`);
   }
   for (const call of fake.world.calls)
     assert.ok(!call.args.join(' ').includes(seed.awsAdminIngressVerifySecret));
-  // The console stacks only ever name the origin-verify secret.
+  // The console and edge stacks only ever name the origin-verify secret.
   assert.equal((await command(['run', '--name', NAME])).status, 'complete');
   const consoleStack = [...fake.world.changes.values()].find((change) => change.kind === 'console');
+  const edgeStack = [...fake.world.changes.values()].find((change) => change.kind === 'edge');
   const parameters = Object.fromEntries(
-    consoleStack.Parameters.map((p) => [p.ParameterKey, p.ParameterValue])
+    edgeStack.Parameters.map((p) => [p.ParameterKey, p.ParameterValue])
   );
   assert.equal(
-    parameters.AdminApiOriginVerifySecretArn,
+    parameters.OriginVerifySecretArn,
     config.freshEnvironment.console.originVerifySecretArn
   );
+  assert.ok(!JSON.stringify(edgeStack.Parameters).includes(config.freshEnvironment.inputSecretArn));
   const roles = [...fake.world.changes.values()].find((change) => change.kind === 'console-roles');
   assert.ok(!JSON.stringify(roles.Parameters).includes(config.freshEnvironment.inputSecretArn));
   assert.ok(
@@ -1030,4 +1106,419 @@ test('create-secret: the value on the child stdin only, through the real process
     await assert.rejects(aws('secretsmanager', 'get-secret-value', input), {
       code: 'aws_setup_operation_invalid',
     });
+});
+
+test('separate issuer and login hosts: certificates, the edge, aliases, a pending login host', async (t) => {
+  const ISSUER = 'auth.example.test';
+  const LOGIN = 'access.example.test';
+  const { fake, command, answersPath, read, calls, changeSet } = await environment(
+    t,
+    {},
+    { issuerOrigin: `https://${ISSUER}`, loginUiOrigin: `https://${LOGIN}` }
+  );
+  const configured = await command(['configure', '--answers', answersPath]);
+  assert.deepEqual(configured.hosts, [
+    { host: HOST, roles: ['admin'], mode: 'route53', hostedZoneId: ZONE_ID },
+    { host: ISSUER, roles: ['issuer'], mode: 'route53', hostedZoneId: ZONE_ID },
+    { host: LOGIN, roles: ['login'], mode: 'route53', hostedZoneId: ZONE_ID },
+  ]);
+  // Two certificates for the console and the issuer host, one (CloudFront) for the login host.
+  const requested = calls('acm/request-certificate').map((call) => [
+    call.input.DomainName,
+    call.args[call.args.indexOf('--region') + 1],
+  ]);
+  assert.deepEqual(requested, [
+    [HOST, REGION],
+    [HOST, 'us-east-1'],
+    [ISSUER, REGION],
+    [ISSUER, 'us-east-1'],
+    [LOGIN, 'us-east-1'],
+  ]);
+  const config = await read('config.json');
+  const { oidc } = config.freshEnvironment;
+  assert.equal(config.freshEnvironment.certificateArn, oidc.certificates.issuer.regional);
+  assert.equal(config.freshEnvironment.console.certificateArn, oidc.certificates.admin.global);
+  assert.deepEqual(Object.keys(oidc.certificates.login), ['global']);
+  // configure again: nothing new requested.
+  await command(['configure', '--answers', answersPath]);
+  assert.equal(calls('acm/request-certificate').length, 5);
+
+  assert.equal((await command(['run', '--name', NAME])).status, 'complete');
+  // The workload serves the issuer host and the console host, and reads its keys through KMS.
+  const workload = Object.fromEntries(
+    changeSet('workload')[0].Parameters.map((p) => [p.ParameterKey, p.ParameterValue])
+  );
+  assert.equal(workload.IssuerHost, ISSUER);
+  assert.equal(workload.CertificateArn, oidc.certificates.issuer.regional);
+  assert.equal(workload.AdminHost, HOST);
+  assert.equal(workload.AdminCertificateArn, oidc.certificates.admin.regional);
+  assert.match(workload.SigningKeyKmsKeyArn, /^arn:aws:kms:/u);
+  assert.equal(workload.KmsEndpointSecurityGroupId, 'sg-kms');
+  // The workload service role's rights for them: the console host's domain through the admin
+  // task roles stack, the KMS endpoint group's ingress through the bootstrap roles stack.
+  assert.equal(fake.parameters(`${NAME}-bootstrap-task`).AdminHost, HOST);
+  assert.equal(fake.parameters(`${NAME}-bootstrap`).KmsEndpointSecurityGroupId, 'sg-kms');
+  assert.match(
+    fake.parameters(`${NAME}-bootstrap`).DbBootstrapSigningKeyKmsKeyArn,
+    /^arn:aws:kms:/u
+  );
+  const edge = Object.fromEntries(
+    changeSet('edge')[0].Parameters.map((p) => [p.ParameterKey, p.ParameterValue])
+  );
+  assert.deepEqual(
+    {
+      IssuerHost: edge.IssuerHost,
+      LoginHost: edge.LoginHost,
+      AdminHost: edge.AdminHost,
+      IssuerCertificateArn: edge.IssuerCertificateArn,
+      AdminCertificateArn: edge.AdminCertificateArn,
+      LoginCertificateArn: edge.LoginCertificateArn,
+      AdminApiDomainName: edge.AdminApiDomainName,
+    },
+    {
+      IssuerHost: ISSUER,
+      LoginHost: LOGIN,
+      AdminHost: HOST,
+      IssuerCertificateArn: oidc.certificates.issuer.global,
+      AdminCertificateArn: oidc.certificates.admin.global,
+      LoginCertificateArn: oidc.certificates.login.global,
+      AdminApiDomainName: `d-admin1.execute-api.${REGION}.amazonaws.com`,
+    }
+  );
+  // Each host's aliases go to its own distribution; the login host has none at this stage.
+  const aliases = fake.world.zone.records
+    .filter((record) => record.Type === 'A')
+    .map((record) => [record.Name, record.AliasTarget.DNSName]);
+  assert.deepEqual(aliases, [
+    [`${HOST}.`, `${ADMIN_DISTRIBUTION}.`],
+    [`${ISSUER}.`, `${DISTRIBUTION}.`],
+  ]);
+  assert.ok(
+    !fake.world.zone.records.some(
+      (record) => record.Name === `${LOGIN}.` && record.Type !== 'CNAME'
+    )
+  );
+  const state = await read('console-state.json');
+  assert.deepEqual(state.stages.edge.pending, [{ host: LOGIN, pending: 'login_host_pending' }]);
+  assert.deepEqual(
+    state.stages['hosts-dns'].hosts.map((item) => [item.host, item.distribution ?? item.pending]),
+    [
+      [ISSUER, DISTRIBUTION],
+      [LOGIN, 'login_host_pending'],
+    ]
+  );
+  // The tenant is checked on the issuer host only; the login host is not waited for.
+  assert.deepEqual(
+    [...new Set(fake.world.readyRequests)],
+    [
+      `${CONSOLE}/health/ready`,
+      `https://${ISSUER}/health/ready`,
+      `https://${ISSUER}/.well-known/jwks.json`,
+    ]
+  );
+  const status = await command(['status', '--name', NAME]);
+  assert.equal(status.steps.tenant, 'complete');
+  assert.equal(status.steps.loginHost, 'pending');
+  const domainStatus = await command(['domain-status', '--name', NAME]);
+  assert.deepEqual(
+    domainStatus.hosts.map((item) => [item.host, item.distribution, item.pending]),
+    [
+      [HOST, ADMIN_DISTRIBUTION, undefined],
+      [ISSUER, DISTRIBUTION, undefined],
+      [LOGIN, null, 'login_host_pending'],
+    ]
+  );
+  // Every Route 53 and ACM call stayed inside its own host's scope.
+  for (const call of fake.world.calls.filter((c) => c.service === 'acm'))
+    if (call.input.DomainName) assert.ok([HOST, ISSUER, LOGIN].includes(call.input.DomainName));
+});
+
+test('a console host of its own needs the admin task roles stack, which carries its domain right', async (t) => {
+  const ISSUER = 'auth.example.test';
+  const { fake, command, refused, answersPath, directory, read } = await environment(
+    t,
+    {},
+    { issuerOrigin: `https://${ISSUER}` }
+  );
+  await command(['configure', '--answers', answersPath]);
+  // The configuration an older setup wrote: no admin task roles stack.
+  const config = await read('config.json');
+  const { adminTaskRoles: _roles, ...stacks } = config.stacks;
+  await writeGuidedFile(join(directory, 'config.json'), { ...config, stacks });
+  const changes = fake.world.changes.size;
+  await refused(['run', '--name', NAME], 'aws_setup_config_invalid');
+  // Refused before any AWS change.
+  assert.equal(fake.world.changes.size, changes);
+});
+
+test('the tenant: bootstrap and enable are resumable, readiness waits', async (t) => {
+  const { fake, command, refused, answersPath, read } = await environment(t);
+  await command(['configure', '--answers', answersPath]);
+  // The bootstrap refuses: the run stops there, the console already answers.
+  fake.world.tenantRefusal = { 'tenant-bootstrap': 'aws_tenant_bootstrap_incomplete' };
+  await refused(['run', '--name', NAME], 'aws_tenant_bootstrap_incomplete');
+  const blocked = await read('console-state.json');
+  assert.equal(blocked.currentStage, 'tenant-bootstrap');
+  assert.equal(blocked.status, 'blocked');
+  let status = await command(['status', '--name', NAME]);
+  assert.equal(status.steps.console, 'complete');
+  assert.equal(status.steps.tenant, 'blocked');
+  // The administrator's link does not wait for the tenant.
+  assert.equal(
+    (await command(['issue-admin', '--name', NAME, '--email', 'first@example.test'])).status,
+    'issued'
+  );
+  fake.world.tenantRefusal = undefined;
+  // Enabled, but the key set holds an encryption key: tenant-ready keeps waiting.
+  fake.world.jwks = { keys: [{ kty: 'RSA', kid: 'enc-1', use: 'enc' }] };
+  await refused(['run', '--name', NAME], 'aws_setup_guided_run_timeout');
+  const waiting = await read('console-state.json');
+  assert.equal(waiting.currentStage, 'tenant-ready');
+  assert.equal(waiting.stages['tenant-enable'].status, 'complete');
+  status = await command(['status', '--name', NAME]);
+  assert.equal(status.steps.tenant, 'inProgress');
+  // An empty key set waits too.
+  fake.world.jwks = { keys: [] };
+  await refused(['run', '--name', NAME], 'aws_setup_guided_run_timeout');
+  fake.world.jwks = { keys: [{ kty: 'EC', kid: 'sig-1', use: 'sig' }] };
+  const calls = fake.world.tenant.calls.length;
+  assert.equal((await command(['run', '--name', NAME])).status, 'complete');
+  // Resumed at tenant-ready: no bootstrap or enable sent again.
+  assert.deepEqual(fake.world.tenant.calls.slice(calls), []);
+  assert.equal((await command(['status', '--name', NAME])).steps.tenant, 'complete');
+  // A later run asks nothing of the tenant.
+  assert.equal((await command(['run', '--name', NAME])).status, 'complete');
+  assert.equal(fake.world.tenant.calls.length, calls);
+  // finalize never runs the tenant stages again.
+  fake.world.admin.enrolled = true;
+  await command(['close-admin', '--name', NAME]);
+  await command(['finalize', '--name', NAME]);
+  assert.equal(fake.world.tenant.calls.length, calls);
+});
+
+test('while a run waits for the tenant, the administrator commands and another run go through', async (t) => {
+  const { fake, home, command, answersPath, read } = await environment(t);
+  await command(['configure', '--answers', answersPath]);
+  await command(['run', '--name', NAME, '--through', 'console-ready']);
+  // Enabled, but the issuer host does not answer for the tenant yet: tenant-ready waits.
+  fake.world.jwks = { keys: [] };
+  let clock = 0;
+  const during = [];
+  const dependencies = {
+    ...fake.dependencies(home, []),
+    now: () => clock,
+    // Between two observations of the waiting run, with the run still in progress.
+    sleep: async (ms) => {
+      clock += ms;
+      if (during.length > 0) return;
+      const waiting = await read('console-state.json');
+      assert.equal(waiting.currentStage, 'tenant-ready');
+      during.push(
+        (await command(['issue-admin', '--name', NAME, '--email', 'first@example.test'])).status,
+        (await command(['admin-status', '--name', NAME])).status
+      );
+      // Another run meanwhile: the stages the first run completed are not sent again.
+      const calls = fake.world.tenant.calls.length;
+      assert.equal(
+        (await command(['run', '--name', NAME, '--through', 'tenant-enable'])).status,
+        'inProgress'
+      );
+      assert.equal(fake.world.tenant.calls.length, calls);
+      // Now the issuer host answers for the tenant.
+      fake.world.jwks = { keys: [{ kty: 'EC', kid: 'sig-1', use: 'sig' }] };
+    },
+    timeoutMs: 30 * 60_000,
+  };
+  const result = await runGuidedCommand(['run', '--name', NAME], { root, home, dependencies });
+  assert.equal(result.status, 'complete');
+  assert.deepEqual(during, ['issued', 'admin-status']);
+  const state = await read('console-state.json');
+  assert.equal(state.status, 'complete');
+  for (const stage of ['tenant-bootstrap', 'tenant-enable', 'tenant-ready'])
+    assert.equal(state.stages[stage].status, 'complete');
+  assert.equal((await command(['status', '--name', NAME])).steps.tenant, 'complete');
+});
+
+test('while a run waits for the tenant, a lock another command holds at its next observation only delays it', async (t) => {
+  const { fake, home, directory, command, answersPath, read } = await environment(t);
+  await command(['configure', '--answers', answersPath]);
+  await command(['run', '--name', NAME, '--through', 'console-ready']);
+  fake.world.jwks = { keys: [] };
+  let clock = 0;
+  let sleeps = 0;
+  let unlock;
+  const progress = [];
+  const dependencies = {
+    ...fake.dependencies(home, progress),
+    now: () => clock,
+    sleep: async (ms) => {
+      clock += ms;
+      sleeps += 1;
+      // After the first observation another command takes the lock and keeps it across the
+      // next observation; it lets go before the third, and the tenant answers by then.
+      if (sleeps === 1) unlock = await lockSetupState(join(directory, 'guided.json'));
+      if (sleeps === 2) {
+        await unlock();
+        fake.world.jwks = { keys: [{ kty: 'EC', kid: 'sig-1', use: 'sig' }] };
+      }
+    },
+    timeoutMs: 30 * 60_000,
+  };
+  const result = await runGuidedCommand(['run', '--name', NAME], { root, home, dependencies });
+  assert.equal(result.status, 'complete');
+  assert.equal(sleeps, 2);
+  // The observation that found the lock reported the stage it was waiting at.
+  assert.deepEqual(
+    progress.filter((line) => line.status === 'waiting').map((line) => line.stage),
+    ['tenant-ready', 'tenant-ready']
+  );
+  assert.equal((await read('console-state.json')).status, 'complete');
+  assert.deepEqual(
+    (await readdir(directory)).filter((name) => name.endsWith('.lock')),
+    []
+  );
+});
+
+test('while a run waits for the tenant, a stale or unreadable lock still stops it', async (t) => {
+  const { fake, home, directory, command, answersPath } = await environment(t);
+  await command(['configure', '--answers', answersPath]);
+  await command(['run', '--name', NAME, '--through', 'console-ready']);
+  fake.world.jwks = { keys: [] };
+  const child = spawn(process.execPath, ['-e', '']);
+  const pid = child.pid;
+  await new Promise((resolve) => child.on('exit', resolve));
+  const lockPath = join(directory, 'guided.json.lock');
+  for (const [content, code] of [
+    [JSON.stringify({ host: hostname(), pid, token: 'x' }), 'aws_setup_stale_lock_requires_review'],
+    ['{not json', 'aws_setup_json_invalid'],
+    ['{}', 'aws_setup_stale_lock_requires_review'],
+    [
+      JSON.stringify({ host: hostname(), pid: 0, token: 'x' }),
+      'aws_setup_stale_lock_requires_review',
+    ],
+  ]) {
+    let clock = 0;
+    const dependencies = {
+      ...fake.dependencies(home, []),
+      now: () => clock,
+      sleep: async (ms) => {
+        clock += ms;
+        await writeFile(lockPath, content, { mode: 0o600 });
+      },
+      timeoutMs: 30 * 60_000,
+    };
+    await assert.rejects(
+      runGuidedCommand(['run', '--name', NAME], { root, home, dependencies }),
+      (error) => {
+        assert.equal(error.code, code);
+        return true;
+      }
+    );
+    await rm(lockPath);
+  }
+});
+
+test('tenant-enable: a readiness refusal is reported by its code; a skipped bootstrap is refused', async (t) => {
+  const { fake, command, refused, answersPath } = await environment(t);
+  await command(['configure', '--answers', answersPath]);
+  await command(['run', '--name', NAME, '--through', 'tenant-bootstrap']);
+  assert.equal(fake.world.tenant.phase, 'prepared');
+  fake.world.tenantRefusal = { 'tenant-enable': 'aws_login_client_unavailable' };
+  await refused(['run', '--name', NAME], 'aws_login_client_unavailable');
+  // Only the job's own code passes: any other text of the message does not.
+  fake.world.tenantRefusal = { 'tenant-enable': 'something else entirely' };
+  await refused(['run', '--name', NAME], 'aws_setup_maintenance_invocation_failed');
+  fake.world.tenantRefusal = undefined;
+  // The tenant was put back to bootstrapping by someone: enable refuses rather than guess.
+  fake.world.tenant.phase = 'bootstrapping';
+  await refused(['run', '--name', NAME], 'aws_tenant_bootstrap_incomplete');
+  // An answer the tool does not know is refused.
+  fake.world.tenant.phase = 'unknown';
+  await refused(['run', '--name', NAME], 'aws_setup_guided_tenant_status_invalid');
+});
+
+test("tenant-bootstrap: a token family id in guided.json other than the plan's is refused before the job is asked", async (t) => {
+  const { fake, command, refused, answersPath, directory } = await environment(t);
+  await command(['configure', '--answers', answersPath]);
+  await command(['run', '--name', NAME, '--through', 'console-ready']);
+  const guidedPath = join(directory, 'guided.json');
+  const record = await readSetupJson(guidedPath, { privateFile: true });
+  await chmod(guidedPath, 0o600);
+  await writeFile(
+    guidedPath,
+    JSON.stringify({
+      ...record,
+      oidc: { ...record.oidc, tokenFamilyId: 'OtherFamilyIdFixture00' },
+    }),
+    { mode: 0o600 }
+  );
+  const calls = fake.world.tenant.calls.length;
+  await refused(['run', '--name', NAME], 'aws_setup_guided_tenant_token_family_invalid');
+  assert.deepEqual(fake.world.tenant.calls.slice(calls), ['tenant-status']);
+  assert.equal(fake.world.tenant.deployment, undefined);
+});
+
+test('an environment configured before the public hosts existed is refused, never updated', async (t) => {
+  const { command, refused, answersPath, directory } = await environment(t);
+  await command(['configure', '--answers', answersPath]);
+  // guided.json without its `oidc` block: configure refuses before writing anything.
+  const guidedPath = join(directory, 'guided.json');
+  const record = await readSetupJson(guidedPath, { privateFile: true });
+  const { oidc: _oidc, ...older } = record;
+  await chmod(guidedPath, 0o600);
+  await writeFile(guidedPath, JSON.stringify(older), { mode: 0o600 });
+  await refused(
+    ['configure', '--answers', answersPath],
+    'aws_setup_guided_environment_predates_oidc'
+  );
+  await writeFile(guidedPath, JSON.stringify(record), { mode: 0o600 });
+  // A config without the block: every later command refuses.
+  const configPath = join(directory, 'config.json');
+  const config = await readSetupJson(configPath, { privateFile: true });
+  const { oidc: _hosts, ...environment_ } = config.freshEnvironment;
+  await writeFile(configPath, JSON.stringify({ ...config, freshEnvironment: environment_ }), {
+    mode: 0o600,
+  });
+  await refused(['run', '--name', NAME], 'aws_setup_guided_environment_predates_oidc');
+  await refused(['status', '--name', NAME], 'aws_setup_guided_environment_predates_oidc');
+});
+
+test('derive with issuer and login hosts: each host looked up in its own scope, nothing written', async (t) => {
+  const env = await environment(t);
+  const base = ['derive', '--bootstrap-profile', 'bootstrap', '--region', REGION];
+  const derived = await env.command([
+    ...base,
+    '--console-host',
+    HOST,
+    '--issuer-host',
+    'auth.example.test',
+  ]);
+  assert.equal(derived.dns, 'automatic');
+  assert.deepEqual(derived.hosts, [
+    {
+      host: HOST,
+      roles: ['admin'],
+      dns: 'automatic',
+      hostedZone: { id: ZONE_ID, name: 'example.test' },
+    },
+    {
+      host: 'auth.example.test',
+      roles: ['issuer', 'login'],
+      dns: 'automatic',
+      hostedZone: { id: ZONE_ID, name: 'example.test' },
+    },
+  ]);
+  // Without the console host, or with a layout the host map refuses.
+  await env.refused(
+    [...base, '--issuer-host', 'auth.example.test'],
+    'aws_setup_guided_arguments_invalid'
+  );
+  await env.refused(
+    [...base, '--console-host', HOST, '--issuer-host', 'auth.example.test', '--login-host', HOST],
+    'aws_setup_guided_hosts_ui_without_issuer'
+  );
+  assert.deepEqual(
+    await readdir(env.home).then((names) => names.filter((n) => n !== 'answers.json')),
+    []
+  );
 });

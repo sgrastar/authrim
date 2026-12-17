@@ -169,16 +169,16 @@ export function freshEnvironmentRunbook({ plan, planSha256, state, paths }) {
         'The guided path (setup-guided.mjs run) does this step itself. Otherwise deploy (or ' +
         'update) the admin console stack (deploy/admin-console-workload.yaml; it holds no IAM ' +
         'resource, so first deploy deploy/admin-console-function-role.yaml and pass its ' +
-        'ConsoleRoleArn) with ' +
-        'ConsoleOrigin, its us-east-1 ConsoleCertificateArn, AdminApiDomainName and the origin ' +
-        'secret: preferably AdminApiOriginVerifySecretArn and AdminApiOriginVerifySecretVersionId ' +
-        '(a secret holding only the awsAdminIngressVerifySecret key, with the same value as your ' +
-        'input secret; not the input secret itself, whose other keys the stack role must not ' +
-        'read), or the ' +
-        'NoEcho AdminApiOriginVerifySecret value (this tooling never reads it). Then point the ' +
-        'console host DNS at the distribution. ' +
-        '/api/admin/* then reaches the serving function on the console host itself; requests ' +
-        'that reach API Gateway without CloudFront are refused.',
+        'ConsoleRoleArn) with ConsoleOrigin, then the public host edge stack ' +
+        '(deploy/public-host-edge.yaml) with the hosts, their us-east-1 certificates, ' +
+        'IssuerApiDomainName (and AdminApiDomainName for a separate console host), the console ' +
+        "stack's ConsoleOriginDomainName and static bucket outputs, and the origin secret: " +
+        'preferably OriginVerifySecretArn and OriginVerifySecretVersionId (a secret holding only ' +
+        'the awsAdminIngressVerifySecret key, with the same value as your input secret; not the ' +
+        'input secret itself, whose other keys the stack role must not read), or the NoEcho ' +
+        'OriginVerifySecret value (this tooling never reads it). Then point each host at its ' +
+        'distribution. /api/admin/* then reaches the serving function on the console host ' +
+        'itself; requests that reach API Gateway without CloudFront are refused.',
       consoleOrigin: adminApi.origin,
       adminApiDomainName: regionalDomain,
     },

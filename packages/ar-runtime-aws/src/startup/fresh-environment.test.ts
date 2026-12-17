@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
 import type { DatabaseAdapter } from '@authrim/ar-lib-core/db/adapter';
 import { canonicalRestoreJson } from '../import/restore-evidence';
+import { AWS_RUNTIME_STAGE, AWS_RUNTIME_STAGES } from '../stage';
 import type { PostgresQueryClient } from '../storage/postgres-transient-state';
 import { loadAwsFreshEnvironmentDeployment, type AwsAssetReader } from './aws-assets';
 import {
@@ -46,6 +47,31 @@ const secret = {
   adminIngressVerifySecret: 'V'.repeat(43),
   flowHmacSecret: 'synthetic-flow-key-with-at-least-32-bytes',
   lookupReadKeys: [{ generation: 1, secret: 'synthetic-lookup-key-with-at-least-32-bytes' }],
+};
+const ISSUER = 'https://id.example.test';
+const LOGIN = 'https://login.example.test';
+const FAMILY_ID = 'AbCdEfGhIjKlMnOpQrStUv';
+const KMS_KEY = 'arn:aws:kms:ap-northeast-1:123456789012:key/11111111-2222-3333-4444-555555555555';
+const oidcBlock = (overrides: Record<string, unknown> = {}) => ({
+  formatVersion: 1,
+  tenantId: 'default',
+  issuerOrigin: ISSUER,
+  loginUiOrigin: LOGIN,
+  adminUiOrigin: ADMIN,
+  tokenFamilyId: FAMILY_ID,
+  keyState: { kmsKeyArn: KMS_KEY },
+  stage: AWS_RUNTIME_STAGE,
+  ...overrides,
+});
+const oidcFreshManifest = (overrides: Record<string, unknown> = {}) => ({
+  ...freshManifest(),
+  oidc: oidcBlock(overrides),
+});
+const tenantSecrets = {
+  tenantCoreEndUserDatabaseUrl: url('authrim_core_end_user', 'authrim_core'),
+  adminSettingsReaderDatabaseUrl: url('authrim_admin_settings_reader', 'authrim_admin'),
+  loginUiProxySecret: 'P'.repeat(43),
+  loginUiOriginVerifySecret: 'L'.repeat(43),
 };
 const OWNER_URLS = [
   secret.coreDatabaseUrl,
@@ -159,6 +185,80 @@ describe('parseAwsFreshEnvironmentManifest', () => {
     expect(() => parseAwsSamlDeploymentManifest(JSON.stringify(freshManifest()))).toThrow(
       'aws_deployment_config_invalid'
     );
+  });
+
+  describe('the oidc block', () => {
+    it('is optional, and accepted exactly as written', () => {
+      expect(parse(freshManifest()).oidc).toBeUndefined();
+      expect(parse(oidcFreshManifest())).toEqual(oidcFreshManifest());
+      expect(parse(oidcFreshManifest({ loginUiOrigin: ISSUER })).oidc?.loginUiOrigin).toBe(ISSUER);
+    });
+
+    it.each([
+      ['no formatVersion', (o: Record<string, unknown>) => delete o.formatVersion],
+      ['another formatVersion', (o: Record<string, unknown>) => (o.formatVersion = 2)],
+      ['another tenant', (o: Record<string, unknown>) => (o.tenantId = 'tenant-a')],
+      ['no issuer', (o: Record<string, unknown>) => delete o.issuerOrigin],
+      [
+        'an http issuer',
+        (o: Record<string, unknown>) => (o.issuerOrigin = 'http://id.example.test'),
+      ],
+      ['an issuer with a path', (o: Record<string, unknown>) => (o.issuerOrigin = `${ISSUER}/x`)],
+      ['an issuer with a slash', (o: Record<string, unknown>) => (o.issuerOrigin = `${ISSUER}/`)],
+      [
+        'an issuer with credentials',
+        (o: Record<string, unknown>) => (o.issuerOrigin = 'https://u:p@id.example.test'),
+      ],
+      [
+        'a non-canonical issuer',
+        (o: Record<string, unknown>) => (o.issuerOrigin = 'https://ID.example.test'),
+      ],
+      ['no login origin', (o: Record<string, unknown>) => delete o.loginUiOrigin],
+      [
+        'a login origin with a query',
+        (o: Record<string, unknown>) => (o.loginUiOrigin = 'https://login.example.test?x=1'),
+      ],
+      ['no admin origin', (o: Record<string, unknown>) => delete o.adminUiOrigin],
+      [
+        'an admin origin other than the console',
+        (o: Record<string, unknown>) => (o.adminUiOrigin = 'https://other.example.test'),
+      ],
+      ['a login UI on the console host', (o: Record<string, unknown>) => (o.loginUiOrigin = ADMIN)],
+      ['no keyState', (o: Record<string, unknown>) => delete o.keyState],
+      [
+        'an unknown keyState key',
+        (o: Record<string, unknown>) => (o.keyState = { kmsKeyArn: KMS_KEY, extra: 1 }),
+      ],
+      [
+        'a key alias',
+        (o: Record<string, unknown>) => (o.keyState = { kmsKeyArn: 'alias/authrim' }),
+      ],
+      [
+        'a key ARN of another service',
+        (o: Record<string, unknown>) =>
+          (o.keyState = { kmsKeyArn: KMS_KEY.replace(':kms:', ':s3:') }),
+      ],
+      ['no stage', (o: Record<string, unknown>) => delete o.stage],
+      ['an unknown stage', (o: Record<string, unknown>) => (o.stage = 'Z')],
+      ['an unknown key', (o: Record<string, unknown>) => (o.extra = true)],
+      ['an array', (o: Record<string, unknown>) => (o.keyState = [])],
+    ])('refuses %s', (_name, mutate) => {
+      const value = oidcFreshManifest();
+      mutate(value.oidc);
+      expect(() => parse(value)).toThrow('aws_deployment_config_invalid');
+    });
+
+    it('refuses a token family that is not configured, by its own code', () => {
+      for (const tokenFamilyId of ['unset', 'short', `${FAMILY_ID},${FAMILY_ID}`, '', 7])
+        expect(() => parse(oidcFreshManifest({ tokenFamilyId }))).toThrow(
+          /^token_family_id_invalid$/u
+        );
+    });
+
+    it('refuses a stage other than the one this build serves, by its own code', () => {
+      for (const stage of AWS_RUNTIME_STAGES.filter((value) => value !== AWS_RUNTIME_STAGE))
+        expect(() => parse(oidcFreshManifest({ stage }))).toThrow(/^aws_runtime_stage_mismatch$/u);
+    });
   });
 });
 
@@ -275,6 +375,193 @@ describe('loadAwsFreshEnvironmentDeployment', () => {
       )
     ).rejects.toThrow('aws_deployment_load_failed');
     expect(value.loadEnvironment).not.toHaveBeenCalled();
+  });
+
+  describe('the tenant runtime readers', () => {
+    const readers = {
+      tenantCoreEndUserDatabaseUrl: url('authrim_core_end_user', 'authrim_core'),
+      adminSettingsReaderDatabaseUrl: url('authrim_admin_settings_reader', 'authrim_admin'),
+    };
+    const load = (secretValue: unknown) => {
+      const value = assets(freshManifest(), secretValue);
+      return {
+        value,
+        result: loadAwsFreshEnvironmentDeployment(
+          value as unknown as Parameters<typeof loadAwsFreshEnvironmentDeployment>[0]
+        ),
+      };
+    };
+
+    it('are optional, and when stored are checked but not handed on yet', async () => {
+      const without = load(secret);
+      await without.result;
+      const { value, result } = load({ ...secret, ...readers });
+      await result;
+      expect(value.loadEnvironment.mock.calls[0][0]).toEqual(
+        without.value.loadEnvironment.mock.calls[0][0]
+      );
+      const serialized = JSON.stringify(value.loadEnvironment.mock.calls[0][0]);
+      for (const stored of Object.values(readers)) expect(serialized).not.toContain(stored);
+    });
+
+    it.each([
+      [
+        'only the end-user role',
+        { tenantCoreEndUserDatabaseUrl: readers.tenantCoreEndUserDatabaseUrl },
+      ],
+      [
+        'only the settings reader',
+        { adminSettingsReaderDatabaseUrl: readers.adminSettingsReaderDatabaseUrl },
+      ],
+      [
+        'an end-user role that is the Core owner',
+        { ...readers, tenantCoreEndUserDatabaseUrl: secret.coreDatabaseUrl },
+      ],
+      [
+        'a settings reader that is the Admin owner',
+        { ...readers, adminSettingsReaderDatabaseUrl: secret.adminDatabaseOwnerUrl },
+      ],
+      [
+        'an end-user role that is the Core reader',
+        { ...readers, tenantCoreEndUserDatabaseUrl: secret.adminCoreDatabaseUrl },
+      ],
+      [
+        'a settings reader that is the Admin runtime role',
+        { ...readers, adminSettingsReaderDatabaseUrl: secret.adminDatabaseUrl },
+      ],
+      [
+        'one user for both',
+        {
+          tenantCoreEndUserDatabaseUrl: url('authrim_tenant_reader', 'authrim_core'),
+          adminSettingsReaderDatabaseUrl: url('authrim_tenant_reader', 'authrim_admin'),
+        },
+      ],
+      [
+        'an end-user role on the Admin database',
+        { ...readers, tenantCoreEndUserDatabaseUrl: url('authrim_core_end_user', 'authrim_admin') },
+      ],
+      [
+        'a settings reader on the Core database',
+        {
+          ...readers,
+          adminSettingsReaderDatabaseUrl: url('authrim_admin_settings_reader', 'authrim_core'),
+        },
+      ],
+      [
+        'a URL without TLS verification',
+        {
+          ...readers,
+          tenantCoreEndUserDatabaseUrl:
+            'postgres://authrim_core_end_user:secret@db.example.test/authrim_core',
+        },
+      ],
+    ])('refuses %s', async (_name, extra) => {
+      const { value, result } = load({ ...secret, ...extra });
+      await expect(result).rejects.toThrow('aws_deployment_load_failed');
+      expect(value.loadEnvironment).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('the tenant runtime', () => {
+    const load = (manifestValue: unknown, secretValue: unknown) => {
+      const value = assets(manifestValue, JSON.parse(JSON.stringify(secretValue)));
+      return {
+        value,
+        result: loadAwsFreshEnvironmentDeployment(
+          value as unknown as Parameters<typeof loadAwsFreshEnvironmentDeployment>[0]
+        ),
+      };
+    };
+
+    it('hands on the oidc block with the two readers, the flow key and the login UI secret', async () => {
+      const { value, result } = load(oidcFreshManifest(), { ...secret, ...tenantSecrets });
+      await result;
+      const input = value.loadEnvironment.mock.calls[0][0];
+      expect(input.tenant).toEqual({
+        manifest: oidcBlock(),
+        coreEndUserDatabaseUrl: tenantSecrets.tenantCoreEndUserDatabaseUrl,
+        settingsReaderDatabaseUrl: tenantSecrets.adminSettingsReaderDatabaseUrl,
+        flowHmacSecret: secret.flowHmacSecret,
+        loginUiProxySecret: tenantSecrets.loginUiProxySecret,
+      });
+      const serialized = JSON.stringify(input);
+      for (const owner of OWNER_URLS) expect(serialized).not.toContain(owner);
+      expect(serialized).not.toContain(tenantSecrets.loginUiOriginVerifySecret);
+      expect(serialized).not.toContain(secret.backupPassphrase);
+    });
+
+    it('hands on no tenant without the oidc block, whatever the secret holds', async () => {
+      const { value, result } = load(freshManifest(), { ...secret, ...tenantSecrets });
+      await result;
+      const input = value.loadEnvironment.mock.calls[0][0];
+      expect(input.tenant).toBeUndefined();
+      expect(JSON.stringify(input)).not.toContain(tenantSecrets.loginUiProxySecret);
+    });
+
+    it.each([
+      ['no end-user role', { tenantCoreEndUserDatabaseUrl: undefined }],
+      ['no settings reader', { adminSettingsReaderDatabaseUrl: undefined }],
+      ['no login UI secret', { loginUiProxySecret: undefined }],
+      ['no login UI origin secret', { loginUiOriginVerifySecret: undefined }],
+    ])('refuses the oidc block with %s', async (_name, change) => {
+      const { value, result } = load(oidcFreshManifest(), {
+        ...secret,
+        ...tenantSecrets,
+        ...change,
+      });
+      await expect(result).rejects.toThrow('aws_deployment_load_failed');
+      expect(value.loadEnvironment).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['only the login UI secret', { loginUiProxySecret: tenantSecrets.loginUiProxySecret }],
+      [
+        'only the login UI origin secret',
+        { loginUiOriginVerifySecret: tenantSecrets.loginUiOriginVerifySecret },
+      ],
+      ['a short login UI secret', { ...tenantSecrets, loginUiProxySecret: 'P'.repeat(42) }],
+      [
+        'a login UI secret with other characters',
+        { ...tenantSecrets, loginUiProxySecret: `${'P'.repeat(42)}+` },
+      ],
+      [
+        'the console ingress secret as the login UI origin secret',
+        { ...tenantSecrets, loginUiOriginVerifySecret: secret.adminIngressVerifySecret },
+      ],
+      [
+        'the console ingress secret as the login UI secret',
+        { ...tenantSecrets, loginUiProxySecret: secret.adminIngressVerifySecret },
+      ],
+      [
+        'one value for both login UI secrets',
+        { ...tenantSecrets, loginUiOriginVerifySecret: tenantSecrets.loginUiProxySecret },
+      ],
+      [
+        'an end-user role that is the Core owner',
+        { ...tenantSecrets, tenantCoreEndUserDatabaseUrl: secret.coreDatabaseUrl },
+      ],
+      [
+        'a settings reader that is the Admin owner',
+        { ...tenantSecrets, adminSettingsReaderDatabaseUrl: secret.adminDatabaseOwnerUrl },
+      ],
+    ])('refuses %s', async (_name, extra) => {
+      for (const manifestValue of [freshManifest(), oidcFreshManifest()]) {
+        const { value, result } = load(manifestValue, { ...secret, ...extra });
+        await expect(result).rejects.toThrow('aws_deployment_load_failed');
+        expect(value.loadEnvironment).not.toHaveBeenCalled();
+      }
+    });
+
+    it('passes the named manifest codes on', async () => {
+      const family = load(oidcFreshManifest({ tokenFamilyId: 'unset' }), {
+        ...secret,
+        ...tenantSecrets,
+      });
+      await expect(family.result).rejects.toThrow(/^token_family_id_invalid$/u);
+      const other = AWS_RUNTIME_STAGES.find((value) => value !== AWS_RUNTIME_STAGE);
+      const stage = load(oidcFreshManifest({ stage: other }), { ...secret, ...tenantSecrets });
+      await expect(stage.result).rejects.toThrow(/^aws_runtime_stage_mismatch$/u);
+    });
   });
 
   it('refuses a manifest whose bytes are not the pinned ones', async () => {
@@ -395,5 +682,121 @@ describe('loadAwsFreshEnvironment', () => {
     );
     for (const db of harness.opened) expect(db.close).toHaveBeenCalledTimes(1);
     expect(harness.end).toHaveBeenCalledTimes(1);
+  });
+
+  describe('with the tenant runtime', () => {
+    function tenantHarness(options: { seeded?: boolean } = {}) {
+      const harness = loaderHarness(options);
+      const tenantDbs: Array<DatabaseAdapter & { url: string; close: ReturnType<typeof vi.fn> }> =
+        [];
+      const createTenantDatabase = vi.fn((connectionString: string) => {
+        const db = {
+          url: connectionString,
+          getType: () => 'postgres',
+          queryOne: vi.fn(async () => null),
+          query: vi.fn(async () => []),
+          close: vi.fn(async () => undefined),
+        } as unknown as DatabaseAdapter & { url: string; close: ReturnType<typeof vi.fn> };
+        tenantDbs.push(db);
+        return db;
+      });
+      const tenantEnd = vi.fn(async () => undefined);
+      const tenantStateQuery = vi.fn(async () => ({ rows: [], rowCount: null }));
+      const createTenantStateDb = vi.fn((_connectionString: string, _max: number) => ({
+        query: tenantStateQuery,
+        end: tenantEnd,
+      }));
+      const kms = { send: vi.fn(async () => ({})) };
+      const createKmsClient = vi.fn(() => kms);
+      const input: LoadAwsFreshEnvironmentInput = {
+        ...harness.input,
+        tenant: {
+          manifest: oidcBlock() as never,
+          coreEndUserDatabaseUrl: tenantSecrets.tenantCoreEndUserDatabaseUrl,
+          settingsReaderDatabaseUrl: tenantSecrets.adminSettingsReaderDatabaseUrl,
+          flowHmacSecret: secret.flowHmacSecret,
+          loginUiProxySecret: tenantSecrets.loginUiProxySecret,
+        },
+      };
+      return {
+        ...harness,
+        input,
+        tenantDbs,
+        tenantEnd,
+        tenantStateQuery,
+        kms,
+        dependencies: {
+          createDatabase: harness.createDatabase,
+          createStateDb: harness.createStateDb,
+          createTenantDatabase,
+          createTenantStateDb,
+          createKmsClient,
+        },
+      };
+    }
+
+    it('opens the two tenant readers and its own state pool, and never waits for the tenant', async () => {
+      const harness = tenantHarness();
+      const loaded = await loadAwsFreshEnvironment(harness.input, harness.dependencies);
+      expect(harness.dependencies.createTenantDatabase.mock.calls.map(([value]) => value)).toEqual([
+        tenantSecrets.tenantCoreEndUserDatabaseUrl,
+        tenantSecrets.adminSettingsReaderDatabaseUrl,
+      ]);
+      expect(harness.dependencies.createTenantStateDb).toHaveBeenCalledWith(
+        secret.stateDatabaseUrl,
+        4
+      );
+      for (const owner of OWNER_URLS) {
+        expect(harness.createDatabase).not.toHaveBeenCalledWith(owner);
+        expect(harness.dependencies.createTenantDatabase).not.toHaveBeenCalledWith(owner);
+      }
+      // Nothing of the tenant is read at startup: no query, no KMS call.
+      for (const db of harness.tenantDbs) {
+        expect(db.query).not.toHaveBeenCalled();
+        expect(db.queryOne).not.toHaveBeenCalled();
+      }
+      expect(harness.tenantStateQuery).not.toHaveBeenCalled();
+      expect(harness.kms.send).not.toHaveBeenCalled();
+      expect(loaded.tenant?.tenantId).toBe('default');
+      expect(loaded.tenant?.fresh).toBe(true);
+      expect(loaded.freshIngress).toBe(loaded.tenant?.freshIngress);
+      expect(loaded.freshIngress?.layout).toEqual({
+        issuerOrigin: ISSUER,
+        loginUiOrigin: LOGIN,
+        adminUiOrigin: ADMIN,
+      });
+      await loaded.close();
+      for (const db of [...harness.opened, ...harness.tenantDbs])
+        expect(db.close).toHaveBeenCalledTimes(1);
+      expect(harness.end).toHaveBeenCalledTimes(1);
+      expect(harness.tenantEnd).toHaveBeenCalledTimes(1);
+    });
+
+    it('builds no tenant for the admin task, nor when the console is not ready', async () => {
+      const task = tenantHarness();
+      const loaded = await loadAwsFreshEnvironment(task.input, {
+        ...task.dependencies,
+        withoutTenant: true,
+      });
+      expect(loaded.tenant).toBeUndefined();
+      expect(loaded.freshIngress).toBeUndefined();
+      expect(task.dependencies.createTenantDatabase).not.toHaveBeenCalled();
+      expect(task.dependencies.createKmsClient).not.toHaveBeenCalled();
+      await loaded.close();
+      const broken = tenantHarness({ seeded: false });
+      await expect(loadAwsFreshEnvironment(broken.input, broken.dependencies)).rejects.toThrow(
+        'aws_fresh_environment_load_failed'
+      );
+      expect(broken.dependencies.createTenantDatabase).not.toHaveBeenCalled();
+    });
+
+    it('refuses a pool size out of range and closes what it opened', async () => {
+      const harness = tenantHarness();
+      await expect(
+        loadAwsFreshEnvironment(harness.input, { ...harness.dependencies, tenantStatePoolMax: 0 })
+      ).rejects.toThrow('aws_fresh_environment_load_failed');
+      for (const db of harness.opened) expect(db.close).toHaveBeenCalledTimes(1);
+      expect(harness.end).toHaveBeenCalledTimes(1);
+    });
   });
 });

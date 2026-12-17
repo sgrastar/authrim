@@ -9,7 +9,12 @@ const KEY_ARN = 'arn:aws:kms:ap-northeast-1:123456789012:key/0123abcd-0123-4abc-
 const CONTEXT = { purpose: 'authrim-key-manager-state', tenant: 'default' };
 
 function fakeClient(respond: (command: unknown) => unknown) {
-  const send = vi.fn(async (command: GenerateDataKeyCommand | DecryptCommand) => respond(command));
+  const send = vi.fn(
+    async (
+      command: GenerateDataKeyCommand | DecryptCommand,
+      _options?: { abortSignal?: AbortSignal }
+    ) => respond(command)
+  );
   return { client: { send } satisfies KmsKeyStateClient, send };
 }
 
@@ -79,6 +84,22 @@ describe('createKmsKeyStateDataKeys', () => {
       CiphertextBlob: new Uint8Array([1, 2, 255]),
       EncryptionContext: CONTEXT,
     });
+  });
+
+  it('hands the caller abort signal to the decrypt call, and none when there is no signal', async () => {
+    const plaintext = new Uint8Array(32).fill(9);
+    const { client, send } = fakeClient(() => ({ KeyId: KEY_ARN, Plaintext: plaintext }));
+    const port = createKmsKeyStateDataKeys({ client, keyId: KEY_ARN });
+    const controller = new AbortController();
+    await port.unwrapDataKey({
+      wrapped: btoa('x'),
+      keyId: KEY_ARN,
+      context: CONTEXT,
+      signal: controller.signal,
+    });
+    expect(send.mock.calls[0][1]).toEqual({ abortSignal: controller.signal });
+    await port.unwrapDataKey({ wrapped: btoa('x'), keyId: KEY_ARN, context: CONTEXT });
+    expect(send.mock.calls[1][1]).toBeUndefined();
   });
 
   it('refuses an envelope wrapped under another key without calling KMS', async () => {

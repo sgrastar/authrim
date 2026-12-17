@@ -6,6 +6,11 @@ import type { LambdaEvent } from 'hono/aws-lambda';
 import { createAwsSamlRuntime, type AwsTenantRuntime } from '../http-runtime';
 import type { AwsAdminRuntime } from '../admin/admin-env';
 import { createLazyAwsSamlLambdaHandler } from './lazy-lambda-handler';
+import {
+  freshTenantDatabases,
+  freshTenantRuntime,
+  ISSUER,
+} from '../__tests__/fresh-tenant-fixture';
 
 // The entry points are faked; admin-fresh-http.integration.test.ts runs the real ones.
 vi.mock('@authrim/ar-management/aws-admin-api', () => ({
@@ -241,4 +246,81 @@ describe('fresh environment through the lazy Lambda handler', () => {
       )
     ).toEqual({ status: 404, body: { error: 'not_found' } });
   });
+});
+
+describe('fresh environment with its tenant through the lazy Lambda handler', () => {
+  const ISSUER_HOST = new URL(ISSUER).host;
+
+  async function handler(phase?: 'bootstrapping' | 'prepared' | 'enabled') {
+    const databases = await freshTenantDatabases();
+    if (phase) await databases.prepare(phase);
+    const fixture = freshTenantRuntime(databases);
+    const core = {
+      query: vi.spyOn(databases.coreEndUser, 'query'),
+      queryOne: vi.spyOn(databases.coreEndUser, 'queryOne'),
+    };
+    const platform = platformAdmin({ setupClosed: true });
+    const close = vi.fn(async () => undefined);
+    const lambda = createLazyAwsSamlLambdaHandler({
+      loadTenants: async () => ({
+        tenants: [fixture.runtime],
+        platformAdmin: platform,
+        freshIngress: fixture.runtime.freshIngress,
+        close,
+      }),
+    });
+    return { lambda, databases, fixture, core, platform, close };
+  }
+
+  it('serves discovery on the issuer host of an enabled tenant, and 404 for other paths', async () => {
+    const { lambda } = await handler('enabled');
+    const discovery = await body(
+      await lambda.handler(event(ISSUER_HOST, '/.well-known/openid-configuration'))
+    );
+    expect(discovery.status).toBe(200);
+    expect(discovery.body.issuer).toBe(ISSUER);
+    for (const path of ['/authorize', '/token', '/login', '/saml/idp/metadata'])
+      expect((await body(await lambda.handler(event(ISSUER_HOST, path)))).status).toBe(404);
+    expect(await body(await lambda.handler(event(ISSUER_HOST, '/health/ready')))).toEqual({
+      status: 200,
+      body: { status: 'ready', admin: 'ready', tenant: 'ready' },
+    });
+  }, 60_000);
+
+  it('starts and serves the console without waiting for the tenant, broken or not', async () => {
+    const { lambda, fixture, core, databases } = await handler();
+    // Nothing prepared: no phase row, no keys, no settings.
+    expect(await body(await lambda.handler(event(ADMIN_HOST, '/health/ready')))).toEqual({
+      status: 200,
+      body: { status: 'ready' },
+    });
+    expect(core.query).not.toHaveBeenCalled();
+    expect(core.queryOne).not.toHaveBeenCalled();
+    expect(fixture.loginFlow).not.toHaveBeenCalled();
+    expect(databases.kms.port.unwrapDataKey).not.toHaveBeenCalled();
+    expect(await body(await lambda.handler(event(ADMIN_HOST, '/api/admin/me/session')))).toEqual({
+      status: 200,
+      body: { via: 'api' },
+    });
+    expect(
+      await body(await lambda.handler(event(ISSUER_HOST, '/.well-known/openid-configuration')))
+    ).toEqual({
+      status: 503,
+      body: { error: 'temporarily_unavailable', error_description: 'tenant_bootstrap_incomplete' },
+    });
+    // Enabled but broken (no signing keys): the tenant is unavailable, the console is not.
+    const broken = await handler();
+    await broken.databases.setPhase('enabled');
+    expect(
+      (await body(await broken.lambda.handler(event(ISSUER_HOST, '/.well-known/jwks.json')))).status
+    ).toBe(503);
+    expect(await body(await broken.lambda.handler(event(ADMIN_HOST, '/health/ready')))).toEqual({
+      status: 200,
+      body: { status: 'ready' },
+    });
+    expect(await body(await broken.lambda.handler(event(ISSUER_HOST, '/health/ready')))).toEqual({
+      status: 503,
+      body: { status: 'unavailable', admin: 'ready', tenant: 'unavailable' },
+    });
+  }, 60_000);
 });

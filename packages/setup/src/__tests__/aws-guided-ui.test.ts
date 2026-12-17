@@ -1,3 +1,4 @@
+import { readdirSync } from 'node:fs';
 import vm from 'node:vm';
 import { describe, expect, it, vi } from 'vitest';
 import de from '../i18n/locales/de.js';
@@ -20,6 +21,7 @@ import {
 import { getHtmlTemplate } from '../web/ui.js';
 import { STAGE_LIST_SCRIPT } from '../web/stage-list-ui.js';
 import { GUIDED_RUN_STAGES, GUIDED_WEB_BLOCKED_GROUPS } from '../core/aws-guided-steps.js';
+import { awsGuidedEn } from '../i18n/locales/aws-guided.js';
 
 const LOCALES = { de, en, es, fr, id, ja, ko, pt, ru, 'zh-CN': zhCN, 'zh-TW': zhTW };
 const DR_KEYS = [
@@ -88,7 +90,8 @@ describe('web wizard AWS path markup', () => {
       for (const [locale, messages] of Object.entries(LOCALES))
         expect(key in messages, `${locale} ${key}`).toBe(false);
     }
-    const markup = awsMarkup(html);
+    // The host warning names the disaster-recovery twin of an environment; nothing else may.
+    const markup = awsMarkup(html).replace(en['awsGuided.hosts.drTwin'], '');
     expect(markup).not.toMatch(/SAML|disaster|btn-aws-plan/iu);
     expect(AWS_GUIDED_SCRIPT).not.toMatch(/SAML|AwsSetup|aws-setup/u);
   });
@@ -166,6 +169,24 @@ function scriptHarness() {
     }
     replaceChildren() {
       this.children = [];
+    }
+    /** The table parts the records table builds: each a child element. */
+    private child() {
+      const node = new Element();
+      this.children.push(node);
+      return node;
+    }
+    createTHead() {
+      return this.child();
+    }
+    createTBody() {
+      return this.child();
+    }
+    insertRow() {
+      return this.child();
+    }
+    insertCell() {
+      return this.child();
     }
     get text(): string {
       return this.textContent + this.children.map((child) => child.text).join(' ');
@@ -568,11 +589,48 @@ describe('web wizard AWS path: build stages, log, summary and the first administ
         run({ state: 'cancelled', stages: [{ stage: 'database', status: 'running' }] })
       )[at]
     ).toBe('stopped');
-    // After the run, and in the administrator's job, every stage is done.
-    expect(states(harness, run({ phase: 'signing-keys' }))).toEqual(Array(all).fill('done'));
-    expect(states(harness, run({ state: 'done', phase: 'awaiting-admin' }))).toEqual(
+    // After the run, and in the administrator's job, every console stage is done; the sign-in
+    // side's stages come after the administrator.
+    const signIn = GUIDED_RUN_STAGES.indexOf('console-ready') + 1;
+    const consoleDone = [...Array(signIn).fill('done'), ...Array(all - signIn).fill('todo')];
+    expect(states(harness, run({ phase: 'signing-keys' }))).toEqual(consoleDone);
+    expect(states(harness, run({ state: 'done', phase: 'awaiting-admin' }))).toEqual(consoleDone);
+    expect(states(harness, run({ job: 'admin', phase: 'enrolment' }))).toEqual(consoleDone);
+    // The sign-in side's run: its own stages from the first, the console's done.
+    const tenant = states(
+      harness,
+      run({ job: 'admin', phase: 'tenant', stages: [{ stage: 'complete', status: 'running' }] })
+    );
+    expect(tenant.slice(0, signIn)).toEqual(Array(signIn).fill('done'));
+    expect(tenant[signIn]).toBe('running');
+    expect(GUIDED_RUN_STAGES[signIn]).toBe('tenant-bootstrap');
+    const enabling = states(
+      harness,
+      run({
+        job: 'admin',
+        phase: 'tenant',
+        stages: [{ stage: 'tenant-enable', status: 'running' }],
+      })
+    );
+    expect(enabling[GUIDED_RUN_STAGES.indexOf('tenant-enable')]).toBe('running');
+    expect(enabling[GUIDED_RUN_STAGES.indexOf('tenant-bootstrap')]).toBe('done');
+    expect(
+      states(
+        harness,
+        run({
+          state: 'blocked',
+          job: 'admin',
+          phase: 'tenant',
+          stages: [{ stage: 'tenant-ready', status: 'running' }],
+        })
+      )[GUIDED_RUN_STAGES.indexOf('tenant-ready')]
+    ).toBe('failed');
+    expect(states(harness, run({ state: 'done', job: 'admin', phase: 'complete' }))).toEqual(
       Array(all).fill('done')
     );
+    expect(
+      states(harness, run({ state: 'done', phase: 'awaiting-admin', tenant: 'complete' }))
+    ).toEqual(Array(all).fill('done'));
   });
 
   it('renders the stage names once and announces only the stage that changed', () => {
@@ -806,5 +864,169 @@ describe('web wizard AWS path: build stages, log, summary and the first administ
     expect(ja['awsWeb.run.heading']).toBe('リソースを作成中');
     expect(ja['awsWeb.step.8.aside']).toContain('40分');
     expect(ja['awsWeb.blocked.adminPendingConflict']).toContain('別のメールアドレス');
+  });
+});
+
+describe('web wizard AWS path: the public hosts and the sign-in side', () => {
+  const read = (harness: ReturnType<typeof scriptHarness>, issuer: string, login: string) => {
+    harness.get('aws-host').value = 'console.example.com';
+    harness.get('aws-issuer-host').value = issuer;
+    harness.get('aws-login-host').value = login;
+    return vm.runInContext('awsReadHosts()', harness.context) as Record<string, string> | null;
+  };
+
+  it('reads three hosts with their defaults and refuses the layout the engine refuses', () => {
+    const harness = scriptHarness();
+    expect(read(harness, '', '')).toEqual({
+      host: 'console.example.com',
+      issuerHost: '',
+      loginHost: '',
+    });
+    // The login screen defaults to the issuer host, not to the console host.
+    expect(read(harness, 'auth.example.com', '')).toEqual({
+      host: 'console.example.com',
+      issuerHost: 'auth.example.com',
+      loginHost: '',
+    });
+    expect(read(harness, ' Auth.Example.com ', 'LOGIN.example.com')).toEqual({
+      host: 'console.example.com',
+      issuerHost: 'auth.example.com',
+      loginHost: 'login.example.com',
+    });
+    expect(harness.get('aws-hosts-layout-error').style.display).toBe('none');
+    // The login screen on the console host while the issuer is elsewhere.
+    expect(read(harness, 'auth.example.com', 'console.example.com')).toBeNull();
+    expect(harness.get('aws-hosts-layout-error').style.display).toBe('block');
+    expect(harness.get('aws-login-host').attributes.get('aria-invalid')).toBe('true');
+    // All three on one host is the default layout.
+    expect(read(harness, 'console.example.com', 'console.example.com')).toEqual({
+      host: 'console.example.com',
+      issuerHost: '',
+      loginHost: '',
+    });
+    expect(read(harness, 'https://auth.example.com', '')).toBeNull();
+    expect(harness.get('aws-issuer-host-error').style.display).toBe('block');
+  });
+
+  it('checks the hosts together, and a changed host needs a new check', async () => {
+    const harness = scriptHarness();
+    harness.api.mockImplementation(async () => ({
+      status: 'derived',
+      dns: 'route53',
+      zone: 'example.com',
+    }));
+    vm.runInContext(
+      "awsGuided.profile = 'admin'; awsGuided.region = 'ap-northeast-1';",
+      harness.context
+    );
+    read(harness, 'auth.example.com', 'login.example.com');
+    await vm.runInContext('awsCheckHost()', harness.context);
+    expect(harness.api).toHaveBeenCalledWith('/aws/derive', {
+      method: 'POST',
+      body: {
+        profile: 'admin',
+        region: 'ap-northeast-1',
+        host: 'console.example.com',
+        issuerHost: 'auth.example.com',
+        loginHost: 'login.example.com',
+      },
+    });
+    harness.get('aws-login-host').value = 'signin.example.com';
+    vm.runInContext('awsDomainNext()', harness.context);
+    expect(harness.get('aws-domain-message').textContent).toBe(en['awsWeb.domain.checkFirst']);
+    harness.get('aws-login-host').value = 'login.example.com';
+    vm.runInContext('awsDomainNext()', harness.context);
+    expect(harness.context.currentStep).toBe(5);
+    harness.get('aws-email').value = 'admin@example.com';
+    vm.runInContext("awsGuided.name = 'prod'; awsEmailNext();", harness.context);
+    expect(
+      JSON.parse(vm.runInContext('JSON.stringify(awsGuided.inputs)', harness.context))
+    ).toEqual({
+      ...NEW_INPUT,
+      issuerHost: 'auth.example.com',
+      loginHost: 'login.example.com',
+      writes: 'clients',
+    });
+  });
+
+  it('restores the hosts of the reviewed inputs after a reload', () => {
+    const harness = scriptHarness();
+    const failed = {
+      state: 'failed',
+      job: 'infrastructure',
+      inputs: { ...NEW_INPUT, issuerHost: 'auth.example.com', loginHost: 'login.example.com' },
+    };
+    expect(
+      vm.runInContext(`awsRestorableInputs(${JSON.stringify(failed)})`, harness.context)
+    ).toMatchObject({ issuerHost: 'auth.example.com', loginHost: 'login.example.com' });
+    const tampered = { ...failed, inputs: { ...failed.inputs, loginHost: 'https://x' } };
+    expect(
+      vm.runInContext(`awsRestorableInputs(${JSON.stringify(tampered)})`, harness.context)
+    ).toBeNull();
+  });
+
+  it('names every manual host in the records, and the login host that comes later', () => {
+    const harness = scriptHarness();
+    const snapshot = {
+      host: 'console.example.com',
+      manualHosts: ['console.example.com', 'auth.example.com'],
+      loginPendingHosts: ['login.example.com'],
+    };
+    vm.runInContext(
+      `awsGuided.snapshot = ${JSON.stringify(snapshot)};
+       awsRecordsTable('aws-review-records', 'awsGuided.domain.manualIntro',
+         [{ name: '_a.auth.example.com', type: 'CNAME', value: '_a.acm.aws' }],
+         awsLoginPendingNotes(awsGuided.snapshot));`,
+      harness.context
+    );
+    const text = harness.get('aws-review-records').text;
+    expect(text).toContain('console.example.com, auth.example.com');
+    expect(text).toContain('_a.auth.example.com');
+    expect(text).toContain(
+      en['awsGuided.domain.loginPending'].replace('{{host}}', 'login.example.com')
+    );
+  });
+
+  it('runs the sign-in side on the administrator page after the administrator, and says where it stands', () => {
+    const harness = scriptHarness();
+    const step = (snapshot: unknown) =>
+      vm.runInContext(`awsStepForSnapshot(${JSON.stringify(snapshot)})`, harness.context);
+    expect(step({ job: 'infrastructure', phase: 'tenant' })).toBe(9);
+    const status = vm.runInContext(
+      `awsStatusText(${JSON.stringify({
+        state: 'running',
+        phase: 'tenant',
+        stages: [{ stage: 'tenant-enable', status: 'running' }],
+      })})`,
+      harness.context
+    );
+    expect(status).toBe(`${en['awsGuided.phase.tenant-enable']}...`);
+    const view = vm.runInContext(
+      `awsAdminView(${JSON.stringify({ state: 'running', job: 'admin', phase: 'tenant' })}, { linkShown: true, reissuing: false })`,
+      harness.context
+    );
+    expect(view).toMatchObject({ clearLink: true, finishing: false, complete: false });
+    vm.runInContext(
+      `awsProgressRows(${JSON.stringify({ run: 'complete', console: 'complete', signingKeys: true, issueAdmin: true, enrolled: true, closed: true, finalized: 'complete', tenant: 'blocked' })})`,
+      harness.context
+    );
+    const rows = harness.get('aws-resume-progress').text;
+    expect(rows).toContain(en['awsGuided.step.tenant']);
+    expect(rows).toContain(en['awsGuided.state.blocked']);
+  });
+
+  it('has every AWS text of the English map in every locale file', async () => {
+    const directory = new URL('../i18n/locales/', import.meta.url);
+    const files = readdirSync(directory).filter(
+      (file) => file.endsWith('.ts') && file !== 'aws-guided.ts'
+    );
+    expect(files.length).toBeGreaterThanOrEqual(11);
+    const keys = Object.keys(awsGuidedEn).filter((key) => /^aws(Guided|Web)\./u.test(key));
+    for (const file of files) {
+      const messages = ((await import(new URL(file, directory).href)) as { default: object })
+        .default;
+      const missing = keys.filter((key) => !(key in messages));
+      expect(missing, file).toEqual([]);
+    }
   });
 });

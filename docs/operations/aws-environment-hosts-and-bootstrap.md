@@ -1,0 +1,187 @@
+# Hosts and tenant bootstrap of a new AWS environment
+
+This page describes how a new AWS environment is addressed and how its tenant becomes
+ready to serve. It covers the public hosts you choose during setup, the three preparation
+phases of the tenant, the maintenance actions that move it between phases, and how to read
+`/health/ready` and the readiness codes.
+
+## The three public hosts
+
+An environment has three public origins, each an HTTPS origin on its own or shared host:
+
+- the **issuer**: the OpenID Connect issuer and the host of the discovery, key and WebFinger
+  routes;
+- the **login UI**: the host people sign in on;
+- the **admin console**: the host of the Admin API and the console.
+
+Requests are matched on the exact host name. There is no wildcard or suffix match, and a request
+for any other host is answered with 404 `not_found`.
+
+### Allowed layouts
+
+| Layout                                      | Hosts |
+| ------------------------------------------- | ----- |
+| All three on one host                       | 1     |
+| Issuer and login UI together, console apart | 2     |
+| Issuer and console together, login UI apart | 2     |
+| All three on separate hosts                 | 3     |
+
+One layout is refused: the login UI and the console sharing a host that the issuer is not on
+(`aws_setup_guided_hosts_ui_without_issuer`). The login UI calls the API through its own host,
+and a console-only host forwards no tenant paths, so that combination cannot work.
+
+### The choice is permanent
+
+The hosts are recorded the first time the tenant is bootstrapped. Running the bootstrap again
+with a different issuer origin, login UI origin or token family id is refused with
+`aws_tenant_layout_immutable`. Tokens and keys name the issuer, so changing it later would
+invalidate everything already issued.
+
+A disaster-recovery twin of the environment must use the same three hosts. Plan the host names
+before you run setup.
+
+### A separate login host
+
+When the login UI has a host of its own, setup accepts it and prepares its DNS and certificate.
+At this release no public distribution is created for that host and it serves nothing yet; it
+is served in a later release. The tenant discovery, key and WebFinger routes are served on the
+issuer host only.
+
+## Tenant phases
+
+The tenant `default` of a new environment moves through three phases. The phase is stored in the
+Admin database and changes only through the maintenance actions below.
+
+```mermaid
+stateDiagram-v2
+    [*] --> bootstrapping: no record yet
+    bootstrapping --> prepared: tenant-bootstrap passes its readiness check
+    prepared --> enabled: tenant-enable passes a fresh readiness check
+```
+
+| Phase           | Meaning                                                                                 |
+| --------------- | --------------------------------------------------------------------------------------- |
+| `bootstrapping` | Nothing is prepared, or preparation has not finished. Tenant routes refuse requests.    |
+| `prepared`      | Keys, settings, the login client and the login flow exist and pass the readiness check. |
+| `enabled`       | The tenant serves its routes. Only this phase serves them.                              |
+
+Until the phase is `enabled` the discovery, key and WebFinger routes answer 503
+`temporarily_unavailable` with `error_description` `tenant_bootstrap_incomplete`. A phase that
+cannot be read counts as not enabled, so the environment fails closed.
+
+## Maintenance actions
+
+The three actions run in the database maintenance job with the database owner's rights. A
+restored tenant never runs them.
+
+- **`tenant-bootstrap`** records the issuer origin, login UI origin and token family id (the
+  first run fixes them), creates the signing keys, writes the tenant settings, the login client
+  with its approved origin, the sign-in flow (passkey only) and the region shard document, then
+  re-applies the rights of the two read-only database roles. It then runs the same readiness
+  check the serving runtime runs, through those roles and the job's own key-management client.
+  Only when that passes does the phase move to `prepared`. If it fails the phase stays as it
+  was and the action reports the failure code.
+- **`tenant-enable`** works from `prepared` only. It runs a fresh readiness check and moves the
+  phase to `enabled`. From `bootstrapping` it is refused with `aws_tenant_bootstrap_incomplete`;
+  from `enabled` it changes nothing.
+- **`tenant-status`** reads the phase and the readiness code (`ready` when ready). It changes
+  nothing and is safe to run at any time.
+
+Every action is idempotent. What is already stored is kept, and an audit record is written only
+when something changed (a phase change is audited as `tenant_runtime.phase.<phase>`). Responses
+carry phases, booleans, category names and codes only: never a secret, URL, role name or key
+material.
+
+## What `/health/ready` reports
+
+`GET /health/ready` on a host that has the issuer role reports the console first, then the
+tenant. The body never says why something is not ready.
+
+| Tenant phase                       | Status | Body                                                         |
+| ---------------------------------- | ------ | ------------------------------------------------------------ |
+| No record, or `bootstrapping`      | 200    | `status: ready`, `admin: ready`, `tenant: bootstrapping`     |
+| Phase cannot be read               | 503    | `status: unavailable`, `admin: ready`, `tenant: unavailable` |
+| `prepared` and ready               | 200    | `status: ready`, `admin: ready`, `tenant: bootstrapping`     |
+| `enabled` and ready                | 200    | `status: ready`, `admin: ready`, `tenant: ready`             |
+| `prepared` or `enabled`, not ready | 503    | `status: unavailable`, `admin: ready`, `tenant: unavailable` |
+
+If the console itself is not ready the answer is 503 before the tenant is looked at. A 200 with
+`tenant: bootstrapping` means the environment is healthy and waiting for you to finish the
+bootstrap, not that it is broken. Responses carry `Cache-Control: no-store`.
+
+## Readiness codes
+
+`tenant-bootstrap` and `tenant-enable` report the first failing code, and `tenant-status`
+reports the current one. The checks run in this order. Results are kept for up to five seconds.
+
+`tenant-bootstrap` only adds what is missing. It never changes a value that is already stored:
+a setting an administrator saved, a login flow assignment someone changed or turned off, a login
+client or approved origin row that exists, or a region shard document. It does not write feature
+flags, login UI settings, event policies or webhooks at all. When the readiness check fails on
+one of those, running the bootstrap again gives the same code. Fix the value where it is
+managed first (the admin console, or the Admin API: tenant settings are
+`PATCH /api/admin/tenants/default/settings/<category>`), then run the action again.
+
+| Code                                                                                                                                                                 | What to do                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| -------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `aws_end_user_grants_invalid`, `aws_settings_reader_grants_invalid`                                                                                                  | The read-only database roles lack rights. Run `tenant-bootstrap` again to re-apply them.                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `aws_runtime_schema_incomplete`                                                                                                                                      | The state database schema is incomplete. Finish the database setup step, then retry.                                                                                                                                                                                                                                                                                                                                                                                                     |
+| `oidc_protocol_surface_invalid`                                                                                                                                      | The deployed protocol surface does not match this build. Redeploy the runtime from one release.                                                                                                                                                                                                                                                                                                                                                                                          |
+| `token_family_id_invalid`                                                                                                                                            | The token family id is missing or malformed. Correct the deployment configuration.                                                                                                                                                                                                                                                                                                                                                                                                       |
+| `aws_tenant_deployment_mismatch`                                                                                                                                     | The runtime is deployed with an issuer origin, login UI origin or token family id other than the ones recorded at the first bootstrap, or nothing is recorded yet. If nothing is recorded, run `tenant-bootstrap`. Otherwise deploy the runtime with the recorded values; the recorded ones cannot be changed (see "The choice is permanent").                                                                                                                                           |
+| `tenant_phase_unavailable`                                                                                                                                           | The phase record cannot be read or is malformed. Check that the Admin database is reachable and run `tenant-bootstrap` again to re-apply the read rights. If the record itself is malformed, the bootstrap refuses with `aws_tenant_bootstrap_state_invalid` and does not rewrite it; investigate the Admin database before going on.                                                                                                                                                    |
+| `aws_login_ui_single_tenant_required`                                                                                                                                | A multi-tenant base domain is configured. A new environment serves one tenant; remove it.                                                                                                                                                                                                                                                                                                                                                                                                |
+| `signing_keys_unavailable`                                                                                                                                           | See the next section.                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| `aws_region_shard_unavailable`                                                                                                                                       | The region shard document is missing or invalid. If none is stored, run `tenant-bootstrap` (it writes the default, or the document you pass). A stored document is never replaced by the bootstrap: correct it with the region shard settings of the Admin API (`/api/admin/settings/region-shards`), then retry. The same code is reported when the document cannot be read at all; if the stored document is correct, check the runtime's access to the configuration store and retry. |
+| `aws_tenant_settings_unavailable`                                                                                                                                    | Settings could not be read. Retry; if it persists check database connectivity.                                                                                                                                                                                                                                                                                                                                                                                                           |
+| `aws_passkey_settings_missing`, `aws_passkey_settings_invalid`, `aws_passkey_method_disabled`, `aws_login_methods_unsupported`, `aws_human_verification_unsupported` | The sign-in settings are not passkey only. A setting that is not stored is added by `tenant-bootstrap`; one that is stored with another value is kept. Set passkey sign-in and re-authentication on and every other method, external provider and human verification off in the tenant's `authentication-methods` settings, then retry.                                                                                                                                                  |
+| `aws_login_flow_feature_disabled`                                                                                                                                    | A login flow feature flag is turned off in the tenant's `feature-flags` settings. The bootstrap does not write feature flags: turn the login flow flags back on there, then retry.                                                                                                                                                                                                                                                                                                       |
+| `aws_login_ui_lite_mode_unsupported`                                                                                                                                 | Login UI lite mode is on. Set `login-ui.lite_mode` to `off` in the tenant's `login-ui` settings; this environment does not support it yet.                                                                                                                                                                                                                                                                                                                                               |
+| `aws_registration_unsupported`                                                                                                                                       | Account creation at sign-in is on. Turn `oauth.prompt_create_enabled` off in the tenant's `oauth` settings.                                                                                                                                                                                                                                                                                                                                                                              |
+| `aws_par_required_policy_unsupported`                                                                                                                                | A FAPI or required pushed-authorization policy is on. Turn `security.fapi_enabled` and `security.par_required` off in the tenant's `security` settings.                                                                                                                                                                                                                                                                                                                                  |
+| `aws_login_ui_profile_unsupported`                                                                                                                                   | The login UI settings (`tenant.ui_*`, for the tenant or the platform) do not point at the login UI origin with the `/login` and `/reauth` paths. The bootstrap does not write them: remove or correct those values, then retry.                                                                                                                                                                                                                                                          |
+| `aws_login_flow_profile_unsupported`, `aws_login_flow_assignment_missing`, `aws_login_flow_version_missing`                                                          | The tenant login flow is not the published passkey-only flow. The bootstrap assigns it only while the original flow is still assigned, enabled and at its first version; it never changes an assignment someone changed or turned off. Assign the published passkey-only flow to the tenant (or turn its assignment back on) in the console's flow settings or with `/api/admin/flow-assignments`, then retry.                                                                           |
+| `aws_login_client_unavailable`, `aws_login_client_channel_unavailable`, `aws_login_client_channels_invalid`, `aws_login_origin_unavailable`                          | The login client (`login-ui`) or its approved origin is missing or changed. A missing one is created by `tenant-bootstrap`; an existing one is never changed. Restore the client (enabled, channels `direct` and `browser`) and its approved origin (the login UI origin, active, handoff allowed) in the console's application settings, then retry.                                                                                                                                    |
+| `aws_event_webhooks_unsupported`, `aws_event_internal_handlers_unsupported`                                                                                          | An event policy this environment cannot deliver is configured. Remove webhooks (`/api/admin/webhooks`) or internal handlers.                                                                                                                                                                                                                                                                                                                                                             |
+| `aws_event_policy_unavailable`                                                                                                                                       | The event policy could not be read: the query for the tenant's webhooks failed (connectivity, permissions or SQL). Nothing needs removing. Check that the Core database is reachable and that the runtime's Core end-user role may read `webhook_configs` (`tenant-bootstrap` re-applies the read-only roles' rights) and that the table exists, then retry.                                                                                                                             |
+| `aws_tenant_readiness_failed`                                                                                                                                        | An unexpected failure. Check the maintenance job log.                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| `tenant_bootstrap_incomplete`                                                                                                                                        | The serving runtime's answer while the phase is not `enabled`. Run `tenant-bootstrap`, then `tenant-enable`.                                                                                                                                                                                                                                                                                                                                                                             |
+
+Other codes you may see from the actions themselves:
+
+| Code                                                                                                          | Meaning                                                                               |
+| ------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
+| `aws_tenant_layout_immutable`                                                                                 | The origins or token family id differ from what was first recorded.                   |
+| `aws_tenant_bootstrap_incomplete`                                                                             | `tenant-enable` ran before `tenant-bootstrap` finished.                               |
+| `aws_tenant_bootstrap_conflict`                                                                               | Another run changed the same record; run the action again.                            |
+| `aws_tenant_bootstrap_state_invalid`                                                                          | The phase record is malformed or was not written by this job.                         |
+| `aws_tenant_bootstrap_settings_refused`, `aws_tenant_login_flow_invalid`, `aws_tenant_region_shard_immutable` | A stored value conflicts with what bootstrap writes. Inspect it with `tenant-status`. |
+| `aws_maintenance_configuration_invalid`                                                                       | The action input is malformed (unknown keys, non-HTTPS origin and so on).             |
+
+## The key-management readiness probe
+
+The signing keys are sealed with a data key held in the cloud key service. A running runtime
+keeps the opened keys in memory, so it would not notice if the key service became unreachable.
+The readiness check therefore runs a probe on every uncached check: it reads the tenant's stored
+key state and asks the key service to unwrap the data key, within a two second limit, and wipes
+the result at once. Any failure, including an empty published key set, is reported as
+`signing_keys_unavailable`.
+
+The result is remembered for 30 seconds on success and five seconds on failure, so a broken
+dependency is retried soon without a probe per request. For an operator,
+`signing_keys_unavailable` means: check that the runtime role may use the key, that the key is
+enabled and in the expected Region, and that the network path to the key service is open.
+
+## The discovery document grows with releases
+
+The discovery document lists only what the deployment serves. This release publishes the
+metadata, key and WebFinger routes; it lists no authorization, token or logout endpoint, no
+grant types and no optional features. As later releases add endpoints they appear in the
+document without a change of host. Do not hard-code endpoint locations; read them from the
+document. The key set carries signing keys only (no `use: enc` keys).
+
+## Environments from an older setup
+
+An environment created by an older setup is not upgraded in place. It has no tenant phase
+record and a different host arrangement. Create a new environment with the current setup and
+move over; do not run the bootstrap actions against the old one.

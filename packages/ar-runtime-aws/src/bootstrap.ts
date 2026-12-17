@@ -1,14 +1,6 @@
 /** Explicit composition for one restored SAML IdP tenant on Lambda/API Gateway. */
 
-import {
-  getTenantSettingsDocument,
-  getUIConfig,
-  humanVerificationSelectionFromSettings,
-  layerTenantSettingsDocument,
-  readSettingsFlag,
-  resolveSamlEnabled,
-  type Env,
-} from '@authrim/ar-lib-core';
+import { getUIConfig, resolveSamlEnabled, type Env } from '@authrim/ar-lib-core';
 import type { AuditRuntimePorts } from '@authrim/ar-lib-core/types/audit-runtime-ports';
 import type { SAMLRuntimeImportedSPRelease } from '@authrim/ar-lib-core/types/saml-runtime-ports';
 import { assertSAMLIdPProviderReadiness } from '@authrim/ar-saml/idp-readiness';
@@ -32,6 +24,12 @@ import { assertAwsEventPolicyReady, createAwsEventRuntimePorts } from './event-r
 import { normalizeAwsRuntimeUiConfig, type AwsRuntimeUiConfig } from './ui/runtime-ui-config';
 import { createAwsAdminRuntime } from './admin/admin-env';
 import type { AwsAdminApiConfig } from './admin/admin-api-config';
+import {
+  assertLoginFlowFeaturesReady,
+  assertLoginUiProfileReady,
+  assertPasskeyLoginMethodsReady,
+  parseSettingsDocument,
+} from './tenant/login-settings-checks';
 
 /** Read-only copies of the operator-verified Settings and legacy configuration KV keys. */
 export interface AwsSnapshotKeyReader {
@@ -90,12 +88,6 @@ export interface CreateAwsSamlTenantInput {
   adminApi?: AwsTenantAdminApiInput;
 }
 
-const FLOW_FLAGS = [
-  'feature.enable_login_runtime_flow',
-  'feature.login_runtime_flow.enabled',
-  'feature.flow_runtime.enabled',
-];
-
 function validTenant(value: string): boolean {
   return /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/u.test(value);
 }
@@ -106,53 +98,6 @@ function validOrigin(value: string): boolean {
     return url.protocol === 'https:' && url.origin === value && !url.username && !url.password;
   } catch {
     return false;
-  }
-}
-
-function parseSettingsDocument(raw: string | null): Record<string, unknown> {
-  if (raw === null) throw new Error('aws_passkey_settings_missing');
-  const parsed: unknown = JSON.parse(raw);
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new Error('aws_passkey_settings_invalid');
-  }
-  return parsed as Record<string, unknown>;
-}
-
-function enabled(settings: Record<string, unknown>, key: string, fallback: boolean): boolean {
-  const value = settings[key];
-  if (value === undefined) return fallback;
-  if (value === true || value === 'true') return true;
-  if (value === false || value === 'false') return false;
-  throw new Error('aws_passkey_settings_invalid');
-}
-
-function assertPasskeyOnlyAuthenticationMethods(methods: Record<string, unknown>): void {
-  const emailOtpEnabled = enabled(methods, 'authentication-methods.email_otp.enabled', true);
-  const totpEnabled = enabled(methods, 'authentication-methods.totp.enabled', false);
-  if (
-    enabled(methods, 'authentication-methods.email_otp.login_enabled', emailOtpEnabled) ||
-    enabled(methods, 'authentication-methods.email_otp.reauth_enabled', emailOtpEnabled) ||
-    enabled(methods, 'authentication-methods.totp.login_enabled', totpEnabled) ||
-    enabled(methods, 'authentication-methods.totp.reauth_enabled', totpEnabled) ||
-    enabled(methods, 'authentication-methods.directory_password.enabled', false) ||
-    enabled(methods, 'authentication-methods.guest.login_enabled', false)
-  ) {
-    throw new Error('aws_login_methods_unsupported');
-  }
-
-  // The Flow runtime consults the provider bridge when this setting is absent. An explicit
-  // empty list prevents a restored provider from silently expanding the available handles.
-  const rawProviders = methods['authentication-methods.external_provider_usage'];
-  let providers: unknown = rawProviders;
-  if (typeof rawProviders === 'string') {
-    try {
-      providers = JSON.parse(rawProviders);
-    } catch {
-      throw new Error('aws_login_methods_unsupported');
-    }
-  }
-  if (!Array.isArray(providers) || providers.length !== 0) {
-    throw new Error('aws_login_methods_unsupported');
   }
 }
 
@@ -170,42 +115,14 @@ async function assertRuntimeSettingsReady(
     }
     return;
   }
-  const raw = await input.settings.get(`settings:tenant:${input.tenantId}:authentication-methods`);
-  // The platform's Default methods under the tenant's, from the same snapshot.
-  const methods = await layerTenantSettingsDocument(
-    { SETTINGS: input.settings as unknown as KVNamespace },
-    'authentication-methods',
-    parseSettingsDocument(raw)
-  );
-  const passkeyEnabled = enabled(methods, 'authentication-methods.passkey.enabled', true);
-  if (
-    !enabled(methods, 'authentication-methods.passkey.login_enabled', passkeyEnabled) ||
-    !enabled(methods, 'authentication-methods.passkey.reauth_enabled', passkeyEnabled)
-  ) {
-    throw new Error('aws_passkey_method_disabled');
-  }
-  assertPasskeyOnlyAuthenticationMethods(methods);
-  const humanVerification = humanVerificationSelectionFromSettings(methods);
-  if (humanVerification.required.login || humanVerification.required.reauth) {
-    throw new Error('aws_human_verification_unsupported');
-  }
-  const featureSettings = await getTenantSettingsDocument(env, input.tenantId, 'feature-flags');
-  if (FLOW_FLAGS.some((key) => readSettingsFlag(featureSettings, key) === false)) {
-    throw new Error('aws_login_flow_feature_disabled');
-  }
-  const legacyFlag = await input.configuration.get('flag:ENABLE_LOGIN_RUNTIME_FLOW');
-  if (legacyFlag !== null && legacyFlag !== 'true') {
-    throw new Error('aws_login_flow_feature_disabled');
-  }
-  const ui = await getUIConfig(env, input.tenantId, { strict: true });
+  await assertPasskeyLoginMethodsReady(input.settings, input.tenantId);
+  await assertLoginFlowFeaturesReady(env, input.tenantId, input.configuration);
   const login = uiConfig.ui.login;
-  if (
-    ui?.baseUrl !== (login.mode === 'external' ? login.baseUrl : input.origin) ||
-    ui.paths.login !== (login.mode === 'external' ? login.paths.login : '/login') ||
-    ui.paths.reauth !== (login.mode === 'external' ? login.paths.reauth : '/reauth')
-  ) {
-    throw new Error('aws_login_ui_profile_unsupported');
-  }
+  await assertLoginUiProfileReady(env, input.tenantId, {
+    baseUrl: login.mode === 'external' ? login.baseUrl : input.origin,
+    login: login.mode === 'external' ? login.paths.login : '/login',
+    reauth: login.mode === 'external' ? login.paths.reauth : '/reauth',
+  });
 }
 
 /** Only destination UI fields override captured settings; authentication policy remains intact. */

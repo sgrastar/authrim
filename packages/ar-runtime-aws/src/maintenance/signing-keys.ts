@@ -30,8 +30,11 @@ import {
   type OidcKeyPurpose,
 } from '@authrim/ar-lib-core/services/tenant-portability/key-manager-state-operations';
 import type { KeyManagerTenantBackupSnapshot } from '@authrim/ar-lib-core/services/tenant-portability/key-manager-portability';
+import { coreBatchGuardStatement, refusedByCoreBatchGuard } from './core-batch-guard';
 import {
   createKeyStateStore,
+  KEY_STATE_KEY,
+  KEY_STATE_NAMESPACE,
   KeyStateConflictError,
   KeyStateRowMismatchError,
   KeyStateStoreError,
@@ -232,7 +235,23 @@ async function commit(
     snapshot: input.snapshot,
     dataKeys: context.dataKeys,
   });
+  // The row as it was read, checked first inside the batch: a lost race commits nothing, even
+  // where row counts are compared only after the commit.
+  const stateRow = `SELECT 1 FROM core_coordination_state
+                     WHERE scope_id = ? AND namespace = ? AND state_key = ?`;
   const statements = [
+    coreBatchGuardStatement(
+      context.tenantId,
+      input.expectedRevision === null
+        ? {
+            sql: `NOT EXISTS (${stateRow})`,
+            params: [context.tenantId, KEY_STATE_NAMESPACE, KEY_STATE_KEY],
+          }
+        : {
+            sql: `EXISTS (${stateRow} AND epoch_or_version = ?)`,
+            params: [context.tenantId, KEY_STATE_NAMESPACE, KEY_STATE_KEY, input.expectedRevision],
+          }
+    ),
     ...store.statementsForWrite({
       tenantId: context.tenantId,
       envelope,
@@ -271,6 +290,7 @@ async function commit(
   try {
     await context.adapter.batch(statements, { retry: false });
   } catch (error) {
+    if (refusedByCoreBatchGuard(error)) throw new KeyStateConflictError();
     throw keyStateWriteError(error);
   }
   return envelope.revision;

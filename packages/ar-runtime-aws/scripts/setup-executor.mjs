@@ -410,7 +410,30 @@ export async function executeAwsSetup(
           (!signingKeys || state.stages[SIGNING_KEY_RECORD]?.status === 'complete') &&
           (!taskRoles || state.stages[ADMIN_TASK_ROLES_RECORD]?.status === 'complete')));
     const consoleOrigin = () => normalizeSetupAdminApi(config).origin;
-    const publicHost = () => (fresh ? new URL(consoleOrigin()).hostname : config.issuer.host);
+    // A new environment with public hosts (freshEnvironment.oidc): the workload's custom domain is
+    // the issuer host's, and a console host of its own gets a second one. Without them, the
+    // console host is the only public host.
+    const oidc = fresh ? config.freshEnvironment.oidc : undefined;
+    const publicHost = () =>
+      fresh ? new URL(oidc?.issuerOrigin ?? consoleOrigin()).hostname : config.issuer.host;
+    const separateAdminHost = () => {
+      if (oidc === undefined) return undefined;
+      const admin = new URL(oidc.adminUiOrigin).hostname;
+      return admin === publicHost() ? undefined : admin;
+    };
+    const hostParams = () => {
+      if (oidc === undefined) return {};
+      const admin = separateAdminHost();
+      return {
+        ...(admin === undefined
+          ? {}
+          : { AdminHost: admin, AdminCertificateArn: oidc.certificates.admin.regional }),
+        // The serving function opens the sealed signing-key state through the foundation's
+        // private KMS endpoint (the store turns it on).
+        SigningKeyKmsKeyArn: signingKeyArn(),
+        KmsEndpointSecurityGroupId: foundation('KmsEndpointSecurityGroupId'),
+      };
+    };
     const directory = `${resolve(statePath)}.assets`;
     const clients = new Map();
     async function client(name) {
@@ -553,6 +576,9 @@ export async function executeAwsSetup(
             {
               WorkloadStackName: config.stacks.workload.name,
               WorkloadCfnServiceRoleName: boot('WorkloadCfnServiceRoleArn').split('/').at(-1),
+              // A console host of its own: the workload service role's right to that one
+              // API Gateway domain (the bootstrap roles template has no room for it).
+              ...(separateAdminHost() === undefined ? {} : { AdminHost: separateAdminHost() }),
             },
             'bootstrap'
           );
@@ -778,8 +804,13 @@ export async function executeAwsSetup(
                 DatabaseSecurityGroupId: foundation('DatabaseSecurityGroupId'),
                 SecretsEndpointSecurityGroupId: foundation('SecretsEndpointSecurityGroupId'),
                 HttpApiId: foundation('HttpApiId'),
-                // The one API Gateway domain the workload may create: the console host of a new
-                // environment, otherwise the issuer host.
+                // With the public hosts, the workload adds the serving function's ingress to the
+                // foundation's private KMS endpoint group (hostParams passes the same group).
+                ...(oidc === undefined
+                  ? {}
+                  : { KmsEndpointSecurityGroupId: foundation('KmsEndpointSecurityGroupId') }),
+                // The API Gateway domain the workload may create: the issuer host (a new
+                // environment without public hosts: its console host).
                 IssuerHost: publicHost(),
                 ...authStateParams(),
               },
@@ -826,12 +857,13 @@ export async function executeAwsSetup(
           'workload',
           {
             ...common,
-            // A new environment's workload serves the console host only (see the template's
+            // A new environment's workload serves its public hosts (see the template's
             // DeploymentKind); a restored tenant's parameters are unchanged.
             ...(fresh ? { DeploymentKind: 'fresh_environment' } : {}),
             // Admin API user writes: the scheduled admin task, invoked with the schedule role the
             // bootstrap stage created. Other profiles keep the template defaults (no task).
             ...adminTaskParams(),
+            ...hostParams(),
             IssuerHost: publicHost(),
             CertificateArn: fresh
               ? config.freshEnvironment.certificateArn

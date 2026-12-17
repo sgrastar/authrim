@@ -71,6 +71,10 @@ function toPublicJwk(value: unknown): Record<string, unknown> {
 export async function jwksHandler(c: Context<{ Bindings: Env }>) {
   const log = getLogger(c).module('DISCOVERY');
 
+  if (c.env.KEY_RUNTIME_PORTS) {
+    return jwksFromKeyPorts(c, log);
+  }
+
   try {
     const tenantId = getTenantIdFromContext(c);
     if (!c.env.KEY_MANAGER_PUBLIC) {
@@ -99,6 +103,40 @@ export async function jwksHandler(c: Context<{ Bindings: Env }>) {
     log.error('Error fetching JWKS from KeyManager', {}, error as Error);
     // Fallback to environment variable if KeyManager is unavailable
     return fallbackToEnvKey(c, log);
+  }
+}
+
+/**
+ * The JWKS of a runtime that reads its keys through ports. The key set is the one the port
+ * publishes: no environment key stands in for it, and an unreadable or empty set is a 503 that
+ * no cache may keep.
+ */
+async function jwksFromKeyPorts(c: Context<{ Bindings: Env }>, log: Logger) {
+  const unavailable = () => {
+    c.header('Cache-Control', 'no-store');
+    return c.json(
+      { error: 'temporarily_unavailable', error_description: 'signing_keys_unavailable' },
+      503
+    );
+  };
+  try {
+    const ports = c.env.KEY_RUNTIME_PORTS;
+    if (!ports) return unavailable();
+    const { keys } = await ports.getPublicKeys({
+      tenantId: getTenantIdFromContext(c),
+      set: 'oidc',
+    });
+    if (!Array.isArray(keys) || keys.length === 0) {
+      log.error('The key port returned no public keys');
+      return unavailable();
+    }
+    const publicKeys = keys.map(toPublicJwk);
+    c.header('Cache-Control', 'public, max-age=300');
+    c.header('Vary', 'Accept-Encoding');
+    return c.json({ keys: publicKeys });
+  } catch (error) {
+    log.error('Error reading public keys from the key port', {}, error as Error);
+    return unavailable();
   }
 }
 

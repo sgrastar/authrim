@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { readFile, readdir, stat } from 'node:fs/promises';
 import { test } from 'node:test';
 import { parse } from 'yaml';
 
@@ -62,7 +62,9 @@ function evaluate(template, value, parameters) {
     if (Array.isArray(v)) return v.map(visit).filter((item) => item !== undefined);
     if (!v || typeof v !== 'object') return v;
     if (v.Ref) return v.Ref === 'AWS::NoValue' ? undefined : (values[v.Ref] ?? v);
-    if (v.Condition) return visit(template.Conditions[v.Condition]);
+    // `{ Condition: name }` is a condition reference; a statement's Condition block is not.
+    if (typeof v.Condition === 'string' && Object.keys(v).length === 1)
+      return visit(template.Conditions[v.Condition]);
     if (v['Fn::If']) {
       const [condition, yes, no] = v['Fn::If'];
       return visit(visit(template.Conditions[condition]) ? yes : no);
@@ -230,6 +232,18 @@ test('foundation service role can manage only the stack-derived table and has no
   ]);
 });
 
+test('every template sent inline keeps at least 1,024 bytes under the inline limit', async () => {
+  // CloudFormation's TemplateBody limit is 51,200 bytes; a template close to it would only fail
+  // on a real deployment, so the next addition fails here first.
+  const directory = new URL('../deploy/', import.meta.url);
+  const files = (await readdir(directory)).filter((file) => file.endsWith('.yaml'));
+  assert.ok(files.includes('saml-idp-bootstrap-roles.yaml'));
+  for (const file of files) {
+    const size = (await stat(new URL(file, directory))).size;
+    assert.ok(size <= 51_200 - 1_024, `${file}: ${size} bytes`);
+  }
+});
+
 test('all templates remain within the inline CloudFormation size limit', () => {
   for (const [name, body] of Object.entries(bodies)) {
     assert.ok(Buffer.byteLength(body) <= 51_200, name);
@@ -243,6 +257,7 @@ test('admin task roles: the schedule role invokes only the task function; the wo
   assert.deepEqual(Object.keys(template.Resources), [
     'AdminTaskScheduleRole',
     'WorkloadSchedulePolicy',
+    'WorkloadAdminDomainPolicy',
   ]);
   const role = template.Resources.AdminTaskScheduleRole;
   assert.equal(role.Type, 'AWS::IAM::Role');
@@ -313,6 +328,141 @@ test('admin task roles: the schedule role invokes only the task function; the wo
   assert.deepEqual(template.Outputs.AdminTaskScheduleRoleArn.Value, {
     'Fn::GetAtt': ['AdminTaskScheduleRole', 'Arn'],
   });
+});
+
+test('admin task roles: with a console host of its own, the workload role manages only that domain', () => {
+  const template = templates['saml-idp-admin-task-roles'];
+  const sub = (value) => ({ 'Fn::Sub': value });
+  assert.deepEqual(template.Parameters.AdminHost, {
+    Type: 'String',
+    Default: '',
+    AllowedPattern: templates['saml-idp-bootstrap-roles'].Parameters.IssuerHost.AllowedPattern,
+    Description: template.Parameters.AdminHost.Description,
+  });
+  const policy = template.Resources.WorkloadAdminDomainPolicy;
+  assert.equal(policy.Type, 'AWS::IAM::ManagedPolicy');
+  assert.equal(policy.Condition, 'HasAdminHost');
+  // Off without the host (a shared console and issuer host, as before).
+  assert.equal(evaluate(template, { Condition: 'HasAdminHost' }, {}), false);
+  assert.equal(
+    evaluate(template, { Condition: 'HasAdminHost' }, { AdminHost: 'admin.example.test' }),
+    true
+  );
+  assert.deepEqual(policy.Properties.ManagedPolicyName, sub('${AWS::StackName}-admin-domain'));
+  assert.equal(policy.Properties.Path, '/authrim-dr/cfn/');
+  assert.deepEqual(policy.Properties.Roles, [{ Ref: 'WorkloadCfnServiceRoleName' }]);
+  const domain = 'arn:${AWS::Partition}:apigateway:${AWS::Region}::';
+  assert.deepEqual(policy.Properties.PolicyDocument.Statement, [
+    {
+      Sid: 'ManageOnlyExactAdminDomain',
+      Effect: 'Allow',
+      Action: [
+        'apigateway:GET',
+        'apigateway:POST',
+        'apigateway:PATCH',
+        'apigateway:PUT',
+        'apigateway:DELETE',
+        'apigateway:AddCertificateToDomain',
+        'apigateway:RemoveCertificateFromDomain',
+      ],
+      Resource: [
+        sub(`${domain}/domainnames/\${AdminHost}`),
+        sub(`${domain}/domainnames/\${AdminHost}/*`),
+        sub(`${domain}/tags/*%2Fdomainnames%2F\${AdminHost}`),
+      ],
+    },
+  ]);
+  // The same rights the bootstrap roles stack gives on the issuer host, and nothing else: no
+  // condition, no other host, no IAM.
+  const issuer = evaluate(
+    templates['saml-idp-bootstrap-roles'],
+    statements(templates['saml-idp-bootstrap-roles'].Resources.WorkloadCfnServiceRole),
+    { IssuerHost: 'auth.example.test' }
+  ).find((statement) => statement.Sid === 'ManageOnlyExactIssuerDomain');
+  assert.deepEqual(policy.Properties.PolicyDocument.Statement[0].Action, issuer.Action);
+  assert.deepEqual(
+    policy.Properties.PolicyDocument.Statement[0].Resource.map((r) => r['Fn::Sub']),
+    issuer.Resource.map((r) => r['Fn::Sub'].replaceAll('${IssuerHost}', '${AdminHost}'))
+  );
+  assert.ok(!JSON.stringify(policy).includes('iam:'));
+});
+
+test('bootstrap roles: the KMS endpoint ingress and the serving decrypt exist only with their bindings', () => {
+  const template = templates['saml-idp-bootstrap-roles'];
+  const workloadRole = template.Resources.WorkloadCfnServiceRole;
+  const boundary = template.Resources.RuntimePermissionsBoundary;
+  const group = (id) =>
+    `arn:\${AWS::Partition}:ec2:\${AWS::Region}:\${AWS::AccountId}:security-group/\${${id}}`;
+  const ingress = (parameters) =>
+    evaluate(template, statements(workloadRole), parameters).find(
+      (statement) => statement.Sid === 'EditOnlyBoundFoundationIngress'
+    );
+  const foundation = {
+    DatabaseSecurityGroupId: 'sg-db',
+    SecretsEndpointSecurityGroupId: 'sg-secrets',
+  };
+  assert.equal(template.Parameters.KmsEndpointSecurityGroupId.Default, '');
+  // A restored tenant (no KMS endpoint group): the two foundation groups, as before.
+  assert.deepEqual(ingress(foundation), {
+    Sid: 'EditOnlyBoundFoundationIngress',
+    Effect: 'Allow',
+    Action: ['ec2:AuthorizeSecurityGroupIngress', 'ec2:RevokeSecurityGroupIngress'],
+    Resource: [
+      { 'Fn::Sub': group('DatabaseSecurityGroupId') },
+      { 'Fn::Sub': group('SecretsEndpointSecurityGroupId') },
+    ],
+  });
+  // With the signing-key store: exactly the KMS endpoint group as well, and only that one.
+  assert.deepEqual(ingress({ ...foundation, KmsEndpointSecurityGroupId: 'sg-kms' }).Resource, [
+    { 'Fn::Sub': group('DatabaseSecurityGroupId') },
+    { 'Fn::Sub': group('SecretsEndpointSecurityGroupId') },
+    { 'Fn::Sub': group('KmsEndpointSecurityGroupId') },
+  ]);
+  // Not without the foundation binding.
+  assert.equal(ingress({ KmsEndpointSecurityGroupId: 'sg-kms' }), undefined);
+  // No other ingress right anywhere in the role.
+  assert.equal(
+    evaluate(template, statements(workloadRole), {
+      ...foundation,
+      KmsEndpointSecurityGroupId: 'sg-kms',
+    }).filter((statement) => JSON.stringify(statement.Action).includes('Ingress')).length,
+    1
+  );
+
+  const decrypt = (parameters) =>
+    evaluate(template, statements(boundary), parameters).filter((statement) =>
+      JSON.stringify(statement).includes('SigningKey')
+    );
+  assert.deepEqual(decrypt({}), []);
+  const key = 'arn:aws:kms:ap-northeast-1:123456789012:key/11111111-2222-4333-8444-555555555555';
+  const [statement, ...rest] = decrypt({ DbBootstrapSigningKeyKmsKeyArn: key });
+  assert.deepEqual(rest, []);
+  assert.deepEqual(statement, {
+    Sid: 'BoundSigningKeyStateDecrypt',
+    Effect: 'Allow',
+    Action: 'kms:Decrypt',
+    Resource: key,
+    Condition: {
+      StringEquals: {
+        'kms:EncryptionContext:purpose': 'authrim-key-manager-state',
+        'kms:EncryptionContext:tenant': 'default',
+      },
+    },
+  });
+  // The boundary allows what the serving function's own policy grants, under the same context.
+  const runtime = templates['saml-idp-workload'].Resources.RuntimeKmsPolicy.Properties;
+  const [granted] = runtime.PolicyDocument.Statement;
+  assert.deepEqual(granted.Action, statement.Action);
+  assert.deepEqual(granted.Condition, statement.Condition);
+  // Never a data key: the boundary grants no GenerateDataKey and no other KMS key use.
+  const kms = evaluate(template, statements(boundary), {
+    DbBootstrapSigningKeyKmsKeyArn: key,
+  }).filter((item) => JSON.stringify(item.Action).includes('kms:'));
+  assert.ok(!JSON.stringify(kms).includes('GenerateDataKey'));
+  assert.deepEqual(
+    kms.map((item) => item.Sid),
+    ['BoundSigningKeyStateDecrypt']
+  );
 });
 
 test('workload: the admin task function and its schedule exist only when enabled, beside the serving function', () => {

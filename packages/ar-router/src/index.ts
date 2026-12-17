@@ -34,6 +34,9 @@ import {
   publicLoginUiAssetResourcePolicy,
   isRpBrowserEndpoint,
   isWebOrigin,
+  LOGIN_UI_PATHS,
+  LOGIN_UI_ASSET_PREFIX,
+  ADMIN_UI_ASSET_PREFIX,
 } from '@authrim/ar-lib-core';
 
 // Module-level logger for router (no Hono context available in error handler)
@@ -121,8 +124,6 @@ interface Env extends SamlDrWriterEnv {
   ROUTER_FORM_BODY_MAX_BYTES?: string;
 }
 
-const LOGIN_UI_ASSET_PREFIX = '/_authrim_login';
-const ADMIN_UI_ASSET_PREFIX = '/_authrim_admin';
 const ACCOUNT_PAGE_INTERNAL_PATH = '/account';
 const ACCOUNT_PAGE_SETTINGS_CACHE_TTL_MS = 5_000;
 const SERVICE_SITE_SETTINGS_CACHE_TTL_MS = 5_000;
@@ -144,25 +145,6 @@ type AuthenticationMethodsRouterCache = {
 type WaitUntilExecutionContext = {
   waitUntil(promise: Promise<unknown>): void;
 };
-
-// Login UI paths that should be proxied when the Login UI path proxy is enabled.
-const LOGIN_UI_PATHS = [
-  '/discover',
-  '/invite',
-  '/login',
-  '/signup',
-  '/consent',
-  '/device',
-  '/ciba',
-  '/reauth',
-  '/verify-email-code',
-  '/error',
-  '/logged-out',
-  '/logout-complete',
-  '/api/set-language',
-  '/callback',
-  '/statements',
-];
 
 const BEARER_TOKEN_TRANSPORT_UNSUPPORTED = 'bearer_token_transport_unsupported';
 const FORM_BODY_TOO_LARGE = 'request_body_too_large';

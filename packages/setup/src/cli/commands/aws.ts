@@ -181,6 +181,11 @@ export function registerAwsCommands(program: Command): void {
       '--ca-bundle <path>',
       'Absolute path of an RDS CA bundle file (default: AWS regional bundle, downloaded)'
     )
+    .option('--issuer-host <host>', 'Issuer host name (asked when omitted; default: console host)')
+    .option(
+      '--login-host <host>',
+      'Login screen host name (asked when omitted; default: issuer host)'
+    )
     .action(async (options: AwsInitOptions) => {
       // Loaded on use: the guided flow imports this module for its script lookup.
       const { runAwsInit } = await import('./aws-guided.js');

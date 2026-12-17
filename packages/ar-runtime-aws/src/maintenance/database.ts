@@ -15,6 +15,7 @@ import {
 } from '../../../ar-lib-core/src/db/runtime-role-permissions';
 import { AWS_RUNTIME_SCHEMA_FILES } from '../import/aws-schema-bootstrap';
 import { CONTROL_ROLLOUT_READER_TABLES } from '../control/control-rollout-tables';
+import { ADMIN_SETTINGS_READER_TABLES } from '../tenant/tenant-reader-tables';
 import { freshInstallMigrationFiles } from '../migrations/fresh-install-files';
 import { adminSetupClosedSql } from '../admin/admin-setup-state';
 
@@ -209,6 +210,49 @@ const CONTROL_ROLLOUT_READER_MANIFEST = (() => {
 export function controlRuntimeGrantStatements(role: string): string[] {
   identifier(role);
   return buildPostgresSelectOnlyGrantStatements(CONTROL_ROLLOUT_READER_MANIFEST, role);
+}
+/**
+ * The Core database narrowed to its manifest tables, with no view: what the tenant runtime's
+ * end-user role reads. Never `migration_metadata` (buildPostgresSelectOnlyGrantStatements refuses
+ * the manifest's migration tables).
+ */
+const TENANT_CORE_END_USER_MANIFEST = { ...CORE_RUNTIME_PERMISSION_MANIFEST, views: [] };
+/**
+ * The statements that set the tenant runtime's Core end-user role's rights
+ * (`<core database>_end_user`): revoke everything, then SELECT on every Core manifest table and
+ * nothing else. No write of any kind.
+ */
+export function tenantCoreEndUserGrantStatements(role: string): string[] {
+  identifier(role);
+  return buildPostgresSelectOnlyGrantStatements(TENANT_CORE_END_USER_MANIFEST, role);
+}
+/** The settings reader's Admin tables (tenant/tenant-reader-tables.ts), re-exported. */
+export { ADMIN_SETTINGS_READER_TABLES };
+/**
+ * The canonical Admin manifest narrowed to ADMIN_SETTINGS_READER_TABLES (built from it so a table
+ * renamed or dropped there fails here, at module load), with no view.
+ */
+const ADMIN_SETTINGS_READER_MANIFEST = (() => {
+  const wanted = new Set<string>(ADMIN_SETTINGS_READER_TABLES);
+  const tables = ADMIN_RUNTIME_PERMISSION_MANIFEST.tables.filter((table) => wanted.has(table));
+  if (tables.length !== wanted.size) throw new Error('aws_settings_reader_manifest_incomplete');
+  return { ...ADMIN_RUNTIME_PERMISSION_MANIFEST, tables, views: [] };
+})();
+/**
+ * The statements that set the tenant runtime's Admin settings reader's rights
+ * (`<admin database>_settings_reader`): revoke everything, then SELECT on the settings documents
+ * and the coordination rows (which hold the tenant runtime's preparation state) only.
+ */
+export function adminSettingsReaderGrantStatements(role: string): string[] {
+  identifier(role);
+  return buildPostgresSelectOnlyGrantStatements(ADMIN_SETTINGS_READER_MANIFEST, role);
+}
+/** The tenant runtime's two SELECT-only login roles; given together or not at all. */
+export interface MaintenanceTenantRuntimeReaders {
+  /** `<core database>_end_user`, on the Core database. */
+  coreEndUser: MaintenanceReaderRole;
+  /** `<admin database>_settings_reader`, on the Admin database. */
+  settingsReader: MaintenanceReaderRole;
 }
 export interface MaintenanceSqlClient {
   connect(this: void): Promise<void>;
@@ -424,6 +468,11 @@ export async function initializeMaintenanceDatabases(input: {
   adminPiiWriter?: MaintenanceReaderRole;
   /** The Control database's SELECT-only runtime role; required exactly when control takes part. */
   controlRuntime?: MaintenanceReaderRole;
+  /**
+   * The tenant runtime's SELECT-only roles (a fresh environment's Core end-user role and Admin
+   * settings reader); only with adminRuntime. Absent: neither is created nor granted.
+   */
+  tenantRuntimeReaders?: MaintenanceTenantRuntimeReaders;
   clientFactory?: MaintenanceSqlFactory;
   /** Told the Admin runtime role's profile actually applied (see `effectiveAdminRuntimeProfile`). */
   onAdminRuntimeProfile?: (profile: AdminDatabaseProfile) => void;
@@ -535,6 +584,39 @@ export async function initializeMaintenanceDatabases(input: {
   )
     invalid();
   if (control) identifier(control.user);
+  const tenantReaders = input.tenantRuntimeReaders;
+  if (tenantReaders !== undefined && runtime === undefined) invalid();
+  const tenantReaderRoles = tenantReaders
+    ? [
+        { family: 'core' as const, role: tenantReaders.coreEndUser, suffix: '_end_user' },
+        {
+          family: 'admin' as const,
+          role: tenantReaders.settingsReader,
+          suffix: '_settings_reader',
+        },
+      ]
+    : [];
+  const otherRoles = [
+    runtime?.user,
+    writer?.user,
+    lookupWriter?.user,
+    piiWriter?.user,
+    control?.user,
+    ...readerRoles.map(({ role }) => role.user),
+  ];
+  for (const { family, role, suffix } of tenantReaderRoles) {
+    if (
+      role === undefined ||
+      role.user !== `${target(family).name}${suffix}` ||
+      names.includes(role.user) ||
+      otherRoles.includes(role.user) ||
+      !/^[A-Za-z0-9_-]{43}$/u.test(role.password)
+    )
+      invalid();
+    identifier(role.user);
+  }
+  if (tenantReaders && tenantReaders.coreEndUser.user === tenantReaders.settingsReader.user)
+    invalid();
   const marker = `authrim-initialization:${input.initializationId}`;
   const before = await inspectMaintenanceTargets(input.master, [
     ...names,
@@ -544,6 +626,7 @@ export async function initializeMaintenanceDatabases(input: {
     ...(lookupWriter ? [lookupWriter.user] : []),
     ...(piiWriter ? [piiWriter.user] : []),
     ...(control ? [control.user] : []),
+    ...tenantReaderRoles.map(({ role }) => role.user),
   ]);
   // Preflight all destinations before changing any one of them.
   for (const family of families) {
@@ -576,6 +659,7 @@ export async function initializeMaintenanceDatabases(input: {
     ...(lookupWriter ? [lookupWriter] : []),
     ...(piiWriter ? [piiWriter] : []),
     ...(control ? [control] : []),
+    ...tenantReaderRoles.map(({ role }) => role),
   ]) {
     const role = before.roles.find((row) => row.name === reader.user);
     if (
@@ -738,6 +822,20 @@ export async function initializeMaintenanceDatabases(input: {
       statements: controlRuntimeGrantStatements(control.user),
       marker,
       exists: before.roles.some((row) => row.name === control.user),
+      factory,
+    });
+  // The tenant runtime's readers: created once, their SELECT-only rights re-applied on every run.
+  for (const { family, role } of tenantReaderRoles)
+    await applyRuntimeRole({
+      master: input.master,
+      owner: target(family),
+      runtime: role,
+      statements:
+        family === 'core'
+          ? tenantCoreEndUserGrantStatements(role.user)
+          : adminSettingsReaderGrantStatements(role.user),
+      marker,
+      exists: before.roles.some((row) => row.name === role.user),
       factory,
     });
   return receipt;

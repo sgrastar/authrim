@@ -13,7 +13,11 @@ import {
   rotateOidcKeys,
 } from '@authrim/ar-lib-core/services/tenant-portability/key-manager-state-operations';
 import type { KeyManagerTenantBackupSnapshot } from '@authrim/ar-lib-core/services/tenant-portability/key-manager-portability';
-import { createAwsKeyRuntimePorts, KeyStateRegressionError } from './key-runtime-ports';
+import {
+  createAwsKeyRuntimePorts,
+  KeyStateRegressionError,
+  withoutRequestObjectEncryptionKeys,
+} from './key-runtime-ports';
 import type { KeyStateStore, StoredKeyState } from './key-state-store';
 
 function memoryDataKeys(): KeyStateDataKeyPort & { unwraps: () => number } {
@@ -328,5 +332,66 @@ describe('createAwsKeyRuntimePorts', () => {
     expect(() => createAwsKeyRuntimePorts({ store, dataKeys, maxCachedTenants: 0 })).toThrow(
       'key_state_cache_size_invalid'
     );
+  });
+});
+
+describe('request object encryption key filter', () => {
+  async function portsFor(filter?: 'none' | 'exclude_request_object_encryption') {
+    const dataKeys = memoryDataKeys();
+    const rows = new Map([['t1', await row(dataKeys, 't1', initial)]]);
+    return createAwsKeyRuntimePorts({
+      store: storeOf(rows),
+      dataKeys,
+      ...(filter ? { publicSetFilter: filter } : {}),
+    });
+  }
+
+  it('serves the encryption keys by default', async () => {
+    for (const ports of [await portsFor(), await portsFor('none')]) {
+      const { keys } = await ports.getPublicKeys({ tenantId: 't1', set: 'oidc' });
+      expect(keys.filter((jwk) => jwk.use === 'enc').map((jwk) => jwk.kid)).toEqual(
+        initial.requestObjectEnc.keys.map((key) => key.kid)
+      );
+      expect(initial.requestObjectEnc.keys.length).toBeGreaterThan(0);
+    }
+  });
+
+  it('drops them from the oidc set and keeps every other key, the revision and the digest', async () => {
+    const plain = await portsFor();
+    const filtered = await portsFor('exclude_request_object_encryption');
+    const all = await plain.getPublicKeys({ tenantId: 't1', set: 'oidc' });
+    const kept = await filtered.getPublicKeys({ tenantId: 't1', set: 'oidc' });
+    const encKids = new Set(initial.requestObjectEnc.keys.map((key) => key.kid));
+    expect(kept.keys.some((jwk) => jwk.use === 'enc' || encKids.has(jwk.kid as string))).toBe(
+      false
+    );
+    expect(kept.keys).toEqual(all.keys.filter((jwk) => jwk.use !== 'enc'));
+    expect(kept.keys.length).toBeGreaterThan(0);
+    expect(kept.revision).toBe(all.revision);
+    expect(kept.digest).toBe(all.digest);
+  });
+
+  it('never filters the rsa-signing set, signing keys or secrets', async () => {
+    const plain = await portsFor();
+    const filtered = await portsFor('exclude_request_object_encryption');
+    await expect(filtered.getPublicKeys({ tenantId: 't1', set: 'rsa-signing' })).resolves.toEqual(
+      await plain.getPublicKeys({ tenantId: 't1', set: 'rsa-signing' })
+    );
+    await expect(filtered.getSigningKey({ tenantId: 't1', algorithm: 'ES256' })).resolves.toEqual(
+      await plain.getSigningKey({ tenantId: 't1', algorithm: 'ES256' })
+    );
+    await expect(filtered.getSecret({ tenantId: 't1', secretRef: 'none' })).resolves.toEqual(
+      await plain.getSecret({ tenantId: 't1', secretRef: 'none' })
+    );
+  });
+
+  it('wraps any ports, leaving the inner ones untouched', async () => {
+    const inner = await portsFor();
+    const wrapped = withoutRequestObjectEncryptionKeys(inner);
+    expect(wrapped).not.toBe(inner);
+    const kept = await wrapped.getPublicKeys({ tenantId: 't1', set: 'oidc' });
+    const direct = await inner.getPublicKeys({ tenantId: 't1', set: 'oidc' });
+    expect(direct.keys.some((jwk) => jwk.use === 'enc')).toBe(true);
+    expect(kept.keys.some((jwk) => jwk.use === 'enc')).toBe(false);
   });
 });

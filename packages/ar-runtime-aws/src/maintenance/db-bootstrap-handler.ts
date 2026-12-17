@@ -48,6 +48,15 @@ import {
 } from './signing-keys';
 import { createKmsKeyStateDataKeys, KMS_KEY_ARN } from '../keys/kms-data-keys';
 import {
+  openTenantBootstrapContext,
+  parseTenantBootstrapActionInput,
+  runTenantBootstrapAction,
+  TENANT_BOOTSTRAP_ACTIONS,
+  TenantBootstrapError,
+  tenantBootstrapFailureCode,
+  type TenantBootstrapActionInput,
+} from './tenant-bootstrap';
+import {
   countLegacyAuditSessionIds,
   repairLegacyAuditSessionIds,
 } from '../storage/repair-audit-session-ids';
@@ -71,6 +80,7 @@ import {
   type MaintenanceDatabases,
   type MaintenanceMigrations,
   type MaintenanceReaderRole,
+  type MaintenanceTenantRuntimeReaders,
   type MaintenanceRuntimeRole,
 } from './database';
 
@@ -288,6 +298,9 @@ const MAINTENANCE_ACTIONS = [
   'close-admin-setup',
   'admin-setup-status',
   ...SIGNING_KEY_ACTIONS,
+  'tenant-bootstrap',
+  'tenant-enable',
+  'tenant-status',
 ] as const;
 export type MaintenanceAction = (typeof MAINTENANCE_ACTIONS)[number];
 /** Actions on the Admin database family; refused unless the environment opted into it. */
@@ -310,7 +323,14 @@ const FRESH_ENVIRONMENT_ACTIONS: ReadonlySet<string> = new Set([
   ...SIGNING_KEY_ACTIONS,
   'inspect-audit-session-ids',
   'repair-audit-session-ids',
+  ...TENANT_BOOTSTRAP_ACTIONS,
 ]);
+/**
+ * Actions that prepare, enable and report a fresh environment's tenant runtime
+ * (tenant-bootstrap.ts): a fresh environment only (a restored tenant came ready with its restore),
+ * with the Admin database, the admin audit log store and the signing-key KMS key configured.
+ */
+const TENANT_BOOTSTRAP_ACTION_SET: ReadonlySet<string> = new Set(TENANT_BOOTSTRAP_ACTIONS);
 /**
  * Actions on the sealed signing-key state of the core database; a fresh environment only (a
  * restored tenant keeps the keys its restore brought), and only with the KMS key configured.
@@ -319,31 +339,71 @@ const SIGNING_KEY_ACTION_SET: ReadonlySet<string> = new Set(SIGNING_KEY_ACTIONS)
 /**
  * A fresh environment's job input secret: the Flow HMAC and Lookup read keys, and the CloudFront
  * origin-verify secret of its console host (the operator also gives that value to the console
- * stack's NoEcho parameter). Nothing to decrypt, so no backup passphrase. Exact keys; anything
- * else, a restored environment's input secret included, is refused.
+ * stack's NoEcho parameter), and, for an environment that serves the login UI, the login UI's
+ * proxy and origin-verify secrets (both or neither; a console-only environment has neither).
+ * Nothing to decrypt, so no backup passphrase. Exact keys; anything else, a restored
+ * environment's input secret included, is refused.
  */
+const INGRESS_SECRET = /^[A-Za-z0-9_-]{43,128}$/u;
 function freshEnvironmentSeed(raw: string): {
   awsFlowRuntimeHmacSecret: string;
   awsLookupReadKeys: AwsSamlDeploymentSecrets['lookupReadKeys'];
   awsAdminIngressVerifySecret: string;
+  awsLoginUiProxySecret?: string;
+  awsLoginUiOriginVerifySecret?: string;
 } {
   const value = JSON.parse(raw) as {
     awsFlowRuntimeHmacSecret: string;
     awsLookupReadKeys: AwsSamlDeploymentSecrets['lookupReadKeys'];
     awsAdminIngressVerifySecret: string;
+    awsLoginUiProxySecret?: unknown;
+    awsLoginUiOriginVerifySecret?: unknown;
   };
+  if (!value || typeof value !== 'object' || Array.isArray(value)) invalid();
+  const loginUi = Object.hasOwn(value, 'awsLoginUiProxySecret');
+  if (loginUi !== Object.hasOwn(value, 'awsLoginUiOriginVerifySecret')) invalid();
   exactKeys(value, [
     'awsFlowRuntimeHmacSecret',
     'awsLookupReadKeys',
     'awsAdminIngressVerifySecret',
+    ...(loginUi ? ['awsLoginUiProxySecret', 'awsLoginUiOriginVerifySecret'] : []),
   ]);
-  return value;
+  if (
+    typeof value.awsAdminIngressVerifySecret !== 'string' ||
+    !INGRESS_SECRET.test(value.awsAdminIngressVerifySecret)
+  )
+    invalid();
+  if (!loginUi) {
+    return {
+      awsFlowRuntimeHmacSecret: value.awsFlowRuntimeHmacSecret,
+      awsLookupReadKeys: value.awsLookupReadKeys,
+      awsAdminIngressVerifySecret: value.awsAdminIngressVerifySecret,
+    };
+  }
+  const proxy = value.awsLoginUiProxySecret;
+  const originVerify = value.awsLoginUiOriginVerifySecret;
+  if (
+    typeof proxy !== 'string' ||
+    typeof originVerify !== 'string' ||
+    !INGRESS_SECRET.test(proxy) ||
+    !INGRESS_SECRET.test(originVerify) ||
+    new Set([value.awsAdminIngressVerifySecret, proxy, originVerify]).size !== 3
+  )
+    invalid();
+  return {
+    awsFlowRuntimeHmacSecret: value.awsFlowRuntimeHmacSecret,
+    awsLookupReadKeys: value.awsLookupReadKeys,
+    awsAdminIngressVerifySecret: value.awsAdminIngressVerifySecret,
+    awsLoginUiProxySecret: proxy,
+    awsLoginUiOriginVerifySecret: originVerify,
+  };
 }
 export function parseMaintenanceAction(event: unknown): {
   action: MaintenanceAction;
   evidence?: AwsRestoreActivationEvidence;
   adminSetup?: IssueAdminSetupInput;
   signingKeys?: SigningKeyActionInput;
+  tenant?: TenantBootstrapActionInput;
 } {
   if (!event || typeof event !== 'object' || Array.isArray(event)) invalid();
   const input = event as { action?: unknown; evidence?: AwsRestoreActivationEvidence };
@@ -354,6 +414,9 @@ export function parseMaintenanceAction(event: unknown): {
   }
   if (SIGNING_KEY_ACTION_SET.has(action)) {
     return { action, signingKeys: parseSigningKeyActionInput(input) };
+  }
+  if (TENANT_BOOTSTRAP_ACTION_SET.has(action)) {
+    return { action, tenant: parseTenantBootstrapActionInput(input) };
   }
   const requiresEvidence = ['verify', 'authenticate', 'prepare-browser-sp'].includes(action);
   exactKeys(input, requiresEvidence ? ['action', 'evidence'] : ['action']);
@@ -502,7 +565,13 @@ function databases(
     (Object.hasOwn(secret, 'adminPiiWriterDatabaseUrl') &&
       (!Object.hasOwn(secret, 'adminLookupWriterDatabaseUrl') || !config.freshEnvironment)) ||
     // The ingress secret exists exactly in a fresh environment's runtime secret.
-    Boolean(config.freshEnvironment) !== Object.hasOwn(secret, 'adminIngressVerifySecret')
+    Boolean(config.freshEnvironment) !== Object.hasOwn(secret, 'adminIngressVerifySecret') ||
+    // The tenant runtime's two readers are generated together, in a fresh environment with the
+    // Admin database only, or not at all (a secret written before they existed has neither).
+    Object.hasOwn(secret, 'tenantCoreEndUserDatabaseUrl') !==
+      Object.hasOwn(secret, 'adminSettingsReaderDatabaseUrl') ||
+    (Object.hasOwn(secret, 'tenantCoreEndUserDatabaseUrl') &&
+      (!config.freshEnvironment || !config.adminDatabase))
   )
     invalid();
   const urls: Partial<Record<MaintenanceDatabaseFamily, string>> = {
@@ -726,6 +795,46 @@ function controlRuntimeRole(
     connectionString,
   };
 }
+/**
+ * The tenant runtime's SELECT-only roles stored as tenantCoreEndUserDatabaseUrl (the Core
+ * database, `<database>_end_user` user) and adminSettingsReaderDatabaseUrl (the Admin database,
+ * `<database>_settings_reader` user). A fresh environment's secret written before they existed
+ * has neither: nothing is created for it.
+ */
+function tenantRuntimeReaderRoles(
+  config: MaintenanceConfiguration,
+  secret: AwsSamlDeploymentSecrets
+): MaintenanceTenantRuntimeReaders | undefined {
+  const stored = {
+    core: secret.tenantCoreEndUserDatabaseUrl,
+    admin: secret.adminSettingsReaderDatabaseUrl,
+  };
+  if (stored.core === undefined && stored.admin === undefined) return undefined;
+  if (!config.freshEnvironment || !config.adminDatabase) invalid();
+  const role = (family: 'core' | 'admin', suffix: string): MaintenanceReaderRole => {
+    const name = `${config.databasePrefix}_${family}`;
+    const connectionString = stored[family];
+    if (typeof connectionString !== 'string') invalid();
+    const url = new URL(connectionString);
+    if (
+      url.hostname !== config.host ||
+      Number(url.port) !== config.port ||
+      url.pathname !== `/${name}` ||
+      decodeURIComponent(url.username) !== `${name}${suffix}` ||
+      !/^[A-Za-z0-9_-]{43}$/u.test(decodeURIComponent(url.password))
+    )
+      invalid();
+    return {
+      user: `${name}${suffix}`,
+      password: decodeURIComponent(url.password),
+      connectionString,
+    };
+  };
+  return {
+    coreEndUser: role('core', '_end_user'),
+    settingsReader: role('admin', '_settings_reader'),
+  };
+}
 const sdkConfiguration = () => ({
   region: process.env.AWS_REGION,
   maxAttempts: 2,
@@ -763,6 +872,13 @@ export async function handler(event: unknown) {
         stage = action.action;
         throw new SigningKeyMaintenanceError('kms_key_not_configured');
       }
+    }
+    if (TENANT_BOOTSTRAP_ACTION_SET.has(action.action)) {
+      stage = action.action;
+      if (!config.freshEnvironment)
+        throw new TenantBootstrapError('aws_tenant_bootstrap_fresh_only');
+      if (!config.adminDatabase || !config.adminAuditStore || !config.signingKeyKmsKeyArn)
+        throw new TenantBootstrapError('aws_tenant_bootstrap_prerequisites_missing');
     }
     // Fail before any secret/database access if the reviewed CA file was omitted from the ZIP.
     if (!(await readFile('/var/task/certs/rds-ca.pem', 'utf8')).includes('BEGIN CERTIFICATE'))
@@ -864,6 +980,12 @@ export async function handler(event: unknown) {
               ]
             : []),
           ...(config.controlDatabase ? [`${config.databasePrefix}_control_runtime`] : []),
+          ...(config.freshEnvironment && config.adminDatabase
+            ? [
+                `${config.databasePrefix}_core_end_user`,
+                `${config.databasePrefix}_admin_settings_reader`,
+              ]
+            : []),
         ]);
         if (targets.databases.length || targets.roles.length) invalid();
         const seedText = await getSecret(config.configSecretArn, config.configSecretVersionId);
@@ -930,6 +1052,26 @@ export async function handler(event: unknown) {
                   }),
                   // The Admin API's cursor HMAC key: 256 random bits, base64url (43 characters).
                   loggingCursorHmacSecret: password(),
+                  // A fresh environment's tenant runtime readers: SELECT on the Core manifest
+                  // tables, and on the Admin settings documents and coordination rows.
+                  ...(config.freshEnvironment
+                    ? {
+                        tenantCoreEndUserDatabaseUrl: maintenanceDatabaseUrl({
+                          host: config.host,
+                          port: config.port,
+                          database: `${config.databasePrefix}_core`,
+                          username: `${config.databasePrefix}_core_end_user`,
+                          password: password(),
+                        }),
+                        adminSettingsReaderDatabaseUrl: maintenanceDatabaseUrl({
+                          host: config.host,
+                          port: config.port,
+                          database: `${config.databasePrefix}_admin`,
+                          username: `${config.databasePrefix}_admin_settings_reader`,
+                          password: password(),
+                        }),
+                      }
+                    : {}),
                 }
               : {}),
             ...(config.controlDatabase
@@ -992,6 +1134,16 @@ export async function handler(event: unknown) {
             ...('awsAdminIngressVerifySecret' in seed
               ? { adminIngressVerifySecret: seed.awsAdminIngressVerifySecret }
               : {}),
+            // The login UI's secrets come with the input secret, once: a later initialise reads
+            // the runtime secret back from its pinned version and never writes them again.
+            ...('awsLoginUiProxySecret' in seed &&
+            'awsLoginUiOriginVerifySecret' in seed &&
+            seed.awsLoginUiProxySecret !== undefined
+              ? {
+                  loginUiProxySecret: seed.awsLoginUiProxySecret,
+                  loginUiOriginVerifySecret: seed.awsLoginUiOriginVerifySecret,
+                }
+              : {}),
             flowHmacSecret: seed.awsFlowRuntimeHmacSecret,
             lookupReadKeys: seed.awsLookupReadKeys,
           }),
@@ -1015,6 +1167,7 @@ export async function handler(event: unknown) {
       const adminLookupWriter = adminLookupWriterRole(config, runtime);
       const adminPiiWriter = adminPiiWriterRole(config, runtime);
       const controlRuntime = controlRuntimeRole(config, runtime);
+      const tenantRuntimeReaders = tenantRuntimeReaderRoles(config, runtime);
       if (
         action.action === 'inspect-audit-session-ids' ||
         action.action === 'repair-audit-session-ids'
@@ -1051,6 +1204,29 @@ export async function handler(event: unknown) {
           return await issueAdminSetup(adminDb, action.adminSetup ?? invalid());
         } finally {
           await adminDb.end();
+        }
+      }
+      if (TENANT_BOOTSTRAP_ACTION_SET.has(action.action)) {
+        stage = action.action;
+        const input = action.tenant ?? invalid();
+        // As the owners of the Core and Admin databases (writes), and the tenant runtime's own
+        // SELECT-only roles (its readiness, checked exactly as the serving runtime checks it).
+        if (!targets.admin || !runtime.adminAuditLogStore || !tenantRuntimeReaders)
+          throw new TenantBootstrapError('aws_tenant_bootstrap_prerequisites_missing');
+        const opened = openTenantBootstrapContext({
+          tenantId: input.tenantId,
+          coreOwnerUrl: targets.core.connectionString,
+          adminOwnerUrl: targets.admin.connectionString,
+          readers: tenantRuntimeReaders,
+          runtime,
+          adminAuditLogStore: runtime.adminAuditLogStore,
+          kmsClient: (kmsClient ??= new KMSClient(sdkConfiguration())),
+          kmsKeyArn: config.signingKeyKmsKeyArn ?? invalid(),
+        });
+        try {
+          return await runTenantBootstrapAction(opened.context, input);
+        } finally {
+          await opened.close();
         }
       }
       if (action.action === 'initialize-signing-keys' || action.action === 'rotate-signing-keys') {
@@ -1129,6 +1305,7 @@ export async function handler(event: unknown) {
           ...(adminLookupWriter ? { adminLookupWriter } : {}),
           ...(adminPiiWriter ? { adminPiiWriter } : {}),
           ...(controlRuntime ? { controlRuntime } : {}),
+          ...(tenantRuntimeReaders ? { tenantRuntimeReaders } : {}),
         });
         // The profile actually granted (`read_only` instead of the configured `setup` once setup
         // is closed), as an extra result field: the setup executor's initialize receipt copies
@@ -1320,6 +1497,12 @@ export async function handler(event: unknown) {
       : undefined;
     if (signingKeyFailure && /^aws_signing_keys_[a-z_]{1,60}$/u.test(signingKeyFailure)) {
       throw new Error(`aws_database_maintenance_failed:${stage}:${signingKeyFailure}`);
+    }
+    if (TENANT_BOOTSTRAP_ACTION_SET.has(stage)) {
+      // A named refusal (the action's own, or the tenant readiness code), else a signing-key one.
+      const named = tenantBootstrapFailureCode(error) ?? signingKeyFailureName(error);
+      if (named && /^[a-z][a-z0-9_]{1,80}$/u.test(named))
+        throw new Error(`aws_database_maintenance_failed:${stage}:${named}`);
     }
     if (
       stage === 'authenticate' &&

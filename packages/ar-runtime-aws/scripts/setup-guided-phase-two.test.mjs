@@ -61,7 +61,8 @@ const config = guidedConfiguration(
       staticFilesSha256: 'b'.repeat(64),
       staticFileCount: 3,
     },
-  }
+  },
+  { tokenFamilyId: 'TokenFamilyIdFixture00', hosts: {} }
 );
 
 test('phase two changes only the admin database profile and the Admin API', () => {

@@ -27,6 +27,7 @@ import { createLogger } from '../utils/logger';
 import { getTenantIdFromContext } from './request-context';
 import { getTenantSettingsDocument } from '../utils/tenant-settings';
 import { redactSecretPathSegments } from '../utils/diagnostic-redaction';
+import type { PresentedBrowserOrigin } from '../utils/login-ui-assertion';
 
 const log = createLogger().module('CSRF');
 
@@ -133,6 +134,40 @@ export interface CsrfProtectionOptions {
   resolveAllowedOrigins?: (c: Context<{ Bindings: Env }>) => Promise<string[]> | string[];
   /** Additional exact origins, resolved by a protocol Worker from its registered clients. */
   isAdditionalAllowedOrigin?: (c: Context<{ Bindings: Env }>, origin: string) => Promise<boolean>;
+  /**
+   * When supplied, the browser origin comes from this evidence instead of the request's own
+   * Origin and Referer headers, and only it is checked: absent or not allowed is refused (403).
+   */
+  presentedOrigin?: (
+    c: Context<{ Bindings: Env }>
+  ) => PresentedBrowserOrigin | Promise<PresentedBrowserOrigin>;
+}
+
+/** The request header a non-Worker ingress sets with the origin evidence it observed (JSON). */
+export const PRESENTED_ORIGIN_HEADER = 'x-authrim-presented-origin';
+
+/**
+ * Evidence read from the runtime-only presented-origin header. Use it only behind an ingress that
+ * removes any client-sent copy of the header and sets its own; otherwise a client can forge it.
+ * A missing or unreadable header is `absent`.
+ */
+export function awsPresentedOrigin(c: Context<{ Bindings: Env }>): PresentedBrowserOrigin {
+  const raw = c.req.header(PRESENTED_ORIGIN_HEADER);
+  if (!raw) return { kind: 'absent' };
+  try {
+    const value = JSON.parse(raw) as Record<string, unknown>;
+    if (
+      value.kind === 'present' &&
+      typeof value.origin === 'string' &&
+      value.origin.length > 0 &&
+      (value.source === 'origin' || value.source === 'referer')
+    ) {
+      return { kind: 'present', origin: value.origin, source: value.source };
+    }
+  } catch {
+    // Unreadable evidence counts as absent.
+  }
+  return { kind: 'absent' };
 }
 
 /**
@@ -267,6 +302,35 @@ export function csrfProtectionMiddleware(options: CsrfProtectionOptions = {}) {
     const allowedOrigins = await timeDiagnosticSpan(timingSpans, 'csrf_allowed_origins', () =>
       Promise.resolve(resolveOrigins(c))
     );
+
+    // 4b. Evidence supplied by the runtime replaces the Origin/Referer checks below.
+    if (options.presentedOrigin) {
+      const presented = await options.presentedOrigin(c);
+      if (presented.kind === 'present') {
+        if (
+          isAllowedOrigin(presented.origin, allowedOrigins) ||
+          (await options.isAdditionalAllowedOrigin?.(c, presented.origin))
+        ) {
+          await next();
+          finishCsrfTiming(c, timingSpans, timingStartedAtMs, 'origin_allowed');
+          return;
+        }
+        log.warn('CSRF: Presented origin not allowed', {
+          origin: presented.origin,
+          method,
+          path: new URL(c.req.url).pathname,
+        });
+        return c.json(
+          { error: 'csrf_validation_failed', error_description: 'Origin not allowed' },
+          403
+        );
+      }
+      log.warn('CSRF: Presented origin missing', {
+        method,
+        path: new URL(c.req.url).pathname,
+      });
+      return c.json({ error: 'csrf_validation_failed', error_description: 'Origin required' }, 403);
+    }
 
     // 5. Validate Origin header (primary check)
     const origin = c.req.header('Origin');

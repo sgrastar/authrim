@@ -21,8 +21,8 @@ Parameters:
     AllowedValues: [restored_tenant, fresh_environment]
     Description: >-
       restored_tenant serves the restored issuer at IssuerHost. fresh_environment (nothing restored)
-      serves only the admin console host's Admin API: IssuerHost is then the console host and the
-      function gets no issuer origin.
+      serves the environment's issuer host and, when it differs, the admin console host
+      (AdminHost); the function gets no issuer origin and takes its hosts from the manifest.
   DynamoDbGatewayPrefixListId:
     Type: String
     Default: ''
@@ -39,6 +39,14 @@ Parameters:
       Existing public issuer hostname (the admin console host for fresh_environment), without
       scheme, port, path, or trailing dot.
     AllowedPattern: '^([a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z][a-z0-9-]*[a-z0-9]$'
+  AdminHost:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^([a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z][a-z0-9-]*[a-z0-9]$'
+    Description: >-
+      Fresh environment only: the admin console host when it differs from IssuerHost (it then gets
+      its own regional custom domain on this API for /api/admin/* and /health/ready); empty when the
+      console shares the issuer host.
   HttpApiId:
     Type: String
     MinLength: 1
@@ -49,6 +57,11 @@ Parameters:
     Type: String
     Description: Existing ACM certificate ARN in this Region covering IssuerHost.
     AllowedPattern: '^arn:(aws|aws-cn|aws-us-gov):acm:[a-z0-9-]+:[0-9]{12}:certificate/[0-9a-fA-F-]+$'
+  AdminCertificateArn:
+    Type: String
+    Default: ''
+    Description: Existing ACM certificate ARN in this Region covering AdminHost; required exactly when AdminHost is set.
+    AllowedPattern: '^$|^arn:(aws|aws-cn|aws-us-gov):acm:[a-z0-9-]+:[0-9]{12}:certificate/[0-9a-fA-F-]+$'
   VpcId:
     Type: AWS::EC2::VPC::Id
     Description: Existing VPC containing the private PostgreSQL databases.
@@ -164,6 +177,16 @@ Parameters:
     Default: ''
     Description: Optional existing SNS topic ARN for Lambda error and throttle alarms.
     AllowedPattern: '^$|^arn:(aws|aws-cn|aws-us-gov):sns:[a-z0-9-]+:[0-9]{12}:.+$'
+  SigningKeyKmsKeyArn:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^arn:(aws|aws-cn|aws-us-gov):kms:[a-z0-9-]+:[0-9]{12}:key/[A-Za-z0-9-]+$'
+    Description: Opt-in (empty = off) KMS key that wraps the data keys of the sealed signing-key state in the core database; the serving function may only decrypt under it. fresh_environment only, with KmsEndpointSecurityGroupId.
+  KmsEndpointSecurityGroupId:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^sg-[0-9a-f]+$'
+    Description: KmsEndpointSecurityGroupId output of the foundation stack (its private KMS interface endpoint); required exactly when SigningKeyKmsKeyArn is set.
   AdminTaskEnabled:
     Type: String
     Default: 'false'
@@ -176,6 +199,32 @@ Parameters:
     Description: The admin task stack's schedule role; required with AdminTaskEnabled.
 
 Rules:
+  SeparateAdminHostNeedsCertificate:
+    RuleCondition: !Not [!Equals [!Ref AdminHost, '']]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref AdminCertificateArn, '']]
+        AssertDescription: A separate admin host needs AdminCertificateArn.
+      - Assert: !Not [!Equals [!Ref AdminHost, !Ref IssuerHost]]
+        AssertDescription: AdminHost is set only when it differs from IssuerHost.
+      - Assert: !Equals [!Ref DeploymentKind, fresh_environment]
+        AssertDescription: A separate admin host exists in a new environment only.
+  AdminCertificateOnlyWithAdminHost:
+    RuleCondition: !Equals [!Ref AdminHost, '']
+    Assertions:
+      - Assert: !Equals [!Ref AdminCertificateArn, '']
+        AssertDescription: AdminCertificateArn is used only with AdminHost.
+  RequireKmsEndpointForSigningKeys:
+    RuleCondition: !Not [!Equals [!Ref SigningKeyKmsKeyArn, '']]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref KmsEndpointSecurityGroupId, '']]
+        AssertDescription: Reading the sealed signing keys requires the foundation private KMS endpoint security group.
+      - Assert: !Equals [!Ref DeploymentKind, fresh_environment]
+        AssertDescription: The sealed signing-key state exists in a new environment only.
+  RejectUnusedKmsEndpoint:
+    RuleCondition: !Equals [!Ref SigningKeyKmsKeyArn, '']
+    Assertions:
+      - Assert: !Equals [!Ref KmsEndpointSecurityGroupId, '']
+        AssertDescription: The KMS endpoint security group is used only with a signing-key KMS key.
   AdminTaskOnlyForFreshEnvironment:
     RuleCondition: !Equals [!Ref AdminTaskEnabled, 'true']
     Assertions:
@@ -209,6 +258,8 @@ Conditions:
   HasRuntimeSecretKmsKey: !Not [!Equals [!Ref RuntimeSecretKmsKeyArn, '']]
   HasSnapshotKmsKey: !Not [!Equals [!Ref SnapshotKmsKeyArn, '']]
   HasAlarmTopic: !Not [!Equals [!Ref AlarmTopicArn, '']]
+  HasSeparateAdminHost: !Not [!Equals [!Ref AdminHost, '']]
+  HasSigningKeyStore: !Not [!Equals [!Ref SigningKeyKmsKeyArn, '']]
   HasAdminTask: !Equals [!Ref AdminTaskEnabled, 'true']
 
 Resources:
@@ -258,6 +309,38 @@ Resources:
           FromPort: 443
           ToPort: 443
           DestinationPrefixListId: !Ref S3GatewayPrefixListId
+
+  RuntimeKmsEgress:
+    Type: AWS::EC2::SecurityGroupEgress
+    Condition: HasSigningKeyStore
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Lets the serving function reach the private KMS endpoint to open the sealed signing-key state.
+        must:
+          - Limit egress to TCP 443 and the foundation KMS endpoint security group.
+    Properties:
+      GroupId: !Ref RuntimeSecurityGroup
+      Description: KMS through the existing private VPC endpoint
+      IpProtocol: tcp
+      FromPort: 443
+      ToPort: 443
+      DestinationSecurityGroupId: !Ref KmsEndpointSecurityGroupId
+
+  RuntimeKmsIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: HasSigningKeyStore
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Lets only this stack's serving Lambda use the private KMS endpoint.
+        must:
+          - Keep source bound to RuntimeSecurityGroup and port at 443.
+    Properties:
+      GroupId: !Ref KmsEndpointSecurityGroupId
+      Description: HTTPS from the Authrim serving Lambda only
+      IpProtocol: tcp
+      FromPort: 443
+      ToPort: 443
+      SourceSecurityGroupId: !Ref RuntimeSecurityGroup
 
   RuntimeDatabaseIngress:
     Type: AWS::EC2::SecurityGroupIngress
@@ -427,6 +510,29 @@ Resources:
             Condition:
               StringEquals:
                 kms:ViaService: !Sub 's3.${AWS::Region}.${AWS::URLSuffix}'
+
+  RuntimeKmsPolicy:
+    Type: AWS::IAM::Policy
+    Condition: HasSigningKeyStore
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Lets the serving function open (decrypt) the sealed signing-key state; it never creates data keys.
+        must:
+          - Decrypt only on the configured key, only for the key-state purpose and the default tenant.
+    Properties:
+      PolicyName: runtime-signing-key-decrypt
+      Roles:
+        - !Ref RuntimeRole
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action: kms:Decrypt
+            Resource: !Ref SigningKeyKmsKeyArn
+            Condition:
+              StringEquals:
+                kms:EncryptionContext:purpose: authrim-key-manager-state
+                kms:EncryptionContext:tenant: default
 
   RuntimeFunction:
     Type: AWS::Lambda::Function
@@ -635,6 +741,25 @@ Resources:
       Tags:
         authrim:stack: !Ref 'AWS::StackName'
 
+  AdminDomain:
+    Type: AWS::ApiGatewayV2::DomainName
+    Condition: HasSeparateAdminHost
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Gives a separate admin console host its own regional custom domain on the same API, so the edge reaches /api/admin/* and /health/ready with that host.
+        must:
+          - Certificate must cover AdminHost in the stack Region.
+          - One domain per host that carries API paths; a login-only host carries none yet.
+    Properties:
+      DomainName: !Ref AdminHost
+      RoutingMode: API_MAPPING_ONLY
+      DomainNameConfigurations:
+        - EndpointType: REGIONAL
+          CertificateArn: !Ref AdminCertificateArn
+          SecurityPolicy: TLS_1_2
+      Tags:
+        authrim:stack: !Ref 'AWS::StackName'
+
   RootApiMapping:
     Type: AWS::ApiGatewayV2::ApiMapping
     DependsOn:
@@ -649,6 +774,23 @@ Resources:
     Properties:
       ApiId: !Ref HttpApiId
       DomainName: !Ref IssuerDomain
+      Stage: !Ref ApiStage
+
+  AdminApiMapping:
+    Type: AWS::ApiGatewayV2::ApiMapping
+    Condition: HasSeparateAdminHost
+    DependsOn:
+      - DenyFunctionCodeVpcApis
+      - DefaultRoute
+      - InvokePermission
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Maps the separate admin host to the same API root.
+        must:
+          - No path prefix; the runtime decides by host which paths this host answers.
+    Properties:
+      ApiId: !Ref HttpApiId
+      DomainName: !Ref AdminDomain
       Stage: !Ref ApiStage
 
   LambdaErrorAlarm:
@@ -719,6 +861,14 @@ Outputs:
   RegionalHostedZoneId:
     Description: API Gateway hosted zone ID for a later Route 53 alias, if applicable.
     Value: !GetAtt IssuerDomain.RegionalHostedZoneId
+  AdminRegionalDomainName:
+    Condition: HasSeparateAdminHost
+    Description: Regional API Gateway DNS target of the separate admin host (the edge stack's AdminApiDomainName).
+    Value: !GetAtt AdminDomain.RegionalDomainName
+  AdminRegionalHostedZoneId:
+    Condition: HasSeparateAdminHost
+    Description: API Gateway hosted zone ID for the separate admin host.
+    Value: !GetAtt AdminDomain.RegionalHostedZoneId
   LambdaSecurityGroupId:
     Description: Database and Secrets Manager endpoint ingress rules reference this group.
     Value: !Ref RuntimeSecurityGroup

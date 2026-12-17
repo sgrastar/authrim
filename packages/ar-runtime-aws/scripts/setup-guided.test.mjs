@@ -10,7 +10,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
-import { canonicalSetupJson, readSetupJson, setupDigest } from './setup-execution-state.mjs';
+import {
+  canonicalSetupJson,
+  lockSetupState,
+  readSetupJson,
+  setupDigest,
+} from './setup-execution-state.mjs';
 import { freshLookup } from './setup-guided-domain.mjs';
 import { EXECUTION_STAGES } from './setup-execution-plan.mjs';
 import { runGuidedCommand } from './setup-guided.mjs';
@@ -26,6 +31,7 @@ import {
   SECRET_ACCESS_KEY,
   SESSION_TOKEN,
   TOKEN,
+  TOKEN_FAMILY_ID,
 } from './setup-guided.test-fake.mjs';
 
 const root = fileURLToPath(new URL('../../..', import.meta.url));
@@ -116,9 +122,15 @@ test('the whole guided sequence, phase two on the same stacks, and nothing secre
   assert.deepEqual(Object.keys(seed).sort(), [
     'awsAdminIngressVerifySecret',
     'awsFlowRuntimeHmacSecret',
+    'awsLoginUiOriginVerifySecret',
+    'awsLoginUiProxySecret',
     'awsLookupReadKeys',
   ]);
   assert.match(seed.awsAdminIngressVerifySecret, /^[A-Za-z0-9_-]{43}$/u);
+  // The token family id: generated once, kept in guided.json, the same on every configure.
+  const kept = await readSetupJson(join(directory, 'guided.json'), { privateFile: true });
+  assert.deepEqual(kept.oidc, { tokenFamilyId: TOKEN_FAMILY_ID });
+  assert.equal(config.freshEnvironment.oidc.tokenFamilyId, TOKEN_FAMILY_ID);
   // configure again with the same answers changes nothing and creates no second secret.
   assert.deepEqual(await command(['configure', '--answers', answersPath]), configured);
   assert.equal(fake.world.secretValues.length, 2);
@@ -132,6 +144,21 @@ test('the whole guided sequence, phase two on the same stacks, and nothing secre
   }
   const ran = await command(['run', '--name', NAME]);
   assert.deepEqual(ran, { status: 'complete', stage: 'complete', name: NAME, origin: CONSOLE });
+  // The manifest's `oidc` block: the layout, the family id and the signing key's KMS key.
+  const phaseOneManifest = JSON.parse(
+    await readFile(join(directory, 'state.json.assets/runtime-manifest.json'), 'utf8')
+  );
+  assert.deepEqual(phaseOneManifest.oidc, {
+    formatVersion: 1,
+    tenantId: 'default',
+    issuerOrigin: CONSOLE,
+    loginUiOrigin: CONSOLE,
+    adminUiOrigin: CONSOLE,
+    tokenFamilyId: TOKEN_FAMILY_ID,
+    keyState: { kmsKeyArn: phaseOneManifest.oidc.keyState.kmsKeyArn },
+    stage: 'A',
+  });
+  assert.match(phaseOneManifest.oidc.keyState.kmsKeyArn, /^arn:aws:kms:/u);
   // Running again is a no-op that still re-derives the plan.
   assert.equal((await command(['run', '--name', NAME])).status, 'complete');
   assert.ok(progress.length > 0);
@@ -251,6 +278,7 @@ test('the whole guided sequence, phase two on the same stacks, and nothing secre
       run: 'complete',
       domain: 'route53',
       console: 'complete',
+      tenant: 'complete',
       signingKeys: true,
       issueAdmin: true,
       enrolled: true,
@@ -273,6 +301,8 @@ test('the whole guided sequence, phase two on the same stacks, and nothing secre
     seed.awsFlowRuntimeHmacSecret,
     seed.awsLookupReadKeys[0].secret,
     seed.awsAdminIngressVerifySecret,
+    seed.awsLoginUiProxySecret,
+    seed.awsLoginUiOriginVerifySecret,
   ];
   assert.equal((await stat(directory)).mode & 0o777, 0o700);
   for (const path of await filesUnder(home)) {
@@ -307,11 +337,17 @@ test('an interrupted run resumes from state.json; changed inputs are refused', a
   // An edited config no longer matches the pinned plan.
   const configPath = join(directory, 'config.json');
   const config = await readSetupJson(configPath, { privateFile: true });
+  const certificateArn = `arn:aws:acm:${REGION}:${ACCOUNT}:certificate/def-456`;
+  const { oidc } = config.freshEnvironment;
   await writeGuidedFile(configPath, {
     ...config,
     freshEnvironment: {
       ...config.freshEnvironment,
-      certificateArn: `arn:aws:acm:${REGION}:${ACCOUNT}:certificate/def-456`,
+      certificateArn,
+      oidc: {
+        ...oidc,
+        certificates: { issuer: { ...oidc.certificates.issuer, regional: certificateArn } },
+      },
     },
   });
   await refused(['run', '--name', NAME], 'aws_setup_guided_inputs_changed');
@@ -572,6 +608,66 @@ test('finalize resumes after an interruption at each of its steps', async (t) =>
   // Repeated without --writes, the saved choice stands (not the default, which is wider).
   const repeated = await command(['finalize', '--name', NAME]);
   assert.deepEqual([repeated.writes, repeated.adminApi.profile], ['settings', 'm1_settings']);
+});
+
+test('a command writes guided.json as read under the lock: what another command wrote just before stays', async (t) => {
+  const { command, fake, directory, answersPath, home } = await environment(t);
+  await command(['configure', '--answers', answersPath]);
+  await command(['run', '--name', NAME]);
+  const guided = () => readSetupJson(join(directory, 'guided.json'), { privateFile: true });
+  // A command that, after loading the environment and before taking the lock, waits for others
+  // to complete in between.
+  const interleaved = (args, between) => {
+    let done = false;
+    return runGuidedCommand(args, {
+      root,
+      home,
+      dependencies: {
+        ...fake.dependencies(home, []),
+        lockSetupState: async (path) => {
+          if (!done) {
+            done = true;
+            for (const other of between) await command(other);
+          }
+          return lockSetupState(path);
+        },
+      },
+    });
+  };
+  // issue-admin between signing-keys' load and its lock: the issued link stays recorded.
+  assert.equal(
+    (
+      await interleaved(
+        ['signing-keys', '--name', NAME],
+        [['issue-admin', '--name', NAME, '--email', 'first@example.test']]
+      )
+    ).status,
+    'signing-keys-initialized'
+  );
+  let record = await guided();
+  assert.equal(record.signingKeys.status, 'complete');
+  assert.equal(record.issueAdmin.email, 'first@example.test');
+  // close-admin and finalize between admin-status' load and its lock: both stay.
+  fake.world.admin.enrolled = true;
+  assert.equal(record.enrolled, undefined);
+  assert.equal(
+    (
+      await interleaved(
+        ['admin-status', '--name', NAME],
+        [
+          ['close-admin', '--name', NAME],
+          ['finalize', '--name', NAME],
+        ]
+      )
+    ).status,
+    'admin-status'
+  );
+  record = await guided();
+  assert.equal(record.enrolled, true);
+  assert.ok(record.closed);
+  assert.deepEqual(record.finalized, { writes: 'clients' });
+  assert.equal(record.issueAdmin.email, 'first@example.test');
+  assert.equal(record.signingKeys.status, 'complete');
 });
 
 test('an IAM-user bootstrap principal needs a one-time MFA code for the operator session', async (t) => {

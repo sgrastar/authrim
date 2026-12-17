@@ -145,6 +145,29 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
     getShardCount: mocks.getShardCount,
     remapShardIndex: mocks.remapShardIndex,
     buildAuthCodeShardInstanceName: mocks.buildAuthCodeShardInstanceName,
+    // The store selection lives in the shared library; rebuild it from the mocked parts so the
+    // routing assertions of these tests keep observing each part.
+    resolveAuthCodeStoreForCode: (
+      env: Parameters<typeof actual.resolveAuthCodeStoreForCode>[0],
+      input: Parameters<typeof actual.resolveAuthCodeStoreForCode>[1]
+    ) => {
+      const shardInfo = mocks.parseShardedAuthCode(input.code) as { shardIndex: number } | null;
+      if (shardInfo && input.currentShardCount === undefined) {
+        throw new TypeError('currentShardCount is required for a sharded authorization code');
+      }
+      const actualShardIndex = shardInfo
+        ? (mocks.remapShardIndex(shardInfo.shardIndex, input.currentShardCount) as number)
+        : undefined;
+      const instanceName =
+        actualShardIndex === undefined
+          ? actual.buildDOInstanceName('auth-code', input.tenantId)
+          : (mocks.buildAuthCodeShardInstanceName(actualShardIndex, input.tenantId) as string);
+      return {
+        instanceName,
+        actualShardIndex,
+        stub: env.AUTH_CODE_STORE.get(env.AUTH_CODE_STORE.idFromName(instanceName)),
+      };
+    },
     generateRegionAwareJti: mocks.generateRegionAwareJti,
     D1Adapter: vi.fn(() => ({
       query: vi.fn().mockResolvedValue([]),

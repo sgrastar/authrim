@@ -39,6 +39,7 @@ import {
   CONSOLE_TEMPLATE,
   normalizeSetupConsole,
 } from './setup-console-config.mjs';
+import { EDGE_STACK, EDGE_TEMPLATE, normalizeSetupOidc } from './setup-guided-hosts.mjs';
 
 /**
  * Every stack of an environment is named `<name>` (the foundation) or `<name><suffix>`. A name
@@ -57,6 +58,7 @@ export const ENVIRONMENT_STACK_SUFFIXES = Object.freeze([
   '-workload',
   '-console',
   '-console-roles',
+  '-edge',
 ]);
 /** The environment name: the foundation stack's name rule, without the reserved suffixes. */
 export const ENVIRONMENT_NAME = new RegExp(
@@ -137,6 +139,7 @@ const PARAMETERS = {
   [SIGNING_KEY_STACK]: [],
   [CONSOLE_STACK]: [],
   [CONSOLE_ROLES_STACK]: [],
+  [EDGE_STACK]: [],
 };
 
 /**
@@ -159,6 +162,8 @@ export function executionTemplates(config) {
     ...(withConsole
       ? { [CONSOLE_STACK]: CONSOLE_TEMPLATE, [CONSOLE_ROLES_STACK]: CONSOLE_ROLES_TEMPLATE }
       : {}),
+    // The public hosts' distributions: with the console, whose own distribution they replace.
+    ...(withConsole ? { [EDGE_STACK]: EDGE_TEMPLATE } : {}),
   };
 }
 
@@ -203,6 +208,11 @@ export function normalizeExecutionConfig(input) {
   const adminAudit = normalizeSetupAdminAudit(input);
   // `{}` only; a new environment (refused by name otherwise).
   const signingKeyStore = normalizeSetupSigningKeyStore(input);
+  // With the public hosts, the serving function reads its signing keys through KMS: the store
+  // (and so the foundation's private KMS endpoint) is required. Refused by its own name, before
+  // the store's stacks are compared.
+  if (input.freshEnvironment?.oidc !== undefined && signingKeyStore === undefined)
+    throw new AwsSetupError('aws_kms_endpoint_required');
   const adminApi = normalizeSetupAdminApi(input);
   if (fresh) {
     // A new environment exists for its console: the Admin API (hence the external console and
@@ -251,10 +261,12 @@ export function normalizeExecutionConfig(input) {
     SIGNING_KEY_STACK,
     CONSOLE_STACK,
     CONSOLE_ROLES_STACK,
+    EDGE_STACK,
   ]);
-  // The console and its roles stack exist exactly when freshEnvironment.console is set.
+  // The console, its roles stack and the edge stack exist exactly when freshEnvironment.console
+  // is set (and with them the public hosts, freshEnvironment.oidc).
   const withConsole = fresh && input.freshEnvironment?.console !== undefined;
-  for (const name of [CONSOLE_STACK, CONSOLE_ROLES_STACK])
+  for (const name of [CONSOLE_STACK, CONSOLE_ROLES_STACK, EDGE_STACK])
     if (withConsole !== (input.stacks[name] !== undefined)) fail();
   const aurora =
     normalizeDatabaseEngineParameters(input.stacks.foundation?.parameters ?? {}, fail) ===
@@ -293,7 +305,7 @@ export function normalizeExecutionConfig(input) {
     ...(aurora ? [AURORA_ROLES_STACK] : []),
     ...(taskRoles ? [ADMIN_TASK_ROLES_STACK] : []),
     ...(signingKeyStore === undefined ? [] : [SIGNING_KEY_STACK]),
-    ...(withConsole ? [CONSOLE_STACK, CONSOLE_ROLES_STACK] : []),
+    ...(withConsole ? [CONSOLE_STACK, CONSOLE_ROLES_STACK, EDGE_STACK] : []),
   ]) {
     const stack = input.stacks[name];
     keys(stack, ['name', 'disposition', 'stackId', 'templateSha256', 'parameters']);
@@ -356,11 +368,25 @@ export function normalizeExecutionConfig(input) {
       'inputSecretArn',
       'inputSecretVersionId',
       'console',
+      'oidc',
     ]);
     normalizeSetupConsole(input);
+    // The public hosts come with the console, and only with it.
+    if ((environment.console === undefined) !== (environment.oidc === undefined)) fail();
+    const oidc = normalizeSetupOidc(input, adminApi.origin);
+    // A console host of its own is a second workload domain, whose right the admin task roles
+    // stack carries: an environment configured without that stack keeps one shared host.
+    if (
+      oidc !== undefined &&
+      input.stacks[ADMIN_TASK_ROLES_STACK] === undefined &&
+      oidc.layout.admin !== oidc.layout.issuer
+    )
+      fail();
     // The serving manifest's environment name rule (parseAwsFreshEnvironmentManifest).
     text(environment.environmentName, /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/u);
-    // Regional (API Gateway) certificate for the console host, in this account and Region.
+    // Regional (API Gateway) certificate of the public host the workload's custom domain serves
+    // (the issuer host; the console host when there are no separate hosts), in this account and
+    // Region.
     text(
       environment.certificateArn,
       new RegExp(`^arn:aws:acm:${input.target.region}:${account}:certificate/[a-f0-9-]+$`, 'u')
@@ -373,7 +399,7 @@ export function normalizeExecutionConfig(input) {
       )
     );
     text(environment.inputSecretVersionId, /^[A-Za-z0-9-]{32,64}$/u);
-    // The console host is the environment's only public host; it is a valid issuer-style host.
+    // The console host is a valid issuer-style host.
     text(new URL(adminApi.origin).hostname, /^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$/u);
   } else if (input.mode === 'browser-rehearsal') {
     if (input.databasePrefix !== 'authrim_dr_browser' || input.issuer !== undefined) fail();

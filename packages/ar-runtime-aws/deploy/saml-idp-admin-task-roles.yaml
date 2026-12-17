@@ -2,16 +2,18 @@ AWSTemplateFormatVersion: '2010-09-09'
 Description: >-
   Admin task schedule of a new Authrim environment: the role EventBridge Scheduler uses to invoke
   the workload's admin task function, and the workload CloudFormation service role's right to
-  manage that one schedule. Deployed by the bootstrap administrator with the bootstrap stage.
+  manage that one schedule and, with a separate admin host, that host's API Gateway domain.
+  Deployed by the bootstrap administrator with the bootstrap stage.
 
 Metadata:
   AWSToolsMetrics:
     AWSAgentToolkit: aws-cloudformation@3
   com.aws.cloudformation.Context:
-    arch: One schedule role and one customer managed policy attached to the existing workload service role.
+    arch: One schedule role and customer managed policies attached to the existing workload service role.
     must:
       - The schedule role may invoke only the workload's admin task function.
       - The workload service role may manage only the admin task schedule and pass only this role, to Scheduler only.
+      - With AdminHost, the workload service role may manage only that one domain name and its tags.
       - A managed policy, not inline - the bootstrap roles template is at its size limit.
 
 Parameters:
@@ -24,6 +26,14 @@ Parameters:
     Type: String
     AllowedPattern: '^[A-Za-z][A-Za-z0-9-]{0,54}-workload-cfn$'
     Description: Name of the bootstrap stack's workload CloudFormation service role.
+  AdminHost:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^([a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z][a-z0-9-]*[a-z0-9]$'
+    Description: The admin console's own public host when it is not the issuer host; empty grants no domain right.
+
+Conditions:
+  HasAdminHost: !Not [!Equals [!Ref AdminHost, '']]
 
 Resources:
   AdminTaskScheduleRole:
@@ -90,6 +100,34 @@ Resources:
             Condition:
               StringEquals:
                 iam:PassedToService: scheduler.amazonaws.com
+
+  WorkloadAdminDomainPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Condition: HasAdminHost
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Lets the workload service role keep the admin host's regional custom domain and its API mapping.
+        must:
+          - The one admin domain name, its children and its tags; creation stays under the bootstrap stack's tagged-domain right.
+    Properties:
+      ManagedPolicyName: !Sub '${AWS::StackName}-admin-domain'
+      Path: /authrim-dr/cfn/
+      Description: The admin host's API Gateway domain of the named workload only.
+      Roles:
+        - !Ref WorkloadCfnServiceRoleName
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: ManageOnlyExactAdminDomain
+            Effect: Allow
+            # prettier-ignore
+            Action:
+              [apigateway:GET, apigateway:POST, apigateway:PATCH, apigateway:PUT, apigateway:DELETE,
+               apigateway:AddCertificateToDomain, apigateway:RemoveCertificateFromDomain]
+            Resource:
+              - !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}::/domainnames/${AdminHost}'
+              - !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}::/domainnames/${AdminHost}/*'
+              - !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}::/tags/*%2Fdomainnames%2F${AdminHost}'
 
 Outputs:
   AdminTaskScheduleRoleArn:

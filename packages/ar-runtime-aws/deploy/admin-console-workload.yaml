@@ -1,10 +1,11 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Description:
   Authrim admin console (SvelteKit adapter-node) on AWS Lambda behind the Lambda Web Adapter and
-  one HTTP API, with hashed static files served from a private S3 bucket through CloudFront.
-  Standalone stack; it only calls the Authrim HTTPS API and Secrets Manager. Upload the static
-  directory of the console package to the static bucket under StaticAssetsPrefix before pointing
-  users at a new console ZIP.
+  one HTTP API, with hashed static files held in a private S3 bucket. The public CloudFront
+  distribution lives in the public-host edge stack, which reads this stack's outputs. Standalone
+  stack; it only calls the Authrim HTTPS API and Secrets Manager. Upload the static directory of
+  the console package to the static bucket under StaticAssetsPrefix before pointing users at a new
+  console ZIP.
 Metadata:
   AWSToolsMetrics:
     AWSAgentToolkit: aws-cloudformation@3
@@ -20,8 +21,9 @@ Metadata:
         StaticAssetsPrefix BEFORE pointing users at a new console ZIP, with the Cache-Control value the
         package receipt gives (static.cacheControl) as object metadata. Hashed file names let old and
         new versions coexist, so never delete the previous files until the old ZIP is retired.
-      - The HTTP API endpoint stays reachable directly; POSTs there fail the origin check. A
-        custom domain or WAF in front of the API is a later step.
+      - The HTTP API endpoint stays reachable directly; POSTs there fail the origin check. The
+        public hosts are served by the edge stack's distributions, not by this stack.
+      - The static bucket is read through the edge stack's origin access control and bucket policy.
 Parameters:
   AssetsBucketName:
     Type: String
@@ -40,9 +42,8 @@ Parameters:
     Description: Pinned Lambda Web Adapter arm64 layer version; there is no default on purpose.
   ConsoleOrigin:
     Type: String
-    Default: ''
-    AllowedPattern: ^$|^https://[a-z0-9.-]+$
-    Description: Public origin when a custom domain fronts the API; empty uses the API's own endpoint.
+    AllowedPattern: ^https://[a-z0-9.-]+$
+    Description: Public origin of the admin console (the host its distribution answers on); the CSRF origin check compares against it.
   ApiBackendUrl:
     Type: String
     AllowedPattern: ^https://[A-Za-z0-9.-]+$
@@ -79,13 +80,6 @@ Parameters:
     MinValue: 1
     MaxValue: 100
     Description: Static files no longer reach Lambda; each execution environment serves one request at a time.
-  PriceClass:
-    Type: String
-    Default: PriceClass_200
-    AllowedValues:
-      - PriceClass_100
-      - PriceClass_200
-      - PriceClass_All
   StaticAssetsPrefix:
     Type: String
     Default: ''
@@ -106,125 +100,7 @@ Parameters:
       admin-console-roles.yaml on the guided path, admin-console-function-role.yaml otherwise. It
       must allow logging to /authrim/aws-console/<this stack>:* and, when ConsoleSecretArn is set,
       reading that secret version.
-  ConsoleCertificateArn:
-    Type: String
-    Default: ''
-    AllowedPattern: ^$|^arn:(aws|aws-cn|aws-us-gov):acm:us-east-1:[0-9]{12}:certificate/[0-9a-fA-F-]+$
-    Description: >-
-      us-east-1 ACM certificate covering the ConsoleOrigin host; set, the distribution answers on
-      that host (an alias) instead of only its CloudFront domain.
-  AdminApiDomainName:
-    Type: String
-    Default: ''
-    AllowedPattern: ^$|^d-[a-z0-9]+\.execute-api\.[a-z0-9-]+\.amazonaws\.com$
-    Description: >-
-      Regional domain name (workload output RegionalDomainName) of the serving API's custom domain
-      for the console host. Set, /api/admin/* on the console host goes to the Authrim serving
-      function with the viewer Host forwarded, so the runtime sees the console host.
-  AdminApiOriginVerifySecret:
-    Type: String
-    Default: ''
-    NoEcho: true
-    AllowedPattern: ^$|^[A-Za-z0-9_-]{43,128}$
-    Description: >-
-      The serving function's origin-verify secret (the operator's input secret field
-      awsAdminIngressVerifySecret), sent to the Admin API origin as X-Authrim-Origin-Verify. The
-      function refuses every console-host request without it, so API Gateway cannot be used
-      directly. AdminApiDomainName needs this or AdminApiOriginVerifySecretArn.
-  AdminApiOriginVerifySecretArn:
-    Type: String
-    Default: ''
-    AllowedPattern: ^$|^arn:(aws|aws-cn|aws-us-gov):secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9/_+=.@!-]+$
-    Description: >-
-      In place of AdminApiOriginVerifySecret: a secret whose awsAdminIngressVerifySecret field
-      CloudFormation reads itself (a dynamic reference pinned to
-      AdminApiOriginVerifySecretVersionId), so no deployment tool ever handles the value. Use a
-      secret holding only that field (the guided path's <console stack>-origin-verify), not the
-      job input secret, so the stack's role cannot read the job's other keys.
-  AdminApiOriginVerifySecretVersionId:
-    Type: String
-    Default: ''
-    AllowedPattern: ^$|^[A-Za-z0-9-]{32,64}$
 Rules:
-  AdminApiNeedsOriginVerifySecret:
-    RuleCondition:
-      Fn::Not:
-        - Fn::Equals:
-            - Ref: AdminApiDomainName
-            - ''
-    Assertions:
-      - Assert:
-          Fn::Or:
-            - Fn::Not:
-                - Fn::Equals:
-                    - Ref: AdminApiOriginVerifySecret
-                    - ''
-            - Fn::Not:
-                - Fn::Equals:
-                    - Ref: AdminApiOriginVerifySecretArn
-                    - ''
-        AssertDescription: >-
-          AdminApiDomainName needs AdminApiOriginVerifySecret or AdminApiOriginVerifySecretArn.
-  OriginVerifySecretOneSource:
-    Assertions:
-      - Assert:
-          Fn::Or:
-            - Fn::Equals:
-                - Ref: AdminApiOriginVerifySecret
-                - ''
-            - Fn::Equals:
-                - Ref: AdminApiOriginVerifySecretArn
-                - ''
-        AssertDescription: Give AdminApiOriginVerifySecret or AdminApiOriginVerifySecretArn, not both.
-      - Assert:
-          Fn::Or:
-            - Fn::And:
-                - Fn::Equals:
-                    - Ref: AdminApiOriginVerifySecretArn
-                    - ''
-                - Fn::Equals:
-                    - Ref: AdminApiOriginVerifySecretVersionId
-                    - ''
-            - Fn::And:
-                - Fn::Not:
-                    - Fn::Equals:
-                        - Ref: AdminApiOriginVerifySecretArn
-                        - ''
-                - Fn::Not:
-                    - Fn::Equals:
-                        - Ref: AdminApiOriginVerifySecretVersionId
-                        - ''
-        AssertDescription: >-
-          AdminApiOriginVerifySecretArn and AdminApiOriginVerifySecretVersionId must be both empty
-          or both set.
-  ConsoleAliasNeedsOrigin:
-    RuleCondition:
-      Fn::Not:
-        - Fn::Equals:
-            - Ref: ConsoleCertificateArn
-            - ''
-    Assertions:
-      - Assert:
-          Fn::Not:
-            - Fn::Equals:
-                - Ref: ConsoleOrigin
-                - ''
-        AssertDescription: ConsoleCertificateArn needs ConsoleOrigin (the alias host).
-  AdminApiNeedsConsoleAlias:
-    RuleCondition:
-      Fn::Not:
-        - Fn::Equals:
-            - Ref: AdminApiDomainName
-            - ''
-    Assertions:
-      - Assert:
-          Fn::Not:
-            - Fn::Equals:
-                - Ref: ConsoleCertificateArn
-                - ''
-        AssertDescription: >-
-          AdminApiDomainName needs the console alias: the Admin API is served on the console host
-          only.
   SecretPairMustBeComplete:
     Assertions:
       - Assert:
@@ -266,39 +142,11 @@ Rules:
                 - ''
         AssertDescription: ConsoleSecretArn must be set when BffClientId is set.
 Conditions:
-  HasConsoleOrigin:
-    Fn::Not:
-      - Fn::Equals:
-          - Ref: ConsoleOrigin
-          - ''
   HasStaticBucketName:
     Fn::Not:
       - Fn::Equals:
           - Ref: StaticBucketName
           - ''
-  HasConsoleAlias:
-    Fn::Not:
-      - Fn::Equals:
-          - Ref: ConsoleCertificateArn
-          - ''
-  HasAdminApiOrigin:
-    Fn::Not:
-      - Fn::Equals:
-          - Ref: AdminApiDomainName
-          - ''
-  HasOriginVerifySecretReference:
-    Fn::Not:
-      - Fn::Equals:
-          - Ref: AdminApiOriginVerifySecretArn
-          - ''
-Mappings:
-  # AWS managed CloudFront policy IDs.
-  ManagedPolicies:
-    Ids:
-      CachingOptimized: 658327ea-f89d-4fab-a63d-7e88639e58f6
-      CachingDisabled: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
-      AllViewerExceptHostHeader: b689b0a8-53d0-40ab-baf2-68738e2966ac
-      AllViewerAndCloudFrontHeaders: 33f36d7e-f396-46d9-90e0-52428a34d9dc
 Resources:
   ConsoleApi:
     Type: AWS::ApiGatewayV2::Api
@@ -333,9 +181,10 @@ Resources:
     UpdateReplacePolicy: Retain
     Metadata:
       com.aws.cloudformation.Context:
-        why: Holds the hashed, immutable console files that CloudFront serves.
+        why: Holds the hashed, immutable console files that the console host's CloudFront distribution serves.
         must:
-          - Private; only the CloudFront distribution reads it, through origin access control.
+          - Private; only the edge stack's CloudFront distribution reads it, through origin access
+            control and the bucket policy that stack attaches.
           - Retained, so a stack delete never removes files an older console ZIP still references.
           - With an exact StaticBucketName a retained bucket keeps its name, so re-creating a deleted
             stack needs that bucket removed first (resource import is refused to the operator).
@@ -361,243 +210,6 @@ Resources:
         - Key: authrim:stack
           Value:
             Ref: AWS::StackName
-  StaticOriginAccessControl:
-    Type: AWS::CloudFront::OriginAccessControl
-    Metadata:
-      com.aws.cloudformation.Context:
-        why: Lets CloudFront sign its requests to the private static bucket.
-        must:
-          - Always sign with SigV4.
-    Properties:
-      OriginAccessControlConfig:
-        Name:
-          Fn::Sub: ${AWS::StackName}-static
-        OriginAccessControlOriginType: s3
-        SigningBehavior: always
-        SigningProtocol: sigv4
-  StaticBucketPolicy:
-    Type: AWS::S3::BucketPolicy
-    Metadata:
-      com.aws.cloudformation.Context:
-        why: Allows only this distribution to read the static files and requires TLS.
-        must:
-          - The CloudFront condition uses this distribution's ARN, not a wildcard.
-    Properties:
-      Bucket:
-        Ref: StaticBucket
-      PolicyDocument:
-        Version: '2012-10-17'
-        Statement:
-          - Sid: AllowConsoleDistributionRead
-            Effect: Allow
-            Principal:
-              Service: cloudfront.amazonaws.com
-            Action: s3:GetObject
-            Resource:
-              Fn::Sub: ${StaticBucket.Arn}/*
-            Condition:
-              StringEquals:
-                AWS:SourceArn:
-                  Fn::Sub: arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${ConsoleDistribution}
-          - Sid: DenyInsecureTransport
-            Effect: Deny
-            Principal: '*'
-            Action: s3:*
-            Resource:
-              - Fn::GetAtt:
-                  - StaticBucket
-                  - Arn
-              - Fn::Sub: ${StaticBucket.Arn}/*
-            Condition:
-              Bool:
-                aws:SecureTransport: 'false'
-  StaticResponseHeadersPolicy:
-    Type: AWS::CloudFront::ResponseHeadersPolicy
-    Metadata:
-      com.aws.cloudformation.Context:
-        why: Adds nosniff to the static files.
-        must:
-          - Never set Cache-Control here. A response headers policy also applies to error responses,
-            so a missing file would be cached for a year. The one-year Cache-Control is object
-            metadata set at upload and therefore only on successful responses.
-    Properties:
-      ResponseHeadersPolicyConfig:
-        Name:
-          Fn::Sub: ${AWS::StackName}-static-headers
-        SecurityHeadersConfig:
-          ContentTypeOptions:
-            Override: true
-  ConsoleDistribution:
-    Type: AWS::CloudFront::Distribution
-    Metadata:
-      com.aws.cloudformation.Context:
-        why: Serves hashed static files from S3 and sends everything else to the console API.
-        must:
-          - Depends on ConsoleApi only, never on the function or integration, to avoid a cycle with ORIGIN.
-          - The default behavior never caches and never forwards the viewer Host header to API Gateway.
-    Properties:
-      Tags:
-        - Key: authrim:stack
-          Value:
-            Ref: AWS::StackName
-      DistributionConfig:
-        Enabled: true
-        HttpVersion: http2and3
-        IPV6Enabled: true
-        PriceClass:
-          Ref: PriceClass
-        Aliases:
-          Fn::If:
-            - HasConsoleAlias
-            - - Fn::Select:
-                  - 2
-                  - Fn::Split:
-                      - /
-                      - Ref: ConsoleOrigin
-            - Ref: AWS::NoValue
-        ViewerCertificate:
-          Fn::If:
-            - HasConsoleAlias
-            - AcmCertificateArn:
-                Ref: ConsoleCertificateArn
-              SslSupportMethod: sni-only
-              MinimumProtocolVersion: TLSv1.2_2021
-            - CloudFrontDefaultCertificate: true
-              MinimumProtocolVersion: TLSv1
-        Origins:
-          - Id: static
-            DomainName:
-              Fn::GetAtt:
-                - StaticBucket
-                - RegionalDomainName
-            OriginPath:
-              Ref: StaticAssetsPrefix
-            OriginAccessControlId:
-              Fn::GetAtt:
-                - StaticOriginAccessControl
-                - Id
-            S3OriginConfig:
-              OriginAccessIdentity: ''
-          - Id: console
-            DomainName:
-              Fn::Sub: ${ConsoleApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}
-            CustomOriginConfig:
-              OriginProtocolPolicy: https-only
-              OriginSSLProtocols:
-                - TLSv1.2
-              OriginReadTimeout: 30
-          - Fn::If:
-              - HasAdminApiOrigin
-              - Id: admin-api
-                DomainName:
-                  Ref: AdminApiDomainName
-                OriginCustomHeaders:
-                  - HeaderName: X-Authrim-Origin-Verify
-                    # The only dynamic reference: resolved by CloudFormation into this header.
-                    HeaderValue:
-                      Fn::If:
-                        - HasOriginVerifySecretReference
-                        - Fn::Sub: '{{resolve:secretsmanager:${AdminApiOriginVerifySecretArn}:SecretString:awsAdminIngressVerifySecret::${AdminApiOriginVerifySecretVersionId}}}'
-                        - Ref: AdminApiOriginVerifySecret
-                CustomOriginConfig:
-                  OriginProtocolPolicy: https-only
-                  OriginSSLProtocols:
-                    - TLSv1.2
-                  OriginReadTimeout: 30
-              - Ref: AWS::NoValue
-        CacheBehaviors:
-          - PathPattern: /_authrim_admin/immutable/*
-            TargetOriginId: static
-            ViewerProtocolPolicy: redirect-to-https
-            AllowedMethods:
-              - GET
-              - HEAD
-            CachedMethods:
-              - GET
-              - HEAD
-            Compress: true
-            CachePolicyId:
-              Fn::FindInMap:
-                - ManagedPolicies
-                - Ids
-                - CachingOptimized
-            ResponseHeadersPolicyId:
-              Ref: StaticResponseHeadersPolicy
-          - Fn::If:
-              - HasAdminApiOrigin
-              # All viewer headers (Host included: API Gateway selects the console host's custom
-              # domain by it) plus CloudFront's own, among them CloudFront-Viewer-Address, the
-              # client address the runtime uses. Never cached.
-              - PathPattern: /api/admin/*
-                TargetOriginId: admin-api
-                ViewerProtocolPolicy: https-only
-                AllowedMethods:
-                  - GET
-                  - HEAD
-                  - OPTIONS
-                  - PUT
-                  - POST
-                  - PATCH
-                  - DELETE
-                Compress: false
-                CachePolicyId:
-                  Fn::FindInMap:
-                    - ManagedPolicies
-                    - Ids
-                    - CachingDisabled
-                OriginRequestPolicyId:
-                  Fn::FindInMap:
-                    - ManagedPolicies
-                    - Ids
-                    - AllViewerAndCloudFrontHeaders
-              - Ref: AWS::NoValue
-          - Fn::If:
-              - HasAdminApiOrigin
-              # The fresh environment's readiness probe is served by the same runtime on the
-              # console host (body: ready / temporarily_unavailable only). GET/HEAD, never cached.
-              - PathPattern: /health/ready
-                TargetOriginId: admin-api
-                ViewerProtocolPolicy: https-only
-                AllowedMethods:
-                  - GET
-                  - HEAD
-                CachedMethods:
-                  - GET
-                  - HEAD
-                Compress: false
-                CachePolicyId:
-                  Fn::FindInMap:
-                    - ManagedPolicies
-                    - Ids
-                    - CachingDisabled
-                OriginRequestPolicyId:
-                  Fn::FindInMap:
-                    - ManagedPolicies
-                    - Ids
-                    - AllViewerAndCloudFrontHeaders
-              - Ref: AWS::NoValue
-        DefaultCacheBehavior:
-          TargetOriginId: console
-          ViewerProtocolPolicy: redirect-to-https
-          AllowedMethods:
-            - GET
-            - HEAD
-            - OPTIONS
-            - PUT
-            - POST
-            - PATCH
-            - DELETE
-          Compress: true
-          CachePolicyId:
-            Fn::FindInMap:
-              - ManagedPolicies
-              - Ids
-              - CachingDisabled
-          OriginRequestPolicyId:
-            Fn::FindInMap:
-              - ManagedPolicies
-              - Ids
-              - AllViewerExceptHostHeader
   ConsoleFunction:
     Type: AWS::Lambda::Function
     Metadata:
@@ -642,10 +254,7 @@ Resources:
           AWS_LWA_HOST: 127.0.0.1
           NODE_ENV: production
           ORIGIN:
-            Fn::If:
-              - HasConsoleOrigin
-              - Ref: ConsoleOrigin
-              - Fn::Sub: https://${ConsoleDistribution.DomainName}
+            Ref: ConsoleOrigin
           BODY_SIZE_LIMIT: 6M
           API_BACKEND_URL:
             Ref: ApiBackendUrl
@@ -754,20 +363,19 @@ Outputs:
     Value:
       Ref: ConsoleApi
   ConsoleOrigin:
-    Description: Effective console origin (custom origin or the CloudFront HTTPS domain) used for the CSRF origin check.
+    Description: Console origin used for the CSRF origin check.
     Value:
-      Fn::If:
-        - HasConsoleOrigin
-        - Ref: ConsoleOrigin
-        - Fn::Sub: https://${ConsoleDistribution.DomainName}
-  DistributionId:
+      Ref: ConsoleOrigin
+  ConsoleOriginDomainName:
+    Description: Execute-api domain of the console HTTP API; the edge stack's console origin.
     Value:
-      Ref: ConsoleDistribution
-  DistributionDomainName:
+      Fn::Sub: ${ConsoleApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}
+  StaticBucketDomainName:
+    Description: Regional domain of the static bucket; the edge stack's console static origin.
     Value:
       Fn::GetAtt:
-        - ConsoleDistribution
-        - DomainName
+        - StaticBucket
+        - RegionalDomainName
   StaticBucketName:
     Value:
       Ref: StaticBucket

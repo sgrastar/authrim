@@ -111,7 +111,9 @@ describe('aws init registration', () => {
       ?.commands.find((c) => c.name() === 'init');
     expect(init?.options.map((option) => option.long).sort()).toEqual([
       '--ca-bundle',
+      '--issuer-host',
       '--lang',
+      '--login-host',
       '--name',
       '--source',
       '--web-adapter-layer-version',

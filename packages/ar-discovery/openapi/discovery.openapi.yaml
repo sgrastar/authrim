@@ -98,7 +98,11 @@ paths:
         urn:authrim:aal:3). With tenant assurance enabled, assurance.ial_assurance_values adds the
         eduperson_assurance scope and claim. prompt_values_supported (none, login, consent, create)
         is published only while the tenant has oauth.prompt_create_enabled on; it is absent
-        otherwise. Settings that cannot be read return 503 temporarily_unavailable.
+        otherwise. Settings that cannot be read return 503 temporarily_unavailable. On a runtime
+        that reads its signing keys through ports, an empty or unreadable key set returns 503
+        temporarily_unavailable (signing_keys_unavailable), and a protocol surface declaration that
+        is not well formed returns 503 temporarily_unavailable (oidc_protocol_surface_invalid); a
+        503 is never cached.
       responses:
         '200':
           $ref: '#/components/responses/OidcProviderMetadata'
@@ -112,6 +116,8 @@ paths:
       responses:
         '200':
           $ref: '#/components/responses/OidcProviderMetadata'
+        '503':
+          $ref: '#/components/responses/SettingsUnavailable'
   /.well-known/oauth-authorization-server/oauth/admin-agent:
     get:
       tags:
@@ -155,9 +161,15 @@ paths:
       tags:
         - Discovery
       summary: Return JSON Web Key Set.
+      description: >-
+        On a runtime that reads its signing keys through ports, an empty or unreadable key set
+        returns 503 temporarily_unavailable (signing_keys_unavailable) with Cache-Control no-store;
+        no environment key is served in its place.
       responses:
         '200':
           $ref: '#/components/responses/JWKS'
+        '503':
+          $ref: '#/components/responses/SettingsUnavailable'
   /.well-known/passkey-endpoints:
     get:
       tags:

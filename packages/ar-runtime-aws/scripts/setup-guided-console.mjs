@@ -1,9 +1,9 @@
 /**
- * The guided path's console host stages, around the executor's stages (setup-executor.mjs):
+ * The guided path's public host stages, around the executor's stages (setup-executor.mjs):
  *
- *   domain        (bootstrap) route53 mode: the certificates' validation CNAMEs in the zone
+ *   domain        (bootstrap) route53 mode: every host's certificate validation CNAMEs in its zone
  *   ... executor bootstrap → manifest ...
- *   certificates  (bootstrap) both certificates ISSUED; manual mode waits here for the owner
+ *   certificates  (bootstrap) every host's certificates ISSUED; manual mode waits for the owner
  *   ... executor runtime-bind → complete ...
  *   console-bind     (bootstrap) deploy/admin-console-roles.yaml: the console service role and
  *                                the console function's role (the console stack has no IAM)
@@ -11,19 +11,31 @@
  *   console-upload   (operator)  its ZIP, content-addressed and version-pinned in the assets bucket
  *   console          (operator)  deploy/admin-console-workload.yaml through the console service role
  *   console-static   (operator)  the hashed static files into the stack's static bucket
- *   console-dns      (bootstrap) route53 mode: A/AAAA aliases, then waits until Route 53 reports
- *                                the change in sync; manual mode waits until it resolves
+ *   edge             (bootstrap) deploy/public-host-edge.yaml: one distribution per public host
+ *                                (the console host's included), the static bucket's policy
+ *   console-dns      (bootstrap) the console host: route53 mode A/AAAA aliases to its
+ *                                distribution, then waits until Route 53 reports the change in
+ *                                sync; manual mode waits until it resolves
+ *   hosts-dns        (bootstrap) the same for a separate issuer host; a separate login host has no
+ *                                distribution at this runtime stage (`login_host_pending`)
  *   console-ready    (none)      GET <console origin>/health/ready over HTTPS answers ready
+ *   tenant-bootstrap (operator)  maintenance `tenant-bootstrap`: the tenant is `prepared`
+ *   tenant-enable    (operator)  maintenance `tenant-enable`: the tenant is `enabled`
+ *   tenant-ready     (none)      the issuer host's /health/ready says `tenant: "ready"` and its
+ *                                /.well-known/jwks.json has signing keys only
  *
- * The console sits after the executor's `complete` because it needs the workload's API custom
- * domain (AdminApiDomainName), and before `issue-admin`, which refuses until it is ready: the
- * setup URL it prints must open. The regional certificate only has to be issued before the
- * workload, so the executor runs the slow foundation and database meanwhile.
+ * The console sits after the executor's `complete` because the edge needs the workload's API
+ * custom domains, and before `issue-admin`, which refuses until `console-ready` is complete: the
+ * setup URL it prints must open. The tenant stages come after and never hold the administrator
+ * back: `issue-admin` waits for `console-ready` only, and the tenant stages wait for nothing of the
+ * administrator. The regional certificates only have to be issued before the workload, so the
+ * executor runs the slow foundation and database meanwhile.
  *
  * State: `console-state.json` (its own file; the executor's state and phase two are unchanged),
  * pinned to the phase-one plan digest. Each stage is resumable: stacks through executeSetupStack
  * (change sets, no replacement or removal, the expected stack id, the plan's template digest),
- * uploads content-addressed, records CREATE-only.
+ * uploads content-addressed, records CREATE-only, maintenance actions idempotent (each tenant
+ * stage asks `tenant-status` first and skips what is done).
  *
  * The console package: `configure` packages it before any AWS write and pins its digests in the
  * config (so in the plan); the ZIP and the static files deployed are private copies in the
@@ -31,10 +43,9 @@
  * A rebuild of the console after planning therefore cannot change what is deployed; a copy that
  * differs is refused as `aws_setup_guided_console_package_changed`.
  *
- * The origin-verify value never passes through this tool here: the console stack gets the
- * console's own origin-verify secret's ARN and version (never the job input secret), and
- * CloudFormation resolves the value itself (a dynamic reference in the template, readable by the
- * console service role only, that secret and version only).
+ * The origin-verify value never passes through this tool here: the edge stack gets the console's
+ * own origin-verify secret's ARN and version (never the job input secret), and CloudFormation
+ * resolves the value itself (a dynamic reference in the template, that secret and version only).
  */
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -55,17 +66,32 @@ import {
 } from './setup-console-config.mjs';
 import {
   aliasRecords,
-  CERTIFICATES,
   consoleHost,
   consoleReady,
   domainTransports,
   ensureZoneRecords,
+  guidedDomains,
   hostResolvesTo,
+  httpsGet,
   readCertificates,
+  readinessUrl,
   validationRecords,
   zoneChangeInSync,
 } from './setup-guided-domain.mjs';
+import {
+  EDGE_RESOURCE_TYPES,
+  EDGE_STACK,
+  edgeStackParameters,
+  hostDistribution,
+  normalizeSetupOidc,
+  pendingLoginHost,
+} from './setup-guided-hosts.mjs';
 import { readGuidedFile, writeGuidedFile } from './setup-guided-layout.mjs';
+import {
+  invokeTenantBootstrap,
+  invokeTenantEnable,
+  tenantStatus,
+} from './setup-guided-maintenance.mjs';
 
 const execute = promisify(execFile);
 const fail = (code) => {
@@ -77,10 +103,18 @@ export const CONSOLE_STAGES = [
   'console-upload',
   'console',
   'console-static',
+  'edge',
   'console-dns',
+  'hosts-dns',
   'console-ready',
 ];
-export const GUIDED_STAGES = ['domain', 'certificates', ...CONSOLE_STAGES];
+/** After the console: the tenant `default`, prepared, enabled and answering on the issuer host. */
+export const TENANT_STAGES = ['tenant-bootstrap', 'tenant-enable', 'tenant-ready'];
+export const GUIDED_STAGES = ['domain', 'certificates', ...CONSOLE_STAGES, ...TENANT_STAGES];
+/** The stage `issue-admin` waits for: the console answers on its host. */
+export const CONSOLE_READY_STAGE = 'console-ready';
+/** The JWKS answer may hold several keys: a larger cap than the readiness answer's. */
+const JWKS_MAX_BYTES = 64 * 1024;
 const STATIC_PREFIX = '_authrim_admin/immutable/';
 const STATIC_CACHE_CONTROL = 'public, max-age=31536000, immutable';
 const CONTENT_TYPES = {
@@ -348,7 +382,7 @@ export async function runGuidedStages(stages, context) {
         : new AwsSetupError('aws_setup_execution_failed');
     }
   }
-  if (stages.at(-1) === CONSOLE_STAGES.at(-1)) {
+  if (stages.at(-1) === GUIDED_STAGES.at(-1)) {
     state.status = 'complete';
     delete state.currentStage;
     await save();
@@ -357,10 +391,12 @@ export async function runGuidedStages(stages, context) {
 }
 
 async function runStage(stage, context) {
-  const { plan, phaseOne, state, save, root, directory, domain, session, dependencies } = context;
+  const { plan, phaseOne, state, save, root, directory, record, session, dependencies } = context;
+  const domain = record.domain;
   const config = plan.config;
   const origin = normalizeSetupAdminApi(config).origin;
   const consoleConfig = config.freshEnvironment.console;
+  const oidc = normalizeSetupOidc(config, origin);
   const output = (record, key) => record?.outputs?.[key] ?? fail(`console_output_missing_${key}`);
   const foundation = (key) => output(phaseOne.stages.foundation, key);
   const consoleStackName = config.stacks[CONSOLE_STACK].name;
@@ -370,16 +406,18 @@ async function runStage(stage, context) {
     region: config.target.region,
     consoleStackName,
   });
-  const transports = async () => {
+  const transports = async (host = domain) => {
     // The bootstrap identity is checked once by the session; the scoped transports share its profile.
     await session.bootstrap();
     return domainTransports({
       createAws: dependencies.createAws ?? createAwsSetupCli,
       profile: config.identities.bootstrap.profile,
       region: config.target.region,
-      domain,
+      domain: host,
     });
   };
+  // Every public host's domain record (guided.json), the console host's first.
+  const domains = guidedDomains(record);
   const stack = async (kind, parameters, aws, roleArn, resourceTypes) =>
     executeSetupStack({
       aws,
@@ -394,36 +432,47 @@ async function runStage(stage, context) {
     });
 
   if (stage === 'domain') {
-    if (domain.mode !== 'route53') return { mode: domain.mode };
-    const aws = await transports();
-    const certificates = await readCertificates(aws, domain);
-    // ACM adds the validation record a few seconds after the request.
-    if (
-      CERTIFICATES.some((which) => certificates[which].managed && !certificates[which].validation)
-    )
-      return { status: 'inProgress' };
-    const records = await ensureZoneRecords(
-      aws.regional,
-      domain,
-      validationRecords(certificates),
-      'Authrim console host certificate validation'
-    );
+    const done = [];
+    for (const host of domains) {
+      if (host.mode !== 'route53') continue;
+      const aws = await transports(host);
+      const certificates = await readCertificates(aws, host);
+      // ACM adds the validation record a few seconds after the request.
+      if (Object.values(certificates).some((item) => item.managed && !item.validation))
+        return { status: 'inProgress' };
+      const records = await ensureZoneRecords(
+        aws.regional,
+        host,
+        validationRecords(certificates),
+        host === domain
+          ? 'Authrim console host certificate validation'
+          : 'Authrim public host certificate validation'
+      );
+      done.push(...records.map(({ name, type, state: s }) => ({ name, type, state: s })));
+    }
     return {
       mode: domain.mode,
-      records: records.map(({ name, type, state: s }) => ({ name, type, state: s })),
+      ...(domains.length > 1 ? { modes: domains.map(({ host, mode }) => ({ host, mode })) } : {}),
+      records: done,
     };
   }
   if (stage === 'certificates') {
-    const certificates = await readCertificates(await transports(), domain);
-    const statuses = Object.fromEntries(
-      CERTIFICATES.map((which) => [which, certificates[which].status])
-    );
-    if (Object.values(statuses).every((status) => status === 'ISSUED')) return { statuses };
-    // One issued and the other still validating is a normal wait (ACM validates each Region on
-    // its own); only a state that will never become ISSUED stops the run.
-    if (
-      Object.values(statuses).some((status) => !['ISSUED', 'PENDING_VALIDATION'].includes(status))
-    )
+    const statuses = {};
+    const byHost = [];
+    for (const host of domains) {
+      const certificates = await readCertificates(await transports(host), host);
+      const own = Object.fromEntries(
+        Object.entries(certificates).map(([which, item]) => [which, item.status])
+      );
+      if (host === domain) Object.assign(statuses, own);
+      byHost.push({ host: host.host, statuses: own });
+    }
+    const all = byHost.flatMap((item) => Object.values(item.statuses));
+    const result = { statuses, ...(byHost.length > 1 ? { hosts: byHost } : {}) };
+    if (all.every((status) => status === 'ISSUED')) return result;
+    // One issued and another still validating is a normal wait (ACM validates each Region and
+    // host on its own); only a state that will never become ISSUED stops the run.
+    if (all.some((status) => !['ISSUED', 'PENDING_VALIDATION'].includes(status)))
       fail('domain_certificate_not_issuable');
     return { status: 'inProgress' };
   }
@@ -437,7 +486,6 @@ async function runStage(stage, context) {
         AssetsBucketName: foundation('AssetsBucketName'),
         AssetPrefix: config.assets.prefix,
         WebAdapterLayerArn: consoleConfig.webAdapterLayerArn,
-        ConsoleCertificateArn: consoleConfig.certificateArn,
         OriginVerifySecretVersionId: consoleConfig.originVerifySecretVersionId,
       },
       await session.bootstrap()
@@ -488,15 +536,11 @@ async function runStage(stage, context) {
         ConsoleArtifactObjectVersion: artifact.versionId,
         WebAdapterLayerArn: consoleConfig.webAdapterLayerArn,
         ConsoleOrigin: origin,
-        // Everything is on the console host: /api/admin/* and /health/ready go to the serving
-        // function through the distribution (AdminApiDomainName), the rest to the console.
+        // On the console host /api/admin/* and /health/ready go to the serving function through
+        // that host's distribution (the edge stack), the rest to the console.
         ApiBackendUrl: origin,
         PublicApiBaseUrl: origin,
         AuthrimIssuer: origin,
-        ConsoleCertificateArn: consoleConfig.certificateArn,
-        AdminApiDomainName: output(phaseOne.stages.workload, 'RegionalDomainName'),
-        AdminApiOriginVerifySecretArn: consoleConfig.originVerifySecretArn,
-        AdminApiOriginVerifySecretVersionId: consoleConfig.originVerifySecretVersionId,
         StaticBucketName: staticBucketName,
         ConsoleRoleArn: functionRoleArn,
       },
@@ -525,44 +569,163 @@ async function runStage(stage, context) {
       });
     return { bucket, fileCount: files.length, filesSha256 };
   }
-  if (stage === 'console-dns') {
-    const distribution = output(state.stages.console, 'DistributionDomainName');
-    if (!/^d[a-z0-9]{1,32}\.cloudfront\.net$/u.test(distribution)) fail('console_output_invalid');
-    const host = consoleHost(origin);
-    if (domain.mode === 'route53') {
-      const aws = (await transports()).regional;
+  if (stage === 'edge') {
+    const consoleOutputs = state.stages.console;
+    const bucket = output(consoleOutputs, 'StaticBucketName');
+    if (bucket !== staticBucketName) fail('console_output_invalid');
+    const workload = phaseOne.stages.workload;
+    const separateAdmin = oidc.layout.admin !== oidc.layout.issuer;
+    const parameters = edgeStackParameters({
+      oidc,
+      consoleConfig,
+      workload: {
+        issuer: output(workload, 'RegionalDomainName'),
+        ...(separateAdmin ? { admin: output(workload, 'AdminRegionalDomainName') } : {}),
+      },
+      console: {
+        originDomainName: output(consoleOutputs, 'ConsoleOriginDomainName'),
+        bucketName: bucket,
+        bucketDomainName: output(consoleOutputs, 'StaticBucketDomainName'),
+      },
+    });
+    // The bootstrap identity deploys it, as it does the console roles stack: no deployment role
+    // may create CloudFront distributions or set the static bucket's policy. The change set
+    // carries exactly the edge template's resource types.
+    const result = await stack(EDGE_STACK, parameters, await session.bootstrap(), undefined, [
+      ...EDGE_RESOURCE_TYPES,
+    ]);
+    const pending = pendingLoginHost(oidc.layout);
+    return pending ? { ...result, pending: [pending] } : result;
+  }
+  const distributionOf = (host) => {
+    const value = hostDistribution(oidc.layout, state.stages.edge?.outputs, host);
+    if (!/^d[a-z0-9]{1,32}\.cloudfront\.net$/u.test(value ?? '')) fail('console_output_invalid');
+    return value;
+  };
+  // `key` names the host's slot in the stage's state; the console host's record sits at the
+  // stage's top (its earlier shape).
+  const pointHost = async (host, distribution, purpose, key) => {
+    if (host.mode === 'route53') {
+      const aws = (await transports(host)).regional;
       const listed = (records) =>
         records.map(({ name, type, state: s }) => ({ name, type, state: s }));
+      const slot = () => (key ? state.stages[stage]?.[key] : state.stages[stage]);
       // The change sent by an earlier poll (or an interrupted run): only waited for, never re-sent.
-      let change = state.stages['console-dns']?.aliasChange;
+      let change = slot()?.aliasChange;
       if (!change) {
         const records = await ensureZoneRecords(
           aws,
-          domain,
-          aliasRecords(host, distribution),
-          'Authrim console host alias',
+          host,
+          aliasRecords(host.host, distribution, purpose),
+          purpose === 'console-host' ? 'Authrim console host alias' : 'Authrim public host alias',
           async (id, states) => {
-            state.stages['console-dns'] = { aliasChange: { id, records: listed(states) } };
+            const aliasChange = { id, records: listed(states) };
+            state.stages[stage] = key
+              ? { ...state.stages[stage], [key]: { aliasChange } }
+              : { ...state.stages[stage], aliasChange };
             await save();
           }
         );
         // Nothing sent: the aliases were already there (no change of this run to wait for).
-        change = state.stages['console-dns']?.aliasChange ?? { records: listed(records) };
+        change = slot()?.aliasChange ?? { records: listed(records) };
       }
       // Bounded by the run's deadline: each poll asks once, and the run waits between polls.
-      if (change.id !== undefined && !(await zoneChangeInSync(aws, change.id)))
-        return { status: 'inProgress' };
-      return { mode: domain.mode, distribution, records: change.records };
+      if (change.id !== undefined && !(await zoneChangeInSync(aws, change.id))) return undefined;
+      return { mode: host.mode, distribution, records: change.records };
     }
-    if (!(await hostResolvesTo(host, distribution, dependencies.resolver)))
-      return { status: 'inProgress' };
-    return { mode: domain.mode, distribution };
+    if (!(await hostResolvesTo(host.host, distribution, dependencies.resolver))) return undefined;
+    return { mode: host.mode, distribution };
+  };
+  if (stage === 'console-dns') {
+    const host = consoleHost(origin);
+    if (host !== domain.host) fail('console_output_invalid');
+    const result = await pointHost(domain, distributionOf(host), 'console-host');
+    return result ?? { status: 'inProgress' };
+  }
+  if (stage === 'hosts-dns') {
+    const pending = pendingLoginHost(oidc.layout);
+    const hosts = [];
+    for (const key of ['issuer', 'login']) {
+      const host = record.hosts?.[key];
+      if (!host) continue;
+      if (pending?.host === host.host) {
+        hosts.push({ host: host.host, pending: pending.pending });
+        continue;
+      }
+      const result = await pointHost(host, distributionOf(host.host), `${key}-host`, key);
+      if (!result) return { status: 'inProgress' };
+      hosts.push({ host: host.host, ...result });
+    }
+    return { hosts };
   }
   if (stage === 'console-ready') {
     if (!(await consoleReady(origin, dependencies.httpsGet))) return { status: 'inProgress' };
     return { origin };
   }
+  if (TENANT_STAGES.includes(stage)) {
+    // The job function of the deployment it currently follows (phase two once finalize started).
+    const job = await context.job();
+    const status = () => tenantStatus(job);
+    if (stage === 'tenant-bootstrap') {
+      let current = await status();
+      if (current.phase === 'bootstrapping') {
+        // The token family id of guided.json, which the plan's config (and so the serving
+        // manifest's `oidc` block) carries: both must be the one the job records.
+        if (record.oidc?.tokenFamilyId !== oidc.tokenFamilyId) fail('tenant_token_family_invalid');
+        await invokeTenantBootstrap({
+          ...job,
+          layout: { issuerOrigin: oidc.issuerOrigin, loginUiOrigin: oidc.loginUiOrigin },
+          tokenFamilyId: oidc.tokenFamilyId,
+        });
+        current = await status();
+      }
+      if (current.phase === 'bootstrapping') fail('tenant_status_invalid');
+      return { phase: current.phase };
+    }
+    if (stage === 'tenant-enable') {
+      let current = await status();
+      if (current.phase === 'bootstrapping')
+        throw new AwsSetupError('aws_tenant_bootstrap_incomplete');
+      if (current.phase === 'prepared') {
+        await invokeTenantEnable(job);
+        current = await status();
+      }
+      if (current.phase !== 'enabled') fail('tenant_status_invalid');
+      if (current.readiness !== 'ready') throw new AwsSetupError(current.readiness);
+      return { phase: current.phase };
+    }
+    // tenant-ready: the issuer host answers for the tenant (a pending login host is not waited for).
+    const issuer = oidc.issuerOrigin;
+    if (!(await tenantReady(issuer, dependencies.httpsGet))) return { status: 'inProgress' };
+    return { origin: issuer };
+  }
   fail('stage_unknown');
 }
+/**
+ * The issuer host answers for the tenant: `/health/ready` 200 with `tenant: "ready"`, and
+ * `/.well-known/jwks.json` 200 with a non-empty key set none of whose keys is an encryption key.
+ * Only the plan's own issuer origin, the same request rules as the console probe.
+ */
+export async function tenantReady(issuerOrigin, get = httpsGet) {
+  const json = (result) => {
+    if (result?.statusCode !== 200 || typeof result.body !== 'string') return undefined;
+    try {
+      return JSON.parse(result.body);
+    } catch {
+      return undefined;
+    }
+  };
+  const health = json(await get(readinessUrl(issuerOrigin)));
+  if (health?.tenant !== 'ready') return false;
+  const jwks = json(
+    await get(`${issuerOrigin}/.well-known/jwks.json`, { maxBytes: JWKS_MAX_BYTES })
+  );
+  return (
+    Array.isArray(jwks?.keys) &&
+    jwks.keys.length > 0 &&
+    jwks.keys.every((key) => key && typeof key === 'object' && key.use !== 'enc')
+  );
+}
+
 /** Saves the console state (0600, atomic). */
 export const consoleStateSaver = (path, state) => () => writeGuidedFile(path, state);

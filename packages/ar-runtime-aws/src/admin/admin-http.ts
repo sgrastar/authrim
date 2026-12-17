@@ -70,7 +70,11 @@ export function parseViewerAddress(value: string | null): string | undefined {
   return ip;
 }
 
-function verifiesOrigin(raw: Request, ingress: AwsAdminIngress): boolean {
+/**
+ * The CloudFront hop's provenance: the origin-verify header equals the shared secret, compared in
+ * constant time. Reads that one header and nothing else.
+ */
+export function verifyOriginSecret(raw: Request, ingress: AwsAdminIngress): boolean {
   const presented = raw.headers.get(ADMIN_ORIGIN_VERIFY_HEADER);
   if (presented === null) return false;
   const encoder = new TextEncoder();
@@ -89,7 +93,7 @@ function verifiesOrigin(raw: Request, ingress: AwsAdminIngress): boolean {
 type AdminClient = { ok: true; ip: string } | { ok: false; response: Response };
 function adminClient(raw: Request, host: AwsAdminHost, sourceIp: string | undefined): AdminClient {
   if (host.ingress) {
-    if (!verifiesOrigin(raw, host.ingress))
+    if (!verifyOriginSecret(raw, host.ingress))
       return { ok: false, response: refuse('untrusted_ingress', 403) };
     const ip = parseViewerAddress(raw.headers.get(VIEWER_ADDRESS_HEADER));
     return ip ? { ok: true, ip } : { ok: false, response: refuse('untrusted_ingress', 400) };

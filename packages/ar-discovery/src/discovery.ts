@@ -44,8 +44,10 @@ import {
   EDUPERSON_ASSURANCE_CLAIM,
   parseIALAssuranceValues,
   surfaceDigest,
+  protocolSurface,
 } from '@authrim/ar-lib-core';
 import type { JWK } from 'jose';
+import { applySurfaceToDiscovery } from './discovery-surface';
 import {
   getPublishedOIDCSigningAlgorithms,
   type OIDCSigningAlgorithm,
@@ -69,6 +71,14 @@ async function resolvePublishedSigningAlgorithms(
   log: Logger
 ): Promise<OIDCSigningAlgorithm[]> {
   let keys: JWK[] = [];
+  if (env.KEY_RUNTIME_PORTS) {
+    // Ports are authoritative: no environment key stands in, and no keys is an error.
+    const published = await env.KEY_RUNTIME_PORTS.getPublicKeys({ tenantId, set: 'oidc' });
+    if (!Array.isArray(published.keys) || published.keys.length === 0) {
+      throw new Error('signing_keys_unavailable');
+    }
+    return getPublishedOIDCSigningAlgorithms(published.keys);
+  }
   try {
     if (env.KEY_MANAGER_PUBLIC) {
       keys = await env.KEY_MANAGER_PUBLIC.getAllPublicKeys(tenantId);
@@ -88,6 +98,12 @@ async function resolvePublishedSigningAlgorithms(
   return getPublishedOIDCSigningAlgorithms(keys);
 }
 
+/** The metadata cannot be served: a 503 that is never cached. */
+function discoveryUnavailable(c: Context<{ Bindings: Env }>, reason: string) {
+  c.header('Cache-Control', 'no-store');
+  return c.json({ error: 'temporarily_unavailable', error_description: reason }, 503);
+}
+
 /**
  * OpenID Connect Discovery Endpoint Handler
  * https://openid.net/specs/openid-connect-discovery-1_0.html
@@ -97,13 +113,25 @@ async function resolvePublishedSigningAlgorithms(
 export async function discoveryHandler(c: Context<{ Bindings: Env }>) {
   const log = getLogger(c).module('DISCOVERY');
 
+  // A declared surface that is not well formed mounts nothing: no document is served for it.
+  const surface = protocolSurface(c.env);
+  if (surface === 'malformed') {
+    return discoveryUnavailable(c, 'oidc_protocol_surface_invalid');
+  }
+
   // Get tenant ID from request context (set by requestContextMiddleware)
   const tenantId = getTenantIdFromContext(c);
   const asyncEnabled = (c.env as Env & { ASYNC_ENABLED?: string }).ASYNC_ENABLED !== 'false';
 
   // Build issuer URL for this tenant.
   const issuer = buildRequestIssuerUrl(c.req.raw, c.env, tenantId);
-  const publishedSigningAlgorithms = await resolvePublishedSigningAlgorithms(c.env, tenantId, log);
+  let publishedSigningAlgorithms: OIDCSigningAlgorithm[];
+  try {
+    publishedSigningAlgorithms = await resolvePublishedSigningAlgorithms(c.env, tenantId, log);
+  } catch (error) {
+    log.error('OIDC signing keys are unavailable for discovery', { tenantId }, error as Error);
+    return discoveryUnavailable(c, 'signing_keys_unavailable');
+  }
 
   // Load dynamic configuration from SETTINGS KV
   let oidcConfig: OIDCProtocolSettings = {};
@@ -576,14 +604,18 @@ export async function discoveryHandler(c: Context<{ Bindings: Env }>) {
     ];
   }
 
+  // A runtime that mounts less than everything serves only what it mounts (the cache key above
+  // carries the surface, so filtered and unfiltered documents never share an entry).
+  const servedMetadata = surface === null ? metadata : applySurfaceToDiscovery(metadata, surface);
+
   // Update in-memory cache (with size limit to prevent memory issues)
-  setBoundedMapEntry(metadataCache, cacheKey, metadata, MAX_METADATA_CACHE_ENTRIES);
+  setBoundedMapEntry(metadataCache, cacheKey, servedMetadata, MAX_METADATA_CACHE_ENTRIES);
 
   // =========================================================================
   // Phase 2: Store in KV cache (best-effort, don't block response)
   // =========================================================================
   if (c.env.AUTHRIM_CONFIG) {
-    c.env.AUTHRIM_CONFIG.put(kvCacheKey, JSON.stringify(metadata), {
+    c.env.AUTHRIM_CONFIG.put(kvCacheKey, JSON.stringify(servedMetadata), {
       expirationTtl: discoveryKvTTL,
     }).catch((error) => {
       // Log but don't fail the request
@@ -597,5 +629,5 @@ export async function discoveryHandler(c: Context<{ Bindings: Env }>) {
   c.header('Vary', 'Accept-Encoding, Host');
   c.header('X-Discovery-Cache', 'MISS');
 
-  return c.json(metadata);
+  return c.json(servedMetadata);
 }

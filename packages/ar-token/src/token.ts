@@ -36,9 +36,9 @@ import {
   validateClientId,
   validateRedirectUri,
   parseShardedAuthCode,
-  buildAuthCodeShardInstanceName,
   buildDOInstanceName,
-  remapShardIndex,
+  resolveAuthCodeStoreForCode,
+  hasRefreshStore,
   getShardCount,
   getChallengeStoreByChallengeId,
   // Token Revocation Sharding (Region-aware)
@@ -2830,10 +2830,7 @@ async function handleAuthorizationCodeGrant(
   // This replaces KV-based getAuthCode() with strong consistency guarantees
   // Parse shard index from code to route to the correct DO instance
   const shardInfo = parseShardedAuthCode(validCode);
-  let authCodeStoreId: DurableObjectId;
-  let authCodeStoreInstanceName: string;
   let currentShardCount: number | undefined;
-  let actualShardIndex: number | undefined;
 
   if (shardInfo) {
     // Get current shard count (KV priority, with caching)
@@ -2842,31 +2839,27 @@ async function handleAuthorizationCodeGrant(
       'token_code_shard_config',
       () => getShardCount(c.env)
     );
-
-    // Remap shard index for scale-down compatibility
-    actualShardIndex = remapShardIndex(shardInfo.shardIndex, currentShardCount);
-
-    // Log remapping for monitoring (only when remapped)
-    if (actualShardIndex !== shardInfo.shardIndex) {
-      log.debug('Remapped auth code shard', {
-        originalShard: shardInfo.shardIndex,
-        actualShard: actualShardIndex,
-        currentShardCount,
-        action: 'AuthCode',
-      });
-    }
-
-    authCodeStoreInstanceName = buildAuthCodeShardInstanceName(
-      actualShardIndex,
-      getTenantIdFromContext(c)
-    );
-    authCodeStoreId = c.env.AUTH_CODE_STORE.idFromName(authCodeStoreInstanceName);
-  } else {
-    // Legacy format (no shard prefix) - use tenant-scoped legacy instance
-    authCodeStoreInstanceName = buildDOInstanceName('auth-code', getTenantIdFromContext(c));
-    authCodeStoreId = c.env.AUTH_CODE_STORE.idFromName(authCodeStoreInstanceName);
   }
-  const authCodeStore = c.env.AUTH_CODE_STORE.get(authCodeStoreId);
+
+  // The shard remaps when the shard count was reduced since the code was issued.
+  const {
+    instanceName: authCodeStoreInstanceName,
+    actualShardIndex,
+    stub: authCodeStore,
+  } = resolveAuthCodeStoreForCode(c.env, {
+    tenantId: getTenantIdFromContext(c),
+    code: validCode,
+    currentShardCount,
+  });
+  if (shardInfo && actualShardIndex !== shardInfo.shardIndex) {
+    // Log remapping for monitoring (only when remapped)
+    log.debug('Remapped auth code shard', {
+      originalShard: shardInfo.shardIndex,
+      actualShard: actualShardIndex,
+      currentShardCount,
+      action: 'AuthCode',
+    });
+  }
   // A0: the code authority's semantics only when the store proves them; an older store keeps
   // today's sequence (legacy mode). An unreachable store is never treated as legacy.
   const codeAuthorityMode = await readCodeAuthorityMode(authCodeStore);
@@ -4491,7 +4484,7 @@ async function handleAuthorizationCodeGrant(
         let rtv: number = 1; // Default version for new family
         let familyResult: Awaited<ReturnType<typeof createRefreshTokenFamily>> | undefined;
 
-        if (c.env.REFRESH_TOKEN_ROTATOR) {
+        if (hasRefreshStore(c.env)) {
           try {
             familyResult = await timeTokenRequestDiagnosticOperation(
               c,

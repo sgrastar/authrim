@@ -15,6 +15,8 @@ import { normalizeSetupUi } from './setup-ui-config.mjs';
 import { executionAuthState } from './setup-auth-state.mjs';
 import { executionAdminApi, normalizeSetupAdminApi } from './setup-admin-api.mjs';
 import { NEW_ENVIRONMENT_MODE } from './setup-execution-plan.mjs';
+import { freshOidcManifest } from './setup-guided-hosts.mjs';
+import { SIGNING_KEY_ARN_OUTPUT, SIGNING_KEY_RECORD } from './setup-signing-key-store.mjs';
 
 const execute = promisify(execFile);
 const fail = (code) => {
@@ -388,14 +390,25 @@ export async function uploadExecutionArtifacts({
 
 /**
  * A new environment's serving manifest (parseAwsFreshEnvironmentManifest): the kind, the
- * environment name and the Admin API, nothing restored. Written as canonical bytes.
+ * environment name and the Admin API, nothing restored; with the public hosts
+ * (`freshEnvironment.oidc`) also the `oidc` block, whose KMS key is the one the bootstrap stage's
+ * signing-key stack created (`state`). Written as canonical bytes.
  */
-export function freshEnvironmentManifest(config) {
+export function freshEnvironmentManifest(config, state) {
+  const oidc = config.freshEnvironment.oidc;
   return {
     kind: 'fresh_environment',
     formatVersion: 1,
     environmentName: config.freshEnvironment.environmentName,
     adminApi: normalizeSetupAdminApi(config),
+    ...(oidc === undefined
+      ? {}
+      : {
+          oidc: freshOidcManifest(
+            oidc,
+            state?.stages?.[SIGNING_KEY_RECORD]?.outputs?.[SIGNING_KEY_ARN_OUTPUT]
+          ),
+        }),
   };
 }
 
@@ -403,7 +416,7 @@ export async function uploadExecutionManifest({ aws, config, state, directory, b
   if (config.mode === NEW_ENVIRONMENT_MODE) {
     const path = join(directory, 'runtime-manifest.json');
     // The runtime refuses any byte other than the canonical form: no trailing newline.
-    await writeSetupState(path, freshEnvironmentManifest(config), { newline: false });
+    await writeSetupState(path, freshEnvironmentManifest(config, state), { newline: false });
     return uploadExecutionObject({
       aws,
       bucket,
