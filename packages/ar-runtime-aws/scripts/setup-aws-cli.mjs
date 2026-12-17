@@ -20,11 +20,11 @@ const OPERATIONS = new Set([
   's3api/put-object',
   's3api/head-object',
   'secretsmanager/describe-secret',
-  // The guided path's job input and console origin-verify secrets, created once by the bootstrap
-  // identity, their values passed on the CLI's stdin (never a file or an argument).
+  // The guided path's job input, console origin-verify and login UI secrets, created once by the
+  // bootstrap identity, their values passed on the CLI's stdin (never a file or an argument).
   'secretsmanager/create-secret',
-  // Only to recover the origin-verify value from the guided input secret after an interrupted
-  // configure (one pinned version of one secret; the value stays in memory).
+  // Only to recover the origin-verify and login UI values from the guided input secret after an
+  // interrupted configure (one pinned version of one secret; the values stay in memory).
   'secretsmanager/get-secret-value',
   'secretsmanager/put-secret-value',
   'lambda/get-function-configuration',

@@ -26,6 +26,8 @@ describe('the AWS protocol surface', () => {
 
   it('mounts the metadata endpoints only, and nothing that issues or accepts tokens', () => {
     const surface = awsOidcSurface('A');
+    // The login UI's public reads arrive at B1 without any protocol endpoint.
+    expect(awsOidcSurface('B1')).toBe(surface);
     expect([...surface.endpoints].sort()).toEqual(['discovery', 'jwks', 'webfinger']);
     expect(surface.grantTypes).toEqual([]);
     expect(surface.responseTypes).toEqual([]);

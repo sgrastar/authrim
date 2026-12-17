@@ -5,8 +5,8 @@
 // argv and no progress line ever holds the setup token, the operator credentials or the input
 // secret's values.
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
@@ -102,12 +102,17 @@ test('the whole guided sequence, phase two on the same stacks, and nothing secre
   assert.equal(config.freshEnvironment.inputSecretArn, configured.inputSecret.arn);
   assert.deepEqual(config.adminApi, { enabled: true, setupEnrolment: 'open' });
   assert.deepEqual(config.signingKeyStore, {});
-  // The three generated values, in the shapes the job accepts; then the console's own
-  // origin-verify secret with only the same awsAdminIngressVerifySecret value.
-  assert.equal(fake.world.secretValues.length, 2);
+  // The generated values, in the shapes the job accepts; then the console's own origin-verify
+  // secret with only the same awsAdminIngressVerifySecret value, and the login UI secret with
+  // only the same two login UI values.
+  assert.equal(fake.world.secretValues.length, 3);
   const seed = fake.world.secretValues[0];
   assert.deepEqual(fake.world.secretValues[1], {
     awsAdminIngressVerifySecret: seed.awsAdminIngressVerifySecret,
+  });
+  assert.deepEqual(fake.world.secretValues[2], {
+    loginUiProxySecret: seed.awsLoginUiProxySecret,
+    loginUiOriginVerifySecret: seed.awsLoginUiOriginVerifySecret,
   });
   assert.notEqual(
     config.freshEnvironment.console.originVerifySecretArn,
@@ -133,7 +138,7 @@ test('the whole guided sequence, phase two on the same stacks, and nothing secre
   assert.equal(config.freshEnvironment.oidc.tokenFamilyId, TOKEN_FAMILY_ID);
   // configure again with the same answers changes nothing and creates no second secret.
   assert.deepEqual(await command(['configure', '--answers', answersPath]), configured);
-  assert.equal(fake.world.secretValues.length, 2);
+  assert.equal(fake.world.secretValues.length, 3);
 
   // Stage by stage: every boundary is a resumable stopping point.
   for (const stage of EXECUTION_STAGES.slice(0, -1)) {
@@ -156,7 +161,7 @@ test('the whole guided sequence, phase two on the same stacks, and nothing secre
     adminUiOrigin: CONSOLE,
     tokenFamilyId: TOKEN_FAMILY_ID,
     keyState: { kmsKeyArn: phaseOneManifest.oidc.keyState.kmsKeyArn },
-    stage: 'A',
+    stage: 'B1',
   });
   assert.match(phaseOneManifest.oidc.keyState.kmsKeyArn, /^arn:aws:kms:/u);
   // Running again is a no-op that still re-derives the plan.
@@ -389,7 +394,7 @@ test('the admin task roles stack: created at bootstrap from the generated config
   assert.equal(state.stages['bootstrap-admin-task'].status, 'complete');
   assert.deepEqual(fake.parameters(`${NAME}-bootstrap-task`), {
     WorkloadStackName: `${NAME}-workload`,
-    WorkloadCfnServiceRoleName: 'workload',
+    WorkloadCfnServiceRoleName: `${NAME}-bootstrap-workload-cfn`,
   });
   // Phase one (setup routes) runs no admin task.
   const workload = fake.parameters(`${NAME}-workload`);
@@ -732,6 +737,99 @@ test('configure with --expected-account refuses another account before any write
   ]);
   assert.equal(configured.status, 'configured');
   assert.equal(configured.accountId, ACCOUNT);
+});
+
+test('two configure runs of one checkout package one at a time; the lock goes with a failure', async (t) => {
+  // Two environments (their own homes) built from the same checkout: one packaging lock.
+  const shared = await mkdtemp(join(tmpdir(), 'authrim-checkout-'));
+  t.after(() => rm(shared, { recursive: true, force: true }));
+  const first = await environment(t, {}, { issuerOrigin: 'https://first.example.test' });
+  const second = await environment(t, {}, { issuerOrigin: 'https://second.example.test' });
+  const configure = (env, dependencies) =>
+    runGuidedCommand(['configure', '--answers', env.answersPath], {
+      root,
+      home: env.home,
+      dependencies: { ...dependencies, packageBuildLockRoot: shared },
+    });
+  const lockFile = join(shared, '.authrim', 'package-build.lock');
+  first.fake.world.loginBuild = 'first build';
+  second.fake.world.loginBuild = 'second build';
+  const pinned = async (env) =>
+    (await readSetupJson(join(env.directory, 'config.json'))).freshEnvironment.loginUi.package
+      .sha256;
+  const firstDependencies = first.fake.dependencies(first.home, []);
+  const secondDependencies = second.fake.dependencies(second.home, []);
+  let overlapped = false;
+  const firstResult = await configure(first, {
+    ...firstDependencies,
+    packageLoginUi: async (input) => {
+      // The second run starts while the first is building: it is refused before it builds.
+      await assert.rejects(configure(second, secondDependencies), {
+        code: 'aws_setup_guided_package_build_locked',
+      });
+      overlapped = true;
+      return firstDependencies.packageLoginUi(input);
+    },
+  });
+  assert.equal(overlapped, true);
+  assert.equal(firstResult.status, 'configured');
+  assert.equal(second.fake.world.packaged, 0);
+  assert.deepEqual(second.fake.world.loginPackaged, []);
+  assert.deepEqual(
+    first.fake.world.loginPackaged.map((values) => values.PUBLIC_AUTHRIM_ISSUER),
+    ['https://first.example.test']
+  );
+  await assert.rejects(stat(lockFile), { code: 'ENOENT' });
+  // A failed build releases the lock; the next run packages its own build.
+  await assert.rejects(
+    configure(second, {
+      ...secondDependencies,
+      packageLoginUi: async () => {
+        throw new Error('build broke');
+      },
+    }),
+    /build broke/u
+  );
+  await assert.rejects(stat(lockFile), { code: 'ENOENT' });
+  assert.equal((await configure(second, secondDependencies)).status, 'configured');
+  // Each environment pinned its own build.
+  assert.equal(await pinned(first), setupDigest('first build'));
+  assert.equal(await pinned(second), setupDigest('second build'));
+  assert.deepEqual(
+    second.fake.world.loginPackaged.map((values) => values.PUBLIC_AUTHRIM_ISSUER),
+    ['https://second.example.test']
+  );
+  // Both pinned: a re-run verifies its private copies and takes no packaging lock at all.
+  await writeFile(
+    lockFile,
+    canonicalSetupJson({ pid: process.pid, host: 'elsewhere', token: 'x' })
+  );
+  assert.equal((await configure(first, firstDependencies)).status, 'configured');
+  await rm(lockFile);
+});
+
+test('a packaging lock left by a run that is gone, or by an owner nobody can name, needs a person', async (t) => {
+  const env = await environment(t);
+  const lockFile = join(env.home, '.authrim', 'package-build.lock');
+  await mkdir(join(env.home, '.authrim'), { recursive: true, mode: 0o700 });
+  for (const owner of [
+    { pid: 2 ** 31 - 2, host: hostname(), token: 'gone' },
+    { pid: 0, host: '', token: 'nameless' },
+  ]) {
+    await writeFile(lockFile, canonicalSetupJson(owner), { mode: 0o600 });
+    await env.refused(
+      ['configure', '--answers', env.answersPath],
+      'aws_setup_guided_package_build_lock_stale'
+    );
+    // Not taken over: the file is the one left behind.
+    assert.deepEqual(await readSetupJson(lockFile, { privateFile: true }), owner);
+  }
+  assert.equal(env.fake.world.packaged, 0);
+  await rm(lockFile);
+  assert.equal(
+    (await env.command(['configure', '--answers', env.answersPath])).status,
+    'configured'
+  );
 });
 
 test('configure with --expected-principal refuses another principal of the same account before any write', async (t) => {

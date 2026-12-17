@@ -24,15 +24,21 @@ const { Parameters: parameters, Resources: resources, Conditions: conditions } =
 const ofType = (type) => Object.entries(resources).filter(([, resource]) => resource.Type === type);
 
 test('one regional custom domain and one mapping per host that carries API paths', () => {
-  // The issuer host always, the admin host when it differs; a login-only host carries no API path yet.
+  // The issuer host always, the admin host when it differs, a login host of its own for the
+  // login UI's API paths.
   assert.deepEqual(
     ofType('AWS::ApiGatewayV2::DomainName').map(([name]) => name),
-    ['IssuerDomain', 'AdminDomain']
+    ['IssuerDomain', 'AdminDomain', 'LoginDomain']
   );
   assert.deepEqual(
     ofType('AWS::ApiGatewayV2::ApiMapping').map(([name]) => name),
-    ['RootApiMapping', 'AdminApiMapping']
+    ['RootApiMapping', 'LoginApiMapping', 'AdminApiMapping']
   );
+  assert.equal(resources.LoginDomain.Condition, 'HasSeparateLoginHost');
+  assert.equal(resources.LoginApiMapping.Condition, 'HasSeparateLoginHost');
+  assert.deepEqual(conditions.HasSeparateLoginHost, {
+    'Fn::Not': [{ 'Fn::Equals': [{ Ref: 'LoginHost' }, ''] }],
+  });
   assert.equal(resources.IssuerDomain.Condition, undefined);
   assert.equal(resources.RootApiMapping.Condition, undefined);
   assert.equal(resources.AdminDomain.Condition, 'HasSeparateAdminHost');
@@ -46,6 +52,7 @@ test('each domain is regional, mapping-only, TLS 1.2 and bound to its own host a
   for (const [name, host, certificate] of [
     ['IssuerDomain', 'IssuerHost', 'CertificateArn'],
     ['AdminDomain', 'AdminHost', 'AdminCertificateArn'],
+    ['LoginDomain', 'LoginHost', 'LoginCertificateArn'],
   ]) {
     const properties = resources[name].Properties;
     assert.deepEqual(properties.DomainName, { Ref: host });
@@ -60,6 +67,7 @@ test('each mapping puts its domain on the same API and stage, with no path prefi
   for (const [name, domain] of [
     ['RootApiMapping', 'IssuerDomain'],
     ['AdminApiMapping', 'AdminDomain'],
+    ['LoginApiMapping', 'LoginDomain'],
   ]) {
     const properties = resources[name].Properties;
     assert.deepEqual(properties.ApiId, { Ref: 'HttpApiId' });
@@ -95,6 +103,27 @@ test('the admin host is optional, fresh-environment only, and needs its certific
   assert.ok(workload.Rules.AdminCertificateOnlyWithAdminHost);
 });
 
+test('a login host of its own is optional, fresh-environment only, distinct, and needs its certificate', () => {
+  assert.equal(parameters.LoginHost.Default, '');
+  assert.equal(parameters.LoginCertificateArn.Default, '');
+  assert.equal(parameters.LoginHost.AllowedPattern, parameters.AdminHost.AllowedPattern);
+  assert.equal(
+    parameters.LoginCertificateArn.AllowedPattern,
+    parameters.AdminCertificateArn.AllowedPattern
+  );
+  const rule = workload.Rules.SeparateLoginHostNeedsCertificate;
+  assert.deepEqual(
+    rule.Assertions.map((item) => item.Assert),
+    [
+      { 'Fn::Not': [{ 'Fn::Equals': [{ Ref: 'LoginCertificateArn' }, ''] }] },
+      { 'Fn::Not': [{ 'Fn::Equals': [{ Ref: 'LoginHost' }, { Ref: 'IssuerHost' }] }] },
+      { 'Fn::Not': [{ 'Fn::Equals': [{ Ref: 'LoginHost' }, { Ref: 'AdminHost' }] }] },
+      { 'Fn::Equals': [{ Ref: 'DeploymentKind' }, 'fresh_environment'] },
+    ]
+  );
+  assert.ok(workload.Rules.LoginCertificateOnlyWithLoginHost);
+});
+
 test('outputs give the DNS target of every API host', () => {
   assert.deepEqual(workload.Outputs.RegionalDomainName.Value, {
     'Fn::GetAtt': ['IssuerDomain', 'RegionalDomainName'],
@@ -109,6 +138,10 @@ test('outputs give the DNS target of every API host', () => {
     assert.equal(workload.Outputs[name].Condition, 'HasSeparateAdminHost');
     assert.deepEqual(workload.Outputs[name].Value, { 'Fn::GetAtt': ['AdminDomain', attribute] });
   }
+  assert.equal(workload.Outputs.LoginRegionalDomainName.Condition, 'HasSeparateLoginHost');
+  assert.deepEqual(workload.Outputs.LoginRegionalDomainName.Value, {
+    'Fn::GetAtt': ['LoginDomain', 'RegionalDomainName'],
+  });
 });
 
 test('the workload creates no HTTP API of its own: the foundation API has its execute-api endpoint disabled', () => {

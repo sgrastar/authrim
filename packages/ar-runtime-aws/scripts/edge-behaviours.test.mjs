@@ -7,7 +7,6 @@ import { URL } from 'node:url';
 import { parse } from 'yaml';
 import {
   EDGE_BEHAVIOUR_QUOTA,
-  LOGIN_HOST_PENDING,
   STAGES,
   TEMPLATE_PATH,
   buildStage,
@@ -31,11 +30,17 @@ const LAYOUTS = {
 };
 const inventory = readInventory();
 const bySummary = (hosts) =>
-  hosts.map((item) => [
-    item.host,
-    item.pending ?? item.defaultOrigin,
-    item.behaviours?.length ?? null,
-  ]);
+  hosts.map((item) => [item.host, item.defaultOrigin, item.behaviours?.length ?? null]);
+
+/** The hosts of a layout at a stage; none for a login-only host before its origin exists. */
+function hostsAt(layout, stage) {
+  try {
+    return generateEdgeBehaviours({ layout, stage });
+  } catch (error) {
+    if (stage === 'A' && error.code === 'aws_edge_login_origin_unavailable') return [];
+    throw error;
+  }
+}
 
 const ADMIN_GROUP = [
   '/api/admin/*',
@@ -48,7 +53,7 @@ const ADMIN_GROUP = [
 ];
 
 test('the build stage is read from the stage constant', () => {
-  assert.equal(buildStage(), 'A');
+  assert.equal(buildStage(), 'B1');
   assert.deepEqual(STAGES, ['A', 'B1', 'B2', 'C', 'D']);
   assert.equal(EDGE_BEHAVIOUR_QUOTA, 25);
 });
@@ -94,34 +99,33 @@ test('stage A per layout: hosts, default origins and counts', () => {
       ['id.test', 'api', 0],
       ['console.test', 'console-lambda', 3],
     ],
-    issuerIsAdmin: [
-      ['id.test', 'api', 7],
-      ['login.test', LOGIN_HOST_PENDING, null],
-    ],
-    allSeparate: [
-      ['id.test', 'api', 0],
-      ['login.test', LOGIN_HOST_PENDING, null],
-      ['console.test', 'console-lambda', 3],
-    ],
   };
-  for (const [name, layout] of Object.entries(LAYOUTS))
+  for (const [name, layout] of Object.entries(LAYOUTS)) {
+    if (!expected[name]) continue;
     assert.deepEqual(
       bySummary(generateEdgeBehaviours({ layout, stage: 'A' })),
       expected[name],
       name
     );
+  }
 });
 
-test('stage A: a login-only host is pending and has no distribution slot, other hosts are unaffected', () => {
-  const hosts = generateEdgeBehaviours({ layout: LAYOUTS.allSeparate, stage: 'A' });
-  const login = hosts.find((item) => item.host === 'login.test');
-  assert.deepEqual(login, { host: 'login.test', roles: ['login'], pending: 'login_host_pending' });
-  assert.equal(login.behaviours, undefined);
-  assert.equal(login.defaultOrigin, undefined);
+test('a login-only host needs the login origin: refused before the stage that deploys it', () => {
+  for (const layout of [LAYOUTS.issuerIsAdmin, LAYOUTS.allSeparate])
+    assert.throws(() => generateEdgeBehaviours({ layout, stage: 'A' }), {
+      code: 'aws_edge_login_origin_unavailable',
+    });
+  for (const stage of ['B1', 'B2', 'C', 'D']) {
+    const login = generateEdgeBehaviours({ layout: LAYOUTS.allSeparate, stage }).find(
+      (item) => item.host === 'login.test'
+    );
+    assert.equal(login.defaultOrigin, 'login-lambda', stage);
+    assert.ok(login.behaviours.length > 0, stage);
+  }
 });
 
 test('the console-only host lists the static files, the Admin API and readiness, console Lambda by default', () => {
-  const admin = generateEdgeBehaviours({ layout: LAYOUTS.allSeparate, stage: 'A' }).find(
+  const admin = generateEdgeBehaviours({ layout: LAYOUTS.issuerIsLogin, stage: 'A' }).find(
     (item) => item.host === 'console.test'
   );
   assert.deepEqual(admin.behaviours, [
@@ -129,6 +133,67 @@ test('the console-only host lists the static files, the Admin API and readiness,
     { pathPattern: '/_authrim_admin/immutable/*', origin: 'console-static' },
     { pathPattern: '/api/admin/*', origin: 'api' },
   ]);
+});
+
+test('stage B1 per layout: the login UI on its host, the public reads forwarded from a separate login host', () => {
+  const expected = {
+    allEqual: [['id.test', 'api', 17]],
+    issuerIsLogin: [
+      ['id.test', 'api', 10],
+      ['console.test', 'console-lambda', 3],
+    ],
+    issuerIsAdmin: [
+      ['id.test', 'api', 7],
+      ['login.test', 'login-lambda', 14],
+    ],
+    allSeparate: [
+      ['id.test', 'api', 0],
+      ['login.test', 'login-lambda', 14],
+      ['console.test', 'console-lambda', 3],
+    ],
+  };
+  for (const [name, layout] of Object.entries(LAYOUTS))
+    assert.deepEqual(
+      bySummary(generateEdgeBehaviours({ layout, stage: 'B1' })),
+      expected[name],
+      name
+    );
+  // On a host that is also the issuer the API is the default origin: the reads need no behaviour.
+  for (const name of ['allEqual', 'issuerIsLogin'])
+    for (const item of generateEdgeBehaviours({ layout: LAYOUTS[name], stage: 'B1' })[0].behaviours)
+      assert.ok(!BOOTSTRAP_API.includes(item.pathPattern), `${name} ${item.pathPattern}`);
+});
+
+test('an API path a broader behaviour of the same origin covers gets none of its own, unless another origin would take it', () => {
+  const entry = (pattern, match, origin, role = 'api') => ({
+    pattern,
+    match,
+    role,
+    origin,
+    servedOnSeparateLoginHost: true,
+    servedFrom: 'existing',
+    aws: 'supported',
+  });
+  const run = (entries) =>
+    generateEdgeBehaviours({
+      layout: LAYOUTS.allSeparate,
+      stage: 'D',
+      inventory: { entries },
+    })
+      .find((item) => item.host === 'login.test')
+      .behaviours.map((item) => item.pathPattern);
+  assert.deepEqual(run([entry('/api/*', 'prefix', 'api'), entry('/api/a', 'exact', 'api')]), [
+    '/api/*',
+  ]);
+  // Without its own behaviour `/api/a/b` would go to the login UI's `/api/a*`: it is kept.
+  assert.deepEqual(
+    run([
+      entry('/api/*', 'prefix', 'api'),
+      entry('/api/a/b', 'exact', 'api'),
+      entry('/api/a', 'prefix', 'login-lambda', 'login-ui'),
+    ]),
+    ['/api/a/b', '/api/a*', '/api/*']
+  );
 });
 
 test('stage D end-state totals: 18 on the busiest host, 15 on a separate login host, 3 on a console-only host', () => {
@@ -153,19 +218,38 @@ test('stage D end-state totals: 18 on the busiest host, 15 on a separate login h
   );
 });
 
+const BOOTSTRAP_API = [
+  '/api/auth/authentication-methods',
+  '/api/auth/tenant-status',
+  '/api/auth/discovery',
+  '/api/v1/consent-statements/*',
+];
+
 test('the login origins appear with their stage: none before B1, the enrolment path from B2, the API paths from C', () => {
   const patterns = (stage) =>
     generateEdgeBehaviours({ layout: LAYOUTS.allSeparate, stage }).find(
       (item) => item.host === 'login.test'
     ).behaviours ?? [];
-  assert.equal(patterns('A').length, 0);
-  assert.equal(patterns('B1').length, 10);
+  const apiPatterns = (stage) =>
+    patterns(stage)
+      .filter((item) => item.origin === 'api')
+      .map((item) => item.pathPattern)
+      .sort();
+  // Before B1 there is no login origin, so no layout with a login host of its own.
+  assert.throws(() => patterns('A'), { code: 'aws_edge_login_origin_unavailable' });
+  assert.equal(patterns('B1').length, 14);
   assert.ok(!patterns('B1').some((item) => item.pathPattern === '/enroll*'));
   assert.ok(patterns('B2').some((item) => item.pathPattern === '/enroll*'));
-  assert.ok(!patterns('B2').some((item) => item.origin === 'api'));
+  // Before C the login host forwards only the login UI's public reads to the API.
+  assert.deepEqual(apiPatterns('B1'), [...BOOTSTRAP_API].sort());
+  assert.deepEqual(apiPatterns('B2'), [...BOOTSTRAP_API].sort());
+  // From C the broader API patterns cover them, so they need no behaviour of their own.
+  assert.deepEqual(apiPatterns('C'), ['/api/*', '/auth/*', '/authorize', '/logout']);
   assert.equal(patterns('C').length, 15);
   for (const [name, layout] of Object.entries(LAYOUTS))
-    for (const host of generateEdgeBehaviours({ layout, stage: 'A' }))
+    for (const host of name === 'allEqual' || name === 'issuerIsLogin'
+      ? generateEdgeBehaviours({ layout, stage: 'A' })
+      : [])
       for (const item of host.behaviours ?? [])
         assert.ok(!item.origin.startsWith('login-'), `${name} ${host.host} ${item.pathPattern}`);
 });
@@ -230,7 +314,7 @@ test('every refused login entry has no behaviour, at any stage and layout', () =
   assert.equal(refused.length, 7);
   for (const stage of STAGES)
     for (const layout of Object.values(LAYOUTS))
-      for (const host of generateEdgeBehaviours({ layout, stage }))
+      for (const host of hostsAt(layout, stage))
         for (const entry of refused) {
           const probes = [entry.pattern, `${entry.pattern}/x`];
           for (const item of host.behaviours ?? [])
@@ -248,7 +332,7 @@ test('every behaviour comes from an inventory entry with the same origin', () =>
   const known = new Map(inventory.entries.map((entry) => [patternOf(entry), entry]));
   for (const stage of STAGES)
     for (const layout of Object.values(LAYOUTS))
-      for (const host of generateEdgeBehaviours({ layout, stage }))
+      for (const host of hostsAt(layout, stage))
         for (const item of host.behaviours ?? []) {
           const entry = known.get(item.pathPattern);
           assert.ok(entry, item.pathPattern);
@@ -260,7 +344,7 @@ test('every behaviour comes from an inventory entry with the same origin', () =>
 test('no behaviour shadows a more specific one after it, and nothing repeats', () => {
   for (const stage of STAGES)
     for (const layout of Object.values(LAYOUTS))
-      for (const host of generateEdgeBehaviours({ layout, stage })) {
+      for (const host of hostsAt(layout, stage)) {
         const list = host.behaviours ?? [];
         assert.equal(new Set(list.map((item) => item.pathPattern)).size, list.length);
         list.forEach((later, index) => {
@@ -291,7 +375,8 @@ const committed = await readFile(TEMPLATE_PATH, 'utf8');
 
 test('the committed template equals the generator output', () => {
   assert.equal(generatePublicHostEdgeTemplate(), committed);
-  assert.equal(generatePublicHostEdgeTemplate({ stage: 'A' }), committed);
+  assert.equal(generatePublicHostEdgeTemplate({ stage: 'B1' }), committed);
+  assert.notEqual(generatePublicHostEdgeTemplate({ stage: 'A' }), committed);
   assert.notEqual(generatePublicHostEdgeTemplate({ stage: 'D' }), committed);
 });
 
@@ -364,7 +449,8 @@ function parametersFor(layout, loginOrigin) {
     AdminHost: url(layout.adminUiOrigin),
     ...(loginOrigin
       ? {
-          LoginOriginDomainName: 'd-aaaa.execute-api.test-1.amazonaws.com',
+          LoginOriginDomainName: 'loginapi1.execute-api.test-1.amazonaws.com',
+          LoginStaticBucketName: 'login-static',
           LoginStaticBucketDomainName: 'login-static.s3.test-1.amazonaws.com',
           LoginApiDomainName: 'd-bbbb.execute-api.test-1.amazonaws.com',
         }
@@ -375,12 +461,15 @@ function parametersFor(layout, loginOrigin) {
 test('every layout at the build stage resolves to the generated behaviours of its hosts', async () => {
   for (const [stage, withLogin] of [
     ['A', false],
+    ['B1', true],
     ['D', true],
   ]) {
     const body = parse(generatePublicHostEdgeTemplate({ stage }));
     for (const [name, layout] of Object.entries(LAYOUTS)) {
       const values = parametersFor(layout, withLogin);
       const { conditions, reduce } = evaluator(values, body);
+      // Before the login origin exists a login-only host is refused (checked above).
+      if (stage === 'A' && values.LoginHost !== values.IssuerHost) continue;
       const expected = generateEdgeBehaviours({ layout, stage });
       for (const [slot, hostParameter] of SLOTS) {
         const resource = body.Resources[slot];
@@ -390,7 +479,6 @@ test('every layout at the build stage resolves to the generated behaviours of it
           if (slot === 'IssuerDistribution') return host.roles.includes('issuer');
           return (
             host.roles.length === 1 &&
-            !host.pending &&
             host.roles[0] === (slot === 'AdminDistribution' ? 'admin' : 'login')
           );
         })();
@@ -498,11 +586,15 @@ test('origins: custom origins use TLS 1.2 only, S3 origins sign with the access 
   assert.deepEqual(byId['console-static'].OriginPath, { Ref: 'ConsoleStaticAssetsPrefix' });
   assert.deepEqual(byId.api.DomainName, { Ref: 'IssuerApiDomainName' });
   assert.deepEqual(byId.console.DomainName, { Ref: 'ConsoleOriginDomainName' });
-  // Only the API origin carries the origin-verify header.
-  for (const id of ['console', 'login', 'console-static', 'login-static'])
+  // The API origin carries its origin-verify header, the login UI origin its own two headers.
+  for (const id of ['console', 'console-static', 'login-static'])
     assert.equal(byId[id].OriginCustomHeaders, undefined, id);
   assert.equal(byId.api.OriginCustomHeaders.length, 1);
   assert.equal(byId.api.OriginCustomHeaders[0].HeaderName, 'x-authrim-origin-verify');
+  assert.deepEqual(
+    byId.login.OriginCustomHeaders.map((item) => item.HeaderName),
+    ['x-authrim-ui-origin-verify', 'x-authrim-public-host']
+  );
   const control = resources.StaticOriginAccessControl.Properties.OriginAccessControlConfig;
   assert.equal(control.OriginAccessControlOriginType, 's3');
   assert.equal(control.SigningProtocol, 'sigv4');
@@ -514,8 +606,10 @@ test('the origin-verify secret is a NoEcho parameter or one version-pinned dynam
   assert.equal(secret.NoEcho, true);
   assert.equal(secret.Default, '');
   assert.equal(secret.AllowedPattern, '^$|^[A-Za-z0-9_-]{43,128}$');
-  // One reference per API origin (issuer, console host, login host), all the same string.
-  assert.equal(committed.split('{{resolve:').length, 4);
+  // One reference per API origin (issuer, console host, login host), all the same string, and
+  // one per login UI origin (on the issuer host and on a login host of its own).
+  assert.equal(committed.split('{{resolve:').length, 6);
+  assert.equal(committed.split('SecretString:awsAdminIngressVerifySecret::').length, 4);
   const header =
     resources.IssuerDistribution.Properties.DistributionConfig.Origins[0].OriginCustomHeaders[0]
       .HeaderValue['Fn::If'];
@@ -592,10 +686,11 @@ test('layout rules: login and console share a host only with the issuer, a separ
   assert.ok(template.Rules.LoginAndAdminHostsNeedTheIssuer);
   assert.ok(template.Rules.SeparateAdminHostNeedsApiDomain);
   assert.ok(template.Rules.LoginOriginsComeTogether);
-  // At the build stage no behaviour sends API paths to a separate login host.
-  assert.equal(template.Rules.SeparateLoginHostNeedsApiDomain, undefined);
-  const later = parse(generatePublicHostEdgeTemplate({ stage: 'C' }));
-  assert.ok(later.Rules.SeparateLoginHostNeedsApiDomain);
+  // Before B1 no behaviour sends API paths to a separate login host; from B1 the login UI's
+  // public reads go there, so the API's domain is required with a separate login host.
+  const earlier = parse(generatePublicHostEdgeTemplate({ stage: 'A' }));
+  assert.equal(earlier.Rules.SeparateLoginHostNeedsApiDomain, undefined);
+  assert.ok(template.Rules.SeparateLoginHostNeedsApiDomain);
 });
 
 test('outputs name the distribution of each host, those of optional hosts conditional', () => {
@@ -610,4 +705,95 @@ test('outputs name the distribution of each host, those of optional hosts condit
   assert.equal(template.Outputs.IssuerDistributionId.Condition, undefined);
   assert.equal(template.Outputs.AdminDistributionId.Condition, 'AdminOnlyHost');
   assert.equal(template.Outputs.LoginDistributionId.Condition, 'HasLoginDistribution');
+});
+
+test('the login UI origin: its execute-api name, the two fixed headers on every distribution that serves login', () => {
+  assert.equal(
+    template.Parameters.LoginOriginDomainName.AllowedPattern,
+    '^$|^[a-z0-9]+\\.execute-api\\.[a-z0-9-]+\\.amazonaws\\.com$'
+  );
+  const secret = template.Parameters.LoginOriginVerifySecret;
+  assert.equal(secret.NoEcho, true);
+  assert.equal(secret.Default, '');
+  assert.ok(!JSON.stringify(template.Outputs).includes('LoginOriginVerifySecret'));
+  for (const [name, layout, slot] of [
+    ['shared', LAYOUTS.allEqual, 'IssuerDistribution'],
+    ['shared with a console host', LAYOUTS.issuerIsLogin, 'IssuerDistribution'],
+    ['separate', LAYOUTS.allSeparate, 'LoginDistribution'],
+    ['separate beside the console', LAYOUTS.issuerIsAdmin, 'LoginDistribution'],
+  ]) {
+    for (const reference of [false, true]) {
+      const values = {
+        ...parametersFor(layout, true),
+        ...(reference
+          ? {
+              LoginOriginVerifySecretArn:
+                'arn:aws:secretsmanager:test-1:123456789012:secret:x-login-ui-secret-AbCdEf',
+              LoginOriginVerifySecretVersionId: '11111111-2222-3333-4444-555555555555',
+            }
+          : { LoginOriginVerifySecret: 'V'.repeat(43) }),
+      };
+      const { conditions, reduce } = evaluator(values);
+      assert.ok(!resources[slot].Condition || conditions[resources[slot].Condition], name);
+      const config = reduce(resources[slot].Properties.DistributionConfig);
+      const login = config.Origins.find((item) => item.Id === 'login');
+      assert.deepEqual(login.DomainName, { Ref: 'LoginOriginDomainName' }, name);
+      const [verify, host] = login.OriginCustomHeaders;
+      assert.equal(verify.HeaderName, 'x-authrim-ui-origin-verify');
+      assert.deepEqual(
+        verify.HeaderValue,
+        reference
+          ? {
+              'Fn::Sub':
+                '{{resolve:secretsmanager:${LoginOriginVerifySecretArn}:SecretString:loginUiOriginVerifySecret::${LoginOriginVerifySecretVersionId}}}',
+            }
+          : { Ref: 'LoginOriginVerifySecret' }
+      );
+      assert.deepEqual(host, {
+        HeaderName: 'x-authrim-public-host',
+        HeaderValue: { Ref: 'LoginHost' },
+      });
+      // The execute-api endpoint answers to its own Host only: the viewer's is not sent there.
+      const policy = (item) => item.OriginRequestPolicyId['Fn::FindInMap'][2];
+      for (const behaviour of [config.DefaultCacheBehavior, ...(config.CacheBehaviors ?? [])])
+        if (behaviour.TargetOriginId === 'login')
+          assert.equal(policy(behaviour), 'AllViewerExceptHostHeader', name);
+      // No other distribution of the layout has the login origin.
+      for (const [other] of SLOTS) {
+        if (
+          other === slot ||
+          (resources[other].Condition && !conditions[resources[other].Condition])
+        )
+          continue;
+        const otherConfig = reduce(resources[other].Properties.DistributionConfig);
+        assert.ok(!otherConfig.Origins.some((item) => item.Id === 'login'), `${name} ${other}`);
+      }
+    }
+  }
+  const rule = template.Rules.LoginOriginVerifySecretOneSource;
+  assert.deepEqual(rule.RuleCondition, {
+    'Fn::Not': [{ 'Fn::Equals': [{ Ref: 'LoginOriginDomainName' }, ''] }],
+  });
+  assert.equal(rule.Assertions.length, 3);
+});
+
+test('the login static bucket admits only the distribution that serves the login UI and requires TLS', () => {
+  const policy = resources.LoginStaticBucketPolicy;
+  assert.equal(policy.Condition, 'HasLoginOrigin');
+  assert.deepEqual(policy.Properties.Bucket, { Ref: 'LoginStaticBucketName' });
+  const [allow, deny] = policy.Properties.PolicyDocument.Statement;
+  assert.equal(policy.Properties.PolicyDocument.Statement.length, 2);
+  assert.deepEqual(allow.Principal, { Service: 'cloudfront.amazonaws.com' });
+  assert.equal(allow.Action, 's3:GetObject');
+  assert.equal(allow.Resource['Fn::Sub'], 'arn:${AWS::Partition}:s3:::${LoginStaticBucketName}/*');
+  const [condition, whenIssuer, whenLogin] =
+    allow.Condition.StringEquals['AWS:SourceArn']['Fn::If'];
+  assert.equal(condition, 'IssuerHostIsLogin');
+  assert.match(whenIssuer['Fn::Sub'], /distribution\/\$\{IssuerDistribution\}$/u);
+  assert.match(whenLogin['Fn::Sub'], /distribution\/\$\{LoginDistribution\}$/u);
+  assert.equal(deny.Effect, 'Deny');
+  assert.deepEqual(deny.Condition, { Bool: { 'aws:SecureTransport': 'false' } });
+  // Without a login origin there is no policy (and no bucket name is needed).
+  const { conditions } = evaluator(parametersFor(LAYOUTS.allSeparate, false));
+  assert.equal(conditions.HasLoginOrigin, false);
 });

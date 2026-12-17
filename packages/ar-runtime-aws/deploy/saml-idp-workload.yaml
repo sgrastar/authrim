@@ -47,6 +47,13 @@ Parameters:
       Fresh environment only: the admin console host when it differs from IssuerHost (it then gets
       its own regional custom domain on this API for /api/admin/* and /health/ready); empty when the
       console shares the issuer host.
+  LoginHost:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^([a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z][a-z0-9-]*[a-z0-9]$'
+    Description: >-
+      Fresh environment only: a login host of its own (neither IssuerHost nor AdminHost). It then
+      gets its own regional custom domain on this API for the login UI's API paths; empty otherwise.
   HttpApiId:
     Type: String
     MinLength: 1
@@ -61,6 +68,11 @@ Parameters:
     Type: String
     Default: ''
     Description: Existing ACM certificate ARN in this Region covering AdminHost; required exactly when AdminHost is set.
+    AllowedPattern: '^$|^arn:(aws|aws-cn|aws-us-gov):acm:[a-z0-9-]+:[0-9]{12}:certificate/[0-9a-fA-F-]+$'
+  LoginCertificateArn:
+    Type: String
+    Default: ''
+    Description: Existing ACM certificate ARN in this Region covering LoginHost; required exactly when LoginHost is set.
     AllowedPattern: '^$|^arn:(aws|aws-cn|aws-us-gov):acm:[a-z0-9-]+:[0-9]{12}:certificate/[0-9a-fA-F-]+$'
   VpcId:
     Type: AWS::EC2::VPC::Id
@@ -213,6 +225,22 @@ Rules:
     Assertions:
       - Assert: !Equals [!Ref AdminCertificateArn, '']
         AssertDescription: AdminCertificateArn is used only with AdminHost.
+  SeparateLoginHostNeedsCertificate:
+    RuleCondition: !Not [!Equals [!Ref LoginHost, '']]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref LoginCertificateArn, '']]
+        AssertDescription: A separate login host needs LoginCertificateArn.
+      - Assert: !Not [!Equals [!Ref LoginHost, !Ref IssuerHost]]
+        AssertDescription: LoginHost is set only when it differs from IssuerHost.
+      - Assert: !Not [!Equals [!Ref LoginHost, !Ref AdminHost]]
+        AssertDescription: LoginHost is set only when it differs from AdminHost.
+      - Assert: !Equals [!Ref DeploymentKind, fresh_environment]
+        AssertDescription: A separate login host exists in a new environment only.
+  LoginCertificateOnlyWithLoginHost:
+    RuleCondition: !Equals [!Ref LoginHost, '']
+    Assertions:
+      - Assert: !Equals [!Ref LoginCertificateArn, '']
+        AssertDescription: LoginCertificateArn is used only with LoginHost.
   RequireKmsEndpointForSigningKeys:
     RuleCondition: !Not [!Equals [!Ref SigningKeyKmsKeyArn, '']]
     Assertions:
@@ -259,6 +287,7 @@ Conditions:
   HasSnapshotKmsKey: !Not [!Equals [!Ref SnapshotKmsKeyArn, '']]
   HasAlarmTopic: !Not [!Equals [!Ref AlarmTopicArn, '']]
   HasSeparateAdminHost: !Not [!Equals [!Ref AdminHost, '']]
+  HasSeparateLoginHost: !Not [!Equals [!Ref LoginHost, '']]
   HasSigningKeyStore: !Not [!Equals [!Ref SigningKeyKmsKeyArn, '']]
   HasAdminTask: !Equals [!Ref AdminTaskEnabled, 'true']
 
@@ -749,7 +778,7 @@ Resources:
         why: Gives a separate admin console host its own regional custom domain on the same API, so the edge reaches /api/admin/* and /health/ready with that host.
         must:
           - Certificate must cover AdminHost in the stack Region.
-          - One domain per host that carries API paths; a login-only host carries none yet.
+          - One domain per host that carries API paths.
     Properties:
       DomainName: !Ref AdminHost
       RoutingMode: API_MAPPING_ONLY
@@ -774,6 +803,41 @@ Resources:
     Properties:
       ApiId: !Ref HttpApiId
       DomainName: !Ref IssuerDomain
+      Stage: !Ref ApiStage
+
+  LoginDomain:
+    Type: AWS::ApiGatewayV2::DomainName
+    Condition: HasSeparateLoginHost
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Gives a login host of its own a regional custom domain on the same API, so its distribution reaches the login UI's API paths with that host.
+        must:
+          - Certificate must cover LoginHost in the stack Region.
+    Properties:
+      DomainName: !Ref LoginHost
+      RoutingMode: API_MAPPING_ONLY
+      DomainNameConfigurations:
+        - EndpointType: REGIONAL
+          CertificateArn: !Ref LoginCertificateArn
+          SecurityPolicy: TLS_1_2
+      Tags:
+        authrim:stack: !Ref 'AWS::StackName'
+
+  LoginApiMapping:
+    Type: AWS::ApiGatewayV2::ApiMapping
+    Condition: HasSeparateLoginHost
+    DependsOn:
+      - DenyFunctionCodeVpcApis
+      - DefaultRoute
+      - InvokePermission
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Maps the separate login host to the same API root.
+        must:
+          - No path prefix; the runtime decides by host which paths this host answers.
+    Properties:
+      ApiId: !Ref HttpApiId
+      DomainName: !Ref LoginDomain
       Stage: !Ref ApiStage
 
   AdminApiMapping:
@@ -869,6 +933,10 @@ Outputs:
     Condition: HasSeparateAdminHost
     Description: API Gateway hosted zone ID for the separate admin host.
     Value: !GetAtt AdminDomain.RegionalHostedZoneId
+  LoginRegionalDomainName:
+    Condition: HasSeparateLoginHost
+    Description: Regional API Gateway DNS target of the separate login host (the edge stack's LoginApiDomainName).
+    Value: !GetAtt LoginDomain.RegionalDomainName
   LambdaSecurityGroupId:
     Description: Database and Secrets Manager endpoint ingress rules reference this group.
     Value: !Ref RuntimeSecurityGroup

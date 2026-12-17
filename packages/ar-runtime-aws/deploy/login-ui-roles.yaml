@@ -1,0 +1,282 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Authrim login UI deployment rights for a new environment; deployed by the bootstrap
+  administrator. The login UI function's role, one CloudFormation service role for the login UI
+  stack only, and the operator's login UI policy.
+
+Metadata:
+  AWSToolsMetrics:
+    AWSAgentToolkit: aws-cloudformation@3
+  com.aws.cloudformation.Context:
+    arch: >-
+      A separate bootstrap-side stack, as the console's (admin-console-roles.yaml): the bootstrap
+      and console roles templates are kept small. The operator creates the login UI stack's change
+      sets through the service role here.
+    must:
+      - Every right names the login UI stack, its resources' exact names or an exact parameter value.
+      - Ids that exist only once created (the API) are bound by the stack tag; tags are written only
+        on creation requests that carry the stack tag.
+      - The operator cannot import resources into the login UI stack, and its change sets carry
+        exactly the login UI template's resource types.
+      - No Route 53, no certificate requests and no IAM rights for the operator.
+      - The function's role is created here, by the bootstrap identity, never by the login UI
+        stack; the service role may only pass this one role to Lambda.
+      - The function may read one secret, named from the login UI stack, and nothing else; the
+        service role reads no secret at all.
+
+Parameters:
+  OperatorRoleName:
+    Type: String
+    AllowedPattern: '^[A-Za-z][A-Za-z0-9-]{0,44}-operator$'
+    Description: The bootstrap stack's operator role (name only; it is under /authrim-dr/operator/).
+  LoginStackName:
+    Type: String
+    MaxLength: 36
+    AllowedPattern: '^[a-z][a-z0-9-]{0,35}$'
+    Description: The login UI stack. Lowercase, the prefix of its static bucket's and secret's names.
+  StaticBucketName:
+    Type: String
+    AllowedPattern: '^[a-z][a-z0-9-]{0,35}-static-[a-f0-9]{16}$'
+    Description: >-
+      The login UI static bucket's exact name (setup-login-ui-config.mjs loginStaticBucketName).
+      Exact, never a prefix: another environment's name may extend this one.
+  AssetsBucketName:
+    Type: String
+    AllowedPattern: '^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$'
+  AssetPrefix:
+    Type: String
+    AllowedPattern: '^[A-Za-z0-9!_.()-]+(/[A-Za-z0-9!_.()-]+)*/$'
+  WebAdapterLayerArn:
+    Type: String
+    AllowedPattern: '^arn:(aws|aws-cn|aws-us-gov):lambda:[a-z0-9-]+:753240598075:layer:LambdaAdapterLayerArm64:[0-9]+$'
+    Description: The exact Lambda Web Adapter layer version the login UI function may use.
+
+Resources:
+  LoginFunctionRole:
+    Type: AWS::IAM::Role
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Runs the login UI function; it writes its own logs and reads its own secret.
+        must:
+          - The secret is <LoginStackName>-ui-secret, whatever its version (the start entry pins the
+            version itself), and no other.
+          - No network or data access; the UI calls the API over HTTPS through its public host.
+          - No permissions boundary, as the console function's role: nothing but this stack edits it.
+    Properties:
+      RoleName: !Sub '${LoginStackName}-function'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: login-ui-serving
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/authrim/aws-login-ui/${LoginStackName}:*'
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Sub 'arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${LoginStackName}-ui-secret-??????'
+      Tags:
+        - Key: authrim:stack
+          Value: !Ref LoginStackName
+
+  LoginCfnServiceRole:
+    Type: AWS::IAM::Role
+    Metadata:
+      cfn-lint:
+        config:
+          ignore_checks:
+            # CreateStage enforces this exact permission despite its omission from the IAM catalog.
+            - W3037
+      authrim:StageTaggingPermissionException:
+        evidence:
+          - Live AWS::ApiGatewayV2::Stage handlers.create.permissions includes apigateway:TagResource.
+        constraint: >-
+          Literal action on API stage collections only, as for the console stack.
+      com.aws.cloudformation.Context:
+        why: Builds the login UI stack (HTTP API, function, static bucket); no CloudFront or certificate right.
+        must:
+          - No IAM writes; only passing the login UI function's role (created here) to Lambda.
+          - No secret read; the stack only names the secret.
+    Properties:
+      Path: /authrim-dr/cfn/
+      RoleName: !Sub '${AWS::StackName}-cfn'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: cloudformation.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: login-ui-resources
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: PassOnlyLoginRoleToLambda
+                Effect: Allow
+                Action: iam:PassRole
+                Resource: !GetAtt LoginFunctionRole.Arn
+                Condition:
+                  StringEquals:
+                    iam:PassedToService: lambda.amazonaws.com
+              - Sid: CreateLoginFunctionWithPinnedLayerOnly
+                Effect: Allow
+                Action: [lambda:CreateFunction, lambda:UpdateFunctionConfiguration]
+                Resource: !Sub 'arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${LoginStackName}'
+                Condition:
+                  ForAllValues:StringEquals:
+                    lambda:Layer: [!Ref WebAdapterLayerArn]
+              - Sid: ManageLoginFunction
+                Effect: Allow
+                # prettier-ignore
+                Action:
+                  [lambda:DeleteFunction, lambda:GetFunction, lambda:GetFunctionConfiguration,
+                   lambda:GetFunctionCodeSigningConfig, lambda:GetFunctionRecursionConfig,
+                   lambda:GetRuntimeManagementConfig, lambda:GetFunctionScalingConfig,
+                   lambda:GetPolicy, lambda:UpdateFunctionCode, lambda:PutFunctionConcurrency,
+                   lambda:DeleteFunctionConcurrency, lambda:GetFunctionConcurrency,
+                   lambda:AddPermission, lambda:RemovePermission, lambda:TagResource,
+                   lambda:UntagResource, lambda:ListTags]
+                Resource: !Sub 'arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${LoginStackName}'
+              - Sid: UsePinnedWebAdapterLayer
+                Effect: Allow
+                Action: lambda:GetLayerVersion
+                Resource: !Ref WebAdapterLayerArn
+              - Sid: ReadPinnedLoginArtifact
+                Effect: Allow
+                Action: [s3:GetObject, s3:GetObjectVersion]
+                Resource: !Sub 'arn:${AWS::Partition}:s3:::${AssetsBucketName}/${AssetPrefix}*'
+              - Sid: ManageOnlyLoginLogs
+                Effect: Allow
+                # prettier-ignore
+                Action:
+                  [logs:CreateLogGroup, logs:DeleteLogGroup, logs:PutRetentionPolicy,
+                   logs:DescribeLogStreams, logs:TagResource, logs:UntagResource,
+                   logs:ListTagsForResource, logs:GetDataProtectionPolicy]
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/authrim/aws-login-ui/${LoginStackName}'
+                  - !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/authrim/aws-login-ui/${LoginStackName}:*'
+              - Sid: DescribeLogGroupsInRegion
+                Effect: Allow
+                Action: logs:DescribeLogGroups
+                Resource: '*'
+                Condition:
+                  StringEquals: { 'aws:RequestedRegion': !Ref 'AWS::Region' }
+              - Sid: ManageOnlyLoginStaticBucket
+                Effect: Allow
+                # prettier-ignore
+                Action:
+                  [s3:CreateBucket, s3:ListBucket, s3:GetBucketLocation, s3:GetBucketAcl,
+                   s3:PutBucketTagging, s3:GetBucketTagging, s3:PutEncryptionConfiguration,
+                   s3:GetEncryptionConfiguration, s3:PutBucketPublicAccessBlock,
+                   s3:GetBucketPublicAccessBlock, s3:PutBucketOwnershipControls,
+                   s3:GetBucketOwnershipControls, s3:PutBucketPolicy, s3:GetBucketPolicy,
+                   s3:DeleteBucketPolicy, s3:GetBucketVersioning, s3:GetBucketCORS,
+                   s3:GetBucketWebsite, s3:GetBucketLogging, s3:GetBucketNotification,
+                   s3:GetLifecycleConfiguration, s3:GetReplicationConfiguration,
+                   s3:GetAccelerateConfiguration, s3:GetBucketObjectLockConfiguration,
+                   s3:GetAnalyticsConfiguration, s3:GetInventoryConfiguration,
+                   s3:GetMetricsConfiguration, s3:GetIntelligentTieringConfiguration]
+                Resource: !Sub 'arn:${AWS::Partition}:s3:::${StaticBucketName}'
+              - Sid: CreateLoginHttpApi
+                Effect: Allow
+                Action: apigateway:POST
+                Resource: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}::/apis'
+                Condition:
+                  StringEquals:
+                    aws:RequestTag/authrim:stack: !Ref LoginStackName
+                    apigateway:Request/ApiName: !Ref LoginStackName
+                  ForAllValues:StringLike:
+                    aws:TagKeys: ['authrim:stack', 'aws:cloudformation:*']
+              - Sid: TagLoginHttpApiOnCreation
+                Effect: Allow
+                Action: apigateway:POST
+                Resource: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}::/tags/arn%3A${AWS::Partition}%3Aapigateway%3A${AWS::Region}%3A%3A%2Fv2%2Fapis%2F*'
+                Condition:
+                  StringEquals:
+                    aws:RequestTag/authrim:stack: !Ref LoginStackName
+                  ForAllValues:StringLike:
+                    aws:TagKeys: ['authrim:stack', 'aws:cloudformation:*']
+              - Sid: TagLoginStageOnCreation
+                Effect: Allow
+                Action: apigateway:TagResource
+                Resource: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}::/apis/*/stages'
+              - Sid: ManageOnlyLoginTaggedHttpApi
+                Effect: Allow
+                # prettier-ignore
+                Action:
+                  [apigateway:GET, apigateway:POST, apigateway:PATCH, apigateway:PUT,
+                   apigateway:DELETE]
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}::/apis/*'
+                Condition:
+                  StringEquals:
+                    aws:ResourceTag/authrim:stack: !Ref LoginStackName
+
+  LoginOperatorPolicy:
+    Type: AWS::IAM::Policy
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Lets the operator deploy the login UI stack and publish its hashed static files.
+        must:
+          - Change sets only on LoginStackName, only through LoginCfnServiceRole.
+          - Static writes only under the immutable prefix of the login UI's own bucket.
+    Properties:
+      PolicyName: login-ui-operator
+      Roles: [!Ref OperatorRoleName]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: LoginChangesUseLoginServiceRole
+            Effect: Allow
+            Action: cloudformation:CreateChangeSet
+            Resource: !Sub 'arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${LoginStackName}/*'
+            Condition:
+              ArnEquals:
+                cloudformation:RoleArn: !GetAtt LoginCfnServiceRole.Arn
+              'Null':
+                cloudformation:ResourceTypes: 'false'
+              ForAllValues:StringEquals:
+                # prettier-ignore
+                cloudformation:ResourceTypes:
+                  [AWS::ApiGatewayV2::Api, AWS::ApiGatewayV2::Integration, AWS::ApiGatewayV2::Route,
+                 AWS::ApiGatewayV2::Stage, AWS::Lambda::Function, AWS::Lambda::Permission,
+                 AWS::Logs::LogGroup, AWS::S3::Bucket]
+          - Sid: NoResourceImportIntoLoginStack
+            Effect: Deny
+            Action: cloudformation:CreateChangeSet
+            Resource: !Sub 'arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${LoginStackName}/*'
+            Condition:
+              'Null':
+                cloudformation:ImportResourceTypes: 'false'
+          - Sid: ExecuteAndInspectOnlyLoginStack
+            Effect: Allow
+            # prettier-ignore
+            Action:
+              [cloudformation:ExecuteChangeSet, cloudformation:DescribeChangeSet,
+               cloudformation:DescribeStacks, cloudformation:DescribeStackEvents,
+               cloudformation:ListStackResources, cloudformation:GetTemplate]
+            Resource: !Sub 'arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${LoginStackName}/*'
+          - Sid: PassOnlyLoginServiceRole
+            Effect: Allow
+            Action: iam:PassRole
+            Resource: !GetAtt LoginCfnServiceRole.Arn
+            Condition:
+              StringEquals: { 'iam:PassedToService': cloudformation.amazonaws.com }
+          - Sid: PublishOnlyLoginStaticFiles
+            Effect: Allow
+            Action: [s3:PutObject, s3:GetObject]
+            Resource: !Sub 'arn:${AWS::Partition}:s3:::${StaticBucketName}/_authrim_login/immutable/*'
+
+Outputs:
+  LoginCfnServiceRoleArn:
+    Description: For LoginStackName only.
+    Value: !GetAtt LoginCfnServiceRole.Arn
+  LoginFunctionRoleArn:
+    Description: The login UI template's LoginRoleArn.
+    Value: !GetAtt LoginFunctionRole.Arn

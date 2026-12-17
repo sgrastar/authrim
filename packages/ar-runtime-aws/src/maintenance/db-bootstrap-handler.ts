@@ -566,10 +566,12 @@ function databases(
       (!Object.hasOwn(secret, 'adminLookupWriterDatabaseUrl') || !config.freshEnvironment)) ||
     // The ingress secret exists exactly in a fresh environment's runtime secret.
     Boolean(config.freshEnvironment) !== Object.hasOwn(secret, 'adminIngressVerifySecret') ||
-    // The tenant runtime's two readers are generated together, in a fresh environment with the
-    // Admin database only, or not at all (a secret written before they existed has neither).
+    // The tenant runtime's three readers are generated together, in a fresh environment with the
+    // Admin database only, or not at all (a secret written before they existed has none).
     Object.hasOwn(secret, 'tenantCoreEndUserDatabaseUrl') !==
       Object.hasOwn(secret, 'adminSettingsReaderDatabaseUrl') ||
+    Object.hasOwn(secret, 'tenantCoreEndUserDatabaseUrl') !==
+      Object.hasOwn(secret, 'tenantPiiEndUserDatabaseUrl') ||
     (Object.hasOwn(secret, 'tenantCoreEndUserDatabaseUrl') &&
       (!config.freshEnvironment || !config.adminDatabase))
   )
@@ -798,8 +800,9 @@ function controlRuntimeRole(
 /**
  * The tenant runtime's SELECT-only roles stored as tenantCoreEndUserDatabaseUrl (the Core
  * database, `<database>_end_user` user) and adminSettingsReaderDatabaseUrl (the Admin database,
- * `<database>_settings_reader` user). A fresh environment's secret written before they existed
- * has neither: nothing is created for it.
+ * `<database>_settings_reader` user) and tenantPiiEndUserDatabaseUrl (the PII database,
+ * `<database>_end_user` user). A fresh environment's secret written before they existed has none:
+ * nothing is created for it.
  */
 function tenantRuntimeReaderRoles(
   config: MaintenanceConfiguration,
@@ -808,10 +811,12 @@ function tenantRuntimeReaderRoles(
   const stored = {
     core: secret.tenantCoreEndUserDatabaseUrl,
     admin: secret.adminSettingsReaderDatabaseUrl,
+    pii: secret.tenantPiiEndUserDatabaseUrl,
   };
-  if (stored.core === undefined && stored.admin === undefined) return undefined;
+  if (stored.core === undefined && stored.admin === undefined && stored.pii === undefined)
+    return undefined;
   if (!config.freshEnvironment || !config.adminDatabase) invalid();
-  const role = (family: 'core' | 'admin', suffix: string): MaintenanceReaderRole => {
+  const role = (family: 'core' | 'admin' | 'pii', suffix: string): MaintenanceReaderRole => {
     const name = `${config.databasePrefix}_${family}`;
     const connectionString = stored[family];
     if (typeof connectionString !== 'string') invalid();
@@ -833,6 +838,7 @@ function tenantRuntimeReaderRoles(
   return {
     coreEndUser: role('core', '_end_user'),
     settingsReader: role('admin', '_settings_reader'),
+    piiEndUser: role('pii', '_end_user'),
   };
 }
 const sdkConfiguration = () => ({
@@ -984,6 +990,7 @@ export async function handler(event: unknown) {
             ? [
                 `${config.databasePrefix}_core_end_user`,
                 `${config.databasePrefix}_admin_settings_reader`,
+                `${config.databasePrefix}_pii_end_user`,
               ]
             : []),
         ]);
@@ -1053,7 +1060,8 @@ export async function handler(event: unknown) {
                   // The Admin API's cursor HMAC key: 256 random bits, base64url (43 characters).
                   loggingCursorHmacSecret: password(),
                   // A fresh environment's tenant runtime readers: SELECT on the Core manifest
-                  // tables, and on the Admin settings documents and coordination rows.
+                  // tables, on the Admin settings documents and coordination rows, and on the
+                  // PII account record and identifier tables.
                   ...(config.freshEnvironment
                     ? {
                         tenantCoreEndUserDatabaseUrl: maintenanceDatabaseUrl({
@@ -1068,6 +1076,13 @@ export async function handler(event: unknown) {
                           port: config.port,
                           database: `${config.databasePrefix}_admin`,
                           username: `${config.databasePrefix}_admin_settings_reader`,
+                          password: password(),
+                        }),
+                        tenantPiiEndUserDatabaseUrl: maintenanceDatabaseUrl({
+                          host: config.host,
+                          port: config.port,
+                          database: `${config.databasePrefix}_pii`,
+                          username: `${config.databasePrefix}_pii_end_user`,
                           password: password(),
                         }),
                       }
@@ -1209,7 +1224,7 @@ export async function handler(event: unknown) {
       if (TENANT_BOOTSTRAP_ACTION_SET.has(action.action)) {
         stage = action.action;
         const input = action.tenant ?? invalid();
-        // As the owners of the Core and Admin databases (writes), and the tenant runtime's own
+        // As the owners of the Core, Admin and PII databases (writes, and the readers' grants), and the tenant runtime's own
         // SELECT-only roles (its readiness, checked exactly as the serving runtime checks it).
         if (!targets.admin || !runtime.adminAuditLogStore || !tenantRuntimeReaders)
           throw new TenantBootstrapError('aws_tenant_bootstrap_prerequisites_missing');
@@ -1217,6 +1232,7 @@ export async function handler(event: unknown) {
           tenantId: input.tenantId,
           coreOwnerUrl: targets.core.connectionString,
           adminOwnerUrl: targets.admin.connectionString,
+          piiOwnerUrl: targets.pii.connectionString,
           readers: tenantRuntimeReaders,
           runtime,
           adminAuditLogStore: runtime.adminAuditLogStore,

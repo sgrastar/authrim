@@ -4,8 +4,11 @@
 // the S3 prefix list, Secrets Manager create/describe, CloudFormation CREATE and UPDATE change
 // sets, the job function's environment from the database stack, and the maintenance actions;
 // and the public hosts: Route 53 (one public zone, or none), ACM in two Regions, the console
-// roles, console and edge stacks, the static bucket, DNS resolution, the readiness probes and the
-// tenant's bootstrap actions.
+// roles, console, login UI roles, login UI and edge stacks, the static buckets, DNS resolution, the
+// readiness probes and the tenant's bootstrap actions. The public host stacks' change sets (and the
+// admin task roles') have their parameters checked against the template as CloudFormation would:
+// declared, matching AllowedPattern, the ones without a default given, and ResourceTypes covering
+// every type of the template. (The other stacks' fixture outputs are placeholders, not real ids.)
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { AwsSetupError, createAwsSetupCli } from './setup-aws-cli.mjs';
@@ -15,7 +18,8 @@ import {
   executionTemplates,
   normalizeExecutionConfig,
 } from './setup-execution-plan.mjs';
-import { consolePackagePaths, staticDigest } from './setup-guided-console.mjs';
+import { parse } from 'yaml';
+import { consolePackagePaths, LOGIN_UI_COPY, staticDigest } from './setup-guided-console.mjs';
 
 export const ACCOUNT = '123456789012';
 export const REGION = 'ap-northeast-1';
@@ -30,6 +34,8 @@ export const ZONE_ID = 'Z0123456789ABCDEFGHIJ';
 export const DISTRIBUTION = 'd111111abcdef8.cloudfront.net';
 /** The edge stack's distribution of a separate console host (the issuer host's is DISTRIBUTION). */
 export const ADMIN_DISTRIBUTION = 'd222222abcdef8.cloudfront.net';
+/** The edge stack's distribution of a separate login host. */
+export const LOGIN_DISTRIBUTION = 'd333333abcdef8.cloudfront.net';
 export const TOKEN_FAMILY_ID = 'TokenFamilyIdFixture00';
 export const VALIDATION = {
   name: `_a1b2c3.${HOST}`,
@@ -37,6 +43,58 @@ export const VALIDATION = {
 };
 const uuid = '11111111-1111-4111-8111-111111111111';
 const SIGNING_KEY_ARN = `arn:aws:kms:${REGION}:${ACCOUNT}:key/0123abcd-0123-4abc-8def-0123456789ab`;
+
+const TEMPLATE_TAGS = [
+  { tag: '!Ref', resolve: (value) => ({ Ref: value }) },
+  { tag: '!Sub', resolve: (value) => ({ 'Fn::Sub': value }) },
+  { tag: '!GetAtt', resolve: (value) => ({ 'Fn::GetAtt': value.split('.') }) },
+  ...['!If', '!Equals', '!Not', '!And', '!Or', '!Join', '!Select', '!Split', '!FindInMap'].map(
+    (tag) => ({ tag, collection: 'seq', resolve: (value) => ({ [tag]: value }) })
+  ),
+  { tag: '!Condition', resolve: (value) => ({ Condition: value }) },
+  { tag: '!ImportValue', resolve: (value) => ({ 'Fn::ImportValue': value }) },
+  { tag: '!GetAZs', resolve: (value) => ({ 'Fn::GetAZs': value }) },
+  { tag: '!Base64', resolve: (value) => ({ 'Fn::Base64': value }) },
+  { tag: '!Cidr', collection: 'seq', resolve: (value) => ({ 'Fn::Cidr': value }) },
+];
+
+/**
+ * What CloudFormation checks of a change set's parameters before it builds anything: each is a
+ * parameter of the template, matches its AllowedPattern / AllowedValues, every one without a
+ * default is given; with ResourceTypes, every resource type of the template is listed.
+ */
+const CHECKED_KINDS = [
+  'console-roles',
+  'console',
+  'login-roles',
+  'login',
+  'edge',
+  'bootstrap-task',
+];
+function checkTemplateParameters(input) {
+  const template = parse(input.TemplateBody, { customTags: TEMPLATE_TAGS });
+  const declared = template.Parameters ?? {};
+  const given = Object.fromEntries(
+    (input.Parameters ?? []).map((item) => [item.ParameterKey, item.ParameterValue])
+  );
+  const refuse = (why) => {
+    throw new Error(`fake CloudFormation: ${input.StackName}: ${why}`);
+  };
+  for (const [key, value] of Object.entries(given)) {
+    const spec = declared[key] ?? refuse(`unknown parameter ${key}`);
+    if (spec.AllowedPattern && !new RegExp(spec.AllowedPattern, 'u').test(value))
+      refuse(`${key} does not match its pattern`);
+    if (spec.AllowedValues && !spec.AllowedValues.map(String).includes(value))
+      refuse(`${key} is not an allowed value`);
+  }
+  for (const [key, spec] of Object.entries(declared))
+    if (spec.Default === undefined && given[key] === undefined) refuse(`${key} is required`);
+  if (input.ResourceTypes) {
+    const types = new Set(Object.values(template.Resources).map((item) => item.Type));
+    for (const type of types)
+      if (!input.ResourceTypes.includes(type)) refuse(`${type} is not in ResourceTypes`);
+  }
+}
 
 export function createFakeAws(root, { bootstrap = 'role', zone = true } = {}) {
   const operatorRole = `arn:aws:iam::${ACCOUNT}:role/authrim-dr/operator/${NAME}-bootstrap-operator`;
@@ -62,6 +120,7 @@ export function createFakeAws(root, { bootstrap = 'role', zone = true } = {}) {
     externalDns: { validation: false, host: undefined },
     readyRequests: [],
     packaged: 0,
+    loginPackaged: [],
     // The tenant `default` as the job function sees it.
     // `deployment` is what the first tenant-bootstrap recorded (no phase row before it).
     tenant: {
@@ -89,7 +148,9 @@ export function createFakeAws(root, { bootstrap = 'role', zone = true } = {}) {
     bootstrap: {
       OperatorRoleArn: operatorRole,
       FoundationCfnServiceRoleArn: role('foundation'),
-      WorkloadCfnServiceRoleArn: role('workload'),
+      // The bootstrap template's own name (CloudFormation checks it against the task roles
+      // template's pattern).
+      WorkloadCfnServiceRoleArn: `arn:aws:iam::${ACCOUNT}:role/authrim-dr/cfn/${NAME}-bootstrap-workload-cfn`,
       RuntimePermissionsBoundaryArn: role('boundary'),
       DbBootstrapCfnServiceRoleArn: role('job'),
       DbBootstrapPermissionsBoundaryArn: role('job-boundary'),
@@ -128,6 +189,16 @@ export function createFakeAws(root, { bootstrap = 'role', zone = true } = {}) {
     'console-roles': {
       ConsoleCfnServiceRoleArn: `arn:aws:iam::${ACCOUNT}:role/authrim-dr/cfn/${NAME}-console-roles-cfn`,
       ConsoleFunctionRoleArn: `arn:aws:iam::${ACCOUNT}:role/${NAME}-console-function`,
+    },
+    'login-roles': {
+      LoginCfnServiceRoleArn: `arn:aws:iam::${ACCOUNT}:role/authrim-dr/cfn/${NAME}-login-roles-cfn`,
+      LoginFunctionRoleArn: `arn:aws:iam::${ACCOUNT}:role/${NAME}-login-function`,
+    },
+    login: {
+      ApiId: 'loginapi',
+      LoginOriginDomainName: `loginapi.execute-api.${REGION}.amazonaws.com`,
+      StaticBucketDomainName: `${NAME}-login-static.s3.${REGION}.amazonaws.com`,
+      LoginFunctionArn: `arn:aws:lambda:${REGION}:${ACCOUNT}:function:${NAME}-login`,
     },
     console: {
       ApiId: 'consoleapi',
@@ -545,6 +616,7 @@ export function createFakeAws(root, { bootstrap = 'role', zone = true } = {}) {
     }
     if (action === 'create-change-set') {
       const name = lookup(input.StackName)?.StackName ?? input.StackName;
+      if (CHECKED_KINDS.includes(name.replace(`${NAME}-`, ''))) checkTemplateParameters(input);
       const stack = lookup(name) ?? {
         StackName: name,
         StackId: `arn:aws:cloudformation:${REGION}:${ACCOUNT}:stack/${name}/${uuid}`,
@@ -590,12 +662,27 @@ export function createFakeAws(root, { bootstrap = 'role', zone = true } = {}) {
                 AdminDistributionDomainName: ADMIN_DISTRIBUTION,
               }
             : {}),
+          ...(change.kind === 'edge' &&
+          !['IssuerHost', 'AdminHost'].some(
+            (key) =>
+              change.Parameters.find((p) => p.ParameterKey === key).ParameterValue ===
+              change.Parameters.find((p) => p.ParameterKey === 'LoginHost').ParameterValue
+          )
+            ? {
+                LoginDistributionId: 'E3234567890ABC',
+                LoginDistributionDomainName: LOGIN_DISTRIBUTION,
+              }
+            : {}),
           ...(change.kind === 'workload' &&
           change.Parameters.some((p) => p.ParameterKey === 'AdminHost')
             ? { AdminRegionalDomainName: `d-admin1.execute-api.${REGION}.amazonaws.com` }
             : {}),
-          // The console's bucket is the exact name the plan passed (StaticBucketName).
-          ...(change.kind === 'console'
+          ...(change.kind === 'workload' &&
+          change.Parameters.some((p) => p.ParameterKey === 'LoginHost')
+            ? { LoginRegionalDomainName: `d-login1.execute-api.${REGION}.amazonaws.com` }
+            : {}),
+          // The static buckets are the exact names the plan passed (StaticBucketName).
+          ...(change.kind === 'console' || change.kind === 'login'
             ? {
                 StaticBucketName: change.Parameters.find(
                   (p) => p.ParameterKey === 'StaticBucketName'
@@ -692,6 +779,9 @@ export function createFakeAws(root, { bootstrap = 'role', zone = true } = {}) {
       }
       return { artifacts };
     },
+    // The packaging lock of the checkout is taken under this test's home, not the repository:
+    // test files run side by side.
+    packageBuildLockRoot: home,
     // Writes the private copies where packageGuidedConsole does (consolePackagePaths).
     packageConsole: async ({ directory }) => {
       world.packaged += 1;
@@ -706,6 +796,30 @@ export function createFakeAws(root, { bootstrap = 'role', zone = true } = {}) {
         sha256: setupDigest(build),
         staticFilesSha256: pin.filesSha256,
       });
+      await rm(paths.static, { recursive: true, force: true });
+      await rename(staging, paths.static);
+      await writeFile(paths.zip, build, { mode: 0o600 });
+      return {
+        zip: { path: paths.zip, sha256: setupDigest(build), size: build.length },
+        static: { path: paths.static, filesSha256: pin.filesSha256, fileCount: pin.files.length },
+      };
+    },
+    // The login UI the same way (LOGIN_UI_COPY); the build environment is recorded.
+    packageLoginUi: async ({ directory, buildEnvironment }) => {
+      world.loginPackaged.push(buildEnvironment);
+      const build = world.loginBuild ?? 'login';
+      const staging = join(directory, 'login-staging');
+      const files = join(staging, '_authrim_login/immutable');
+      await mkdir(join(files, 'entry'), { recursive: true, mode: 0o700 });
+      await writeFile(join(files, 'entry/app.js'), `app ${build}`, { mode: 0o600 });
+      // Vite emits empty chunks in the real build.
+      await writeFile(join(files, 'entry/empty.js'), '', { mode: 0o600 });
+      const pin = await staticDigest(staging, LOGIN_UI_COPY);
+      const paths = consolePackagePaths(
+        directory,
+        { sha256: setupDigest(build), staticFilesSha256: pin.filesSha256 },
+        LOGIN_UI_COPY
+      );
       await rm(paths.static, { recursive: true, force: true });
       await rename(staging, paths.static);
       await writeFile(paths.zip, build, { mode: 0o600 });

@@ -30,8 +30,6 @@ export const TEMPLATE_PATH = join(root, 'deploy', 'public-host-edge.yaml');
 /** Project policy: the most behaviours one distribution may carry (the AWS default is 75). */
 export const EDGE_BEHAVIOUR_QUOTA = 25;
 export const STAGES = ['A', 'B1', 'B2', 'C', 'D'];
-/** Reported for a login-only host while the login origin does not exist. */
-export const LOGIN_HOST_PENDING = 'login_host_pending';
 /** The readiness path: on a host without the issuer role it is the console's own. */
 export const READINESS_PATH = '/health/ready';
 
@@ -139,9 +137,23 @@ export function behavioursForRoles(roles, stage, inventory = readInventory()) {
         (roles.has('login') && entry.servedOnSeparateLoginHost) ||
         (roles.has('admin') && !roles.has('login') && entry.pattern === READINESS_PATH);
     }
-    if (wanted) found.push({ pathPattern: cloudFrontPattern(entry), origin: entry.origin });
+    if (wanted)
+      found.push({ pathPattern: cloudFrontPattern(entry), origin: entry.origin, role: entry.role });
   }
-  const behaviours = found.sort(bySpecificity);
+  found.sort(bySpecificity);
+  // An API path that a broader behaviour of the same origin already sends to the API needs no
+  // behaviour of its own: it would only use up the quota. It is kept when the behaviour that
+  // would otherwise take its paths goes to another origin.
+  const behaviours = found
+    .filter((item) => {
+      if (item.role !== 'api') return true;
+      const sample = item.pathPattern.replace(/\*$/u, 'x');
+      const next = found.find(
+        (other) => other !== item && patternMatches(other.pathPattern, sample)
+      );
+      return !(next && next.pathPattern.includes('*') && next.origin === item.origin);
+    })
+    .map(({ pathPattern, origin }) => ({ pathPattern, origin }));
   if (new Set(behaviours.map((item) => item.pathPattern)).size !== behaviours.length)
     fail('aws_edge_behaviour_duplicate');
   // A later behaviour that an earlier one already matches would never be reached.
@@ -155,7 +167,7 @@ export function behavioursForRoles(roles, stage, inventory = readInventory()) {
 
 /**
  * The public hosts of a layout with their behaviours at `stage`, most specific first. A login-only
- * host before its origin exists is `{host, roles, pending: 'login_host_pending'}`: no distribution.
+ * host needs the login UI's origin: at a stage before it exists such a layout is refused.
  */
 export function generateEdgeBehaviours({
   layout,
@@ -169,10 +181,8 @@ export function generateEdgeBehaviours({
   for (const [host, roles] of hostRoles(layout)) {
     const sortedRoles = [...roles].sort();
     const loginOnly = roles.size === 1 && roles.has('login');
-    if (loginOnly && !servedAt(ORIGIN_FROM['login-lambda'], stage)) {
-      hosts.push({ host, roles: sortedRoles, pending: LOGIN_HOST_PENDING });
-      continue;
-    }
+    if (loginOnly && !servedAt(ORIGIN_FROM['login-lambda'], stage))
+      fail('aws_edge_login_origin_unavailable');
     const { defaultOrigin, behaviours } = behavioursForRoles(roles, stage, inventory);
     if (behaviours.length > quota) fail('aws_edge_behaviour_quota_exceeded');
     hosts.push({ host, roles: sortedRoles, defaultOrigin, behaviours });

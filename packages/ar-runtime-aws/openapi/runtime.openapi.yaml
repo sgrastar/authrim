@@ -30,6 +30,12 @@ info:
     returns 404 `not_found`. On the issuer host the tenant routes below are served only while
     the tenant is enabled; every refusal there carries Cache-Control no-store. Which
     endpoints the discovery document lists grows as later releases serve more.
+    The login UI's public reads (authentication methods, tenant status, the tenant discovery
+    entry and a consent statement) are also served on a separate login host, under the same
+    conditions; there a request may carry the login UI server's signed statement of the
+    browser it acts for, which is used only when it verifies, and the request is otherwise
+    answered for the address CloudFront saw. Their answers are the ones the Management and
+    Auth APIs describe.
 servers:
   - url: /
 security: []
@@ -37,6 +43,7 @@ tags:
   - name: Readiness
   - name: Browser login
   - name: Discovery
+  - name: Login UI public reads
 paths:
   /health/ready:
     get:
@@ -240,6 +247,128 @@ paths:
           $ref: '#/components/responses/UntrustedIngress'
         '403':
           $ref: '#/components/responses/UntrustedIngress'
+  /api/auth/authentication-methods:
+    get:
+      operationId: getAwsAuthenticationMethods
+      tags: [Login UI public reads]
+      summary: Return the sign-in methods and login UI settings of the tenant
+      description: >-
+        Served on the issuer host and on a separate login host of a new environment once the
+        tenant is enabled. The answer is the one the Management API describes for this route.
+      responses:
+        '200':
+          $ref: '#/components/responses/SharedPublicRead'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          $ref: '#/components/responses/TenantUnavailable'
+        '400':
+          $ref: '#/components/responses/UntrustedIngress'
+        '403':
+          $ref: '#/components/responses/UntrustedIngress'
+  /api/auth/tenant-status:
+    get:
+      operationId: getAwsTenantStatus
+      tags: [Login UI public reads]
+      summary: Return whether the tenant of this host was deleted
+      description: >-
+        Served where /api/auth/authentication-methods is. A new environment has no tenant
+        subdomains, so the answer is `unavailable`.
+      responses:
+        '200':
+          description: The tenant status.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status:
+                    type: string
+                    enum: [deleted, unavailable]
+                  host:
+                    type: string
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          $ref: '#/components/responses/TenantUnavailable'
+        '400':
+          $ref: '#/components/responses/UntrustedIngress'
+        '403':
+          $ref: '#/components/responses/UntrustedIngress'
+  /api/auth/discovery:
+    get:
+      operationId: getAwsTenantDiscoveryEntry
+      tags: [Login UI public reads]
+      summary: Return the tenant discovery settings and the tenant to sign in to
+      description: >-
+        Served where /api/auth/authentication-methods is, GET only. The environment runs in
+        single-tenant mode: the answer names its one tenant as the default candidate. The
+        discovery POST and its e-mail and grant routes are not served (404). The answer is the
+        one the Management API describes for this route.
+      responses:
+        '200':
+          $ref: '#/components/responses/SharedPublicRead'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/SharedPublicRead'
+        '503':
+          $ref: '#/components/responses/TenantUnavailable'
+        '400':
+          $ref: '#/components/responses/UntrustedIngress'
+        '403':
+          $ref: '#/components/responses/UntrustedIngress'
+  /api/v1/consent-statements/{slug}:
+    get:
+      operationId: getAwsConsentStatement
+      tags: [Login UI public reads]
+      summary: Return the text of one published consent statement
+      description: >-
+        Served where /api/auth/authentication-methods is. The slug is one path segment of
+        unreserved URL characters; anything else returns 404. The answer is the one the Auth
+        API describes for this route.
+      parameters:
+        - name: slug
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: '^[A-Za-z0-9._~-]+$'
+            maxLength: 128
+        - name: version
+          in: query
+          required: false
+          schema:
+            type: string
+            pattern: '^[0-9]{8}$'
+        - name: lang
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        '200':
+          $ref: '#/components/responses/SharedPublicRead'
+        '400':
+          $ref: '#/components/responses/SharedPublicRead'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          $ref: '#/components/responses/TenantUnavailable'
+        '403':
+          $ref: '#/components/responses/UntrustedIngress'
   /login:
     get:
       operationId: getAwsSamlPasskeyLoginPage
@@ -374,6 +503,15 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/Error'
+    SharedPublicRead:
+      description: >-
+        The answer of the shared handler for this route, as the Management or Auth API
+        describes it.
+      content:
+        application/json:
+          schema:
+            type: object
+            additionalProperties: true
     ProviderMetadata:
       description: >-
         The provider metadata document, limited to what this deployment serves (see the
@@ -420,8 +558,10 @@ components:
         never cached. error_description is tenant_bootstrap_incomplete while the tenant is
         not enabled (or its phase cannot be read), signing_keys_unavailable when the signing
         key set is empty or unreadable, or oidc_protocol_surface_invalid when the declared
-        protocol surface is malformed. When the tenant is enabled but not ready, or the
-        request cannot be handled, error_description is absent.
+        protocol surface is malformed, runtime_data_ports_unavailable or
+        auth_runtime_ports_unavailable when a login UI public read finds the runtime without
+        the ports it reads through. When the tenant is enabled but not ready, or the request
+        cannot be handled, error_description is absent.
       headers:
         Cache-Control:
           $ref: '#/components/headers/NoStore'
@@ -440,6 +580,8 @@ components:
                   - tenant_bootstrap_incomplete
                   - signing_keys_unavailable
                   - oidc_protocol_surface_invalid
+                  - runtime_data_ports_unavailable
+                  - auth_runtime_ports_unavailable
     UntrustedIngress:
       description: >-
         The request did not come through the environment's CloudFront distribution (403), or

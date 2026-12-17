@@ -9,21 +9,21 @@
  * (`aws_setup_guided_multi_tenant_unsupported` otherwise).
  *
  * Certificates per distinct host: every host gets a us-east-1 certificate (its CloudFront
- * distribution); a host that carries API paths (the issuer host, and a console host of its own)
- * also gets one in the target Region (its API Gateway custom domain). A login-only host has no API
- * paths yet and no distribution at this runtime stage (`login_host_pending`): it gets its
- * certificate and DNS decision now, its distribution with the stage that deploys the login UI.
+ * distribution) and one in the target Region (its API Gateway custom domain on the serving API):
+ * every host carries API paths, a login host of its own the login UI's (the route inventory's
+ * `servedOnSeparateLoginHost` entries).
  *
  * `freshEnvironment.oidc` in the config (and so in the plan):
  *   { issuerOrigin, loginUiOrigin, adminUiOrigin, tokenFamilyId,
- *     certificates: { issuer: {regional, global}, admin?: {regional, global}, login?: {global} } }
+ *     certificates: { issuer: {regional, global}, admin?: {regional, global},
+ *                     login?: {regional, global} } }
  * `admin` only when the console host is not the issuer host, `login` only for a login-only host.
  * The console host's certificates are also the ones `freshEnvironment.certificateArn` (regional,
  * when it is the issuer host) and `freshEnvironment.console.certificateArn` (global) name; the
  * normalizer keeps the two places equal.
  */
 import { AwsSetupError } from './setup-aws-cli.mjs';
-import { buildStage, generateEdgeBehaviours, hostRoles } from './edge-behaviours.mjs';
+import { buildStage, hostRoles } from './edge-behaviours.mjs';
 
 /** The edge stack (deploy/public-host-edge.yaml): one CloudFront distribution per public host. */
 export const EDGE_STACK = 'edge';
@@ -80,34 +80,17 @@ export function guidedHostLayout({ consoleOrigin, issuerOrigin, loginUiOrigin })
     return fail('answers_invalid');
   }
   const hosts = [...roles]
-    .map(([host, set]) => {
-      const sorted = [...set].sort();
-      // A login-only host carries no API path yet: no regional certificate.
-      const loginOnly = sorted.length === 1 && sorted[0] === 'login';
-      return { host, roles: sorted, certificates: loginOnly ? ['global'] : ['regional', 'global'] };
-    })
+    .map(([host, set]) => ({
+      host,
+      roles: [...set].sort(),
+      certificates: ['regional', 'global'],
+    }))
     .sort((left, right) => (left.host === admin ? -1 : right.host === admin ? 1 : 0));
   return { admin, issuer, login, hosts };
 }
 
 /** The layout's role of a host other than the console host: `issuer` or `login`. */
 export const hostKey = (layout, host) => (host === layout.issuer ? 'issuer' : 'login');
-
-/**
- * The login-only host a layout has while this runtime stage deploys no login origin (none
- * otherwise). Asked of the edge generator, so a later stage only flips the runtime constant.
- */
-export function pendingLoginHost(layout, stage = buildStage()) {
-  const entry = generateEdgeBehaviours({
-    layout: {
-      issuerOrigin: `https://${layout.issuer}`,
-      loginUiOrigin: `https://${layout.login}`,
-      adminUiOrigin: `https://${layout.admin}`,
-    },
-    stage,
-  }).find((item) => item.pending !== undefined);
-  return entry ? { host: entry.host, pending: entry.pending } : undefined;
-}
 
 /** The `oidc` block of the config, checked against the target and the console's own pins. */
 export function normalizeSetupOidc(input, adminOrigin) {
@@ -147,7 +130,8 @@ export function normalizeSetupOidc(input, adminOrigin) {
     ).test(item);
   const expected = { issuer: ['regional', 'global'] };
   if (layout.admin !== layout.issuer) expected.admin = ['regional', 'global'];
-  if (layout.login !== layout.issuer && layout.login !== layout.admin) expected.login = ['global'];
+  if (layout.login !== layout.issuer && layout.login !== layout.admin)
+    expected.login = ['regional', 'global'];
   if (!exactKeys(value.certificates, Object.keys(expected))) invalid();
   for (const [key, kinds] of Object.entries(expected))
     if (
@@ -196,11 +180,19 @@ export function freshOidcManifest(oidc, kmsKeyArn, stage = buildStage()) {
 }
 
 /**
- * The edge stack's parameters (deploy/public-host-edge.yaml). Never the origin-verify value: the
- * console's own origin-verify secret by ARN and pinned version, resolved by CloudFormation. No
- * login origin at this runtime stage (its parameters keep their empty defaults).
+ * The edge stack's parameters (deploy/public-host-edge.yaml). Never an origin-verify value: the
+ * console's own origin-verify secret and the login UI secret, each by ARN and pinned version,
+ * resolved by CloudFormation. `login` is the login UI stack's outputs; a login host of its own
+ * also needs the workload's custom domain for that host (`workload.login`).
  */
-export function edgeStackParameters({ oidc, consoleConfig, workload, console: consoleOutputs }) {
+export function edgeStackParameters({
+  oidc,
+  consoleConfig,
+  loginUiConfig,
+  workload,
+  console: consoleOutputs,
+  login,
+}) {
   const { layout, certificates } = oidc;
   const separateAdmin = layout.admin !== layout.issuer;
   const separateLogin = certificates.login !== undefined;
@@ -218,10 +210,16 @@ export function edgeStackParameters({ oidc, consoleConfig, workload, console: co
     ConsoleOriginDomainName: consoleOutputs.originDomainName,
     ConsoleStaticBucketName: consoleOutputs.bucketName,
     ConsoleStaticBucketDomainName: consoleOutputs.bucketDomainName,
+    LoginApiDomainName: separateLogin ? workload.login : '',
+    LoginOriginDomainName: login.originDomainName,
+    LoginStaticBucketName: login.bucketName,
+    LoginStaticBucketDomainName: login.bucketDomainName,
+    LoginOriginVerifySecretArn: loginUiConfig.secretArn,
+    LoginOriginVerifySecretVersionId: loginUiConfig.secretVersionId,
   };
 }
 
-/** The distribution domain the edge stack gave `host` (undefined for a pending login host). */
+/** The distribution domain the edge stack gave `host`. */
 export function hostDistribution(layout, outputs, host) {
   if (host === layout.issuer) return outputs?.IssuerDistributionDomainName;
   if (host === layout.admin) return outputs?.AdminDistributionDomainName;

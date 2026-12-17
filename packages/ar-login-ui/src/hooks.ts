@@ -5,6 +5,7 @@ import {
 	LITE_UNAVAILABLE_PATH,
 	liteRouteForPath
 } from '#lib/lite/routing.js';
+import { isNodeTarget } from '#lib/build-target.js';
 
 /**
  * The lite Login UI: for a tenant in lite mode, the in-scope pages are served by the lite routes
@@ -16,6 +17,8 @@ import {
  */
 export const reroute: Reroute = async ({ url, fetch }) => {
 	if (typeof window !== 'undefined') return undefined;
+	// Not offered on the Node build (no probe, no reroute).
+	if (isNodeTarget()) return undefined;
 	const liteRoute = liteRouteForPath(url.pathname);
 	if (!liteRoute) return undefined;
 	let mode: string;

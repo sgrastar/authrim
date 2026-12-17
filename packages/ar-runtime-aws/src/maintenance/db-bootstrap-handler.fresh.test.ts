@@ -260,6 +260,7 @@ describe('fresh environment actions', () => {
       'authrim_dr_runtime_pii_reader',
       'authrim_dr_runtime_core_end_user',
       'authrim_dr_runtime_admin_settings_reader',
+      'authrim_dr_runtime_pii_end_user',
     ]);
     const initialized = h.initDatabases.mock.calls[0][0] as {
       adminRuntime?: { profile: string };
@@ -386,19 +387,23 @@ describe('fresh environment actions', () => {
     const stored = JSON.parse(first) as Record<string, string>;
     const endUser = new URL(stored.tenantCoreEndUserDatabaseUrl);
     const settings = new URL(stored.adminSettingsReaderDatabaseUrl);
+    const piiEndUser = new URL(stored.tenantPiiEndUserDatabaseUrl);
+    expect(decodeURIComponent(piiEndUser.username)).toBe('authrim_dr_runtime_pii_end_user');
+    expect(piiEndUser.pathname).toBe('/authrim_dr_runtime_pii');
     expect(decodeURIComponent(endUser.username)).toBe('authrim_dr_runtime_core_end_user');
     expect(endUser.pathname).toBe('/authrim_dr_runtime_core');
     expect(decodeURIComponent(settings.username)).toBe('authrim_dr_runtime_admin_settings_reader');
     expect(settings.pathname).toBe('/authrim_dr_runtime_admin');
-    for (const reader of [endUser, settings]) {
+    for (const reader of [endUser, settings, piiEndUser]) {
       expect(reader.searchParams.get('sslmode')).toBe('verify-full');
       expect(decodeURIComponent(reader.password)).toMatch(/^[A-Za-z0-9_-]{43}$/u);
     }
-    expect(endUser.password).not.toBe(settings.password);
+    expect(new Set([endUser.password, settings.password, piiEndUser.password]).size).toBe(3);
     const passed = h.initDatabases.mock.calls[0][0] as {
       tenantRuntimeReaders?: {
         coreEndUser: { user: string; connectionString: string };
         settingsReader: { user: string; connectionString: string };
+        piiEndUser: { user: string; connectionString: string };
       };
     };
     expect(passed.tenantRuntimeReaders?.coreEndUser).toMatchObject({
@@ -409,10 +414,20 @@ describe('fresh environment actions', () => {
       user: 'authrim_dr_runtime_admin_settings_reader',
       connectionString: stored.adminSettingsReaderDatabaseUrl,
     });
+    expect(passed.tenantRuntimeReaders?.piiEndUser).toMatchObject({
+      user: 'authrim_dr_runtime_pii_end_user',
+      connectionString: stored.tenantPiiEndUserDatabaseUrl,
+    });
     // The response names no role, password or URL.
     const result = await run({ action: 'initialize' });
     const response = JSON.stringify(result);
-    for (const name of ['end_user', 'settings_reader', endUser.password, settings.password])
+    for (const name of [
+      'end_user',
+      'settings_reader',
+      endUser.password,
+      settings.password,
+      piiEndUser.password,
+    ])
       expect(response).not.toContain(name);
     expect(
       (h.initDatabases.mock.calls[1][0] as typeof passed).tenantRuntimeReaders?.coreEndUser.user
@@ -421,12 +436,13 @@ describe('fresh environment actions', () => {
     expect(state.runtime).toBe(first);
   });
 
-  it('keeps a secret stored before the tenant runtime readers existed, and refuses half a pair', async () => {
+  it('keeps a secret stored before the tenant runtime readers existed, and refuses a partial set', async () => {
     await run({ action: 'initialize' });
     const stored = JSON.parse(state.runtime ?? '{}') as Record<string, unknown>;
     const {
       tenantCoreEndUserDatabaseUrl: endUser,
       adminSettingsReaderDatabaseUrl: settings,
+      tenantPiiEndUserDatabaseUrl: piiEndUser,
       ...earlier
     } = stored;
     state.runtime = canonicalRestoreJson(earlier);
@@ -437,10 +453,16 @@ describe('fresh environment actions', () => {
     ).toBeUndefined();
     const otherUser = new URL(String(endUser));
     otherUser.username = 'authrim_dr_runtime_core_reader';
+    const { tenantPiiEndUserDatabaseUrl: _omitted, ...withoutPii } = stored;
+    const otherPiiUser = new URL(String(piiEndUser));
+    otherPiiUser.username = 'authrim_dr_runtime_pii_reader';
     for (const secret of [
       { ...earlier, tenantCoreEndUserDatabaseUrl: endUser },
       { ...earlier, adminSettingsReaderDatabaseUrl: settings },
+      { ...earlier, tenantPiiEndUserDatabaseUrl: piiEndUser },
+      withoutPii,
       { ...stored, tenantCoreEndUserDatabaseUrl: otherUser.toString() },
+      { ...stored, tenantPiiEndUserDatabaseUrl: otherPiiUser.toString() },
     ]) {
       state.runtime = canonicalRestoreJson(secret);
       h.initDatabases.mockClear();
@@ -630,6 +652,7 @@ describe('fresh environment with the Control database', () => {
       'authrim_dr_runtime_control_runtime',
       'authrim_dr_runtime_core_end_user',
       'authrim_dr_runtime_admin_settings_reader',
+      'authrim_dr_runtime_pii_end_user',
     ]);
     expect(h.loadMigrations.mock.calls.map(([family]) => family as string)).toEqual([
       'core',

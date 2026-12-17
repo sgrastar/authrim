@@ -781,11 +781,6 @@ export const AWS_GUIDED_SCRIPT = String.raw`
       container.append(intro, table);
       notes.forEach((text) => { const note = document.createElement('p'); note.className = 'f-help'; note.textContent = text; container.appendChild(note); });
     }
-    /** A separate login host gets only its certificate now: its address record comes later. */
-    function awsLoginPendingNotes(snapshot) {
-      const hosts = Array.isArray(snapshot?.loginPendingHosts) ? snapshot.loginPendingHosts : [];
-      return hosts.filter((host) => typeof host === 'string' && awsRule('host', host)).map((host) => t('awsGuided.domain.loginPending', { host }));
-    }
     function awsStatusText(snapshot) {
       if (snapshot.state === 'stopping') return t('awsWeb.stopping');
       if (snapshot.state === 'cancelled') return t('awsWeb.stopped');
@@ -963,7 +958,7 @@ export const AWS_GUIDED_SCRIPT = String.raw`
       if (step === 7) {
         awsEl('btn-aws-confirm').disabled = true;
         awsShow('btn-aws-review-back', !running);
-        awsRecordsTable('aws-review-records', 'awsGuided.domain.manualIntro', snapshot.dnsMode === 'manual' ? snapshot.records : [], awsLoginPendingNotes(snapshot));
+        awsRecordsTable('aws-review-records', 'awsGuided.domain.manualIntro', snapshot.dnsMode === 'manual' ? snapshot.records : []);
       }
       if (step === 8 || snapshot.stages.length) awsRenderStages(snapshot);
       awsRenderLog(snapshot);

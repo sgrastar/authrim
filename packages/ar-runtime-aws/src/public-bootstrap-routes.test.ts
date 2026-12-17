@@ -1,0 +1,457 @@
+// The login UI's public reads on a new environment's tenant (stage B1): the mounts that answer
+// them against the route inventory in both directions, and the real handlers behind the real
+// ingress on the fresh tenant fixture, on a separate login host and on a login host that is the
+// issuer's.
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { signLoginUiAssertion, type Env, type LoginUiAssertionV1 } from '@authrim/ar-lib-core';
+import {
+  commitTenantRuntimeBootstrapWrites,
+  readTenantRuntimeBootstrapPhase,
+  tenantRuntimeBootstrapPhaseWriteStatement,
+} from '@authrim/ar-lib-core/services/tenant-runtime-bootstrap';
+import { isAwsDiscoveryRoute } from '@authrim/ar-discovery/aws-discovery';
+import {
+  AWS_OIDC_END_USER_ROUTES,
+  fetchAwsOidcEndUser,
+  isAwsOidcEndUserRoute,
+} from '@authrim/ar-auth/aws-oidc-end-user';
+import {
+  AWS_PUBLIC_BOOTSTRAP_ROUTES,
+  fetchAwsPublicBootstrap,
+  isAwsPublicBootstrapRoute,
+} from '@authrim/ar-management/aws-public-bootstrap';
+import {
+  ADMIN,
+  FAMILY_ID,
+  freshTenantDatabases,
+  freshTenantRuntime,
+  ISSUER,
+  LOGIN,
+  oidcManifest,
+  PROXY_SECRET,
+  TENANT,
+  type FreshTenantDatabases,
+} from './__tests__/fresh-tenant-fixture';
+import type { AwsAdminRuntime } from './admin/admin-env';
+import { createAwsSamlRuntime } from './http-runtime';
+import { AWS_ROUTE_INVENTORY, inventoryForStage, servedApiEntry } from './ingress/route-inventory';
+import { AWS_RUNTIME_STAGE } from './stage';
+
+const VERIFY = 'V'.repeat(43);
+const VIEWER_IP = '198.51.100.7';
+const HOP = {
+  'x-authrim-origin-verify': VERIFY,
+  'cloudfront-viewer-address': `${VIEWER_IP}:4433`,
+};
+const READS = [
+  '/api/auth/authentication-methods',
+  '/api/auth/tenant-status',
+  '/api/auth/discovery',
+  '/api/v1/consent-statements/terms_of_service',
+];
+
+/** A concrete path for a route or an inventory pattern. */
+function concrete(pattern: string): string {
+  return pattern.replace(/:[a-z]+/gu, 'sample').replace(/\/\*$/u, '/sample');
+}
+
+function mountedAt(method: string, path: string): string[] {
+  const mounts: string[] = [];
+  if (isAwsDiscoveryRoute(method, path)) mounts.push('discovery');
+  if (isAwsPublicBootstrapRoute(method, path)) mounts.push('public-bootstrap');
+  if (isAwsOidcEndUserRoute(method, path)) mounts.push('oidc-end-user');
+  return mounts;
+}
+
+describe('the stage B1 mounts against the route inventory', () => {
+  const b1 = AWS_ROUTE_INVENTORY.filter(
+    (entry) => entry.role === 'api' && entry.servedFrom === 'B1'
+  );
+
+  it('lists the four public reads, forwarded from a separate login host too', () => {
+    expect(b1.map((entry) => [entry.pattern, entry.match])).toEqual([
+      ['/api/auth/authentication-methods', 'exact'],
+      ['/api/auth/tenant-status', 'exact'],
+      ['/api/auth/discovery', 'exact'],
+      ['/api/v1/consent-statements/*', 'prefix'],
+    ]);
+    // Ahead of the broader API pattern, which a path would otherwise fall under first.
+    const broader = AWS_ROUTE_INVENTORY.findIndex((item) => item.pattern === '/api/*');
+    for (const entry of b1) {
+      expect(entry.aws).toBe('supported');
+      expect(entry.origin).toBe('api');
+      expect(entry.servedOnSeparateLoginHost).toBe(true);
+      expect(AWS_ROUTE_INVENTORY.indexOf(entry)).toBeLessThan(broader);
+    }
+  });
+
+  it('mounts every stage B1 API entry, with GET, at exactly one entrypoint', () => {
+    for (const entry of b1) {
+      const path = concrete(entry.pattern);
+      expect(mountedAt('GET', path), path).toHaveLength(1);
+      expect(mountedAt('OPTIONS', path), path).toHaveLength(1);
+      expect(servedApiEntry(path, 'B1')).toBe(entry);
+      expect(servedApiEntry(path, 'A')).toBeUndefined();
+    }
+  });
+
+  it('serves every mounted route at B1 under a B1 entry, and nothing but GET and OPTIONS', () => {
+    const routes = [...AWS_PUBLIC_BOOTSTRAP_ROUTES, ...AWS_OIDC_END_USER_ROUTES];
+    expect(routes).toHaveLength(4);
+    for (const route of routes) {
+      const [method, pattern] = route.split(' ');
+      expect(method).toBe('GET');
+      const path = concrete(pattern);
+      expect(servedApiEntry(path, 'B1')?.servedFrom, path).toBe('B1');
+      for (const other of ['POST', 'PUT', 'PATCH', 'DELETE', 'HEAD'])
+        expect(mountedAt(other, path), `${other} ${path}`).toEqual([]);
+    }
+    // Every API path the stage serves is mounted somewhere, except readiness (its own answer).
+    for (const entry of inventoryForStage('B1')) {
+      if (entry.role !== 'api' || entry.pattern === '/health/ready') continue;
+      expect(mountedAt('GET', concrete(entry.pattern)), entry.pattern).toHaveLength(1);
+    }
+  });
+
+  it('refuses the neighbours of the mounted routes', () => {
+    for (const [method, path] of [
+      ['POST', '/api/auth/discovery'],
+      ['GET', '/api/auth/discovery/grant'],
+      ['POST', '/api/auth/discovery/grant'],
+      ['POST', '/api/auth/discovery/email/start'],
+      ['GET', '/api/auth/discovery/'],
+      ['GET', '/api/v1/consent-statements'],
+      ['GET', '/api/v1/consent-statements/'],
+      ['GET', '/api/v1/consent-statements/a/b'],
+      ['GET', '/api/v1/consent-statements/%74erms'],
+      ['GET', '/api/sessions/status'],
+      ['GET', '/auth/login-challenge'],
+      ['GET', '/authorize'],
+    ])
+      expect(mountedAt(method, path), `${method} ${path}`).toEqual([]);
+  });
+
+  it('refuses outside its set, and without the runtime ports, before any handler runs', async () => {
+    const context = {} as ExecutionContext;
+    const call = async (
+      fetcher: typeof fetchAwsPublicBootstrap,
+      method: string,
+      url: string,
+      env: Env
+    ) => {
+      const response = await fetcher(new Request(url, { method }), env, context);
+      return { status: response.status, body: await response.json() };
+    };
+    const bare = {} as Env;
+    expect(
+      await call(fetchAwsPublicBootstrap, 'POST', `${ISSUER}/api/auth/discovery`, bare)
+    ).toEqual({ status: 404, body: { error: 'not_found' } });
+    expect(await call(fetchAwsOidcEndUser, 'GET', `${ISSUER}/api/sessions/status`, bare)).toEqual({
+      status: 404,
+      body: { error: 'not_found' },
+    });
+    for (const [fetcher, path] of [
+      [fetchAwsPublicBootstrap, '/api/auth/discovery'],
+      [fetchAwsOidcEndUser, '/api/v1/consent-statements/terms'],
+    ] as const) {
+      expect(await call(fetcher, 'GET', `${ISSUER}${path}`, bare)).toEqual({
+        status: 503,
+        body: {
+          error: 'temporarily_unavailable',
+          error_description: 'runtime_data_ports_unavailable',
+        },
+      });
+      const dataOnly = { RUNTIME_DATA_PORTS: {} } as unknown as Env;
+      expect(await call(fetcher, 'GET', `${ISSUER}${path}`, dataOnly)).toEqual({
+        status: 503,
+        body: {
+          error: 'temporarily_unavailable',
+          error_description: 'auth_runtime_ports_unavailable',
+        },
+      });
+    }
+  });
+});
+
+function platform() {
+  const admin: AwsAdminRuntime = {
+    config: { profile: 'm0', mode: 'read_only', origin: ADMIN },
+    assertReady: vi.fn(async () => undefined),
+    rateLimit: { check: vi.fn() },
+    env: vi.fn(() => ({ ADMIN_API_MODE: 'read_only' }) as never),
+    isSetupClosed: vi.fn(async () => true),
+    close: vi.fn(async () => {}),
+  };
+  return { tenantId: TENANT, admin, ingress: { originVerifySecret: VERIFY } };
+}
+
+let databases: FreshTenantDatabases;
+let outbound: { mockRestore(): void };
+
+beforeEach(async () => {
+  databases = await freshTenantDatabases();
+  outbound = vi.spyOn(globalThis, 'fetch').mockImplementation(() => {
+    throw new Error('unexpected outbound fetch');
+  });
+}, 60_000);
+
+afterEach(() => {
+  // Nothing these routes answer reaches beyond the tenant's own stores.
+  expect(outbound).not.toHaveBeenCalled();
+  outbound.mockRestore();
+});
+
+/** The tenant behind the real ingress; `loginOnIssuer` puts the login UI on the issuer host. */
+function serve(loginOnIssuer = false) {
+  const loginUiOrigin = loginOnIssuer ? ISSUER : LOGIN;
+  const tenant = freshTenantRuntime(databases, { manifest: oidcManifest({ loginUiOrigin }) });
+  const runtime = createAwsSamlRuntime({
+    tenants: [tenant.runtime],
+    platformAdmin: platform(),
+    freshIngress: tenant.runtime.freshIngress,
+  });
+  return { ...tenant, app: runtime.app };
+}
+
+/** Record the enabled phase for a deployment whose login UI is on the issuer host. */
+async function enableWithLoginOnIssuer() {
+  const current = await readTenantRuntimeBootstrapPhase(databases.settingsReader, TENANT);
+  const at = 1_900_000_000_000;
+  await commitTenantRuntimeBootstrapWrites(databases.settingsReader, {
+    writes: [
+      tenantRuntimeBootstrapPhaseWriteStatement({
+        tenantId: TENANT,
+        phase: 'enabled',
+        value: {
+          formatVersion: 1,
+          surfaceStage: AWS_RUNTIME_STAGE,
+          preparedAt: at,
+          enabledAt: at,
+          deployment: { issuerOrigin: ISSUER, loginUiOrigin: ISSUER, tokenFamilyId: FAMILY_ID },
+        },
+        now: at,
+        expectedVersion: current?.version ?? null,
+      }),
+    ],
+  });
+}
+
+/** A published statement in Core, as the admin console leaves it. */
+function seedStatement() {
+  const now = 1_800_000_000;
+  databases.coreDb
+    .prepare(
+      `INSERT INTO consent_statements (id, tenant_id, slug, category, created_at, updated_at)
+       VALUES ('statement_terms', ?, 'terms_of_service', 'terms_of_service', ?, ?)`
+    )
+    .run(TENANT, now, now);
+  databases.coreDb
+    .prepare(
+      `INSERT INTO consent_statement_versions (id, tenant_id, statement_id, version, effective_at,
+                                               is_current, status, content_type,
+                                               localizations_json, created_at, updated_at)
+       VALUES ('version_terms_1', ?, 'statement_terms', '20260701', ?, 1, 'active', 'inline', ?,
+               ?, ?)`
+    )
+    .run(
+      TENANT,
+      now,
+      JSON.stringify({
+        en: { title: 'Terms', description: 'The terms', inline_content: 'Be kind.' },
+      }),
+      now,
+      now
+    );
+}
+
+type Served = ReturnType<typeof serve>['app'];
+
+async function expectAnswers(app: Served, origin: string) {
+  const methods = await app.request(`${origin}/api/auth/authentication-methods`, {
+    headers: HOP,
+  });
+  expect(methods.status).toBe(200);
+  const methodsBody = await methods.json<{
+    methods: { passkey: { enabled: boolean; loginEnabled: boolean } };
+  }>();
+  expect(methodsBody.methods.passkey).toMatchObject({ enabled: true, loginEnabled: true });
+
+  const status = await app.request(`${origin}/api/auth/tenant-status`, { headers: HOP });
+  expect(status.status).toBe(200);
+  expect(status.headers.get('cache-control')).toBe('no-store');
+  expect(await status.json()).toEqual({ status: 'unavailable' });
+
+  const discovery = await app.request(`${origin}/api/auth/discovery`, { headers: HOP });
+  expect(discovery.status).toBe(200);
+  expect(await discovery.json()).toMatchObject({
+    single_tenant_mode: true,
+    is_common_entry_host: false,
+    default_candidate: { tenant_id: TENANT, tenant_code: TENANT, source: 'tenant_slug' },
+  });
+
+  const statement = await app.request(`${origin}/api/v1/consent-statements/terms_of_service`, {
+    headers: HOP,
+  });
+  expect(statement.status).toBe(200);
+  expect(await statement.json()).toMatchObject({
+    slug: 'terms_of_service',
+    title: 'Terms',
+    content_type: 'inline',
+    inline_content: 'Be kind.',
+    version: { version: '20260701', is_current: true },
+  });
+  const missing = await app.request(`${origin}/api/v1/consent-statements/missing`, {
+    headers: HOP,
+  });
+  expect(missing.status).toBe(404);
+  expect(await missing.json()).toMatchObject({ error: 'not_found' });
+}
+
+describe('the public reads on the fresh tenant', () => {
+  it('answers each read from the real handlers on the issuer host and a separate login host', async () => {
+    await databases.prepare();
+    seedStatement();
+    const { app } = serve();
+    await expectAnswers(app, ISSUER);
+    await expectAnswers(app, LOGIN);
+    // The console host serves none of them.
+    for (const path of READS)
+      expect((await app.request(`${ADMIN}${path}`, { headers: HOP })).status, path).toBe(404);
+  });
+
+  it('answers each read where the login UI is on the issuer host', async () => {
+    await databases.prepare();
+    await enableWithLoginOnIssuer();
+    seedStatement();
+    const { app } = serve(true);
+    await expectAnswers(app, ISSUER);
+  });
+
+  it('points the discovery entry at the configured login host', async () => {
+    await databases.prepare();
+    const { app } = serve();
+    const response = await app.request(`${LOGIN}/api/auth/discovery`, { headers: HOP });
+    const body = await response.json<{ default_candidate: { login_url: string } }>();
+    expect(body.default_candidate.login_url).toBe(`${LOGIN}/login`);
+  });
+
+  it('answers the preflight of each read through the apps', async () => {
+    await databases.prepare();
+    const { app } = serve();
+    for (const path of READS) {
+      const response = await app.request(`${LOGIN}${path}`, {
+        method: 'OPTIONS',
+        headers: { ...HOP, origin: LOGIN, 'access-control-request-method': 'GET' },
+      });
+      expect(response.status, path).toBe(204);
+    }
+  });
+
+  it('refuses every unserved neighbour with 404 on both layouts, before the tenant is touched', async () => {
+    // Whatever the phase: an unserved path never reaches the phase, readiness or data.
+    await databases.prepare();
+    for (const loginOnIssuer of [false, true]) {
+      const { app, runtime, stateStores } = serve(loginOnIssuer);
+      const ready = vi.spyOn(runtime, 'assertReady');
+      for (const origin of new Set([ISSUER, loginOnIssuer ? ISSUER : LOGIN]))
+        for (const [method, path] of [
+          ['POST', '/api/auth/discovery'],
+          ['GET', '/api/auth/discovery/grant'],
+          ['POST', '/api/auth/discovery/grant'],
+          ['POST', '/api/auth/discovery/email/start'],
+          ['GET', '/api/v1/consent-statements'],
+          ['GET', '/api/v1/consent-statements/a/b'],
+          ['POST', '/api/v1/consent-statements/terms_of_service'],
+          ['POST', '/api/auth/authentication-methods'],
+          ['GET', '/api/sessions/status'],
+          ['GET', '/auth/login-challenge'],
+          ['GET', '/authorize'],
+          ['GET', '/api/auth/passkey/options'],
+        ]) {
+          const response = await app.request(`${origin}${path}`, { method, headers: HOP });
+          expect(response.status, `${method} ${origin}${path}`).toBe(404);
+          expect(await response.json()).toEqual({ error: 'not_found' });
+        }
+      expect(ready).not.toHaveBeenCalled();
+      expect(stateStores.rateLimit.check).not.toHaveBeenCalled();
+    }
+  });
+
+  it('refuses every read with 503 until the tenant is enabled, before any limit or data', async () => {
+    await databases.prepare('prepared');
+    const { app, stateStores } = serve();
+    for (const origin of [ISSUER, LOGIN])
+      for (const path of READS) {
+        const response = await app.request(`${origin}${path}`, { headers: HOP });
+        expect(response.status, path).toBe(503);
+        expect(response.headers.get('cache-control')).toBe('no-store');
+        expect(await response.json()).toEqual({
+          error: 'temporarily_unavailable',
+          error_description: 'tenant_bootstrap_incomplete',
+        });
+      }
+    expect(stateStores.rateLimit.check).not.toHaveBeenCalled();
+  });
+});
+
+describe('the login UI statement on a separate login host', () => {
+  const STATEMENT_IP = '192.0.2.44';
+
+  async function signedFor(path: string, overrides: Partial<LoginUiAssertionV1> = {}) {
+    return signLoginUiAssertion(PROXY_SECRET, {
+      v: 1,
+      hostRole: 'login',
+      publicHost: new URL(LOGIN).host,
+      hostBrowserOrigin: LOGIN,
+      presentedOrigin: { kind: 'absent' },
+      method: 'GET',
+      target: path,
+      ts: Date.now(),
+      clientIp: STATEMENT_IP,
+      ...overrides,
+    });
+  }
+
+  /** The client address each rate-limited read was counted under. */
+  function countedIps(check: { mock: { calls: unknown[][] } }): string[] {
+    return check.mock.calls.map((call) => {
+      const key = (call[0] as { key: string }).key;
+      return key.slice(key.lastIndexOf(':') + 1);
+    });
+  }
+
+  it('is accepted when signed for the request: the address it names is the client', async () => {
+    await databases.prepare();
+    seedStatement();
+    const { app, stateStores } = serve();
+    for (const path of [
+      '/api/auth/authentication-methods',
+      '/api/auth/discovery',
+      '/api/v1/consent-statements/terms_of_service',
+    ]) {
+      stateStores.rateLimit.check.mockClear();
+      const response = await app.request(`${LOGIN}${path}`, {
+        headers: { ...HOP, 'x-authrim-login-ui-assertion': await signedFor(path) },
+      });
+      expect(response.status, path).toBe(200);
+      expect(countedIps(stateStores.rateLimit.check), path).toEqual([STATEMENT_IP]);
+    }
+  });
+
+  it('is not needed: without one, or with one for another request, the viewer address is used', async () => {
+    await databases.prepare();
+    const { app, stateStores } = serve();
+    const path = '/api/auth/authentication-methods';
+    for (const headers of [
+      HOP,
+      { ...HOP, 'x-authrim-login-ui-assertion': await signedFor('/api/auth/discovery') },
+      { ...HOP, 'x-authrim-login-ui-assertion': await signedFor(path, { method: 'POST' }) },
+      { ...HOP, 'x-authrim-login-ui-assertion': 'not-a-statement' },
+    ]) {
+      stateStores.rateLimit.check.mockClear();
+      const response = await app.request(`${LOGIN}${path}`, { headers });
+      expect(response.status).toBe(200);
+      expect(countedIps(stateStores.rateLimit.check)).toEqual([VIEWER_IP]);
+    }
+  });
+});

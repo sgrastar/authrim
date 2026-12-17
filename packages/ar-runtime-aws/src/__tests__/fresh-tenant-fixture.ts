@@ -23,6 +23,7 @@ import { createAwsAdminSettingsStore } from '../admin/admin-settings-store';
 import { createKeyStateStore } from '../keys/key-state-store';
 import type { AbortableKeyStateDataKeyPort } from '../keys/kms-data-keys';
 import type { AwsFreshOidcManifest } from '../startup/deployment-config';
+import { AWS_RUNTIME_STAGE } from '../stage';
 import type { AwsStateStores } from '../storage/state-ports';
 import {
   createAwsFreshTenantRuntime,
@@ -49,7 +50,7 @@ export function oidcManifest(overrides: Partial<AwsFreshOidcManifest> = {}): Aws
     adminUiOrigin: ADMIN,
     tokenFamilyId: FAMILY_ID,
     keyState: { kmsKeyArn: KMS_KEY },
-    stage: 'A',
+    stage: AWS_RUNTIME_STAGE,
     ...overrides,
   };
 }
@@ -196,8 +197,11 @@ export async function freshTenantDatabases() {
   const coreDb = openSqlite();
   for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/core/d1/')))
     coreDb.exec(sql);
+  const piiDb = openSqlite();
+  for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/pii/d1/'))) piiDb.exec(sql);
   const settingsReader = sqliteAdapter(adminDb);
   const coreEndUser = sqliteAdapter(coreDb);
+  const piiEndUser = sqliteAdapter(piiDb);
   const kms = memoryKms();
   const settings = createSettingsManager({
     env: {},
@@ -212,8 +216,10 @@ export async function freshTenantDatabases() {
   return {
     adminDb,
     coreDb,
+    piiDb,
     settingsReader,
     coreEndUser,
+    piiEndUser,
     kms,
     /** Seal the tenant's signing-key state into Core, as maintenance does. */
     async sealKeys() {
@@ -254,7 +260,7 @@ export async function freshTenantDatabases() {
             phase,
             value: {
               formatVersion: 1,
-              surfaceStage: 'A',
+              surfaceStage: AWS_RUNTIME_STAGE,
               ...(phase === 'bootstrapping' ? {} : { preparedAt: at }),
               ...(phase === 'enabled' ? { enabledAt: at } : {}),
               deployment: { issuerOrigin: ISSUER, loginUiOrigin: LOGIN, tokenFamilyId: FAMILY_ID },
@@ -327,6 +333,7 @@ export function freshTenantRuntime(
     environmentName: 'aws-fresh',
     coreEndUserDb: databases.coreEndUser,
     settingsReaderDb: databases.settingsReader,
+    piiEndUserDb: databases.piiEndUser,
     stateStores,
     audit,
     assertStateReady,

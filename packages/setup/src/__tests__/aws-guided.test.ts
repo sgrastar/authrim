@@ -621,8 +621,10 @@ describe('aws init', () => {
             certificates: pending,
             records: [
               { name: '_c.login.example.com', type: 'CNAME', value: '_c.acm-validations.aws' },
+              ...(distributions
+                ? [{ name: 'login.example.com', type: 'CNAME', value: 'd3.cloudfront.net' }]
+                : []),
             ],
-            pending: 'login_host_pending',
           },
         ],
       },
@@ -641,10 +643,10 @@ describe('aws init', () => {
     expect(text).toContain('No Route 53 zone for console.example.com, login.example.com');
     expect(text).toMatch(/_a\.console\.example\.com\s+CNAME\s+_a\.acm-validations\.aws/u);
     expect(text).toMatch(/_c\.login\.example\.com\s+CNAME\s+_c\.acm-validations\.aws/u);
-    expect(text).toContain('The login host login.example.com gets its certificate now.');
-    // The address records once the distributions exist: the console host's, not the later one's.
+    // The address records once the distributions exist: every host's, the login host's included.
     expect(text).toContain('Create these records so that each host reaches its distribution');
     expect(text).toMatch(/console\.example\.com\s+CNAME\s+d1\.cloudfront\.net/u);
+    expect(text).toMatch(/login\.example\.com\s+CNAME\s+d3\.cloudfront\.net/u);
   });
 
   it('creates nothing at all when the final confirmation is declined', async () => {

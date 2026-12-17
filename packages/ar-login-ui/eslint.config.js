@@ -55,6 +55,7 @@ export default ts.config(
 	{
 		ignores: [
 			'build/',
+			'build-node/',
 			'.svelte-kit/',
 			'dist/',
 			'storybook-static/',

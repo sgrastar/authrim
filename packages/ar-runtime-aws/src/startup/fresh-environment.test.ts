@@ -70,6 +70,7 @@ const oidcFreshManifest = (overrides: Record<string, unknown> = {}) => ({
 const tenantSecrets = {
   tenantCoreEndUserDatabaseUrl: url('authrim_core_end_user', 'authrim_core'),
   adminSettingsReaderDatabaseUrl: url('authrim_admin_settings_reader', 'authrim_admin'),
+  tenantPiiEndUserDatabaseUrl: url('authrim_pii_end_user', 'authrim_pii'),
   loginUiProxySecret: 'P'.repeat(43),
   loginUiOriginVerifySecret: 'L'.repeat(43),
 };
@@ -381,6 +382,7 @@ describe('loadAwsFreshEnvironmentDeployment', () => {
     const readers = {
       tenantCoreEndUserDatabaseUrl: url('authrim_core_end_user', 'authrim_core'),
       adminSettingsReaderDatabaseUrl: url('authrim_admin_settings_reader', 'authrim_admin'),
+      tenantPiiEndUserDatabaseUrl: url('authrim_pii_end_user', 'authrim_pii'),
     };
     const load = (secretValue: unknown) => {
       const value = assets(freshManifest(), secretValue);
@@ -412,6 +414,45 @@ describe('loadAwsFreshEnvironmentDeployment', () => {
       [
         'only the settings reader',
         { adminSettingsReaderDatabaseUrl: readers.adminSettingsReaderDatabaseUrl },
+      ],
+      [
+        'only the PII end-user role',
+        { tenantPiiEndUserDatabaseUrl: readers.tenantPiiEndUserDatabaseUrl },
+      ],
+      [
+        'the Core and Admin readers without the PII end-user role',
+        {
+          tenantCoreEndUserDatabaseUrl: readers.tenantCoreEndUserDatabaseUrl,
+          adminSettingsReaderDatabaseUrl: readers.adminSettingsReaderDatabaseUrl,
+        },
+      ],
+      [
+        'a PII end-user role that is the PII owner',
+        { ...readers, tenantPiiEndUserDatabaseUrl: secret.piiDatabaseUrl },
+      ],
+      [
+        'a PII end-user role that is the PII reader',
+        { ...readers, tenantPiiEndUserDatabaseUrl: secret.adminPiiDatabaseUrl },
+      ],
+      [
+        'a PII end-user role on the Core database',
+        { ...readers, tenantPiiEndUserDatabaseUrl: url('authrim_pii_end_user', 'authrim_core') },
+      ],
+      [
+        'one user for the PII end-user role and the Core end-user role',
+        {
+          ...readers,
+          tenantCoreEndUserDatabaseUrl: url('authrim_shared', 'authrim_core'),
+          tenantPiiEndUserDatabaseUrl: url('authrim_shared', 'authrim_pii'),
+        },
+      ],
+      [
+        'a PII end-user URL without TLS verification',
+        {
+          ...readers,
+          tenantPiiEndUserDatabaseUrl:
+            'postgres://authrim_pii_end_user:secret@db.example.test/authrim_pii',
+        },
       ],
       [
         'an end-user role that is the Core owner',
@@ -473,7 +514,7 @@ describe('loadAwsFreshEnvironmentDeployment', () => {
       };
     };
 
-    it('hands on the oidc block with the two readers, the flow key and the login UI secret', async () => {
+    it('hands on the oidc block with the three readers, the flow key and the login UI secret', async () => {
       const { value, result } = load(oidcFreshManifest(), { ...secret, ...tenantSecrets });
       await result;
       const input = value.loadEnvironment.mock.calls[0][0];
@@ -481,6 +522,7 @@ describe('loadAwsFreshEnvironmentDeployment', () => {
         manifest: oidcBlock(),
         coreEndUserDatabaseUrl: tenantSecrets.tenantCoreEndUserDatabaseUrl,
         settingsReaderDatabaseUrl: tenantSecrets.adminSettingsReaderDatabaseUrl,
+        piiEndUserDatabaseUrl: tenantSecrets.tenantPiiEndUserDatabaseUrl,
         flowHmacSecret: secret.flowHmacSecret,
         loginUiProxySecret: tenantSecrets.loginUiProxySecret,
       });
@@ -501,6 +543,7 @@ describe('loadAwsFreshEnvironmentDeployment', () => {
     it.each([
       ['no end-user role', { tenantCoreEndUserDatabaseUrl: undefined }],
       ['no settings reader', { adminSettingsReaderDatabaseUrl: undefined }],
+      ['no PII end-user role', { tenantPiiEndUserDatabaseUrl: undefined }],
       ['no login UI secret', { loginUiProxySecret: undefined }],
       ['no login UI origin secret', { loginUiOriginVerifySecret: undefined }],
     ])('refuses the oidc block with %s', async (_name, change) => {
@@ -543,6 +586,10 @@ describe('loadAwsFreshEnvironmentDeployment', () => {
       [
         'a settings reader that is the Admin owner',
         { ...tenantSecrets, adminSettingsReaderDatabaseUrl: secret.adminDatabaseOwnerUrl },
+      ],
+      [
+        'a PII end-user role that is the PII owner',
+        { ...tenantSecrets, tenantPiiEndUserDatabaseUrl: secret.piiDatabaseUrl },
       ],
     ])('refuses %s', async (_name, extra) => {
       for (const manifestValue of [freshManifest(), oidcFreshManifest()]) {
@@ -714,6 +761,7 @@ describe('loadAwsFreshEnvironment', () => {
           manifest: oidcBlock() as never,
           coreEndUserDatabaseUrl: tenantSecrets.tenantCoreEndUserDatabaseUrl,
           settingsReaderDatabaseUrl: tenantSecrets.adminSettingsReaderDatabaseUrl,
+          piiEndUserDatabaseUrl: tenantSecrets.tenantPiiEndUserDatabaseUrl,
           flowHmacSecret: secret.flowHmacSecret,
           loginUiProxySecret: tenantSecrets.loginUiProxySecret,
         },
@@ -735,12 +783,13 @@ describe('loadAwsFreshEnvironment', () => {
       };
     }
 
-    it('opens the two tenant readers and its own state pool, and never waits for the tenant', async () => {
+    it('opens the three tenant readers and its own state pool, and never waits for the tenant', async () => {
       const harness = tenantHarness();
       const loaded = await loadAwsFreshEnvironment(harness.input, harness.dependencies);
       expect(harness.dependencies.createTenantDatabase.mock.calls.map(([value]) => value)).toEqual([
         tenantSecrets.tenantCoreEndUserDatabaseUrl,
         tenantSecrets.adminSettingsReaderDatabaseUrl,
+        tenantSecrets.tenantPiiEndUserDatabaseUrl,
       ]);
       expect(harness.dependencies.createTenantStateDb).toHaveBeenCalledWith(
         secret.stateDatabaseUrl,

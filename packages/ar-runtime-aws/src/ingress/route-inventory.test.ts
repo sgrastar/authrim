@@ -110,6 +110,30 @@ describe('route inventory against the mounted discovery routes', () => {
     }
   });
 
+  it('serves the login UI public reads from B1 only, GET or otherwise, and nothing beside them', () => {
+    for (const path of [
+      '/api/auth/authentication-methods',
+      '/api/auth/tenant-status',
+      '/api/auth/discovery',
+      '/api/v1/consent-statements/terms',
+    ]) {
+      expect(isServedApiPath('GET', path, 'A')).toBe(false);
+      expect(isServedApiPath('GET', path, 'B1')).toBe(true);
+      expect(isLoginApiPath(path)).toBe(true);
+    }
+    for (const path of [
+      '/api/v1/consent-statements',
+      '/api/auth/discovery/grant',
+      '/api/auth/discovery/email/start',
+      '/api/sessions/status',
+      '/auth/login-challenge',
+      '/authorize',
+    ]) {
+      expect(isServedApiPath('GET', path, 'B1')).toBe(false);
+      expect(isServedApiPath('POST', path, 'B2')).toBe(false);
+    }
+  });
+
   it('serves no later-stage API path at stage A', () => {
     for (const path of ['/authorize', '/logout', '/api/auth/passkey/options', '/auth/consent']) {
       expect(isServedApiPath('POST', path, 'A')).toBe(false);
@@ -201,7 +225,24 @@ describe('route inventory document', () => {
     const behaviours = (keep: (e: (typeof full)[number]) => boolean) => full.filter(keep).length;
     const adminBehaviours = behaviours((e) => e.role === 'admin');
     const loginBehaviours = behaviours((e) => e.role === 'login-ui');
-    const loginHostApi = behaviours((e) => e.role === 'api' && e.servedOnSeparateLoginHost);
+    // An API path a broader API pattern already covers needs no behaviour of its own.
+    const loginApi = full.filter((e) => e.role === 'api' && e.servedOnSeparateLoginHost);
+    const covered = (e: (typeof full)[number]) =>
+      loginApi.some(
+        (other) =>
+          other !== e &&
+          other.pattern.endsWith('/*') &&
+          (e.pattern.endsWith('/*') ? e.pattern : `${e.pattern}/`).startsWith(
+            other.pattern.slice(0, -1)
+          )
+      );
+    const loginHostApi = loginApi.filter((e) => !covered(e)).length;
+    expect(loginApi.filter(covered).map((e) => e.pattern)).toEqual([
+      '/api/auth/authentication-methods',
+      '/api/auth/tenant-status',
+      '/api/auth/discovery',
+      '/api/v1/consent-statements/*',
+    ]);
     expect(adminBehaviours).toBe(7);
     expect(loginBehaviours).toBe(11);
     expect(adminBehaviours + loginBehaviours).toBe(18);

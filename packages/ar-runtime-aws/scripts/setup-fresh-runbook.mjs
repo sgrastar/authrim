@@ -176,9 +176,16 @@ export function freshEnvironmentRunbook({ plan, planSha256, state, paths }) {
         'preferably OriginVerifySecretArn and OriginVerifySecretVersionId (a secret holding only ' +
         'the awsAdminIngressVerifySecret key, with the same value as your input secret; not the ' +
         'input secret itself, whose other keys the stack role must not read), or the NoEcho ' +
-        'OriginVerifySecret value (this tooling never reads it). Then point each host at its ' +
-        'distribution. /api/admin/* then reaches the serving function on the console host ' +
-        'itself; requests that reach API Gateway without CloudFront are refused.',
+        'OriginVerifySecret value (this tooling never reads it). Before the edge stack, deploy ' +
+        'the login UI: deploy/login-ui-roles.yaml, then deploy/login-ui-workload.yaml with a ' +
+        'secret holding exactly loginUiProxySecret and loginUiOriginVerifySecret (the same values ' +
+        "as your input secret's awsLoginUiProxySecret and awsLoginUiOriginVerifySecret), and " +
+        'upload its static files; then give the edge stack its LoginOriginDomainName, static ' +
+        'bucket outputs and LoginOriginVerifySecretArn and LoginOriginVerifySecretVersionId (and ' +
+        "LoginApiDomainName, the workload's LoginRegionalDomainName, for a separate login host). " +
+        'Then point each host at its distribution. /api/admin/* then reaches the serving ' +
+        'function on the console host itself; requests that reach API Gateway without ' +
+        'CloudFront are refused.',
       consoleOrigin: adminApi.origin,
       adminApiDomainName: regionalDomain,
     },

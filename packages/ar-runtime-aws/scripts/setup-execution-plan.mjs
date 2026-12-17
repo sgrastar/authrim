@@ -40,6 +40,13 @@ import {
   normalizeSetupConsole,
 } from './setup-console-config.mjs';
 import { EDGE_STACK, EDGE_TEMPLATE, normalizeSetupOidc } from './setup-guided-hosts.mjs';
+import {
+  LOGIN_UI_ROLES_STACK,
+  LOGIN_UI_ROLES_TEMPLATE,
+  LOGIN_UI_STACK,
+  LOGIN_UI_TEMPLATE,
+  normalizeSetupLoginUi,
+} from './setup-login-ui-config.mjs';
 
 /**
  * Every stack of an environment is named `<name>` (the foundation) or `<name><suffix>`. A name
@@ -59,6 +66,8 @@ export const ENVIRONMENT_STACK_SUFFIXES = Object.freeze([
   '-console',
   '-console-roles',
   '-edge',
+  '-login',
+  '-login-roles',
 ]);
 /** The environment name: the foundation stack's name rule, without the reserved suffixes. */
 export const ENVIRONMENT_NAME = new RegExp(
@@ -140,6 +149,8 @@ const PARAMETERS = {
   [CONSOLE_STACK]: [],
   [CONSOLE_ROLES_STACK]: [],
   [EDGE_STACK]: [],
+  [LOGIN_UI_STACK]: [],
+  [LOGIN_UI_ROLES_STACK]: [],
 };
 
 /**
@@ -164,6 +175,10 @@ export function executionTemplates(config) {
       : {}),
     // The public hosts' distributions: with the console, whose own distribution they replace.
     ...(withConsole ? { [EDGE_STACK]: EDGE_TEMPLATE } : {}),
+    // The login UI comes with the console (and the public hosts): the edge serves it.
+    ...(withConsole
+      ? { [LOGIN_UI_STACK]: LOGIN_UI_TEMPLATE, [LOGIN_UI_ROLES_STACK]: LOGIN_UI_ROLES_TEMPLATE }
+      : {}),
   };
 }
 
@@ -262,11 +277,19 @@ export function normalizeExecutionConfig(input) {
     CONSOLE_STACK,
     CONSOLE_ROLES_STACK,
     EDGE_STACK,
+    LOGIN_UI_STACK,
+    LOGIN_UI_ROLES_STACK,
   ]);
-  // The console, its roles stack and the edge stack exist exactly when freshEnvironment.console
-  // is set (and with them the public hosts, freshEnvironment.oidc).
+  // The console, its roles stack, the edge stack and the login UI's two stacks exist exactly when
+  // freshEnvironment.console is set (and with them the public hosts, freshEnvironment.oidc).
   const withConsole = fresh && input.freshEnvironment?.console !== undefined;
-  for (const name of [CONSOLE_STACK, CONSOLE_ROLES_STACK, EDGE_STACK])
+  for (const name of [
+    CONSOLE_STACK,
+    CONSOLE_ROLES_STACK,
+    EDGE_STACK,
+    LOGIN_UI_STACK,
+    LOGIN_UI_ROLES_STACK,
+  ])
     if (withConsole !== (input.stacks[name] !== undefined)) fail();
   const aurora =
     normalizeDatabaseEngineParameters(input.stacks.foundation?.parameters ?? {}, fail) ===
@@ -305,7 +328,9 @@ export function normalizeExecutionConfig(input) {
     ...(aurora ? [AURORA_ROLES_STACK] : []),
     ...(taskRoles ? [ADMIN_TASK_ROLES_STACK] : []),
     ...(signingKeyStore === undefined ? [] : [SIGNING_KEY_STACK]),
-    ...(withConsole ? [CONSOLE_STACK, CONSOLE_ROLES_STACK, EDGE_STACK] : []),
+    ...(withConsole
+      ? [CONSOLE_STACK, CONSOLE_ROLES_STACK, EDGE_STACK, LOGIN_UI_STACK, LOGIN_UI_ROLES_STACK]
+      : []),
   ]) {
     const stack = input.stacks[name];
     keys(stack, ['name', 'disposition', 'stackId', 'templateSha256', 'parameters']);
@@ -317,6 +342,8 @@ export function normalizeExecutionConfig(input) {
     if (!['create', 'reuse'].includes(stack.disposition)) fail();
     // The console stack's name is also the prefix of its static bucket's generated name.
     if (name === CONSOLE_STACK && !/^[a-z][a-z0-9-]{0,35}$/u.test(stack.name)) fail();
+    // The same for the login UI stack (its static bucket's and its secret's names).
+    if (name === LOGIN_UI_STACK && !/^[a-z][a-z0-9-]{0,35}$/u.test(stack.name)) fail();
     if (stack.disposition === 'reuse') {
       if (!['bootstrap', 'foundation'].includes(name)) fail();
       text(
@@ -369,17 +396,20 @@ export function normalizeExecutionConfig(input) {
       'inputSecretVersionId',
       'console',
       'oidc',
+      'loginUi',
     ]);
     normalizeSetupConsole(input);
-    // The public hosts come with the console, and only with it.
+    normalizeSetupLoginUi(input);
+    // The public hosts and the login UI come with the console, and only with it.
     if ((environment.console === undefined) !== (environment.oidc === undefined)) fail();
+    if ((environment.console === undefined) !== (environment.loginUi === undefined)) fail();
     const oidc = normalizeSetupOidc(input, adminApi.origin);
-    // A console host of its own is a second workload domain, whose right the admin task roles
-    // stack carries: an environment configured without that stack keeps one shared host.
+    // A console (or login) host of its own is another workload domain, whose right the admin task
+    // roles stack carries: an environment configured without that stack keeps one shared host.
     if (
       oidc !== undefined &&
       input.stacks[ADMIN_TASK_ROLES_STACK] === undefined &&
-      oidc.layout.admin !== oidc.layout.issuer
+      (oidc.layout.admin !== oidc.layout.issuer || oidc.certificates.login !== undefined)
     )
       fail();
     // The serving manifest's environment name rule (parseAwsFreshEnvironmentManifest).

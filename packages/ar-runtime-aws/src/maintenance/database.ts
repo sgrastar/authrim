@@ -15,7 +15,7 @@ import {
 } from '../../../ar-lib-core/src/db/runtime-role-permissions';
 import { AWS_RUNTIME_SCHEMA_FILES } from '../import/aws-schema-bootstrap';
 import { CONTROL_ROLLOUT_READER_TABLES } from '../control/control-rollout-tables';
-import { ADMIN_SETTINGS_READER_TABLES } from '../tenant/tenant-reader-tables';
+import { ADMIN_SETTINGS_READER_TABLES, PII_END_USER_TABLES } from '../tenant/tenant-reader-tables';
 import { freshInstallMigrationFiles } from '../migrations/fresh-install-files';
 import { adminSetupClosedSql } from '../admin/admin-setup-state';
 
@@ -247,12 +247,35 @@ export function adminSettingsReaderGrantStatements(role: string): string[] {
   identifier(role);
   return buildPostgresSelectOnlyGrantStatements(ADMIN_SETTINGS_READER_MANIFEST, role);
 }
-/** The tenant runtime's two SELECT-only login roles; given together or not at all. */
+/** The PII end-user role's tables (tenant/tenant-reader-tables.ts), re-exported. */
+export { PII_END_USER_TABLES };
+/**
+ * The canonical PII manifest narrowed to PII_END_USER_TABLES (built from it so a table renamed or
+ * dropped there fails here, at module load), with no view. `migration_metadata` is never in it.
+ */
+const PII_END_USER_MANIFEST = (() => {
+  const wanted = new Set<string>(PII_END_USER_TABLES);
+  const tables = PII_RUNTIME_PERMISSION_MANIFEST.tables.filter((table) => wanted.has(table));
+  if (tables.length !== wanted.size) throw new Error('aws_pii_end_user_manifest_incomplete');
+  return { ...PII_RUNTIME_PERMISSION_MANIFEST, tables, views: [] };
+})();
+/**
+ * The statements that set the tenant runtime's PII end-user role's rights
+ * (`<pii database>_end_user`): revoke everything, then SELECT on the account PII record and the
+ * two identifier tables only. No write of any kind.
+ */
+export function tenantPiiEndUserGrantStatements(role: string): string[] {
+  identifier(role);
+  return buildPostgresSelectOnlyGrantStatements(PII_END_USER_MANIFEST, role);
+}
+/** The tenant runtime's three SELECT-only login roles; given together or not at all. */
 export interface MaintenanceTenantRuntimeReaders {
   /** `<core database>_end_user`, on the Core database. */
   coreEndUser: MaintenanceReaderRole;
   /** `<admin database>_settings_reader`, on the Admin database. */
   settingsReader: MaintenanceReaderRole;
+  /** `<pii database>_end_user`, on the PII database. */
+  piiEndUser: MaintenanceReaderRole;
 }
 export interface MaintenanceSqlClient {
   connect(this: void): Promise<void>;
@@ -594,6 +617,7 @@ export async function initializeMaintenanceDatabases(input: {
           role: tenantReaders.settingsReader,
           suffix: '_settings_reader',
         },
+        { family: 'pii' as const, role: tenantReaders.piiEndUser, suffix: '_end_user' },
       ]
     : [];
   const otherRoles = [
@@ -615,7 +639,10 @@ export async function initializeMaintenanceDatabases(input: {
       invalid();
     identifier(role.user);
   }
-  if (tenantReaders && tenantReaders.coreEndUser.user === tenantReaders.settingsReader.user)
+  if (
+    tenantReaders &&
+    new Set(tenantReaderRoles.map(({ role }) => role?.user)).size !== tenantReaderRoles.length
+  )
     invalid();
   const marker = `authrim-initialization:${input.initializationId}`;
   const before = await inspectMaintenanceTargets(input.master, [
@@ -833,7 +860,9 @@ export async function initializeMaintenanceDatabases(input: {
       statements:
         family === 'core'
           ? tenantCoreEndUserGrantStatements(role.user)
-          : adminSettingsReaderGrantStatements(role.user),
+          : family === 'pii'
+            ? tenantPiiEndUserGrantStatements(role.user)
+            : adminSettingsReaderGrantStatements(role.user),
       marker,
       exists: before.roles.some((row) => row.name === role.user),
       factory,

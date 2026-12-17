@@ -2,7 +2,14 @@
 // environments or Cloudflare; real ports over the two reader roles and the state stores, which
 // refuse by name what this stage does not offer; key state is only ever opened, never sealed.
 import { beforeEach, describe, expect, it } from 'vitest';
+import type { LookupMembershipReader } from '../data-runtime';
+import { AWS_ACCOUNT_CORE_STORE, AWS_ACCOUNT_PII_STORE } from '../admin/admin-account-stores';
 import type { Env } from '@authrim/ar-lib-core';
+import type { DatabaseAdapter } from '@authrim/ar-lib-core/db/adapter';
+import {
+  createLookupBlindIndex,
+  type LookupIdentifierRow,
+} from '@authrim/ar-lib-core/services/lookup-directory/index';
 import { protocolSurface } from '@authrim/ar-lib-core/utils/protocol-surface';
 import { tokenFamilyIds } from '@authrim/ar-lib-core/utils/token-family';
 import {
@@ -110,13 +117,15 @@ describe('the tenant Env', () => {
       { loginUiProxySecret: 'P'.repeat(42) },
       { lookupReadKeys: [] },
       { settingsReaderDb: databases.coreEndUser },
+      { piiEndUserDb: databases.coreEndUser },
+      { piiEndUserDb: databases.settingsReader },
     ]) {
       expect(() => freshTenantRuntime(databases, overrides)).toThrow(
         /^aws_fresh_tenant_input_invalid$/u
       );
     }
     expect(() =>
-      freshTenantRuntime(databases, { manifest: oidcManifest({ stage: 'B1' }) })
+      freshTenantRuntime(databases, { manifest: oidcManifest({ stage: 'B2' }) })
     ).toThrow('oidc_protocol_surface_invalid');
   });
 
@@ -132,6 +141,7 @@ describe('the tenant Env', () => {
     freshTenantRuntime(databases, {
       coreEndUserDb: count(databases.coreEndUser),
       settingsReaderDb: count(databases.settingsReader),
+      piiEndUserDb: count(databases.piiEndUser),
     });
     expect(queries).toBe(0);
     expect(databases.kms.port.unwrapDataKey).not.toHaveBeenCalled();
@@ -145,16 +155,20 @@ describe('the tenant ports', () => {
     expect(tenant?.tenantId).toBe(TENANT);
   });
 
-  it('refuses account PII and lookups by name, never with empty data', async () => {
+  it('refuses the PII audit port and lookups by name, never with empty data', async () => {
     const { runtime } = freshTenantRuntime(databases);
     const data = runtime.env.RUNTIME_DATA_PORTS;
+    // No Lookup membership reader at this stage: resolving an account refuses by name, before
+    // any database is asked.
     await expect(
       data?.resolveAccount({
         tenantId: TENANT,
         indexKind: 'email_exact',
         identifier: 'a@example.test',
       })
-    ).rejects.toThrow(ACCOUNT_PII_UNAVAILABLE);
+    ).rejects.toThrow(ACCOUNT_LOOKUP_UNAVAILABLE);
+    // The audit port would hand out the PII database an audit row is written through; the PII
+    // end-user role only reads, so it is never offered, whatever the account.
     await expect(
       data?.resolveAccountPiiForAudit({ tenantId: TENANT, accountId: 'acct-1' })
     ).rejects.toThrow(ACCOUNT_PII_UNAVAILABLE);
@@ -162,6 +176,127 @@ describe('the tenant ports', () => {
       data?.resolveAccountCore({ tenantId: TENANT, accountId: 'acct-1' })
     ).rejects.toThrow(ACCOUNT_LOOKUP_UNAVAILABLE);
     expect(data?.accountDirectory).toBeUndefined();
+  });
+
+  describe('account PII through the default PII binding', () => {
+    const ACCOUNT_ID = 'account:user-1';
+    const KEY = { generation: 1, secret: 'synthetic-lookup-key-with-at-least-32-bytes' };
+    const ROUTE = {
+      schemaVersion: 1,
+      accountRouteGeneration: 1,
+      residencyPolicyId: 'default',
+      targets: [AWS_ACCOUNT_CORE_STORE, AWS_ACCOUNT_PII_STORE].map((store) => ({
+        dataRole: store.dataRole,
+        residencyPartition: store.residencyPartition,
+        shardId: store.shardId,
+        bindingRef: store.bindingRef,
+        requiredBindingRouteGeneration: store.routeGeneration,
+      })),
+    };
+
+    /** A membership reader that knows one active account, as a Lookup database would. */
+    async function membership(): Promise<LookupMembershipReader> {
+      const index = await createLookupBlindIndex('account_id', ACCOUNT_ID, KEY);
+      const row: LookupIdentifierRow = {
+        virtual_bucket: index.virtualBucket,
+        index_kind: index.indexKind,
+        normalization_version: index.normalizationVersion,
+        hmac_key_generation: index.hmacKeyGeneration,
+        identifier_blind_digest: index.digest,
+        tenant_id: TENANT,
+        account_id: ACCOUNT_ID,
+        route_schema_version: ROUTE.schemaVersion,
+        account_route_generation: ROUTE.accountRouteGeneration,
+        required_binding_route_generation: 1,
+        residency_policy_id: ROUTE.residencyPolicyId,
+        route_projection_json: JSON.stringify(ROUTE),
+        tenant_lifecycle_state: 'active',
+        runtime_route_status: 'active',
+        lifecycle_state: 'active',
+      };
+      return {
+        activeRows: async (_tenantId, wanted) =>
+          wanted.digest === index.digest && wanted.indexKind === index.indexKind ? [row] : [],
+        coreRouteGeneration: async () => ROUTE.accountRouteGeneration,
+      };
+    }
+
+    beforeEach(() => {
+      databases.coreDb
+        .prepare(
+          `INSERT INTO identity_accounts
+             (id, tenant_id, user_id, account_type, lifecycle_state,
+              directory_publication_state, created_at, updated_at)
+           VALUES (?, ?, 'user-1', 'end_user', 'active', 'active', 1, 1)`
+        )
+        .run(ACCOUNT_ID, TENANT);
+      databases.piiDb
+        .prepare(
+          `INSERT INTO account_pii_records
+             (tenant_id, account_id, user_id, subject_id, email, created_at, updated_at)
+           VALUES (?, ?, 'user-1', 'subject-1', 'a@example.test', 1, 1)`
+        )
+        .run(TENANT, ACCOUNT_ID);
+    });
+
+    it('hands the account its Core and PII connections, and the PII read goes through the PII role', async () => {
+      const { runtime } = freshTenantRuntime(databases, {
+        lookupMembershipReader: await membership(),
+      });
+      const resolved = await runtime.env.RUNTIME_DATA_PORTS?.resolveAccount({
+        tenantId: TENANT,
+        indexKind: 'account_id',
+        identifier: ACCOUNT_ID,
+      });
+      expect(resolved?.accountId).toBe(ACCOUNT_ID);
+      expect(resolved?.coreDb).toBe(databases.coreEndUser);
+      expect(resolved?.piiDb).toBe(databases.piiEndUser);
+      expect(resolved?.piiBindingRef).toBe(AWS_ACCOUNT_PII_STORE.bindingRef);
+      const row = await (resolved?.piiDb as DatabaseAdapter).queryOne<{ email: string }>(
+        'SELECT email FROM account_pii_records WHERE tenant_id = ? AND account_id = ?',
+        [TENANT, ACCOUNT_ID]
+      );
+      expect(row?.email).toBe('a@example.test');
+    });
+
+    it('still never offers the PII audit port, even for a known account', async () => {
+      const { runtime } = freshTenantRuntime(databases, {
+        lookupMembershipReader: await membership(),
+      });
+      await expect(
+        runtime.env.RUNTIME_DATA_PORTS?.resolveAccountPiiForAudit({
+          tenantId: TENANT,
+          accountId: ACCOUNT_ID,
+        })
+      ).rejects.toThrow(ACCOUNT_PII_UNAVAILABLE);
+    });
+
+    it('names no PII connection for any other binding', async () => {
+      const reader = await membership();
+      const elsewhere = {
+        ...ROUTE,
+        targets: ROUTE.targets.map((target) =>
+          target.dataRole === 'tenant_pii' ? { ...target, bindingRef: 'ELSEWHERE_TDB_PII' } : target
+        ),
+      };
+      const { runtime } = freshTenantRuntime(databases, {
+        lookupMembershipReader: {
+          ...reader,
+          activeRows: async (tenantId, wanted) =>
+            (await reader.activeRows(tenantId, wanted)).map((row) => ({
+              ...row,
+              route_projection_json: JSON.stringify(elsewhere),
+            })),
+        },
+      });
+      await expect(
+        runtime.env.RUNTIME_DATA_PORTS?.resolveAccount({
+          tenantId: TENANT,
+          indexKind: 'account_id',
+          identifier: ACCOUNT_ID,
+        })
+      ).rejects.toThrow('aws_data_pii_route_missing');
+    });
   });
 
   it('refuses the persistent KV store by name', async () => {

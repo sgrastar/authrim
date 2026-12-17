@@ -40,7 +40,12 @@ const METADATA_ONLY = frozen({
 
 export const AWS_OIDC_SURFACE_BY_STAGE: Readonly<
   Partial<Record<AwsRuntimeStage, OidcProtocolSurface>>
-> = Object.freeze({ A: METADATA_ONLY });
+> = Object.freeze({
+  A: METADATA_ONLY,
+  // The login UI's public reads served from this stage are not protocol endpoints: the surface
+  // stays metadata only until sign-in itself is served.
+  B1: METADATA_ONLY,
+});
 
 /** The surface of `stage` (default: the stage this build serves); throws when it has none. */
 export function awsOidcSurface(stage: AwsRuntimeStage = AWS_RUNTIME_STAGE): OidcProtocolSurface {

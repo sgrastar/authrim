@@ -1509,7 +1509,6 @@ describe('AWS web: the public hosts and the sign-in side', () => {
             mode: 'manual',
             certificates: { global: 'PENDING_VALIDATION' },
             records: [{ name: '_c.login.example.com', type: 'CNAME', value: '_c.acm.aws' }],
-            pending: 'login_host_pending',
           },
         ],
       },
@@ -1542,7 +1541,7 @@ describe('AWS web: the public hosts and the sign-in side', () => {
       'auth.example.com',
       'login.example.com',
     ]);
-    expect(built.loginPendingHosts).toEqual(['login.example.com']);
+    expect(built).not.toHaveProperty('loginPendingHosts');
     expect(built.records).toEqual([
       { name: '_a.console.example.com', type: 'CNAME', value: '_a.acm.aws' },
       { name: '_b.auth.example.com', type: 'CNAME', value: '_b.acm.aws' },

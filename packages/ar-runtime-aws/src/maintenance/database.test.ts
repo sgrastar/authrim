@@ -20,6 +20,7 @@ import {
   loadMaintenanceMigrations,
   maintenanceDatabaseUrl,
   tenantCoreEndUserGrantStatements,
+  tenantPiiEndUserGrantStatements,
   withMaintenanceLock,
   type MaintenanceSqlClient,
   ADMIN_READER_FAMILIES,
@@ -1460,6 +1461,12 @@ describe('optional admin database family', () => {
         connectionString:
           'postgresql://test_admin_settings_reader:password@db.example/admin?sslmode=verify-full',
       },
+      piiEndUser: {
+        user: 'test_pii_end_user',
+        password: 'g'.repeat(43),
+        connectionString:
+          'postgresql://test_pii_end_user:password@db.example/pii?sslmode=verify-full',
+      },
     };
     const run = async (
       readers: typeof tenantRuntimeReaders = tenantRuntimeReaders,
@@ -1478,15 +1485,21 @@ describe('optional admin database family', () => {
       });
       const sqlOf = (client: MaintenanceSqlClient) =>
         vi.mocked(client.query).mock.calls.map(([sql]) => sql);
-      return { master: sqlOf(master), core: sqlOf(clients[0]), admin: sqlOf(clients[3]) };
+      return {
+        master: sqlOf(master),
+        core: sqlOf(clients[0]),
+        pii: sqlOf(clients[1]),
+        admin: sqlOf(clients[3]),
+      };
     };
     const lastGrants = (sql: string[]) => sql.slice(sql.lastIndexOf('BEGIN') + 1, -1);
 
-    it('creates both roles once, with CONNECT on their own database, and SELECT-only grants', async () => {
-      const { master, core, admin } = await run();
+    it('creates the three roles once, with CONNECT on their own database, and SELECT-only grants', async () => {
+      const { master, core, pii, admin } = await run();
       for (const [role, database, password] of [
         ['test_core_end_user', 'test_core', 'e'],
         ['test_admin_settings_reader', 'test_admin', 'f'],
+        ['test_pii_end_user', 'test_pii', 'g'],
       ] as const) {
         expect(master).toContain(
           `CREATE ROLE "${role}" LOGIN PASSWORD '${password.repeat(43)}' NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS`
@@ -1501,6 +1514,20 @@ describe('optional admin database family', () => {
       expect(lastGrants(admin)).toEqual(
         adminSettingsReaderGrantStatements('test_admin_settings_reader')
       );
+      expect(lastGrants(pii)).toEqual(tenantPiiEndUserGrantStatements('test_pii_end_user'));
+    });
+
+    it('gives the PII end-user role SELECT on exactly its three tables', () => {
+      const statements = tenantPiiEndUserGrantStatements('test_pii_end_user');
+      expect(statements).toEqual([
+        'GRANT USAGE ON SCHEMA public TO "test_pii_end_user"',
+        'REVOKE CREATE ON SCHEMA public FROM "test_pii_end_user"',
+        'REVOKE ALL ON ALL TABLES IN SCHEMA public FROM "test_pii_end_user"',
+        'REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM "test_pii_end_user"',
+        'GRANT SELECT ON TABLE "account_pii_records", "linked_identities", "subject_identifiers" TO "test_pii_end_user"',
+      ]);
+      expect(statements.join('\n')).not.toMatch(/migration_metadata|INSERT|UPDATE|DELETE/u);
+      expect(() => tenantPiiEndUserGrantStatements('bad"role')).toThrow();
     });
 
     it('re-applies the grants on a re-run without creating either role again', async () => {
@@ -1514,6 +1541,7 @@ describe('optional admin database family', () => {
           ...result.rows,
           { name: 'test_core_end_user', marker, safe: true },
           { name: 'test_admin_settings_reader', marker, safe: true },
+          { name: 'test_pii_end_user', marker, safe: true },
         ];
         return { rows, rowCount: rows.length };
       });
@@ -1534,8 +1562,11 @@ describe('optional admin database family', () => {
       expect(master).toContain(
         'GRANT CONNECT ON DATABASE "test_admin" TO "test_admin_settings_reader"'
       );
+      expect(master).toContain('GRANT CONNECT ON DATABASE "test_pii" TO "test_pii_end_user"');
       const core = vi.mocked(clients[0].query).mock.calls.map(([sql]) => sql);
       expect(lastGrants(core)).toEqual(tenantCoreEndUserGrantStatements('test_core_end_user'));
+      const pii = vi.mocked(clients[1].query).mock.calls.map(([sql]) => sql);
+      expect(lastGrants(pii)).toEqual(tenantPiiEndUserGrantStatements('test_pii_end_user'));
     });
 
     it.each([
@@ -1554,6 +1585,17 @@ describe('optional admin database family', () => {
         { settingsReader: { user: 'test_core_settings_reader' } },
       ],
       ['a short password', { settingsReader: { password: 'f'.repeat(42) } }],
+      [
+        'a PII end-user role not named <database>_end_user',
+        { piiEndUser: { user: 'test_pii_two' } },
+      ],
+      ['a PII end-user role equal to the PII reader', { piiEndUser: { user: 'test_pii_reader' } }],
+      ['a PII end-user role equal to its owner', { piiEndUser: { user: 'test_pii' } }],
+      [
+        'a PII end-user role equal to the Core end-user role',
+        { piiEndUser: { user: 'test_core_end_user' } },
+      ],
+      ['a short PII end-user password', { piiEndUser: { password: 'g'.repeat(42) } }],
     ])('refuses %s before any query', async (_label, change) => {
       const master = masterOf();
       const readers = {
@@ -1565,8 +1607,21 @@ describe('optional admin database family', () => {
           ...tenantRuntimeReaders.settingsReader,
           ...('settingsReader' in change ? change.settingsReader : {}),
         },
+        piiEndUser: {
+          ...tenantRuntimeReaders.piiEndUser,
+          ...('piiEndUser' in change ? change.piiEndUser : {}),
+        },
       };
       await expect(run(readers, master)).rejects.toThrow('aws_database_initialization_invalid');
+      expect(master.query).not.toHaveBeenCalled();
+    });
+
+    it('refuses the three readers when one is missing', async () => {
+      const master = masterOf();
+      const { piiEndUser: _omitted, ...pair } = tenantRuntimeReaders;
+      await expect(run(pair as unknown as typeof tenantRuntimeReaders, master)).rejects.toThrow(
+        'aws_database_initialization_invalid'
+      );
       expect(master.query).not.toHaveBeenCalled();
     });
 

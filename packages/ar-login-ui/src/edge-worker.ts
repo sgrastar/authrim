@@ -12,45 +12,24 @@
  * The Login UI reads the header only as written here (src/lib/server/edge-context.ts).
  */
 import { WorkerEntrypoint } from 'cloudflare:workers';
-import { EDGE_CONTEXT_HEADER, markEdgeEntry } from './lib/edge-context-header';
+import {
+	EDGE_CONTEXT_HEADER,
+	edgeContextHeaderValue,
+	markEdgeEntry,
+	type RouterEdgeContext
+} from './lib/edge-context-header';
+
+export { edgeContextHeaderValue, type RouterEdgeContext };
 
 interface KitWorker {
 	fetch(request: Request, env: unknown, ctx: unknown): Response | Promise<Response>;
 }
-
-export interface RouterEdgeContext {
-	originVerified?: unknown;
-	clientIp?: unknown;
-	publicOrigin?: unknown;
-}
-
-const MAX_CLIENT_IP_LENGTH = 64;
-const MAX_ORIGIN_LENGTH = 256;
 
 export function withoutEdgeContext(request: Request): Request {
 	if (!request.headers.has(EDGE_CONTEXT_HEADER)) return request;
 	const headers = new Headers(request.headers);
 	headers.delete(EDGE_CONTEXT_HEADER);
 	return new Request(request, { headers });
-}
-
-/** The header value for the Router's context; anything malformed is dropped, never passed on. */
-export function edgeContextHeaderValue(context: RouterEdgeContext | null | undefined): string {
-	// Null is the Router's answer for a safe method; anything else that is not a boolean is
-	// unverified. The Login UI accepts an unsafe lite request only on `true`.
-	const originVerified =
-		typeof context?.originVerified === 'boolean' || context?.originVerified === null
-			? context.originVerified
-			: false;
-	const clientIp =
-		typeof context?.clientIp === 'string' && context.clientIp.length <= MAX_CLIENT_IP_LENGTH
-			? context.clientIp
-			: null;
-	const publicOrigin =
-		typeof context?.publicOrigin === 'string' && context.publicOrigin.length <= MAX_ORIGIN_LENGTH
-			? context.publicOrigin
-			: null;
-	return JSON.stringify({ v: 1, originVerified, clientIp, publicOrigin });
 }
 
 export function withEdgeContext(

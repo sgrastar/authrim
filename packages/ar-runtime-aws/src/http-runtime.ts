@@ -219,6 +219,32 @@ async function runTenantOperation(
   }
 }
 
+type TenantHandler = (
+  request: Request,
+  env: Env,
+  context: ExecutionContext
+) => Response | Promise<Response>;
+
+/**
+ * The entrypoint that answers a tenant route, chosen by each entrypoint's own allow-set: the
+ * discovery documents, the login UI's public reads of the Admin API package, or the end-user
+ * routes of ar-auth. Each is loaded on the first request that may need it only, as the admin
+ * entry points are. None: the route is not mounted (404).
+ */
+async function tenantHandlerFor(
+  method: string,
+  pathname: string
+): Promise<TenantHandler | undefined> {
+  const discovery = await import('@authrim/ar-discovery/aws-discovery');
+  if (discovery.isAwsDiscoveryRoute(method, pathname)) return discovery.fetchAwsDiscovery;
+  const endUser = await import('@authrim/ar-auth/aws-oidc-end-user');
+  if (endUser.isAwsOidcEndUserRoute(method, pathname)) return endUser.fetchAwsOidcEndUser;
+  const bootstrap = await import('@authrim/ar-management/aws-public-bootstrap');
+  if (bootstrap.isAwsPublicBootstrapRoute(method, pathname))
+    return bootstrap.fetchAwsPublicBootstrap;
+  return undefined;
+}
+
 /**
  * A fresh environment with its tenant, in this order: the CloudFront provenance check (before any
  * other header is read), the viewer address, the browser context (from the raw headers, before
@@ -276,15 +302,13 @@ function fetchFreshEnvironment(
       }
       return fetchAwsAdminRequest(adminRequest, platformAdmin, undefined);
     }
-    // Loaded on the first tenant request only, as the admin entry points are.
-    let discovery;
+    let handler: TenantHandler | undefined;
     try {
-      discovery = await import('@authrim/ar-discovery/aws-discovery');
+      handler = await tenantHandlerFor(raw.method, url.pathname);
     } catch {
       return refuseFresh('temporarily_unavailable', 503);
     }
-    if (!discovery.isAwsDiscoveryRoute(raw.method, url.pathname))
-      return refuseFresh('not_found', 404);
+    if (!handler) return refuseFresh('not_found', 404);
     // The phase gate: before the tenant's readiness, rate limit, keys or data are touched. A
     // phase that cannot be read is not `enabled`.
     if (tenant.phase && !(await isTenantEnabled(tenant.phase))) {
@@ -299,9 +323,8 @@ function fetchFreshEnvironment(
       return refuseFresh('temporarily_unavailable', 503);
     }
     const request = rebuildTenantRequest(raw, context, ingress.layout);
-    return runTenantOperation(tenant.env, (env, execution) =>
-      discovery.fetchAwsDiscovery(request, env, execution)
-    );
+    const serve = handler;
+    return runTenantOperation(tenant.env, (env, execution) => serve(request, env, execution));
   };
   return async (raw) => noStoreUnlessSuccessful(await answer(raw));
 }
