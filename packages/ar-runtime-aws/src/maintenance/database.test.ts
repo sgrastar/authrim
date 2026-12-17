@@ -13,11 +13,13 @@ import {
   adminLookupWriterGrantStatements,
   adminPiiWriterGrantStatements,
   adminRuntimeGrantStatements,
+  adminSettingsReaderGrantStatements,
   assertMaintenanceTls,
   DATABASE_FAMILIES,
   initializeMaintenanceDatabases,
   loadMaintenanceMigrations,
   maintenanceDatabaseUrl,
+  tenantCoreEndUserGrantStatements,
   withMaintenanceLock,
   type MaintenanceSqlClient,
   ADMIN_READER_FAMILIES,
@@ -449,6 +451,7 @@ describe('optional admin database family', () => {
       '005_consolidate_admin_schema.sql',
       '006_log_iceberg_outbox_neighbours_index.sql',
       '007_admin_coordination_identifier_write_ban.sql',
+      '008_admin_coordination_tenant_runtime_bootstrap.sql',
     ]);
     expect(schema.digest).toMatch(/^[a-f0-9]{64}$/u);
     expect(schema.sql).toContain('CREATE TABLE admin_users');
@@ -1442,6 +1445,154 @@ describe('optional admin database family', () => {
       ).toBe(false);
     });
   });
+
+  describe('tenant runtime reader roles', () => {
+    const tenantRuntimeReaders = {
+      coreEndUser: {
+        user: 'test_core_end_user',
+        password: 'e'.repeat(43),
+        connectionString:
+          'postgresql://test_core_end_user:password@db.example/core?sslmode=verify-full',
+      },
+      settingsReader: {
+        user: 'test_admin_settings_reader',
+        password: 'f'.repeat(43),
+        connectionString:
+          'postgresql://test_admin_settings_reader:password@db.example/admin?sslmode=verify-full',
+      },
+    };
+    const run = async (
+      readers: typeof tenantRuntimeReaders = tenantRuntimeReaders,
+      master = masterOf()
+    ) => {
+      const clients = FOUR.map((family) => targetFor(family));
+      await initializeMaintenanceDatabases({
+        master,
+        initializationId,
+        databases: withAdmin,
+        migrations: migrationsWithAdmin,
+        adminRuntime,
+        adminReaders,
+        tenantRuntimeReaders: readers,
+        clientFactory: pick(clients),
+      });
+      const sqlOf = (client: MaintenanceSqlClient) =>
+        vi.mocked(client.query).mock.calls.map(([sql]) => sql);
+      return { master: sqlOf(master), core: sqlOf(clients[0]), admin: sqlOf(clients[3]) };
+    };
+    const lastGrants = (sql: string[]) => sql.slice(sql.lastIndexOf('BEGIN') + 1, -1);
+
+    it('creates both roles once, with CONNECT on their own database, and SELECT-only grants', async () => {
+      const { master, core, admin } = await run();
+      for (const [role, database, password] of [
+        ['test_core_end_user', 'test_core', 'e'],
+        ['test_admin_settings_reader', 'test_admin', 'f'],
+      ] as const) {
+        expect(master).toContain(
+          `CREATE ROLE "${role}" LOGIN PASSWORD '${password.repeat(43)}' NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS`
+        );
+        expect(master).toContain(`COMMENT ON ROLE "${role}" IS '${marker}'`);
+        expect(master.filter((sql) => sql.includes(`TO "${role}"`))).toEqual([
+          `GRANT CONNECT ON DATABASE "${database}" TO "${role}"`,
+        ]);
+        expect(master.some((sql) => sql.startsWith(`GRANT "${role}"`))).toBe(false);
+      }
+      expect(lastGrants(core)).toEqual(tenantCoreEndUserGrantStatements('test_core_end_user'));
+      expect(lastGrants(admin)).toEqual(
+        adminSettingsReaderGrantStatements('test_admin_settings_reader')
+      );
+    });
+
+    it('re-applies the grants on a re-run without creating either role again', async () => {
+      const existing = masterOf({ existing: true });
+      const roles = vi.mocked(existing.query).getMockImplementation();
+      if (!roles) throw new Error('master_without_implementation');
+      vi.mocked(existing.query).mockImplementation(async (sql: string, values?: unknown[]) => {
+        const result = await roles(sql, values);
+        if (!sql.includes('FROM pg_roles')) return result;
+        const rows = [
+          ...result.rows,
+          { name: 'test_core_end_user', marker, safe: true },
+          { name: 'test_admin_settings_reader', marker, safe: true },
+        ];
+        return { rows, rowCount: rows.length };
+      });
+      const clients = FOUR.map((family) => targetFor(family, { initialized: true }));
+      await initializeMaintenanceDatabases({
+        master: existing,
+        initializationId,
+        databases: withAdmin,
+        migrations: migrationsWithAdmin,
+        adminRuntime,
+        adminReaders,
+        tenantRuntimeReaders,
+        clientFactory: pick(clients),
+      });
+      const master = vi.mocked(existing.query).mock.calls.map(([sql]) => sql);
+      expect(master.some((sql) => sql.startsWith('CREATE'))).toBe(false);
+      expect(master).toContain('GRANT CONNECT ON DATABASE "test_core" TO "test_core_end_user"');
+      expect(master).toContain(
+        'GRANT CONNECT ON DATABASE "test_admin" TO "test_admin_settings_reader"'
+      );
+      const core = vi.mocked(clients[0].query).mock.calls.map(([sql]) => sql);
+      expect(lastGrants(core)).toEqual(tenantCoreEndUserGrantStatements('test_core_end_user'));
+    });
+
+    it.each([
+      [
+        'an end-user role not named <database>_end_user',
+        { coreEndUser: { user: 'test_core_reader_two' } },
+      ],
+      ['an end-user role equal to the Core reader', { coreEndUser: { user: 'test_core_reader' } }],
+      ['an end-user role equal to its owner', { coreEndUser: { user: 'test_core' } }],
+      [
+        'a settings reader equal to the Admin runtime role',
+        { settingsReader: { user: 'test_admin_runtime' } },
+      ],
+      [
+        'a settings reader on the Core database',
+        { settingsReader: { user: 'test_core_settings_reader' } },
+      ],
+      ['a short password', { settingsReader: { password: 'f'.repeat(42) } }],
+    ])('refuses %s before any query', async (_label, change) => {
+      const master = masterOf();
+      const readers = {
+        coreEndUser: {
+          ...tenantRuntimeReaders.coreEndUser,
+          ...('coreEndUser' in change ? change.coreEndUser : {}),
+        },
+        settingsReader: {
+          ...tenantRuntimeReaders.settingsReader,
+          ...('settingsReader' in change ? change.settingsReader : {}),
+        },
+      };
+      await expect(run(readers, master)).rejects.toThrow('aws_database_initialization_invalid');
+      expect(master.query).not.toHaveBeenCalled();
+    });
+
+    it('refuses the readers without the Admin family, and a name already used by a foreign role', async () => {
+      const master = masterOf();
+      await expect(
+        initializeMaintenanceDatabases({
+          master,
+          initializationId,
+          databases: dbs,
+          migrations,
+          tenantRuntimeReaders,
+        })
+      ).rejects.toThrow('aws_database_initialization_invalid');
+      expect(master.query).not.toHaveBeenCalled();
+      const foreign = masterOf({
+        readerRole: { name: 'test_admin_settings_reader', marker: 'somebody-else', safe: true },
+      });
+      await expect(run(tenantRuntimeReaders, foreign)).rejects.toThrow(
+        'aws_database_initialization_invalid'
+      );
+      expect(
+        vi.mocked(foreign.query).mock.calls.some(([sql]) => /CREATE|REVOKE|GRANT/u.test(sql))
+      ).toBe(false);
+    });
+  });
 });
 
 describe('admin reader role names', () => {
@@ -1451,5 +1602,11 @@ describe('admin reader role names', () => {
       expect(`_${family}_reader`.length).toBeLessThanOrEqual('_admin_runtime'.length);
     const prefix = `a${'b'.repeat(48)}`;
     expect(`${prefix}_core_reader`.length).toBeLessThanOrEqual(63);
+  });
+  it('keep the tenant runtime readers within 63 characters for every prefix setup generates', () => {
+    // setup-execution-plan.mjs: `authrim_dr_` and at most 30 more characters.
+    const prefix = `authrim_dr_${'x'.repeat(30)}`;
+    for (const name of [`${prefix}_core_end_user`, `${prefix}_admin_settings_reader`])
+      expect(name.length).toBeLessThanOrEqual(63);
   });
 });

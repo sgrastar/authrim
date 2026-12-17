@@ -36,6 +36,11 @@ export type AwsKeyRuntimePortsOptions = (
   /** Tenants whose opened state is kept; the least recently used is dropped beyond it. */
   maxCachedTenants?: number;
   now?: () => number;
+  /**
+   * `exclude_request_object_encryption` drops request object encryption keys from the `oidc`
+   * public set (see `withoutRequestObjectEncryptionKeys`); `none` (default) serves them.
+   */
+  publicSetFilter?: 'none' | 'exclude_request_object_encryption';
 };
 
 interface CacheEntry {
@@ -167,5 +172,24 @@ export function createAwsKeyRuntimePorts(options: AwsKeyRuntimePortsOptions): Ke
     return started;
   }
 
-  return createKeyRuntimePortsFromState(load, { now });
+  const ports = createKeyRuntimePortsFromState(load, { now });
+  return options.publicSetFilter === 'exclude_request_object_encryption'
+    ? withoutRequestObjectEncryptionKeys(ports)
+    : ports;
+}
+
+/**
+ * The ports with request object encryption keys removed from the `oidc` public set: every JWK
+ * whose `use` is `enc` (the state always marks those keys so). Signing keys, the `rsa-signing`
+ * set, secrets and the set's revision and digest are passed through unchanged.
+ */
+export function withoutRequestObjectEncryptionKeys(ports: KeyRuntimePorts): KeyRuntimePorts {
+  return {
+    ...ports,
+    async getPublicKeys(input) {
+      const result = await ports.getPublicKeys(input);
+      if (input.set !== 'oidc') return result;
+      return { ...result, keys: result.keys.filter((jwk) => jwk.use !== 'enc') };
+    },
+  };
 }

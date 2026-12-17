@@ -36,6 +36,22 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
   };
 });
 
+/** A surface that mounts discovery only; each case lists the features it mounts. */
+function surfaceMounting(features: NonNullable<Env['OIDC_PROTOCOL_SURFACE']>['features']) {
+  return {
+    version: 2,
+    endpoints: ['discovery', 'jwks', 'webfinger'],
+    grantTypes: [],
+    responseTypes: [],
+    responseModes: [],
+    subjectTypes: ['public'],
+    tokenEndpointAuthMethods: [],
+    requestObjects: { byValue: false },
+    logout: [],
+    features,
+  } as NonNullable<Env['OIDC_PROTOCOL_SURFACE']>;
+}
+
 let app: Hono<{ Bindings: Env }>;
 let env: Env;
 let keys: { publicKey: CryptoKey; privateKey: CryptoKey };
@@ -92,7 +108,7 @@ describe('/authorize request-object jwks_uri hook (A0)', () => {
   });
 
   it('refuses before any fetch on a surface that does not mount client jwks_uri', async () => {
-    env.OIDC_PROTOCOL_SURFACE = { version: 1, unmounted: ['client_jwks_uri'] };
+    env.OIDC_PROTOCOL_SURFACE = surfaceMounting([]);
     const response = await signedRequest({});
     expect(response.status).toBe(400);
     expect(await response.json()).toEqual({
@@ -103,7 +119,7 @@ describe('/authorize request-object jwks_uri hook (A0)', () => {
   });
 
   it('keeps fetching on a surface that mounts it', async () => {
-    env.OIDC_PROTOCOL_SURFACE = { version: 1, unmounted: [] };
+    env.OIDC_PROTOCOL_SURFACE = surfaceMounting(['client_jwks_uri']);
     fetchMock.mockRejectedValueOnce(new Error('down'));
     const response = await signedRequest({});
     expect(fetchMock).toHaveBeenCalledTimes(1);

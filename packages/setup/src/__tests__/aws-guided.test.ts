@@ -69,6 +69,7 @@ interface Steps {
   enrolled: boolean;
   closed: boolean;
   finalized: string;
+  tenant: string;
 }
 
 interface Setup {
@@ -105,6 +106,7 @@ function harness(root: string, setup: Setup = {}) {
     enrolled: false,
     closed: false,
     finalized: 'absent',
+    tenant: 'absent',
     ...setup.steps,
   };
   const principal = setup.principal ?? ROLE;
@@ -126,6 +128,8 @@ function harness(root: string, setup: Setup = {}) {
     'Use this account': 'use',
     'MFA device serial': MFA_SERIAL,
     'Console host name': 'console.example.com',
+    'Issuer host name': 'console.example.com',
+    'Login screen host name': 'console.example.com',
     'Database engine': 'postgresql',
     'E-mail address of the first administrator': 'admin@example.com',
     'Create these resources now': true,
@@ -177,6 +181,7 @@ function harness(root: string, setup: Setup = {}) {
                 enrolled: steps.enrolled,
                 closed: steps.closed,
                 finalized: steps.finalized,
+                tenant: steps.tenant,
               },
             })
           : blocked('aws_setup_guided_not_configured');
@@ -225,6 +230,17 @@ function harness(root: string, setup: Setup = {}) {
         return ok({ status: 'domain-status', certificates: { regional: status, global: status } });
       }
       case 'run':
+        // The sign-in side: the run without --through, after the administrator.
+        if (!args.includes('--through')) {
+          for (const event of [
+            { stage: 'tenant-bootstrap', status: 'running' },
+            { stage: 'tenant-ready', status: 'complete' },
+          ])
+            call.onProgress?.(event);
+          steps.tenant = 'complete';
+          return ok({ status: 'complete', stage: 'tenant-ready', name: 'prod' });
+        }
+        expect(args[args.indexOf('--through') + 1]).toBe('console-ready');
         steps.console = 'inProgress';
         for (const event of setup.progressOnRun ?? [
           { stage: 'bootstrap', status: 'running' },
@@ -427,6 +443,13 @@ describe('aws init', () => {
       'close-admin',
       'finalize',
       'status',
+      // The sign-in side last: the rest of the run, after the administrator.
+      'run',
+    ]);
+    const runs = h.calls.filter((call) => call.sub === 'run').map((call) => call.args);
+    expect(runs).toEqual([
+      ['--name', 'prod', '--through', 'console-ready'],
+      ['--name', 'prod'],
     ]);
     // The build commands are the ones the engine's own package script uses.
     expect(
@@ -442,10 +465,20 @@ describe('aws init', () => {
       region: 'ap-northeast-1',
       bootstrapProfile: 'admin',
       consoleOrigin: 'https://console.example.com',
+      issuerOrigin: 'https://console.example.com',
+      loginUiOrigin: 'https://console.example.com',
       webAdapterLayerVersion: DEFAULT_WEB_ADAPTER_LAYER_VERSION,
       database: 'postgresql',
       caBundlePath: join(root, '.authrim/aws/prod/rds-ca.pem'),
     });
+    // The host choice is said to be permanent before the confirmation that creates anything.
+    const said = h.text();
+    expect(said).toContain('The host choice is permanent for this environment');
+    expect(said).toContain('A disaster-recovery twin of this environment must use the same hosts');
+    expect(said.indexOf('The host choice is permanent')).toBeLessThan(
+      said.indexOf('Certificates and DNS records are created automatically')
+    );
+    expect(h.spinnerTexts).toContain('The sign-in side is ready.');
     expect(h.fetches).toEqual([
       'https://truststore.pki.rds.amazonaws.com/ap-northeast-1/ap-northeast-1-bundle.pem',
     ]);
@@ -497,6 +530,121 @@ describe('aws init', () => {
     // Once the distribution exists, the host's own record is shown while run waits for DNS.
     expect(text).toContain('Create this record so that console.example.com reaches it');
     expect(text).toMatch(/console\.example\.com\s+CNAME\s+dxyz\.cloudfront\.net/u);
+  });
+
+  it('asks for the issuer and login screen hosts, sends them to derive and writes both origins', async () => {
+    const h = harness(root, {
+      answers: {
+        'Issuer host name': 'Auth.Example.com',
+        'Login screen host name': 'login.example.com',
+      },
+    });
+    expect(await h.execute()).toBe(0);
+    const issuer = h.asked.findIndex((message) => message.startsWith('Issuer host name'));
+    const login = h.asked.findIndex((message) => message.startsWith('Login screen host name'));
+    const consoleHost = h.asked.findIndex((message) => message.startsWith('Console host name'));
+    expect(consoleHost).toBeGreaterThanOrEqual(0);
+    expect(issuer).toBeGreaterThan(consoleHost);
+    expect(login).toBeGreaterThan(issuer);
+    const derive = h.calls.filter((call) => call.sub === 'derive').at(-1);
+    expect(derive?.args.slice(-6)).toEqual([
+      '--console-host',
+      'console.example.com',
+      '--issuer-host',
+      'auth.example.com',
+      '--login-host',
+      'login.example.com',
+    ]);
+    expect(JSON.parse(h.answersContent())).toMatchObject({
+      consoleOrigin: 'https://console.example.com',
+      issuerOrigin: 'https://auth.example.com',
+      loginUiOrigin: 'https://login.example.com',
+    });
+    expect(h.text()).toContain('Issuer: https://auth.example.com');
+    expect(h.text()).toContain('Login screen: https://login.example.com');
+  });
+
+  it('takes the hosts from --issuer-host and --login-host without asking', async () => {
+    const h = harness(root);
+    expect(
+      await h.execute({ issuerHost: 'auth.example.com', loginHost: 'login.example.com' })
+    ).toBe(0);
+    expect(h.asked.some((message) => message.startsWith('Issuer host name'))).toBe(false);
+    expect(h.asked.some((message) => message.startsWith('Login screen host name'))).toBe(false);
+    expect(JSON.parse(h.answersContent())).toMatchObject({
+      issuerOrigin: 'https://auth.example.com',
+      loginUiOrigin: 'https://login.example.com',
+    });
+  });
+
+  it('refuses the login screen on the console host without the issuer, before anything is written', async () => {
+    const h = harness(root);
+    expect(
+      await h.execute({ issuerHost: 'auth.example.com', loginHost: 'console.example.com' })
+    ).toBe(2);
+    expect(h.text()).toContain(
+      'The login screen can share the console host only when the issuer is on that host too'
+    );
+    expect(h.subs().filter((sub) => MUTATING.includes(sub))).toEqual([]);
+    const malformed = harness(root);
+    expect(await malformed.execute({ issuerHost: 'https://auth.example.com' })).toBe(2);
+    expect(malformed.text()).toContain('Enter a host name such as console.example.com.');
+    expect(malformed.subs().filter((sub) => MUTATING.includes(sub))).toEqual([]);
+  });
+
+  it('prints the records of every manual host, and says the later login host gets its address later', async () => {
+    const pending = { global: 'PENDING_VALIDATION' };
+    const domain = (distributions: boolean) => ({
+      ok: true as const,
+      value: {
+        status: 'manual',
+        host: 'console.example.com',
+        certificates: { regional: 'PENDING_VALIDATION', global: 'PENDING_VALIDATION' },
+        records: [],
+        hosts: [
+          {
+            host: 'console.example.com',
+            roles: ['admin', 'issuer'],
+            mode: 'manual',
+            certificates: pending,
+            records: [
+              { name: '_a.console.example.com', type: 'CNAME', value: '_a.acm-validations.aws' },
+              ...(distributions
+                ? [{ name: 'console.example.com', type: 'CNAME', value: 'd1.cloudfront.net' }]
+                : []),
+            ],
+          },
+          {
+            host: 'login.example.com',
+            roles: ['login'],
+            mode: 'manual',
+            certificates: pending,
+            records: [
+              { name: '_c.login.example.com', type: 'CNAME', value: '_c.acm-validations.aws' },
+            ],
+            pending: 'login_host_pending',
+          },
+        ],
+      },
+    });
+    const h = harness(root, {
+      dns: 'manual',
+      answers: { 'Login screen host name': 'login.example.com' },
+      scripted: { domain: [domain(false), domain(true)] },
+      progressOnRun: [
+        { stage: 'console-dns', status: 'running' },
+        { stage: 'hosts-dns', status: 'waiting' },
+      ],
+    });
+    expect(await h.execute()).toBe(0);
+    const text = h.text();
+    expect(text).toContain('No Route 53 zone for console.example.com, login.example.com');
+    expect(text).toMatch(/_a\.console\.example\.com\s+CNAME\s+_a\.acm-validations\.aws/u);
+    expect(text).toMatch(/_c\.login\.example\.com\s+CNAME\s+_c\.acm-validations\.aws/u);
+    expect(text).toContain('The login host login.example.com gets its certificate now.');
+    // The address records once the distributions exist: the console host's, not the later one's.
+    expect(text).toContain('Create these records so that each host reaches its distribution');
+    expect(text).toMatch(/console\.example\.com\s+CNAME\s+d1\.cloudfront\.net/u);
   });
 
   it('creates nothing at all when the final confirmation is declined', async () => {
@@ -561,7 +709,11 @@ describe('aws init', () => {
       });
       expect(await h.execute()).toBe(0);
       expect(h.subs()).not.toContain('issue-admin');
-      expect(h.subs()).not.toContain('run');
+      // Only the sign-in side's run, after the administrator steps.
+      expect(h.calls.filter((call) => call.sub === 'run').map((call) => call.args)).toEqual([
+        ['--name', 'prod'],
+      ]);
+      expect(h.subs().at(-1)).toBe('run');
       expect(h.subs()).not.toContain('signing-keys');
       expect(h.text()).toContain('cannot be shown again');
       expect(h.subs()).toContain('close-admin');
@@ -600,6 +752,7 @@ describe('aws init', () => {
       expect(h.subs().filter((sub) => !['status'].includes(sub))).toEqual([
         'close-admin',
         'finalize',
+        'run',
       ]);
       expect(h.calls.find((call) => call.sub === 'finalize')?.args).toContain('settings');
     });
@@ -615,10 +768,35 @@ describe('aws init', () => {
           enrolled: true,
           closed: true,
           finalized: 'complete',
+          tenant: 'complete',
         },
       });
       expect(await h.execute()).toBe(0);
       expect(h.subs()).toEqual(['status']);
+      expect(h.text()).toContain('Setup complete');
+    });
+
+    it('after the administrator steps: only prepares the sign-in side, and says where it stands', async () => {
+      const h = harness(root, {
+        steps: {
+          configured: true,
+          run: 'complete',
+          console: 'complete',
+          signingKeys: true,
+          issueAdmin: true,
+          enrolled: true,
+          closed: true,
+          finalized: 'complete',
+          tenant: 'blocked',
+        },
+      });
+      expect(await h.execute()).toBe(0);
+      expect(h.asked).toContain('Continue from here');
+      expect(h.text()).toMatch(/Sign-in side ready: .*stopped/u);
+      expect(h.calls.filter((call) => call.sub !== 'status')).toEqual([
+        { sub: 'run', args: ['--name', 'prod'] },
+      ]);
+      expect(h.spinnerTexts).toContain('Preparing the sign-in side...');
       expect(h.text()).toContain('Setup complete');
     });
 
@@ -712,7 +890,10 @@ describe('aws init', () => {
         answers: { 'Sign in again': 'again' },
       });
       expect(await h.execute()).toBe(0);
-      expect(h.subs().filter((sub) => sub === 'run')).toHaveLength(2);
+      const consoleRuns = h.calls.filter(
+        (call) => call.sub === 'run' && call.args.includes('--through')
+      );
+      expect(consoleRuns).toHaveLength(2);
       expect(h.text()).toContain('not signed in');
       expect(h.asked.some((message) => message.includes('aws login --profile admin'))).toBe(true);
     });
@@ -806,6 +987,7 @@ describe('which Admin API writes are enabled', () => {
     enrolled: true,
     closed: true,
     finalized: 'complete',
+    tenant: 'complete',
   };
   beforeAll(async () => {
     await initI18n('en');

@@ -24,7 +24,8 @@ const reader = createAwsSdkAssetReader(process.env.AWS_REGION);
 
 /** The API function's handler (API Gateway HTTP API v2 events only). */
 function apiHandler() {
-  // AUTHRIM_AWS_DEPLOYMENT_KIND set: a fresh environment (console only). Any value other than
+  // AUTHRIM_AWS_DEPLOYMENT_KIND set: a fresh environment (the console, and the tenant runtime when
+  // its manifest has the `oidc` block). Any value other than
   // `fresh_environment`, an issuer origin or a replication configuration beside it is refused when
   // the first request loads the deployment; the restored-tenant parser refuses the variable too.
   const lambda =
@@ -38,8 +39,9 @@ function apiHandler() {
               reader,
             });
             return {
-              tenants: [],
+              tenants: loaded.tenant ? [loaded.tenant] : [],
               platformAdmin: loaded.platformAdmin,
+              ...(loaded.freshIngress ? { freshIngress: loaded.freshIngress } : {}),
               close: () => loaded.close(),
             };
           },
@@ -76,6 +78,8 @@ function adminTaskHandler() {
           loadAwsFreshEnvironment(input, {
             createDatabase: createAwsAdminTaskDatabase,
             createStateDb: createAwsAdminTaskStateDb,
+            // The admin task serves no tenant request.
+            withoutTenant: true,
           }),
       });
       if (!loaded.transientState) {

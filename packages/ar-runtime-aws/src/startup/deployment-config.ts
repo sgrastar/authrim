@@ -11,6 +11,10 @@ import {
 } from '@authrim/ar-lib-core/services/deployment-replication/writer';
 import { assertReplicationSecret } from '@authrim/ar-lib-core/services/deployment-replication/transport';
 import { parseTombstoneHmacKeyring } from '@authrim/ar-lib-core/services/tombstone-hmac-keyring';
+import { TOKEN_FAMILY_ID_INVALID, tokenFamilyIds } from '@authrim/ar-lib-core/utils/token-family';
+import { buildAwsHostMap } from '../ingress/host-map';
+import { KMS_KEY_ARN } from '../keys/kms-data-keys';
+import { AWS_RUNTIME_STAGE, isAwsRuntimeStage, type AwsRuntimeStage } from '../stage';
 
 export interface AwsS3ObjectPin {
   key: string;
@@ -121,6 +125,24 @@ export interface AwsSamlDeploymentSecrets {
    * and never changed. A restored tenant's loader refuses it.
    */
   adminAuditLogStore?: AwsAdminAuditLogStore;
+  /**
+   * A fresh environment with the Admin database only, both or neither: the tenant runtime's
+   * SELECT-only login roles, `<core database>_end_user` (every Core manifest table) and
+   * `<admin database>_settings_reader` (settings documents and coordination rows). A secret
+   * written before they existed has neither. Never an owner user, never another served role's
+   * user; a restored tenant's loader refuses either.
+   */
+  tenantCoreEndUserDatabaseUrl?: string;
+  adminSettingsReaderDatabaseUrl?: string;
+  /**
+   * A fresh environment only, both or neither: the login UI server's shared secret (the API
+   * verifies the statements it signs) and the CloudFront origin-verify secret of the login UI's
+   * own origin (base64url, 43-128 characters each, different from each other and from
+   * adminIngressVerifySecret). Required, with the two tenant runtime readers, when the manifest
+   * has its `oidc` block. A restored tenant's loader refuses either.
+   */
+  loginUiProxySecret?: string;
+  loginUiOriginVerifySecret?: string;
   flowHmacSecret: string;
   lookupReadKeys: LoadActivatedAwsSamlTenantInput['awsLookupReadKeys'];
   replicationWriterSecret?: string;
@@ -161,7 +183,33 @@ export interface AwsFreshEnvironmentManifest {
   formatVersion: 1;
   environmentName: string;
   adminApi: AwsAdminApiConfig;
+  /** Absent: the console only. Present: the tenant runtime of tenant `default` too. */
+  oidc?: AwsFreshOidcManifest;
 }
+
+/**
+ * The tenant runtime of a fresh environment, recorded once by setup: its three public origins
+ * (the host layout, permanent for the environment), the deployment token family, the KMS key that
+ * wraps its signing-key state and the runtime stage it was set up for.
+ */
+export interface AwsFreshOidcManifest {
+  formatVersion: 1;
+  tenantId: 'default';
+  issuerOrigin: string;
+  loginUiOrigin: string;
+  /** Must be the Admin API's origin (`adminApi.origin`). */
+  adminUiOrigin: string;
+  /** AUTHRIM_TOKEN_FAMILY_ID: strictly validated; never `unset`. */
+  tokenFamilyId: string;
+  keyState: { kmsKeyArn: string };
+  /** Must be the stage this build serves. */
+  stage: AwsRuntimeStage;
+}
+
+/** The manifest's token family id is not a valid AUTHRIM_TOKEN_FAMILY_ID. */
+export { TOKEN_FAMILY_ID_INVALID };
+/** The manifest was written for another runtime stage than this build serves. */
+export const AWS_RUNTIME_STAGE_MISMATCH = 'aws_runtime_stage_mismatch';
 
 export const MAX_AWS_STARTUP_ASSET_BYTES = 256 * 1024 * 1024;
 export const MAX_AWS_STARTUP_MANIFEST_BYTES = 2 * 1024 * 1024;
@@ -337,6 +385,14 @@ export function parseAwsSamlDeploymentSecrets(
       ...(Object.hasOwn(value, 'controlDatabaseOwnerUrl') ? ['controlDatabaseOwnerUrl'] : []),
       ...(Object.hasOwn(value, 'adminAuditLogStore') ? ['adminAuditLogStore'] : []),
       ...(Object.hasOwn(value, 'replicationWriterSecret') ? ['replicationWriterSecret'] : []),
+      ...(Object.hasOwn(value, 'tenantCoreEndUserDatabaseUrl')
+        ? ['tenantCoreEndUserDatabaseUrl']
+        : []),
+      ...(Object.hasOwn(value, 'adminSettingsReaderDatabaseUrl')
+        ? ['adminSettingsReaderDatabaseUrl']
+        : []),
+      ...(Object.hasOwn(value, 'loginUiProxySecret') ? ['loginUiProxySecret'] : []),
+      ...(Object.hasOwn(value, 'loginUiOriginVerifySecret') ? ['loginUiOriginVerifySecret'] : []),
     ]);
     if (Object.hasOwn(value, 'adminAuditLogStore'))
       value.adminAuditLogStore = parseAwsAdminAuditLogStore(value.adminAuditLogStore);
@@ -344,6 +400,24 @@ export function parseAwsSamlDeploymentSecrets(
       Object.hasOwn(value, 'adminIngressVerifySecret') &&
       (typeof value.adminIngressVerifySecret !== 'string' ||
         !/^[A-Za-z0-9_-]{43,128}$/u.test(value.adminIngressVerifySecret))
+    )
+      invalid();
+    // The login UI secrets: both or neither, each the ingress secret's shape, only in a fresh
+    // environment's secret, and no two of the three CloudFront-facing secrets the same.
+    if (
+      Object.hasOwn(value, 'loginUiProxySecret') !==
+        Object.hasOwn(value, 'loginUiOriginVerifySecret') ||
+      (Object.hasOwn(value, 'loginUiProxySecret') &&
+        (!Object.hasOwn(value, 'adminIngressVerifySecret') ||
+          typeof value.loginUiProxySecret !== 'string' ||
+          typeof value.loginUiOriginVerifySecret !== 'string' ||
+          !/^[A-Za-z0-9_-]{43,128}$/u.test(value.loginUiProxySecret) ||
+          !/^[A-Za-z0-9_-]{43,128}$/u.test(value.loginUiOriginVerifySecret) ||
+          new Set([
+            value.adminIngressVerifySecret,
+            value.loginUiProxySecret,
+            value.loginUiOriginVerifySecret,
+          ]).size !== 3))
     )
       invalid();
     // The same shape setup generates for LOGGING_CURSOR_HMAC_SECRET (base64url, 32+ characters).
@@ -363,6 +437,18 @@ export function parseAwsSamlDeploymentSecrets(
         Object.hasOwn(value, 'tombstoneHmacKeyring') ||
       (Object.hasOwn(value, 'adminPiiWriterDatabaseUrl') &&
         !Object.hasOwn(value, 'adminLookupWriterDatabaseUrl'))
+    )
+      invalid();
+    // Both or neither, only beside the Admin database and its readers, and only in a fresh
+    // environment's secret (the one that has the console ingress secret).
+    if (
+      Object.hasOwn(value, 'tenantCoreEndUserDatabaseUrl') !==
+        Object.hasOwn(value, 'adminSettingsReaderDatabaseUrl') ||
+      (Object.hasOwn(value, 'tenantCoreEndUserDatabaseUrl') &&
+        (!Object.hasOwn(value, 'adminDatabaseUrl') ||
+          !Object.hasOwn(value, 'adminDatabaseOwnerUrl') ||
+          !Object.hasOwn(value, 'adminCoreDatabaseUrl') ||
+          !Object.hasOwn(value, 'adminIngressVerifySecret')))
     )
       invalid();
     if (Object.hasOwn(value, 'tombstoneHmacKeyring')) {
@@ -415,6 +501,12 @@ export function parseAwsSamlDeploymentSecrets(
         : []),
       ...(Object.hasOwn(value, 'controlDatabaseUrl') ? [value.controlDatabaseUrl] : []),
       ...(Object.hasOwn(value, 'controlDatabaseOwnerUrl') ? [value.controlDatabaseOwnerUrl] : []),
+      ...(Object.hasOwn(value, 'tenantCoreEndUserDatabaseUrl')
+        ? [value.tenantCoreEndUserDatabaseUrl]
+        : []),
+      ...(Object.hasOwn(value, 'adminSettingsReaderDatabaseUrl')
+        ? [value.adminSettingsReaderDatabaseUrl]
+        : []),
     ])
       assertAwsDatabaseTlsUrl(url);
     const generations = new Set<number>();
@@ -445,7 +537,13 @@ export function parseAwsFreshEnvironmentManifest(raw: string): AwsFreshEnvironme
   try {
     if (new TextEncoder().encode(raw).byteLength > MAX_AWS_STARTUP_MANIFEST_BYTES) invalid();
     const value = JSON.parse(raw) as AwsFreshEnvironmentManifest;
-    exact(value, ['kind', 'formatVersion', 'environmentName', 'adminApi']);
+    exact(value, [
+      'kind',
+      'formatVersion',
+      'environmentName',
+      'adminApi',
+      ...(Object.hasOwn(value, 'oidc') ? ['oidc'] : []),
+    ]);
     if (
       value.kind !== AWS_FRESH_ENVIRONMENT_KIND ||
       value.formatVersion !== 1 ||
@@ -454,10 +552,75 @@ export function parseAwsFreshEnvironmentManifest(raw: string): AwsFreshEnvironme
     )
       invalid();
     value.adminApi = normalizeAwsAdminApiConfig(value.adminApi);
+    if (Object.hasOwn(value, 'oidc'))
+      value.oidc = parseFreshOidcManifest(value.oidc, value.adminApi);
     return value;
+  } catch (error) {
+    // The two refusals a setup mistake can cause are named; every other one is not.
+    if (
+      error instanceof Error &&
+      (error.message === TOKEN_FAMILY_ID_INVALID || error.message === AWS_RUNTIME_STAGE_MISMATCH)
+    )
+      throw error;
+    return invalid();
+  }
+}
+
+/** An HTTPS origin exactly as `URL.origin` writes it: no path, query, fragment or credentials. */
+function assertHttpsOrigin(value: unknown): asserts value is string {
+  if (typeof value !== 'string' || value.length > 2048) invalid();
+  let url: URL;
+  try {
+    url = new URL(value);
   } catch {
     return invalid();
   }
+  if (url.protocol !== 'https:' || url.origin !== value || url.username || url.password) invalid();
+}
+
+/**
+ * The `oidc` block: exact keys, three HTTPS origins forming an accepted host layout with the
+ * console at the Admin API's origin, a valid token family id (TOKEN_FAMILY_ID_INVALID) and the
+ * stage this build serves (AWS_RUNTIME_STAGE_MISMATCH). Returned unchanged, so its canonical
+ * bytes are the stored ones.
+ */
+function parseFreshOidcManifest(raw: unknown, adminApi: AwsAdminApiConfig): AwsFreshOidcManifest {
+  const value = raw as AwsFreshOidcManifest;
+  exact(value, [
+    'formatVersion',
+    'tenantId',
+    'issuerOrigin',
+    'loginUiOrigin',
+    'adminUiOrigin',
+    'tokenFamilyId',
+    'keyState',
+    'stage',
+  ]);
+  exact(value.keyState, ['kmsKeyArn']);
+  if (value.formatVersion !== 1 || value.tenantId !== 'default') invalid();
+  assertHttpsOrigin(value.issuerOrigin);
+  assertHttpsOrigin(value.loginUiOrigin);
+  assertHttpsOrigin(value.adminUiOrigin);
+  if (value.adminUiOrigin !== adminApi.origin) invalid();
+  try {
+    buildAwsHostMap({
+      issuerOrigin: value.issuerOrigin,
+      loginUiOrigin: value.loginUiOrigin,
+      adminUiOrigin: value.adminUiOrigin,
+    });
+  } catch {
+    invalid();
+  }
+  if (typeof value.keyState.kmsKeyArn !== 'string' || !KMS_KEY_ARN.test(value.keyState.kmsKeyArn))
+    invalid();
+  if (
+    typeof value.tokenFamilyId !== 'string' ||
+    tokenFamilyIds({ AUTHRIM_TOKEN_FAMILY_ID: value.tokenFamilyId }).kind !== 'configured'
+  )
+    throw new Error(TOKEN_FAMILY_ID_INVALID);
+  if (!isAwsRuntimeStage(value.stage)) invalid();
+  if (value.stage !== AWS_RUNTIME_STAGE) throw new Error(AWS_RUNTIME_STAGE_MISMATCH);
+  return value;
 }
 
 export function parseAwsSamlDeploymentManifest(raw: string): AwsSamlDeploymentManifest {

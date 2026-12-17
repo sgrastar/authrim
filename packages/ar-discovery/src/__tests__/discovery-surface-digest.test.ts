@@ -46,7 +46,78 @@ describe('discovery surface digest (A0)', () => {
     const bodyFull = await discover(full.env);
     clearDiscoveryMetadataCache();
     const restricted = env({
-      OIDC_PROTOCOL_SURFACE: { version: 1, unmounted: ['client_jwks_uri'] },
+      // A surface that mounts everything the metadata advertises: the document stays the same.
+      OIDC_PROTOCOL_SURFACE: {
+        version: 2,
+        endpoints: [
+          'discovery',
+          'jwks',
+          'webfinger',
+          'authorization',
+          'token',
+          'userinfo',
+          'end_session',
+          'introspection',
+          'revocation',
+          'par',
+          'registration',
+          'device_authorization',
+          'backchannel_authentication',
+          'check_session',
+        ],
+        grantTypes: [
+          'authorization_code',
+          'refresh_token',
+          'implicit',
+          'client_credentials',
+          'urn:ietf:params:oauth:grant-type:device_code',
+          'urn:openid:params:grant-type:ciba',
+          'urn:ietf:params:oauth:grant-type:token-exchange',
+          'urn:ietf:params:oauth:grant-type:jwt-bearer',
+        ],
+        responseTypes: [
+          'code',
+          'id_token',
+          'id_token token',
+          'code id_token',
+          'code token',
+          'code id_token token',
+          'none',
+        ],
+        responseModes: [
+          'query',
+          'fragment',
+          'form_post',
+          'query.jwt',
+          'fragment.jwt',
+          'form_post.jwt',
+          'jwt',
+        ],
+        subjectTypes: ['public', 'pairwise'],
+        tokenEndpointAuthMethods: [
+          'client_secret_basic',
+          'client_secret_post',
+          'private_key_jwt',
+          'none',
+        ],
+        requestObjects: { byValue: true },
+        logout: ['rp_initiated', 'frontchannel', 'backchannel'],
+        features: [
+          'client_jwks_uri',
+          'request_uri_https',
+          'par',
+          'request_object_encryption',
+          'mtls',
+          'pairwise_subject',
+          'token_encryption',
+          'logout_propagation',
+          'dpop',
+          'claims_parameter',
+          'native_sso',
+          'token_exchange',
+          'dynamic_registration',
+        ],
+      },
     });
     const bodyRestricted = await discover(restricted.env);
     expect(bodyRestricted).toBe(bodyFull);
@@ -63,14 +134,20 @@ describe('discovery surface digest (A0)', () => {
     expect(discoveryKey(restricted.put)).not.toBe(discoveryKey(full.put));
   });
 
-  it('serves the same metadata with a malformed surface (no 500, its own cache key)', async () => {
-    const full = env();
-    const bodyFull = await discover(full.env);
-    clearDiscoveryMetadataCache();
+  it('refuses to serve a document for a malformed surface (503, never cached)', async () => {
     const malformed = env({
       OIDC_PROTOCOL_SURFACE: { version: 9 } as unknown as Env['OIDC_PROTOCOL_SURFACE'],
     });
     vi.spyOn(console, 'error').mockImplementation(() => undefined);
-    expect(await discover(malformed.env)).toBe(bodyFull);
+    const app = new Hono<{ Bindings: Env }>();
+    app.get('/.well-known/openid-configuration', discoveryHandler);
+    const response = await app.request('/.well-known/openid-configuration', {}, malformed.env);
+    expect(response.status).toBe(503);
+    expect(response.headers.get('cache-control')).toBe('no-store');
+    expect(await response.json()).toEqual({
+      error: 'temporarily_unavailable',
+      error_description: 'oidc_protocol_surface_invalid',
+    });
+    expect(malformed.put).not.toHaveBeenCalled();
   });
 });

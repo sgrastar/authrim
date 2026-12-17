@@ -35,6 +35,8 @@ import {
   DEFAULT_GUIDED_WRITES,
   DEFAULT_WEB_ADAPTER_LAYER_VERSION,
   deriveArguments,
+  factHosts,
+  GUIDED_CONSOLE_READY_STAGE,
   GUIDED_PRINCIPAL,
   GUIDED_PROFILE,
   DNS_POLL_MS,
@@ -43,21 +45,24 @@ import {
   GUIDED_BUILD_STEPS,
   GUIDED_WAIT_LIMIT_MS,
   guidedDnsFacts,
+  guidedManualHosts,
   guidedRemainingSteps,
   guidedSummaryTable,
   guidedWebBlockedGroup,
   hostRecordRows,
   LOGIN_REQUIRED,
+  manualRecordRows,
   MFA_INVALID,
   MFA_REQUIRED,
   NOT_CONFIGURED,
+  pendingLoginHosts,
   plainText,
   PROCESS_FAILED,
   readAdminState,
   readGuidedProgress,
   readIssuedLink,
-  recordRows,
   resolveFinalizeWrites,
+  resolveGuidedHosts,
   RUN_TIMEOUT,
   savedGuidedFacts,
   shouldAskForRecordsAgain,
@@ -75,8 +80,15 @@ const ACCOUNT_ID = /^\d{12}$/u;
 export const BUILD_STOP_GRACE_MS = 10_000;
 const INPUT_KEYS = ['name', 'profile', 'region', 'host', 'database', 'email'] as const;
 const writesOf = (input: NewEnvironmentInput) => input.writes ?? DEFAULT_GUIDED_WRITES;
+/** The issuer and login hosts with their defaults filled in (an omitted one is its default). */
+const hostsOf = (input: NewEnvironmentInput) => {
+  const hosts = resolveGuidedHosts(input);
+  return `${hosts.issuerHost} ${hosts.loginHost}`;
+};
 const sameInput = (left: NewEnvironmentInput, right: NewEnvironmentInput) =>
-  INPUT_KEYS.every((key) => left[key] === right[key]) && writesOf(left) === writesOf(right);
+  INPUT_KEYS.every((key) => left[key] === right[key]) &&
+  hostsOf(left) === hostsOf(right) &&
+  writesOf(left) === writesOf(right);
 const STAGE_STATUS = /^[A-Za-z][A-Za-z-]{0,31}$/u;
 const MAX_STAGES = 64;
 /** The detailed log keeps this many lines (the latest ones). */
@@ -172,6 +184,7 @@ export type AwsGuidedPhase =
   | 'link-ended'
   | 'close-admin'
   | 'finalize'
+  | 'tenant'
   | 'complete';
 
 export interface AwsGuidedSnapshot {
@@ -197,8 +210,14 @@ export interface AwsGuidedSnapshot {
   params?: Record<string, string | number>;
   dnsMode?: string;
   host?: string;
+  /** The hosts whose DNS records the user creates (manual mode). */
+  manualHosts: string[];
+  /** A separate login host that gets only its certificate now (its address comes later). */
+  loginPendingHosts: string[];
   records: GuidedRecord[];
   hostRecords: GuidedRecord[];
+  /** The sign-in side, as status reports it: absent, inProgress, blocked or complete. */
+  tenant?: string;
   /** An open setup link (issued earlier or just now): its expiry only, never its address. */
   linkExpiresAt?: number;
   linkIssuedEarlier?: boolean;
@@ -223,6 +242,10 @@ export interface NewEnvironmentInput {
   profile: string;
   region: string;
   host: string;
+  /** The issuer host (absent: the console host). */
+  issuerHost?: string;
+  /** The login screen host (absent: the issuer host). */
+  loginHost?: string;
   database: AwsGuidedDatabase;
   email: string;
   /**
@@ -322,6 +345,8 @@ const emptySnapshot = (): AwsGuidedSnapshot => ({
   stages: [],
   log: [],
   logTotal: 0,
+  manualHosts: [],
+  loginPendingHosts: [],
   records: [],
   hostRecords: [],
   cancelRequests: 0,
@@ -384,12 +409,18 @@ export class AwsGuidedWebRunner {
 
   // ---- short calls (one at a time, refused while a job runs) -----------------------------------
 
-  async derive(input: { profile: string; region?: string; host?: string }) {
+  async derive(input: {
+    profile: string;
+    region?: string;
+    host?: string;
+    issuerHost?: string;
+    loginHost?: string;
+  }) {
     return this.exclusive(async (activity) => {
       const value = await this.call(
         activity,
         'derive',
-        deriveArguments(input.profile, input.region, input.host)
+        deriveArguments(input.profile, input.region, input.host, input)
       );
       return {
         status: 'derived' as const,
@@ -433,7 +464,7 @@ export class AwsGuidedWebRunner {
       const derived = await this.call(
         activity,
         'derive',
-        deriveArguments(input.profile, input.region, input.host)
+        deriveArguments(input.profile, input.region, input.host, input)
       );
       const region = plainText(derived.region, input.region);
       const ca = await this.caBundle(activity, input.name, region);
@@ -442,6 +473,7 @@ export class AwsGuidedWebRunner {
         region,
         principal: plainText(derived.bootstrapPrincipalArn, '?'),
         host: input.host,
+        ...factHosts(resolveGuidedHosts(input)),
         database: input.database,
         layer: DEFAULT_WEB_ADAPTER_LAYER_VERSION,
         caPath: ca.path,
@@ -661,6 +693,12 @@ export class AwsGuidedWebRunner {
       );
       writes = (await this.probe(activity, name))?.writes ?? chosen;
     }
+    if (progress.tenant !== 'complete') {
+      // The sign-in side: the rest of the run, once the console and its administrator are done.
+      this.phase('tenant');
+      await this.call(activity, 'run', ['--name', name], (event) => this.onStage(event));
+      this.current.tenant = 'complete';
+    }
     const answers = (await this.io.readEnvironmentFile(this.root, name, 'answers.json')) ?? {};
     this.current.writes = writes;
     this.current.consoleUrl = plainText(answers.consoleOrigin, '');
@@ -756,15 +794,18 @@ export class AwsGuidedWebRunner {
   private async domainStep(activity: Activity, name: string) {
     this.phase('domain');
     let described = await this.call(activity, 'domain', ['--name', name]);
-    this.current.dnsMode = String(described.status);
     this.current.host = String(described.host);
+    this.current.manualHosts = guidedManualHosts(described);
+    this.current.dnsMode =
+      this.current.manualHosts.length > 0 ? 'manual' : String(described.status);
     if (this.current.dnsMode !== 'manual') return;
     for (let attempt = 0; shouldAskForRecordsAgain(described, attempt); attempt += 1) {
       this.phase('domain-records');
       await this.wait(activity, this.options.pollMs?.records ?? DOMAIN_RECORD_RETRY_MS);
       described = await this.call(activity, 'domain', ['--name', name]);
     }
-    this.current.records = recordRows(described.records);
+    this.current.records = manualRecordRows(described);
+    this.current.loginPendingHosts = pendingLoginHosts(described);
     if (certificatesIssued(described)) return;
     this.phase('certificates');
     const deadline = this.io.now() + GUIDED_WAIT_LIMIT_MS;
@@ -786,18 +827,23 @@ export class AwsGuidedWebRunner {
     let hostRecordTask: Promise<void> | undefined;
     let succeeded = false;
     try {
-      await this.call(activity, 'run', ['--name', name], (event) => {
+      // Up to the console: the sign-in side follows once the administrator exists.
+      const through = ['--through', GUIDED_CONSOLE_READY_STAGE];
+      await this.call(activity, 'run', ['--name', name, ...through], (event) => {
         this.onStage(event);
-        // Manual DNS, once the distribution exists: the record that makes the host reach it.
+        // Manual DNS, once the distributions exist: the records that make the hosts reach them.
         if (
-          event.stage === 'console-dns' &&
+          (event.stage === 'console-dns' || event.stage === 'hosts-dns') &&
           event.status === 'waiting' &&
           this.current.dnsMode === 'manual'
         )
           hostRecordTask ??= this.call(helper.activity, 'domain', ['--name', name])
             .then((described) => {
               if (helper.activity.controller.signal.aborted || this.current !== snapshot) return;
-              snapshot.hostRecords = hostRecordRows(described, snapshot.host ?? '');
+              const hosts = snapshot.manualHosts.length
+                ? snapshot.manualHosts
+                : [snapshot.host ?? ''];
+              snapshot.hostRecords = hostRecordRows(described, hosts);
             })
             .catch(() => undefined);
       });
@@ -837,6 +883,7 @@ export class AwsGuidedWebRunner {
     // The engine names a stage only while `run` (the console included) is unfinished.
     if (progress.stage) this.current.runStart = progress.stage;
     if (progress.adminEmail) this.current.adminEmail = progress.adminEmail;
+    if (progress.tenant) this.current.tenant = progress.tenant;
   }
 
   /** One line of the detailed log (redacted; the oldest lines go once LOG_LINES are kept). */
@@ -999,6 +1046,8 @@ export class AwsGuidedWebRunner {
             configured: previous.configured,
             dnsMode: previous.dnsMode,
             host: previous.host,
+            manualHosts: previous.manualHosts,
+            loginPendingHosts: previous.loginPendingHosts,
             records: previous.records,
             hostRecords: previous.hostRecords,
             profile: previous.profile,

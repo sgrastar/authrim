@@ -1,7 +1,7 @@
 /**
  * Local API of the web wizard's AWS path (mounted at /api/aws). Every route, status reads
  * included, needs the setup session token, a same-origin loopback request and POST with an exact
- * JSON body. The browser sends names, a Region, a host, a database engine, an e-mail address and
+ * JSON body. The browser sends names, a Region, hosts, a database engine, an e-mail address and
  * the write set to finish with: never a secret. Every response is `Cache-Control: no-store`; the one-time setup URL appears only
  * in the single response of /issue-admin. A refusal is written to the server's own output as its
  * route and code only (never a value), so a later error does not erase the trace of an earlier one.
@@ -16,6 +16,8 @@ import {
   GUIDED_HOST,
   GUIDED_PROFILE,
   GUIDED_REGION,
+  guidedHostLayoutError,
+  resolveGuidedHosts,
   type AwsGuidedDatabase,
   type AwsGuidedWrites,
 } from '../core/aws-guided-steps.js';
@@ -149,17 +151,44 @@ function writes(input: Record<string, unknown>): { writes?: AwsGuidedWrites } {
   return { writes: input.writes as AwsGuidedWrites };
 }
 
+/**
+ * The issuer and login screen hosts beside the console host (each absent: its default). A layout
+ * the engine refuses (the login screen on the console host without the issuer) is refused here.
+ */
+function hosts(
+  input: Record<string, unknown>,
+  consoleHost: string | undefined
+): { issuerHost?: string; loginHost?: string } {
+  const value: { issuerHost?: string; loginHost?: string } = {};
+  if (input.issuerHost !== undefined)
+    value.issuerHost = matching(input.issuerHost, GUIDED_HOST, 'issuerHost');
+  if (input.loginHost !== undefined)
+    value.loginHost = matching(input.loginHost, GUIDED_HOST, 'loginHost');
+  if (consoleHost === undefined) {
+    if (value.issuerHost !== undefined || value.loginHost !== undefined)
+      fail('aws_web_input_invalid', 'host');
+    return value;
+  }
+  if (guidedHostLayoutError(resolveGuidedHosts({ host: consoleHost, ...value })))
+    fail('aws_web_input_invalid', 'loginHost');
+  return value;
+}
+
 const NEW_ENVIRONMENT_FIELDS = ['name', 'profile', 'region', 'host', 'database', 'email'];
-const NEW_ENVIRONMENT_OPTIONAL = ['writes'];
-const newEnvironment = (input: Record<string, unknown>): NewEnvironmentInput => ({
-  name: name(input),
-  profile: profile(input),
-  region: region(input),
-  host: host(input),
-  database: database(input),
-  email: email(input),
-  ...writes(input),
-});
+const NEW_ENVIRONMENT_OPTIONAL = ['writes', 'issuerHost', 'loginHost'];
+const newEnvironment = (input: Record<string, unknown>): NewEnvironmentInput => {
+  const consoleHost = host(input);
+  return {
+    name: name(input),
+    profile: profile(input),
+    region: region(input),
+    host: consoleHost,
+    ...hosts(input, consoleHost),
+    database: database(input),
+    email: email(input),
+    ...writes(input),
+  };
+};
 
 /** The AWS setup routes never reach Cloudflare, so they need no Cloudflare session. */
 export function isAwsSetupPath(path: string): boolean {
@@ -244,12 +273,18 @@ export function createAwsGuidedApi(options: AwsGuidedApiOptions): Hono {
     return c.json(runner.snapshot());
   });
   api.post('/derive', async (c) => {
-    const input = await body(c, ['profile', 'region', 'host'], ['profile']);
+    const input = await body(
+      c,
+      ['profile', 'region', 'host', 'issuerHost', 'loginHost'],
+      ['profile']
+    );
+    const consoleHost = input.host !== undefined ? host(input) : undefined;
     return c.json(
       await runner.derive({
         profile: profile(input),
         ...(input.region !== undefined ? { region: region(input) } : {}),
-        ...(input.host !== undefined ? { host: host(input) } : {}),
+        ...(consoleHost !== undefined ? { host: consoleHost } : {}),
+        ...hosts(input, consoleHost),
       })
     );
   });

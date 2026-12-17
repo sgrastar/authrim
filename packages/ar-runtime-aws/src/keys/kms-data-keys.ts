@@ -13,7 +13,21 @@ import type { KeyStateDataKeyPort } from '@authrim/ar-lib-core/services/tenant-p
 
 /** What this adapter needs of a `KMSClient`; tests inject a fake. */
 export interface KmsKeyStateClient {
-  send(command: GenerateDataKeyCommand | DecryptCommand): Promise<unknown>;
+  send(
+    command: GenerateDataKeyCommand | DecryptCommand,
+    options?: { abortSignal?: AbortSignal }
+  ): Promise<unknown>;
+}
+
+/** The unwrap of a `KeyStateDataKeyPort` that can be cut short by an abort signal. */
+export interface AbortableKeyStateDataKeyPort extends KeyStateDataKeyPort {
+  unwrapDataKey(input: {
+    wrapped: string;
+    keyId: string;
+    context: Record<string, string>;
+    /** Aborts the KMS call (the caller's time bound). */
+    signal?: AbortSignal;
+  }): Promise<Uint8Array>;
 }
 
 /** A symmetric KMS key ARN (single- or multi-Region key), as the template's output gives it. */
@@ -58,7 +72,7 @@ function wipe(value: unknown): void {
 export function createKmsKeyStateDataKeys(input: {
   client: KmsKeyStateClient;
   keyId: string;
-}): KeyStateDataKeyPort {
+}): AbortableKeyStateDataKeyPort {
   const { client, keyId } = input;
   if (typeof keyId !== 'string' || !KMS_KEY_ARN.test(keyId))
     throw new KmsKeyStateDataKeyError('key_arn_invalid');
@@ -87,7 +101,7 @@ export function createKmsKeyStateDataKeys(input: {
       return { plaintext, wrapped: toBase64(wrapped), keyId };
     },
 
-    async unwrapDataKey({ wrapped, keyId: wrappedUnder, context }) {
+    async unwrapDataKey({ wrapped, keyId: wrappedUnder, context, signal }) {
       if (wrappedUnder !== keyId) throw new KmsKeyStateDataKeyError('key_id_not_configured');
       const response = responseOf(
         await client.send(
@@ -95,7 +109,8 @@ export function createKmsKeyStateDataKeys(input: {
             KeyId: keyId,
             CiphertextBlob: fromBase64(wrapped),
             EncryptionContext: { ...context },
-          })
+          }),
+          signal ? { abortSignal: signal } : undefined
         )
       );
       const plaintext = response.Plaintext;

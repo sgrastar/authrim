@@ -44,7 +44,7 @@ export const DEFAULT_WEB_ADAPTER_LAYER_VERSION = 30;
 // suffixes of this environment's own stack names, so a name ending in one would collide with
 // another environment's stacks.
 export const GUIDED_ENVIRONMENT_NAME =
-  /^(?!.*(?:-bootstrap|-bootstrap-aurora|-bootstrap-kms|-bootstrap-task|-access|-db|-workload|-console|-console-roles)$)[a-z][a-z0-9-]{0,27}$/u;
+  /^(?!.*(?:-bootstrap|-bootstrap-aurora|-bootstrap-kms|-bootstrap-task|-access|-db|-workload|-console|-console-roles|-edge)$)[a-z][a-z0-9-]{0,27}$/u;
 export const GUIDED_REGION = /^[a-z]{2}(?:-[a-z]+)+-\d$/u;
 export const GUIDED_HOST = /^(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/u;
 export const GUIDED_EMAIL = /^[^\s@]+@[^\s@]+$/u;
@@ -107,12 +107,56 @@ export const GUIDED_BLOCKED_GROUPS: Record<string, readonly string[]> = {
     'aws_db_bootstrap_users_requires_new_environment',
   ],
   writesDowngrade: ['aws_setup_guided_writes_downgrade_unsupported'],
+  hostLayout: [
+    'aws_setup_guided_hosts_ui_without_issuer',
+    'aws_setup_guided_multi_tenant_unsupported',
+  ],
+  predatesOidc: ['aws_setup_guided_environment_predates_oidc'],
 };
+
+/**
+ * The sign-in side's refusals while it is being prepared and enabled: the maintenance job's tenant
+ * and signing-key codes and its readiness codes (every code of
+ * packages/ar-runtime-aws/src/maintenance/tenant-action-codes.ts; aws-guided-steps.test.ts reads
+ * that list). Each says the sign-in side is not ready; the console is not affected. Setup's own
+ * refusals (`aws_kms_endpoint_required`, say) are not among them.
+ */
+const TENANT_CODE_PREFIXES = [
+  'aws_tenant_',
+  'aws_login_',
+  'aws_human_verification_',
+  'aws_par_required_',
+  'aws_event_',
+  'aws_registration_',
+  'aws_passkey_',
+  'aws_runtime_schema_',
+  'aws_region_shard_',
+  'aws_signing_keys_',
+];
+const TENANT_CODES = [
+  'token_family_id_invalid',
+  'signing_keys_unavailable',
+  'oidc_protocol_surface_invalid',
+  'tenant_bootstrap_incomplete',
+  'tenant_phase_unavailable',
+  'aws_end_user_grants_invalid',
+  'aws_settings_reader_grants_invalid',
+];
+
+/** Whether a code is one of the sign-in side's refusals (group `tenantNotReady`). */
+export function isTenantNotReadyCode(code: string): boolean {
+  if (!/^[a-z0-9_]{1,100}$/u.test(code)) return false;
+  return (
+    TENANT_CODES.includes(code) ||
+    TENANT_CODE_PREFIXES.some((prefix) => code.startsWith(prefix) && code.length > prefix.length)
+  );
+}
 
 /** The message group of a blocked code, or undefined for a code without its own message. */
 export function guidedBlockedGroup(code: string): string | undefined {
   for (const [group, codes] of Object.entries(GUIDED_BLOCKED_GROUPS))
     if (codes.includes(code)) return group;
+  if (isTenantNotReadyCode(code)) return 'tenantNotReady';
   return undefined;
 }
 
@@ -166,12 +210,15 @@ export const GUIDED_WEB_BLOCKED_GROUPS: Record<string, readonly string[]> = {
     'aws_setup_guided_prefix_list_invalid',
     'aws_setup_guided_finalize_state_invalid',
     'aws_setup_guided_origin_verify_secret_source_invalid',
+    'aws_setup_guided_tenant_status_invalid',
+    'aws_setup_guided_tenant_response_invalid',
   ],
   localState: [
     'aws_setup_guided_record_invalid',
     'aws_setup_guided_directory_invalid',
     'aws_setup_guided_answers_invalid',
     'aws_setup_guided_name_invalid',
+    'aws_setup_guided_tenant_token_family_invalid',
   ],
   internal: [
     'aws_setup_guided_arguments_invalid',
@@ -179,6 +226,8 @@ export const GUIDED_WEB_BLOCKED_GROUPS: Record<string, readonly string[]> = {
     'aws_setup_guided_console_origin_invalid',
     'aws_setup_guided_console_not_planned',
     'aws_setup_guided_domain_not_prepared',
+    'aws_setup_guided_input_secret_values_invalid',
+    'aws_kms_endpoint_required',
   ],
 };
 /** Codes the engine builds with a variable ending (`console_output_missing_<output>`). */
@@ -200,8 +249,9 @@ export function guidedWebBlockedGroup(code: string): string | undefined {
 /**
  * The stages of the engine's `run` for a new environment with a console, in order: the same list
  * as `guidedRunStages(config)` of packages/ar-runtime-aws/scripts/setup-guided.mjs (the executor's
- * stages with `domain` first, `certificates` after `manifest` and the console stages after
- * `complete`). aws-guided-steps.test.ts compares the two, so they cannot drift apart.
+ * stages with `domain` first, `certificates` after `manifest`, the console and host stages after
+ * `complete`, and the sign-in side's stages last). aws-guided-steps.test.ts compares the two, so
+ * they cannot drift apart.
  */
 export const GUIDED_RUN_STAGES: readonly string[] = [
   'domain',
@@ -227,9 +277,17 @@ export const GUIDED_RUN_STAGES: readonly string[] = [
   'console-upload',
   'console',
   'console-static',
+  'edge',
   'console-dns',
+  'hosts-dns',
   'console-ready',
+  'tenant-bootstrap',
+  'tenant-enable',
+  'tenant-ready',
 ];
+
+/** The last stage of the console part: the infrastructure step runs `run` up to here. */
+export const GUIDED_CONSOLE_READY_STAGE = 'console-ready';
 
 /** A value from an engine file or result as text, or the fallback. */
 export const plainText = (value: unknown, fallback: string): string =>
@@ -254,6 +312,10 @@ export interface GuidedProgress {
   stage?: string;
   /** The address the first setup link was issued for (newer engines record it). */
   adminEmail?: string;
+  /** The sign-in side, prepared after the console: absent, inProgress, blocked or complete. */
+  tenant?: string;
+  /** A separate login host exists and gets its distribution with a later version. */
+  loginHostPending?: boolean;
 }
 
 const PROGRESS_STAGE = /^[a-z0-9][a-z0-9-]{0,63}$/u;
@@ -277,6 +339,8 @@ export function readGuidedProgress(value: Record<string, unknown>): GuidedProgre
     enrolled: steps.enrolled === true,
     closed: steps.closed === true,
     finalized: text(steps.finalized) ?? 'absent',
+    ...(text(steps.tenant) ? { tenant: text(steps.tenant) } : {}),
+    ...(steps.loginHost === 'pending' ? { loginHostPending: true } : {}),
     ...(AWS_GUIDED_WRITES.includes(value.writes as AwsGuidedWrites)
       ? { writes: value.writes as AwsGuidedWrites }
       : {}),
@@ -296,7 +360,8 @@ export type GuidedRemainingStep =
   | 'signing-keys'
   | 'enrolment'
   | 'close-admin'
-  | 'finalize';
+  | 'finalize'
+  | 'tenant';
 
 /** The steps still to do, in order, for the progress read once at the start. */
 export function guidedRemainingSteps(progress: GuidedProgress): GuidedRemainingStep[] {
@@ -308,6 +373,8 @@ export function guidedRemainingSteps(progress: GuidedProgress): GuidedRemainingS
     if (!progress.closed) steps.push('close-admin');
     steps.push('finalize');
   }
+  // Last: the sign-in side never holds back the administrator steps.
+  if (progress.tenant !== 'complete') steps.push('tenant');
   return steps;
 }
 
@@ -331,12 +398,74 @@ export const resolveFinalizeWrites = (
 
 // ---- engine arguments and answers ---------------------------------------------------------------
 
-export const deriveArguments = (profile: string, region?: string, consoleHost?: string) => [
+export const deriveArguments = (
+  profile: string,
+  region?: string,
+  consoleHost?: string,
+  hosts: { issuerHost?: string; loginHost?: string } = {}
+) => [
   '--bootstrap-profile',
   profile,
   ...(region ? ['--region', region] : []),
   ...(consoleHost ? ['--console-host', consoleHost] : []),
+  ...(consoleHost && hosts.issuerHost && hosts.issuerHost !== consoleHost
+    ? ['--issuer-host', hosts.issuerHost]
+    : []),
+  ...(consoleHost && hosts.loginHost && hosts.loginHost !== consoleHost
+    ? ['--login-host', hosts.loginHost]
+    : []),
 ];
+
+// ---- the public hosts -------------------------------------------------------------------------
+
+/** The three public hosts: the console (admin), the issuer and the login UI. */
+export interface GuidedHosts {
+  consoleHost: string;
+  issuerHost: string;
+  loginHost: string;
+}
+
+/** The hosts with their defaults: the issuer on the console host, the login UI on the issuer's. */
+export function resolveGuidedHosts(input: {
+  host: string;
+  issuerHost?: string;
+  loginHost?: string;
+}): GuidedHosts {
+  const issuerHost = input.issuerHost || input.host;
+  return { consoleHost: input.host, issuerHost, loginHost: input.loginHost || issuerHost };
+}
+
+/** The engine's layout code for hosts it refuses, or undefined for an accepted layout. */
+export function guidedHostLayoutError(hosts: GuidedHosts): string | undefined {
+  if (hosts.loginHost === hosts.consoleHost && hosts.loginHost !== hosts.issuerHost)
+    return 'aws_setup_guided_hosts_ui_without_issuer';
+  return undefined;
+}
+
+/** One distinct host of a layout with its roles (sorted, as the engine lists them). */
+export function guidedHostRoles(hosts: GuidedHosts): { host: string; roles: string[] }[] {
+  const roles = new Map<string, Set<string>>();
+  for (const [host, role] of [
+    [hosts.consoleHost, 'admin'],
+    [hosts.issuerHost, 'issuer'],
+    [hosts.loginHost, 'login'],
+  ] as const) {
+    if (!roles.has(host)) roles.set(host, new Set());
+    roles.get(host)?.add(role);
+  }
+  return [...roles].map(([host, set]) => ({ host, roles: [...set].sort() }));
+}
+
+/** The hosts of a saved answers file (the defaults when an older file has none). */
+export function savedGuidedHosts(answers: Record<string, unknown>): GuidedHosts {
+  const host = (origin: unknown) =>
+    typeof origin === 'string' ? origin.replace(/^https:\/\//u, '') : undefined;
+  return resolveGuidedHosts({
+    host: host(answers.consoleOrigin) ?? '?',
+    issuerHost: host(answers.issuerOrigin),
+    loginHost: host(answers.loginUiOrigin),
+  });
+}
 
 export type GuidedDns = 'route53' | 'manual' | 'unknown';
 
@@ -357,21 +486,30 @@ export interface GuidedAnswersInput {
   region: string;
   profile: string;
   host: string;
+  /** The issuer host (default: the console host). */
+  issuerHost?: string;
+  /** The login UI host (default: the issuer host). */
+  loginHost?: string;
   layer: number;
   database: AwsGuidedDatabase;
   caPath: string;
 }
 
 /** The public answers `configure` reads (no secret is ever part of them). */
-export const buildGuidedAnswers = (input: GuidedAnswersInput) => ({
-  name: input.name,
-  region: input.region,
-  bootstrapProfile: input.profile,
-  consoleOrigin: `https://${input.host}`,
-  webAdapterLayerVersion: input.layer,
-  database: input.database,
-  caBundlePath: input.caPath,
-});
+export const buildGuidedAnswers = (input: GuidedAnswersInput) => {
+  const hosts = resolveGuidedHosts(input);
+  return {
+    name: input.name,
+    region: input.region,
+    bootstrapProfile: input.profile,
+    consoleOrigin: `https://${hosts.consoleHost}`,
+    issuerOrigin: `https://${hosts.issuerHost}`,
+    loginUiOrigin: `https://${hosts.loginHost}`,
+    webAdapterLayerVersion: input.layer,
+    database: input.database,
+    caBundlePath: input.caPath,
+  };
+};
 
 /**
  * The workspace builds the engine's packaging expects (the same two commands as the
@@ -418,24 +556,107 @@ export function recordRows(records: unknown): GuidedRecord[] {
   return rows;
 }
 
-/** Both certificates of a `domain` / `domain-status` result are issued. */
-export const certificatesIssued = (value: Record<string, unknown>): boolean =>
-  Object.values((value.certificates ?? {}) as Record<string, unknown>).every(
+/** One host of a `domain` / `domain-status` result (the engine's `hosts` list). */
+export interface GuidedHostEntry {
+  host: string;
+  roles: string[];
+  mode?: string;
+  certificates: Record<string, unknown>;
+  records: unknown;
+  distribution?: string;
+  pending?: string;
+}
+
+/** The `hosts` list of a `domain` / `domain-status` result (empty from an older engine). */
+export function guidedHostEntries(value: Record<string, unknown>): GuidedHostEntry[] {
+  if (!Array.isArray(value.hosts)) return [];
+  const entries: GuidedHostEntry[] = [];
+  for (const item of value.hosts as Record<string, unknown>[]) {
+    if (!item || typeof item.host !== 'string' || !GUIDED_HOST.test(item.host)) continue;
+    entries.push({
+      host: item.host,
+      roles: Array.isArray(item.roles)
+        ? item.roles.filter((role): role is string => typeof role === 'string')
+        : [],
+      ...(typeof item.mode === 'string' ? { mode: item.mode } : {}),
+      certificates: (item.certificates ?? {}) as Record<string, unknown>,
+      records: item.records,
+      ...(typeof item.distribution === 'string' ? { distribution: item.distribution } : {}),
+      ...(typeof item.pending === 'string' ? { pending: item.pending } : {}),
+    });
+  }
+  return entries;
+}
+
+const everyIssued = (certificates: unknown): boolean =>
+  Object.values((certificates ?? {}) as Record<string, unknown>).every(
     (status) => status === 'ISSUED'
   );
+
+/** Every certificate of a `domain` / `domain-status` result is issued, on every host. */
+export const certificatesIssued = (value: Record<string, unknown>): boolean =>
+  everyIssued(value.certificates) &&
+  guidedHostEntries(value).every((entry) => everyIssued(entry.certificates));
+
+/**
+ * The hosts whose DNS records the user creates: the `hosts` entries in manual mode, or, from an
+ * older engine without `hosts`, the console host when the whole result is manual.
+ */
+export function guidedManualHosts(value: Record<string, unknown>): string[] {
+  const entries = guidedHostEntries(value);
+  if (entries.length > 0)
+    return entries.filter((entry) => entry.mode === 'manual').map((entry) => entry.host);
+  return value.status === 'manual' && typeof value.host === 'string' ? [value.host] : [];
+}
+
+/**
+ * The records to show in manual mode, each once: every manual host's (a newer engine lists them
+ * per host in `hosts`), or the top-level records of an older engine.
+ */
+export function manualRecordRows(value: Record<string, unknown>): GuidedRecord[] {
+  const entries = guidedHostEntries(value);
+  const sources =
+    entries.length > 0
+      ? entries.filter((entry) => entry.mode === 'manual').map((entry) => entry.records)
+      : [value.records];
+  const rows: GuidedRecord[] = [];
+  const seen = new Set<string>();
+  for (const source of sources)
+    for (const row of recordRows(source)) {
+      const key = `${row.name}|${row.type}|${row.value}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      rows.push(row);
+    }
+  return rows;
+}
+
+/** The hosts listed as waiting for a later version (a separate login host). */
+export const pendingLoginHosts = (value: Record<string, unknown>): string[] =>
+  guidedHostEntries(value)
+    .filter((entry) => entry.pending === 'login_host_pending')
+    .map((entry) => entry.host);
 
 /** Manual DNS: the certificate records are not listed yet, so `domain` is asked again. */
 export const shouldAskForRecordsAgain = (
   described: Record<string, unknown>,
   attempt: number
 ): boolean =>
-  recordRows(described.records).length === 0 &&
+  manualRecordRows(described).length === 0 &&
   !certificatesIssued(described) &&
   attempt < DOMAIN_RECORD_ATTEMPTS;
 
-/** Manual DNS, once the distribution exists: the record that makes the host reach it. */
-export const hostRecordRows = (described: Record<string, unknown>, host: string): GuidedRecord[] =>
-  recordRows(described.records).filter((row) => row.name === host);
+/**
+ * Manual DNS, once a distribution exists: the records that make each host reach it (one host, or
+ * several).
+ */
+export const hostRecordRows = (
+  described: Record<string, unknown>,
+  host: string | readonly string[]
+): GuidedRecord[] => {
+  const hosts = typeof host === 'string' ? [host] : host;
+  return manualRecordRows(described).filter((row) => hosts.includes(row.name));
+};
 
 // ---- the first administrator --------------------------------------------------------------------
 
@@ -471,6 +692,10 @@ export interface GuidedFacts {
   region: string;
   principal?: string;
   host: string;
+  /** The issuer host, when it is not the console host. */
+  issuerHost?: string;
+  /** The login UI host, when it is not the issuer host. */
+  loginHost?: string;
   database: AwsGuidedDatabase;
   layer: number;
   caPath: string;
@@ -492,10 +717,12 @@ export function savedGuidedFacts(
   email?: string
 ): Omit<GuidedFacts, 'caDigest'> {
   const target = (config.target ?? {}) as Record<string, unknown>;
+  const hosts = savedGuidedHosts(answers);
   return {
     account: plainText(target.accountId, '?'),
     region: plainText(target.region ?? answers.region, '?'),
-    host: plainText(answers.consoleOrigin, '?').replace(/^https:\/\//u, ''),
+    host: hosts.consoleHost,
+    ...factHosts(hosts),
     database: answers.database === 'aurora-postgresql' ? 'aurora-postgresql' : 'postgresql',
     layer: Number(answers.webAdapterLayerVersion) || 0,
     caPath: plainText(answers.caBundlePath, '?'),
@@ -509,6 +736,20 @@ export function savedGuidedFacts(
     writes: resolveFinalizeWrites(progress),
   };
 }
+
+/** The facts' optional host fields: only the hosts that differ from their default. */
+export function factHosts(hosts: GuidedHosts): Pick<GuidedFacts, 'issuerHost' | 'loginHost'> {
+  return {
+    ...(hosts.issuerHost !== hosts.consoleHost ? { issuerHost: hosts.issuerHost } : {}),
+    ...(hosts.loginHost !== hosts.issuerHost ? { loginHost: hosts.loginHost } : {}),
+  };
+}
+
+/** The issuer and login hosts of the facts, their defaults filled in. */
+const factLayout = (facts: GuidedFacts) => {
+  const issuer = facts.issuerHost ?? facts.host;
+  return { issuer, login: facts.loginHost ?? issuer };
+};
 
 /** One translatable line: `paramKeys` are parameters that are themselves translation keys. */
 export interface GuidedText {
@@ -549,6 +790,8 @@ export function guidedSummaryItems(facts: GuidedFacts, name: string): GuidedText
       },
     },
     { key: 'awsGuided.summary.console', params: { url: `https://${facts.host}` } },
+    { key: 'awsGuided.summary.issuer', params: { url: `https://${factLayout(facts).issuer}` } },
+    { key: 'awsGuided.summary.login', params: { url: `https://${factLayout(facts).login}` } },
     facts.dns === 'route53' && facts.zone
       ? { key: 'awsGuided.summary.dnsAutomatic', params: { zone: facts.zone } }
       : {
@@ -616,6 +859,8 @@ export function guidedSummaryTable(facts: GuidedFacts, name: string): GuidedSumm
             : 'awsGuided.database.rds',
       },
       { label: 'awsWeb.summary.console', value: `https://${facts.host}` },
+      { label: 'awsWeb.summary.issuer', value: `https://${factLayout(facts).issuer}` },
+      { label: 'awsWeb.summary.login', value: `https://${factLayout(facts).login}` },
       { label: 'awsWeb.summary.dns', ...dns },
       { label: 'awsWeb.summary.layer', value: String(facts.layer) },
       { label: 'awsWeb.summary.caPath', value: facts.caPath, code: true },

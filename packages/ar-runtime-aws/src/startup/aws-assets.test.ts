@@ -873,6 +873,74 @@ it('refuses an ingress verify secret on a restored tenant (it has no CloudFront 
   expect(loadTenant).not.toHaveBeenCalled();
 });
 
+describe('the tenant runtime readers in the deployment secret', () => {
+  const fresh = {
+    ...secret,
+    ...adminSecrets,
+    adminDatabaseOwnerUrl: 'postgres://admin:test@admin.example.test/admin?sslmode=verify-full',
+    adminIngressVerifySecret: 'V'.repeat(43),
+  };
+  const readers = {
+    tenantCoreEndUserDatabaseUrl:
+      'postgres://core_end_user:test@core.example.test/core?sslmode=verify-full',
+    adminSettingsReaderDatabaseUrl:
+      'postgres://admin_settings_reader:test@admin.example.test/admin?sslmode=verify-full',
+  };
+
+  it('are optional, and accepted by the shared parser together in a fresh secret only', () => {
+    expect(parseAwsSamlDeploymentSecrets(JSON.stringify(fresh), TENANT)).toEqual(fresh);
+    const value = { ...fresh, ...readers };
+    expect(parseAwsSamlDeploymentSecrets(JSON.stringify(value), TENANT)).toEqual(value);
+    const {
+      adminIngressVerifySecret: _ingress,
+      adminDatabaseOwnerUrl: _owner,
+      ...restoredShape
+    } = value;
+    for (const bad of [
+      { ...fresh, tenantCoreEndUserDatabaseUrl: readers.tenantCoreEndUserDatabaseUrl },
+      { ...fresh, adminSettingsReaderDatabaseUrl: readers.adminSettingsReaderDatabaseUrl },
+      // Only beside the Admin database and the console ingress secret of a fresh environment.
+      restoredShape,
+      { ...secret, ...readers },
+      // TLS verification is required of both.
+      {
+        ...value,
+        tenantCoreEndUserDatabaseUrl: 'postgres://core_end_user:test@core.example.test/core',
+      },
+      {
+        ...value,
+        adminSettingsReaderDatabaseUrl:
+          'postgres://admin_settings_reader:test@admin.example.test/admin?sslmode=require',
+      },
+      { ...value, adminSettingsReaderDatabaseUrl: 42 },
+    ])
+      expect(() => parseAwsSamlDeploymentSecrets(JSON.stringify(bad), TENANT)).toThrow(
+        'aws_deployment_config_invalid'
+      );
+  });
+
+  it('are refused on a restored tenant', async () => {
+    for (const extra of [readers, { ...readers, adminIngressVerifySecret: 'V'.repeat(43) }]) {
+      const value = fixture(undefined, undefined, undefined, adminApi);
+      value.getSecret.mockResolvedValue({
+        arn: value.location.secretArn,
+        versionId: value.location.secretVersionId,
+        value: JSON.stringify({
+          ...secret,
+          ...adminSecrets,
+          adminDatabaseOwnerUrl: fresh.adminDatabaseOwnerUrl,
+          ...extra,
+        }),
+      });
+      const loadTenant = adminLoader();
+      await expect(loadAwsSamlDeployment({ ...value, loadTenant })).rejects.toThrow(
+        'aws_deployment_load_failed'
+      );
+      expect(loadTenant).not.toHaveBeenCalled();
+    }
+  });
+});
+
 describe('the end-user credential claims-digest keyring (contract only)', () => {
   const digestKeyring = JSON.stringify({ current: 1, keys: { '1': 'K'.repeat(43) } });
 

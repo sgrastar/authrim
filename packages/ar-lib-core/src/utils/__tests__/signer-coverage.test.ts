@@ -95,6 +95,7 @@ const CLASSIFICATION: Record<string, Entry> = {
   'ar-lib-core/src/services/webhook-sender.ts': { subtle: 1, classes: ['not-JWS'] },
   'ar-lib-core/src/utils/diagnostic-security.ts': { subtle: 1, classes: ['not-JWS'] },
   'ar-lib-core/src/utils/email-domain-hash.ts': { subtle: 1, classes: ['not-JWS'] },
+  'ar-lib-core/src/utils/login-ui-assertion.ts': { subtle: 1, classes: ['not-JWS'] },
   'ar-lib-core/src/utils/totp-backup-codes.ts': { subtle: 1, classes: ['not-JWS'] },
   'ar-lib-core/src/utils/totp.ts': { subtle: 1, classes: ['not-JWS'] },
   'ar-lib-core/src/vc/claims-digest.ts': { subtle: 1, classes: ['not-JWS'] },

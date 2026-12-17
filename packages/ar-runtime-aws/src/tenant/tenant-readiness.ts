@@ -1,0 +1,292 @@
+/**
+ * Readiness of the tenant runtime a new environment creates (tenant `default`): every condition it
+ * needs to serve, each checked in turn, the first failure thrown as a named code
+ * (TenantReadinessError). It reads through the tenant's own Env and its SELECT-only connections
+ * only, and runs only once the tenant is prepared (see tenant-phase.ts).
+ *
+ * The results are kept for a short while (`cacheTtlMs`, default 5 s); a failure is never kept for
+ * longer than 5 s. Concurrent checks share one run.
+ *
+ * The login Flow profile and the login client with its approved origin are checked by
+ * AwsTenantLoginFlowCheck: by default the tenant-default login Flow, passkey only, over the
+ * tenant's Core connection (passkeyOnlyOidcLoginFlowCheck); a test may inject another.
+ */
+import { resolveEffectiveSettings, type Env } from '@authrim/ar-lib-core';
+import type { DatabaseAdapter } from '@authrim/ar-lib-core/db/adapter';
+import { readTenantRuntimeBootstrapPhase } from '@authrim/ar-lib-core/services/tenant-runtime-bootstrap';
+import { protocolSurface } from '@authrim/ar-lib-core/utils/protocol-surface';
+import { getRegionShardConfig } from '@authrim/ar-lib-core/utils/region-sharding';
+import { tokenFamilyIds } from '@authrim/ar-lib-core/utils/token-family';
+import { assertAwsEventPolicyReady } from '../event-runtime';
+import { assertPasskeyOnlyOidcFlowReady } from '../ui/passkey-flow-profile';
+import { KMS_PROBE_UNAVAILABLE, type KmsProbe } from '../keys/kms-probe';
+import { assertAwsFreshEndUserGrantsReady } from './end-user-grants';
+import {
+  assertLoginFlowFeaturesReady,
+  assertLoginUiProfileReady,
+  assertPasskeyLoginMethodsReady,
+  type SettingsKeyReader,
+} from './login-settings-checks';
+import { OIDC_PROTOCOL_SURFACE_INVALID } from './oidc-surface';
+import { TENANT_PHASE_UNAVAILABLE } from './tenant-phase';
+
+export const DEFAULT_TENANT_READINESS_CACHE_TTL_MS = 5_000;
+/** The longest a failed readiness is ever remembered. */
+export const MAX_TENANT_READINESS_FAILURE_TTL_MS = 5_000;
+/** The login client the tenant's login UI signs in with. */
+export const AWS_LOGIN_UI_CLIENT_ID = 'login-ui';
+
+/**
+ * The deployment this runtime serves (its issuer and login UI origins and its token family id)
+ * differs from the one environment maintenance recorded with the tenant's phase, or none was
+ * recorded: the tenant was prepared for another deployment and must never be served by this one.
+ */
+export const AWS_TENANT_DEPLOYMENT_MISMATCH = 'aws_tenant_deployment_mismatch';
+
+/** A readiness failure; `message` is the code and carries nothing else. */
+export class TenantReadinessError extends Error {
+  constructor(readonly code: string) {
+    super(code);
+    this.name = 'TenantReadinessError';
+  }
+}
+
+/**
+ * Checks the tenant-default login Flow (passkey only) and the login client with its approved
+ * origin, over the tenant's Core connection. Throws a named error:
+ * `aws_login_flow_profile_unsupported` (or a finer assignment/version code),
+ * `aws_login_client_unavailable`, `aws_login_origin_unavailable`.
+ */
+export type AwsTenantLoginFlowCheck = (input: {
+  coreDb: DatabaseAdapter;
+  tenantId: string;
+  loginUiOrigin: string;
+  clientId: string;
+}) => Promise<void>;
+
+/**
+ * The check the tenant runtime uses: the tenant-default login Flow published and passkey only
+ * (no completion block, or an OpenID Connect one), then the login client and its approved origin.
+ * Reads only Core tables the end-user role may SELECT.
+ */
+export const passkeyOnlyOidcLoginFlowCheck: AwsTenantLoginFlowCheck = ({
+  coreDb,
+  tenantId,
+  loginUiOrigin,
+  clientId,
+}) => assertPasskeyOnlyOidcFlowReady(coreDb, tenantId, loginUiOrigin, clientId);
+
+export interface AwsTenantReadinessInput {
+  tenantId: string;
+  /** The tenant's Env (fresh-tenant-env.ts). */
+  env: Env;
+  coreEndUserDb: DatabaseAdapter;
+  settingsReaderDb: DatabaseAdapter;
+  loginUiOrigin: string;
+  /** The state database's AWS runtime schema check (assertAwsRuntimeSchemaReady). */
+  assertStateReady(this: void): Promise<void>;
+  kmsProbe: KmsProbe;
+  /** Default: passkeyOnlyOidcLoginFlowCheck. */
+  loginFlow?: AwsTenantLoginFlowCheck;
+  /**
+   * Default: assertAwsFreshEndUserGrantsReady (PostgreSQL only). A test over another engine,
+   * which has no privilege catalogue, passes its own.
+   */
+  assertGrantsReady?: (input: {
+    coreEndUser: DatabaseAdapter;
+    settingsReader: DatabaseAdapter;
+  }) => Promise<void>;
+}
+
+/** Run `check`; a failure whose message is one of `codes` keeps it, any other becomes `fallback`. */
+async function step(
+  fallback: string,
+  codes: readonly string[],
+  check: () => unknown
+): Promise<void> {
+  try {
+    await check();
+  } catch (error) {
+    const message = error instanceof Error ? error.message : '';
+    throw new TenantReadinessError(codes.includes(message) ? message : fallback);
+  }
+}
+
+const SETTINGS_UNAVAILABLE = 'aws_tenant_settings_unavailable';
+const METHOD_CODES = [
+  'aws_passkey_settings_missing',
+  'aws_passkey_settings_invalid',
+  'aws_passkey_method_disabled',
+  'aws_login_methods_unsupported',
+  'aws_human_verification_unsupported',
+];
+
+function isTrue(value: unknown): boolean {
+  return value === true || value === 'true';
+}
+
+/** Every readiness condition in order; throws the first failure as a TenantReadinessError. */
+export async function assertAwsFreshTenantReady(input: AwsTenantReadinessInput): Promise<void> {
+  const { env, tenantId } = input;
+  const settings = env.SETTINGS as unknown as SettingsKeyReader;
+  await step(
+    'aws_end_user_grants_invalid',
+    ['aws_end_user_grants_invalid', 'aws_settings_reader_grants_invalid'],
+    () =>
+      (input.assertGrantsReady ?? assertAwsFreshEndUserGrantsReady)({
+        coreEndUser: input.coreEndUserDb,
+        settingsReader: input.settingsReaderDb,
+      })
+  );
+  await step('aws_runtime_schema_incomplete', ['aws_runtime_schema_incomplete'], () =>
+    input.assertStateReady()
+  );
+  await step(OIDC_PROTOCOL_SURFACE_INVALID, [], () => {
+    const surface = protocolSurface(env);
+    if (surface === null || surface === 'malformed' || surface.version !== 2)
+      throw new Error(OIDC_PROTOCOL_SURFACE_INVALID);
+  });
+  await step('token_family_id_invalid', [], () => {
+    if (tokenFamilyIds(env).kind !== 'configured') throw new Error('token_family_id_invalid');
+  });
+  // What the phase row recorded at bootstrap (read through the settings reader, as the phase is)
+  // against the origins and token family id this Env was built with.
+  await step(AWS_TENANT_DEPLOYMENT_MISMATCH, [TENANT_PHASE_UNAVAILABLE], async () => {
+    let recorded;
+    try {
+      recorded = (await readTenantRuntimeBootstrapPhase(input.settingsReaderDb, tenantId))?.value
+        .deployment;
+    } catch {
+      throw new Error(TENANT_PHASE_UNAVAILABLE);
+    }
+    const served = env as { ISSUER_URL?: unknown; AUTHRIM_TOKEN_FAMILY_ID?: unknown };
+    if (
+      !recorded ||
+      recorded.issuerOrigin !== served.ISSUER_URL ||
+      recorded.loginUiOrigin !== input.loginUiOrigin ||
+      recorded.tokenFamilyId !== served.AUTHRIM_TOKEN_FAMILY_ID
+    )
+      throw new Error(AWS_TENANT_DEPLOYMENT_MISMATCH);
+  });
+  await step('aws_login_ui_single_tenant_required', [], () => {
+    if ((env as { BASE_DOMAIN?: unknown }).BASE_DOMAIN !== undefined)
+      throw new Error('aws_login_ui_single_tenant_required');
+  });
+  await step(KMS_PROBE_UNAVAILABLE, [], async () => {
+    const keys = env.KEY_RUNTIME_PORTS;
+    if (!keys) throw new Error(KMS_PROBE_UNAVAILABLE);
+    const published = await keys.getPublicKeys({ tenantId, set: 'oidc' });
+    if (published.keys.length === 0) throw new Error(KMS_PROBE_UNAVAILABLE);
+    await input.kmsProbe.probe(tenantId);
+  });
+  await step('aws_region_shard_unavailable', [], () =>
+    getRegionShardConfig(env, tenantId, { bypassCache: true })
+  );
+  await step(SETTINGS_UNAVAILABLE, METHOD_CODES, () =>
+    assertPasskeyLoginMethodsReady(settings, tenantId)
+  );
+  // A new environment has no older configuration store: only the feature flags apply.
+  await step(SETTINGS_UNAVAILABLE, ['aws_login_flow_feature_disabled'], () =>
+    assertLoginFlowFeaturesReady(env, tenantId)
+  );
+  await step(SETTINGS_UNAVAILABLE, ['aws_login_ui_lite_mode_unsupported'], async () => {
+    const values = await resolveEffectiveSettings(env, 'login-ui', { tenantId, fresh: true });
+    if (values['login-ui.lite_mode'] !== 'off')
+      throw new Error('aws_login_ui_lite_mode_unsupported');
+  });
+  await step(SETTINGS_UNAVAILABLE, ['aws_registration_unsupported'], async () => {
+    const values = await resolveEffectiveSettings(env, 'oauth', { tenantId, fresh: true });
+    if (isTrue(values['oauth.prompt_create_enabled']))
+      throw new Error('aws_registration_unsupported');
+  });
+  await step(SETTINGS_UNAVAILABLE, ['aws_par_required_policy_unsupported'], async () => {
+    const values = await resolveEffectiveSettings(env, 'security', { tenantId, fresh: true });
+    if (isTrue(values['security.fapi_enabled']) || isTrue(values['security.par_required']))
+      throw new Error('aws_par_required_policy_unsupported');
+  });
+  await step(SETTINGS_UNAVAILABLE, ['aws_login_ui_profile_unsupported'], () =>
+    assertLoginUiProfileReady(env, tenantId, {
+      baseUrl: input.loginUiOrigin,
+      login: '/login',
+      reauth: '/reauth',
+    })
+  );
+  await step(
+    'aws_login_flow_profile_unsupported',
+    [
+      'aws_login_flow_profile_unsupported',
+      'aws_login_flow_assignment_missing',
+      'aws_login_flow_version_missing',
+      'aws_login_client_unavailable',
+      'aws_login_client_channel_unavailable',
+      'aws_login_client_channels_invalid',
+      'aws_login_origin_unavailable',
+    ],
+    () =>
+      (input.loginFlow ?? passkeyOnlyOidcLoginFlowCheck)({
+        coreDb: input.coreEndUserDb,
+        tenantId,
+        loginUiOrigin: input.loginUiOrigin,
+        clientId: AWS_LOGIN_UI_CLIENT_ID,
+      })
+  );
+  await step(
+    'aws_event_policy_unavailable',
+    [
+      'aws_event_webhooks_unsupported',
+      'aws_event_internal_handlers_unsupported',
+      'aws_event_policy_unavailable',
+    ],
+    () => assertAwsEventPolicyReady(input.coreEndUserDb, tenantId)
+  );
+}
+
+export interface TenantReadiness {
+  /** Resolves when ready; throws a TenantReadinessError. Results are kept briefly (see above). */
+  check(this: void): Promise<void>;
+}
+
+export function createAwsTenantReadiness(
+  input: AwsTenantReadinessInput & {
+    cacheTtlMs?: number;
+    failureTtlMs?: number;
+    now?: () => number;
+  }
+): TenantReadiness {
+  const successTtl = input.cacheTtlMs ?? DEFAULT_TENANT_READINESS_CACHE_TTL_MS;
+  const failureTtl =
+    input.failureTtlMs ?? Math.min(successTtl, MAX_TENANT_READINESS_FAILURE_TTL_MS);
+  if (!Number.isSafeInteger(successTtl) || successTtl < 0)
+    throw new Error('tenant_readiness_cache_ttl_invalid');
+  if (
+    !Number.isSafeInteger(failureTtl) ||
+    failureTtl < 0 ||
+    failureTtl > MAX_TENANT_READINESS_FAILURE_TTL_MS
+  )
+    throw new Error('tenant_readiness_cache_ttl_invalid');
+  const now = input.now ?? (() => Date.now());
+  let known: { failure: TenantReadinessError | null; until: number } | undefined;
+  let running: Promise<void> | undefined;
+  return {
+    check() {
+      if (known && now() < known.until)
+        return known.failure ? Promise.reject(known.failure) : Promise.resolve();
+      running ??= (async () => {
+        try {
+          await assertAwsFreshTenantReady(input);
+          known = { failure: null, until: now() + successTtl };
+        } catch (error) {
+          const failure =
+            error instanceof TenantReadinessError
+              ? error
+              : new TenantReadinessError('aws_tenant_readiness_failed');
+          known = { failure, until: now() + failureTtl };
+          throw failure;
+        }
+      })().finally(() => {
+        running = undefined;
+      });
+      return running;
+    },
+  };
+}

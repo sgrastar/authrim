@@ -38,6 +38,7 @@ interface Steps {
   enrolled: boolean;
   closed: boolean;
   finalized: string;
+  tenant: string;
 }
 
 /** A fake engine: the contract of setup-guided.mjs as aws-guided.test.ts models it. */
@@ -70,6 +71,7 @@ function fakeEngine(
     enrolled: false,
     closed: false,
     finalized: 'absent',
+    tenant: 'absent',
     ...setup.steps,
   };
   const dns = setup.dns ?? 'route53';
@@ -157,6 +159,15 @@ function fakeEngine(
         return ok({ status: 'domain-status', certificates: { regional: status, global: status } });
       }
       case 'run':
+        // The sign-in side: the run without --through, after the administrator.
+        if (!args.includes('--through')) {
+          call.onProgress?.({ stage: 'tenant-bootstrap', status: 'running' });
+          call.onProgress?.({ stage: 'tenant-ready', status: 'complete' });
+          steps.tenant = 'complete';
+          return ok({ status: 'complete' });
+        }
+        if (args[args.indexOf('--through') + 1] !== 'console-ready')
+          throw new Error('run through an unexpected stage');
         steps.console = 'inProgress';
         call.onProgress?.({ stage: 'bootstrap', status: 'running' });
         call.onProgress?.({ stage: 'workload', status: 'running' });
@@ -258,6 +269,8 @@ function setupRunner(
                 region: 'ap-northeast-1',
                 bootstrapProfile: 'admin',
                 consoleOrigin: 'https://console.example.com',
+                issuerOrigin: 'https://console.example.com',
+                loginUiOrigin: 'https://console.example.com',
                 database: 'postgresql',
                 webAdapterLayerVersion: 30,
                 caBundlePath: join(root, '.authrim/aws/prod/rds-ca.pem'),
@@ -527,6 +540,8 @@ describe('AWS web runner with a fake engine', () => {
       region: 'ap-northeast-1',
       bootstrapProfile: 'admin',
       consoleOrigin: 'https://console.example.com',
+      issuerOrigin: 'https://console.example.com',
+      loginUiOrigin: 'https://console.example.com',
       webAdapterLayerVersion: 30,
       database: 'postgresql',
       caBundlePath: join(root, '.authrim/aws/prod/rds-ca.pem'),
@@ -565,6 +580,18 @@ describe('AWS web runner with a fake engine', () => {
       'close-admin',
       'finalize',
       'status',
+      // The sign-in side last: the rest of the run, after the administrator.
+      'run',
+    ]);
+    expect(fake.calls.filter((call) => call.sub === 'run').map((call) => call.args)).toEqual([
+      ['--name', 'prod', '--through', 'console-ready'],
+      ['--name', 'prod'],
+    ]);
+    expect(done.tenant).toBe('complete');
+    expect(done.stages.map((item) => item.stage)).toEqual([
+      'complete',
+      'tenant-bootstrap',
+      'tenant-ready',
     ]);
     expect(fake.calls.find((call) => call.sub === 'finalize')?.args).toEqual([
       '--name',
@@ -1339,5 +1366,221 @@ describe('AWS web runner: the detailed log, the link and the first administrator
       'Second@Example.com'
     );
     await second.request('/cancel', {});
+  });
+});
+
+describe('AWS web: the public hosts and the sign-in side', () => {
+  let root: string;
+  beforeEach(async () => {
+    root = await mkdtemp(join(tmpdir(), 'authrim-aws-web-hosts-'));
+  });
+  afterEach(async () => {
+    await rm(root, { recursive: true, force: true });
+  });
+  const HOSTS = { issuerHost: 'auth.example.com', loginHost: 'login.example.com' };
+  const ready = {
+    configured: true,
+    run: 'complete',
+    console: 'complete',
+    signingKeys: true,
+    issueAdmin: true,
+    enrolled: true,
+    closed: true,
+    finalized: 'complete',
+  };
+
+  it('validates the issuer and login screen hosts, and refuses a layout the engine refuses', async () => {
+    const runner = {
+      snapshot: vi.fn(() => ({}) as AwsGuidedSnapshot),
+      derive: vi.fn(async () => ({}) as never),
+      status: vi.fn(async () => ({}) as never),
+      review: vi.fn(async () => ({}) as never),
+      startNew: vi.fn(() => ({}) as AwsGuidedSnapshot),
+      continueExisting: vi.fn(() => ({}) as AwsGuidedSnapshot),
+      issueAdmin: vi.fn(async () => ({}) as never),
+      waitAdmin: vi.fn(() => ({}) as AwsGuidedSnapshot),
+      cancel: vi.fn(() => ({}) as AwsGuidedSnapshot),
+    };
+    const { request } = client(runner);
+    for (const [field, value] of [
+      ['issuerHost', 'https://auth.example.com'],
+      ['loginHost', 'login.example.com/x'],
+      ['issuerHost', 7],
+    ] as const) {
+      const response = await request('/start', { ...NEW, [field]: value });
+      expect(response.status, field).toBe(400);
+      expect(await response.json()).toMatchObject({ code: 'aws_web_input_invalid', field });
+    }
+    // The login screen on the console host while the issuer is elsewhere.
+    const layout = await request('/review', {
+      ...NEW,
+      issuerHost: 'auth.example.com',
+      loginHost: NEW.host,
+    });
+    expect(layout.status).toBe(400);
+    expect(await layout.json()).toMatchObject({
+      code: 'aws_web_input_invalid',
+      field: 'loginHost',
+    });
+    // Hosts without the console host they default to.
+    const alone = await request('/derive', { profile: 'admin', issuerHost: 'auth.example.com' });
+    expect(alone.status).toBe(400);
+    expect(await alone.json()).toMatchObject({ code: 'aws_web_input_invalid', field: 'host' });
+    expect(runner.review).not.toHaveBeenCalled();
+    expect(runner.derive).not.toHaveBeenCalled();
+
+    expect((await request('/start', { ...NEW, ...HOSTS })).status).toBe(202);
+    expect(runner.startNew).toHaveBeenCalledWith({ ...NEW, ...HOSTS });
+    await request('/derive', { profile: 'admin', host: NEW.host, ...HOSTS });
+    expect(runner.derive).toHaveBeenCalledWith({ profile: 'admin', host: NEW.host, ...HOSTS });
+  });
+
+  it('asks about every host, shows them in the summary and writes both origins', async () => {
+    const fake = fakeEngine(root);
+    const { json, start, settle } = client(setupRunner(root, fake));
+    await json('/derive', { profile: 'admin', host: NEW.host, ...HOSTS });
+    expect(fake.calls.at(-1)?.args).toEqual([
+      '--bootstrap-profile',
+      'admin',
+      '--console-host',
+      'console.example.com',
+      '--issuer-host',
+      'auth.example.com',
+      '--login-host',
+      'login.example.com',
+    ]);
+    const review = await json('/review', { ...NEW, ...HOSTS });
+    expect((review.summary as { rows: unknown[] }).rows).toEqual(
+      expect.arrayContaining([
+        { label: 'awsWeb.summary.console', value: 'https://console.example.com' },
+        { label: 'awsWeb.summary.issuer', value: 'https://auth.example.com' },
+        { label: 'awsWeb.summary.login', value: 'https://login.example.com' },
+      ])
+    );
+    // A review of other hosts does not let /start build these.
+    expect((await json('/start', NEW)).code).toBe('aws_web_review_required');
+    expect((await start({ ...NEW, ...HOSTS } as typeof NEW)).status).toBe(202);
+    await settle();
+    expect(JSON.parse(await readFile(join(root, 'saved-answers.json'), 'utf8'))).toMatchObject({
+      consoleOrigin: 'https://console.example.com',
+      issuerOrigin: 'https://auth.example.com',
+      loginUiOrigin: 'https://login.example.com',
+    });
+  });
+
+  it('lists the records of every manual host, the later login host apart', async () => {
+    const certificates = { regional: 'PENDING_VALIDATION', global: 'PENDING_VALIDATION' };
+    const issued = { regional: 'ISSUED', global: 'ISSUED' };
+    const domain = (distributions: boolean): GuidedEngineResult => ({
+      ok: true,
+      value: {
+        status: 'manual',
+        host: 'console.example.com',
+        certificates,
+        records: [{ name: '_a.console.example.com', type: 'CNAME', value: '_a.acm.aws' }],
+        hosts: [
+          {
+            host: 'console.example.com',
+            roles: ['admin'],
+            mode: 'manual',
+            certificates,
+            records: [
+              { name: '_a.console.example.com', type: 'CNAME', value: '_a.acm.aws' },
+              ...(distributions
+                ? [{ name: 'console.example.com', type: 'CNAME', value: 'd1.cloudfront.net' }]
+                : []),
+            ],
+          },
+          {
+            host: 'auth.example.com',
+            roles: ['issuer'],
+            mode: 'manual',
+            certificates: { global: 'PENDING_VALIDATION' },
+            records: [
+              { name: '_b.auth.example.com', type: 'CNAME', value: '_b.acm.aws' },
+              ...(distributions
+                ? [{ name: 'auth.example.com', type: 'CNAME', value: 'd2.cloudfront.net' }]
+                : []),
+            ],
+          },
+          {
+            host: 'login.example.com',
+            roles: ['login'],
+            mode: 'manual',
+            certificates: { global: 'PENDING_VALIDATION' },
+            records: [{ name: '_c.login.example.com', type: 'CNAME', value: '_c.acm.aws' }],
+            pending: 'login_host_pending',
+          },
+        ],
+      },
+    });
+    const status = (hostsIssued: boolean): GuidedEngineResult => ({
+      ok: true,
+      value: {
+        status: 'domain-status',
+        certificates: issued,
+        hosts: ['console.example.com', 'auth.example.com', 'login.example.com'].map((host) => ({
+          host,
+          roles: [],
+          certificates: hostsIssued ? { global: 'ISSUED' } : { global: 'PENDING_VALIDATION' },
+        })),
+      },
+    });
+    const fake = fakeEngine(root, {
+      dns: 'manual',
+      scripted: {
+        domain: [domain(false), domain(true)],
+        'domain-status': [status(false), status(true)],
+      },
+    });
+    const { start, settle } = client(setupRunner(root, fake));
+    expect((await start()).status).toBe(202);
+    const built = await settle();
+    expect(built).toMatchObject({ state: 'done', phase: 'awaiting-admin', dnsMode: 'manual' });
+    expect(built.manualHosts).toEqual([
+      'console.example.com',
+      'auth.example.com',
+      'login.example.com',
+    ]);
+    expect(built.loginPendingHosts).toEqual(['login.example.com']);
+    expect(built.records).toEqual([
+      { name: '_a.console.example.com', type: 'CNAME', value: '_a.acm.aws' },
+      { name: '_b.auth.example.com', type: 'CNAME', value: '_b.acm.aws' },
+      { name: '_c.login.example.com', type: 'CNAME', value: '_c.acm.aws' },
+    ]);
+    // Until every host's certificate is issued, the build waits.
+    expect(fake.subs().filter((sub) => sub === 'domain-status')).toHaveLength(2);
+    expect(built.hostRecords).toEqual([
+      { name: 'console.example.com', type: 'CNAME', value: 'd1.cloudfront.net' },
+      { name: 'auth.example.com', type: 'CNAME', value: 'd2.cloudfront.net' },
+    ]);
+  });
+
+  it('prepares the sign-in side last, and only that once the administrator steps are done', async () => {
+    const fake = fakeEngine(root, { steps: { ...ready, tenant: 'blocked' } });
+    const { json, request, settle } = client(setupRunner(root, fake));
+    expect(await json('/status', { name: 'prod' })).toMatchObject({
+      progress: { finalized: 'complete', tenant: 'blocked' },
+    });
+    expect((await request('/continue', { name: 'prod' })).status).toBe(202);
+    expect(await settle()).toMatchObject({ state: 'done', phase: 'complete', tenant: 'complete' });
+    expect(fake.calls.filter((call) => call.sub !== 'status')).toEqual([
+      { sub: 'run', args: ['--name', 'prod'] },
+    ]);
+  });
+
+  it('names a sign-in side refusal as such, the console unaffected', async () => {
+    const fake = fakeEngine(root, {
+      steps: { ...ready, tenant: 'inProgress' },
+      scripted: { run: [{ ok: false, code: 'aws_tenant_bootstrap_conflict' }] },
+    });
+    const { request, settle } = client(setupRunner(root, fake));
+    expect((await request('/continue', { name: 'prod' })).status).toBe(202);
+    expect(await settle()).toMatchObject({
+      state: 'blocked',
+      phase: 'tenant',
+      code: 'aws_tenant_bootstrap_conflict',
+      group: 'tenantNotReady',
+    });
   });
 });

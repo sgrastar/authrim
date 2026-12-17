@@ -16,6 +16,7 @@ import { freshInstallMigrationFiles } from '../migrations/fresh-install-files';
 import { initializeSigningKeys, rotateSigningKeys } from '../maintenance/signing-keys';
 import { createAwsKeyRuntimePorts } from './key-runtime-ports';
 import { createKeyStateStore, KeyStateConflictError } from './key-state-store';
+import { createKmsProbe } from './kms-probe';
 import { dropTestDatabase } from '../__tests__/postgres-test-database';
 
 const coreMigrations = new URL('../../../../migrations/core/postgresql/', import.meta.url);
@@ -296,6 +297,38 @@ function memoryDataKeys(): KeyStateDataKeyPort {
       previousRevision: 2,
       revision: 3,
     });
+  });
+
+  it('probes KMS over the stored sealed row, and fails when the data key cannot be opened', async () => {
+    const stored = await row();
+    const wrapped = (JSON.parse(stored.value_json) as { wrappedDataKey: string }).wrappedDataKey;
+    const calls: { wrapped: string; context: Record<string, string> }[] = [];
+    const probe = createKmsProbe({
+      store: createKeyStateStore(adapterOnOwnConnection()),
+      dataKeys: {
+        generateDataKey: (context) => dataKeys.generateDataKey(context),
+        unwrapDataKey: (input) => {
+          calls.push({ wrapped: input.wrapped, context: input.context });
+          return dataKeys.unwrapDataKey(input);
+        },
+      },
+    });
+    await expect(probe.probe(TENANT)).resolves.toBeUndefined();
+    expect(calls).toEqual([
+      { wrapped, context: { purpose: 'authrim-key-manager-state', tenant: TENANT } },
+    ]);
+    // A tenant without a row, and a KMS that refuses the stored key.
+    await expect(probe.probe('missing-tenant')).rejects.toThrow('signing_keys_unavailable');
+    const refusing = createKmsProbe({
+      store: createKeyStateStore(adapterOnOwnConnection()),
+      dataKeys: {
+        generateDataKey: (context) => dataKeys.generateDataKey(context),
+        unwrapDataKey: async () => {
+          throw new Error('AccessDeniedException');
+        },
+      },
+    });
+    await expect(refusing.probe(TENANT)).rejects.toThrow('signing_keys_unavailable');
   });
 
   it('lets exactly one of two connections racing from one revision commit', async () => {

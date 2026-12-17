@@ -1,5 +1,6 @@
-// derive and configure's pieces: principal resolution, the Region fallback, the answers rules,
-// the configuration a fresh guided environment gets, and the input secret's resumable creation.
+// derive and configure's pieces: principal resolution, the Region fallback, the answers rules
+// (the public hosts' layout included), the configuration a fresh guided environment gets, and the
+// input secret's resumable creation.
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createAwsSetupCli } from './setup-aws-cli.mjs';
@@ -138,6 +139,7 @@ const secret = {
   arn: `arn:aws:secretsmanager:${region}:${account}:secret:fresh-test-db-input-AbCdEf`,
   versionId: '22222222-2222-4222-8222-222222222222',
 };
+const oidcInputs = { tokenFamilyId: 'TokenFamilyIdFixture00', hosts: {} };
 
 test('answers: exact keys, an https origin, the database choice', () => {
   assert.equal(normalizeGuidedAnswers(answers).database, 'postgresql');
@@ -175,7 +177,8 @@ test('configure: open enrolment, every store on, the operator by assume-role', (
     secret,
     certificates,
     '/tmp/x/config.json',
-    consoleInputs
+    consoleInputs,
+    oidcInputs
   );
   assert.deepEqual(normalizeExecutionConfig(config), config);
   assert.equal(config.mode, 'new-environment');
@@ -201,7 +204,38 @@ test('configure: open enrolment, every store on, the operator by assume-role', (
       originVerifySecretVersionId: consoleInputs.originVerifySecret.versionId,
       package: consoleInputs.package,
     },
+    // One host for the console, the issuer and the login UI (the defaults).
+    oidc: {
+      issuerOrigin: answers.consoleOrigin,
+      loginUiOrigin: answers.consoleOrigin,
+      adminUiOrigin: answers.consoleOrigin,
+      tokenFamilyId: oidcInputs.tokenFamilyId,
+      certificates: { issuer: certificates },
+    },
   });
+  assert.equal(config.stacks.edge.name, 'fresh-test-edge');
+  // The serving function reads its keys through the private KMS endpoint: no store, no plan.
+  assert.throws(() => normalizeExecutionConfig({ ...config, signingKeyStore: undefined }), {
+    code: 'aws_kms_endpoint_required',
+  });
+  // No family id, or a certificate that is not the console's, is refused.
+  for (const oidc of [
+    { ...config.freshEnvironment.oidc, tokenFamilyId: undefined },
+    { ...config.freshEnvironment.oidc, tokenFamilyId: 'short' },
+    {
+      ...config.freshEnvironment.oidc,
+      certificates: { issuer: { ...certificates, global: `${certificates.global}0` } },
+    },
+    { ...config.freshEnvironment.oidc, extra: 1 },
+  ])
+    assert.throws(
+      () =>
+        normalizeExecutionConfig({
+          ...config,
+          freshEnvironment: { ...config.freshEnvironment, oidc },
+        }),
+      { code: 'aws_setup_config_invalid' }
+    );
   // The origin-verify secret must be the console's own (never the job input secret), and the
   // package pins are required.
   for (const bad of [
@@ -217,7 +251,8 @@ test('configure: open enrolment, every store on, the operator by assume-role', (
           secret,
           certificates,
           '/tmp/x/config.json',
-          bad
+          bad,
+          oidcInputs
         ),
       { code: 'aws_setup_config_invalid' }
     );
@@ -238,7 +273,8 @@ test('configure: open enrolment, every store on, the operator by assume-role', (
     secret,
     certificates,
     '/tmp/x/config.json',
-    consoleInputs
+    consoleInputs,
+    oidcInputs
   );
   assert.equal(aurora.stacks.foundation.parameters.DatabaseEngine, 'aurora-postgresql');
   // The marker is for a new environment only, and never with a profile.
@@ -262,15 +298,128 @@ test('configure: open enrolment, every store on, the operator by assume-role', (
   );
 });
 
-test('input secret values: three 256-bit base64url values in the job’s shapes', () => {
+test('separate hosts: the issuer host carries the workload domain, the console host its own', () => {
+  const issuerCertificates = {
+    regional: `arn:aws:acm:${region}:${account}:certificate/aaa-111`,
+    global: `arn:aws:acm:us-east-1:${account}:certificate/bbb-222`,
+  };
+  const login = { global: `arn:aws:acm:us-east-1:${account}:certificate/ccc-333` };
+  const config = guidedConfiguration(
+    normalizeGuidedAnswers({
+      ...answers,
+      issuerOrigin: 'https://id.example.test',
+      loginUiOrigin: 'https://login.example.test',
+    }),
+    derived,
+    secret,
+    certificates,
+    '/tmp/x/config.json',
+    consoleInputs,
+    { ...oidcInputs, hosts: { issuer: issuerCertificates, login } }
+  );
+  assert.equal(config.freshEnvironment.certificateArn, issuerCertificates.regional);
+  assert.equal(config.freshEnvironment.console.certificateArn, certificates.global);
+  assert.deepEqual(config.freshEnvironment.oidc, {
+    issuerOrigin: 'https://id.example.test',
+    loginUiOrigin: 'https://login.example.test',
+    adminUiOrigin: answers.consoleOrigin,
+    tokenFamilyId: oidcInputs.tokenFamilyId,
+    certificates: { issuer: issuerCertificates, admin: certificates, login },
+  });
+  // The login UI stays off in the config; the runtime reads the login origin from the manifest.
+  assert.deepEqual(config.ui.login, { mode: 'disabled' });
+  // A separate host without its certificates is refused.
+  assert.throws(
+    () =>
+      guidedConfiguration(
+        normalizeGuidedAnswers({ ...answers, issuerOrigin: 'https://id.example.test' }),
+        derived,
+        secret,
+        certificates,
+        '/tmp/x/config.json',
+        consoleInputs,
+        oidcInputs
+      ),
+    { code: 'aws_setup_config_invalid' }
+  );
+});
+
+test('hosts in the answers: defaults, refused layouts, one tenant only', () => {
+  const defaults = normalizeGuidedAnswers(answers);
+  assert.equal(defaults.issuerOrigin, answers.consoleOrigin);
+  assert.equal(defaults.loginUiOrigin, answers.consoleOrigin);
+  const issuerOnly = normalizeGuidedAnswers({
+    ...answers,
+    issuerOrigin: 'https://id.example.test',
+  });
+  // The login UI defaults to the issuer origin, not the console's.
+  assert.equal(issuerOnly.loginUiOrigin, 'https://id.example.test');
+  // The console and the login UI on one host that is not the issuer's.
+  assert.throws(
+    () =>
+      normalizeGuidedAnswers({
+        ...answers,
+        issuerOrigin: 'https://id.example.test',
+        loginUiOrigin: answers.consoleOrigin,
+      }),
+    { code: 'aws_setup_guided_hosts_ui_without_issuer' }
+  );
+  for (const bad of [
+    { ...answers, tenants: ['a', 'b'] },
+    { ...answers, tenantId: 'other' },
+  ])
+    assert.throws(() => normalizeGuidedAnswers(bad), {
+      code: 'aws_setup_guided_multi_tenant_unsupported',
+    });
+  assert.equal(normalizeGuidedAnswers({ ...answers, tenantId: 'default' }).tenantId, 'default');
+  for (const bad of [
+    { ...answers, issuerOrigin: 'http://id.example.test' },
+    { ...answers, loginUiOrigin: 'https://login.example.test:8443' },
+    // Certificates only for a host of the layout other than the console's, in its own Regions.
+    {
+      ...answers,
+      certificates: { 'id.example.test': { global: certificates.global } },
+    },
+    {
+      ...answers,
+      certificates: { 'console.example.test': { global: certificates.global } },
+    },
+    {
+      ...answers,
+      loginUiOrigin: 'https://login.example.test',
+      certificates: { 'login.example.test': { regional: certificates.regional } },
+    },
+    {
+      ...answers,
+      issuerOrigin: 'https://id.example.test',
+      certificates: { 'id.example.test': { global: certificates.regional } },
+    },
+  ])
+    assert.throws(() => normalizeGuidedAnswers(bad), { code: 'aws_setup_guided_answers_invalid' });
+});
+
+test('input secret values: 256-bit base64url values in the job’s shapes', () => {
   const values = generateInputSecretValues();
   assert.deepEqual(Object.keys(values).sort(), [
     'awsAdminIngressVerifySecret',
     'awsFlowRuntimeHmacSecret',
+    'awsLoginUiOriginVerifySecret',
+    'awsLoginUiProxySecret',
     'awsLookupReadKeys',
   ]);
   assert.match(values.awsFlowRuntimeHmacSecret, /^[A-Za-z0-9_-]{43}$/u);
   assert.match(values.awsAdminIngressVerifySecret, /^[A-Za-z0-9_-]{43}$/u);
+  assert.match(values.awsLoginUiProxySecret, /^[A-Za-z0-9_-]{43}$/u);
+  assert.match(values.awsLoginUiOriginVerifySecret, /^[A-Za-z0-9_-]{43}$/u);
+  // The three ingress values all differ.
+  assert.equal(
+    new Set([
+      values.awsAdminIngressVerifySecret,
+      values.awsLoginUiProxySecret,
+      values.awsLoginUiOriginVerifySecret,
+    ]).size,
+    3
+  );
   assert.equal(values.awsLookupReadKeys.length, 1);
   assert.equal(values.awsLookupReadKeys[0].generation, 1);
   assert.match(values.awsLookupReadKeys[0].secret, /^[A-Za-z0-9_-]{43}$/u);
@@ -361,6 +510,8 @@ test('secrets: created once over stdin, adopted after a lost response, refused w
   assert.deepEqual(Object.keys(input).sort(), [
     'awsAdminIngressVerifySecret',
     'awsFlowRuntimeHmacSecret',
+    'awsLoginUiOriginVerifySecret',
+    'awsLoginUiProxySecret',
     'awsLookupReadKeys',
   ]);
   // The second run read the value back (pinned version) rather than generating another.

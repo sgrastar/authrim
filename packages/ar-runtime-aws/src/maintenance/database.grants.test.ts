@@ -9,12 +9,15 @@ import {
 } from '../../../ar-lib-core/src/db/runtime-role-permissions';
 import {
   ADMIN_DATABASE_PROFILES,
+  ADMIN_SETTINGS_READER_TABLES,
   adminCoreWriterGrantStatements,
   adminLookupWriterGrantStatements,
   adminPiiWriterGrantStatements,
   adminReaderGrantStatements,
   adminRuntimeGrantStatements,
+  adminSettingsReaderGrantStatements,
   adminWriterLevelOf,
+  tenantCoreEndUserGrantStatements,
 } from './database';
 
 /**
@@ -133,5 +136,63 @@ describe('the users profile of the maintenance grants', () => {
     expect(() => adminPiiWriterGrantStatements('P-writer', 'users')).toThrow(
       'aws_database_initialization_invalid'
     );
+  });
+});
+
+describe('the tenant runtime readers of the maintenance grants', () => {
+  const quoted = (tables: readonly string[]) => tables.map((name) => `"${name}"`).join(', ');
+  const selectOnly = (role: string, tables: readonly string[]) => [
+    `GRANT USAGE ON SCHEMA public TO "${role}"`,
+    `REVOKE CREATE ON SCHEMA public FROM "${role}"`,
+    `REVOKE ALL ON ALL TABLES IN SCHEMA public FROM "${role}"`,
+    `REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM "${role}"`,
+    `GRANT SELECT ON TABLE ${quoted(tables)} TO "${role}"`,
+  ];
+
+  it('gives the Core end-user role SELECT on every Core manifest table, no view, nothing else', () => {
+    const grants = tenantCoreEndUserGrantStatements('p_core_end_user');
+    expect(grants).toEqual(selectOnly('p_core_end_user', CORE_RUNTIME_PERMISSION_MANIFEST.tables));
+    for (const table of [
+      'core_coordination_state',
+      'custom_claim_schemas',
+      'flows',
+      'flow_versions',
+      'flow_assignments',
+      'oauth_clients',
+      'web_origin_registry',
+    ])
+      expect(CORE_RUNTIME_PERMISSION_MANIFEST.tables).toContain(table);
+  });
+
+  it('gives the settings reader SELECT on exactly the settings documents and coordination rows', () => {
+    expect([...ADMIN_SETTINGS_READER_TABLES].sort()).toEqual([
+      'admin_coordination_state',
+      'settings_documents',
+    ]);
+    const grants = adminSettingsReaderGrantStatements('p_admin_settings_reader');
+    expect(grants).toEqual(
+      selectOnly('p_admin_settings_reader', ['admin_coordination_state', 'settings_documents'])
+    );
+    // Both tables are Admin manifest tables: the reader grants nothing the manifest does not list.
+    for (const table of ADMIN_SETTINGS_READER_TABLES)
+      expect(ADMIN_RUNTIME_PERMISSION_MANIFEST.tables).toContain(table);
+  });
+
+  it('never grants a write, DDL, a view or a migration table', () => {
+    for (const sql of [
+      ...tenantCoreEndUserGrantStatements('p_core_end_user'),
+      ...adminSettingsReaderGrantStatements('p_admin_settings_reader'),
+    ]) {
+      expect(sql).not.toMatch(
+        /INSERT|UPDATE|DELETE|TRUNCATE|REFERENCES|TRIGGER|MAINTAIN|ALL PRIVILEGES|migration_metadata|admin_effective_role_assignments/u
+      );
+      if (sql.startsWith('GRANT'))
+        expect(sql).toMatch(/^GRANT (USAGE ON SCHEMA|SELECT ON TABLE) /u);
+    }
+  });
+
+  it('refuses a bad role name', () => {
+    for (const build of [tenantCoreEndUserGrantStatements, adminSettingsReaderGrantStatements])
+      expect(() => build('Bad Role')).toThrow('aws_database_initialization_invalid');
   });
 });

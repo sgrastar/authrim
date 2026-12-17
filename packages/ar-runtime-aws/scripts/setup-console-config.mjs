@@ -8,9 +8,13 @@
  *   role and the operator's console policy, deployed by the bootstrap identity. The bootstrap roles
  *   template has no room left, so these live in their own stack, as the Aurora and KMS add-ons do.
  *
+ * The console's CloudFront distribution is not in this stack: the edge stack
+ * (deploy/public-host-edge.yaml, setup-guided-hosts.mjs) serves every public host, the console
+ * host included, and holds the static bucket's policy.
+ *
  * `freshEnvironment.console` is `{ certificateArn, webAdapterLayerArn, originVerifySecretArn,
  * originVerifySecretVersionId, package }`: the us-east-1 ACM certificate for the console host
- * (CloudFront), the exact Lambda Web Adapter layer version, the console's own origin-verify
+ * (its distribution in the edge stack), the exact Lambda Web Adapter layer version, the console's own origin-verify
  * secret (one key, `awsAdminIngressVerifySecret`; never the job input secret, which also holds the
  * flow HMAC and lookup keys), and the console package's digests (`{ sha256, size,
  * staticFilesSha256, staticFileCount }`), taken before any AWS write, so a later rebuild of the
@@ -80,14 +84,10 @@ export const CONSOLE_RESOURCE_TYPES = Object.freeze([
   'AWS::ApiGatewayV2::Integration',
   'AWS::ApiGatewayV2::Route',
   'AWS::ApiGatewayV2::Stage',
-  'AWS::CloudFront::Distribution',
-  'AWS::CloudFront::OriginAccessControl',
-  'AWS::CloudFront::ResponseHeadersPolicy',
   'AWS::Lambda::Function',
   'AWS::Lambda::Permission',
   'AWS::Logs::LogGroup',
   'AWS::S3::Bucket',
-  'AWS::S3::BucketPolicy',
 ]);
 
 /** The console package pins (packageGuidedConsole's result without its local paths). */

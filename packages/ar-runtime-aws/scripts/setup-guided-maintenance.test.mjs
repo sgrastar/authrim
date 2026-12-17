@@ -11,8 +11,11 @@ import {
   closeGuidedAdminSetup,
   guidedAdminSetupStatus,
   initializeGuidedSigningKeys,
+  invokeTenantBootstrap,
+  invokeTenantEnable,
   issueGuidedAdminSetup,
   maintenanceFailureCode,
+  tenantStatus,
 } from './setup-guided-maintenance.mjs';
 
 const region = 'ap-northeast-1';
@@ -227,8 +230,36 @@ test('function errors are reported by their stable name only', () => {
     maintenanceFailureCode({ errorMessage: 'aws_database_maintenance_failed:admin-setup-status' }),
     'aws_setup_maintenance_failed_admin_setup_status'
   );
+  // The tenant actions' own codes and the readiness codes pass; nothing else of a message does.
+  for (const code of [
+    'aws_tenant_layout_immutable',
+    'aws_tenant_bootstrap_incomplete',
+    'aws_login_client_unavailable',
+    'aws_tenant_deployment_mismatch',
+    'aws_passkey_settings_missing',
+    'aws_runtime_schema_incomplete',
+    'aws_region_shard_unavailable',
+    'aws_end_user_grants_invalid',
+    'aws_settings_reader_grants_invalid',
+    'aws_signing_keys_state_decrypt_failed',
+    'tenant_phase_unavailable',
+    'token_family_id_invalid',
+    'signing_keys_unavailable',
+    'oidc_protocol_surface_invalid',
+    'tenant_bootstrap_incomplete',
+  ])
+    assert.equal(
+      maintenanceFailureCode({
+        errorMessage: `aws_database_maintenance_failed:tenant-enable:${code}`,
+      }),
+      code
+    );
   for (const message of [
     `aws_database_maintenance_failed:issue-admin-setup:${TOKEN}`,
+    'aws_database_maintenance_failed:tenant-enable:connection_refused_by_db_example',
+    'aws_database_maintenance_failed:tenant-enable:aws_setup_guided_anything',
+    // A setup-time refusal is never a code the job names.
+    'aws_database_maintenance_failed:tenant-enable:aws_kms_endpoint_required',
     'connection to db.example failed: password=x',
     undefined,
   ])
@@ -403,4 +434,120 @@ test('signing keys use the file path and the extended receipt validator', async 
     assert.throws(() => maintenanceReceipt(bad, 'initialize-signing-keys', expected), {
       code: 'aws_setup_maintenance_response_invalid',
     });
+});
+
+test("the tenant actions send exactly the job's input and check its exact answers", async (t) => {
+  const directory = await directoryFor(t);
+  const FAMILY = 'TokenFamilyIdFixture00';
+  const layout = {
+    issuerOrigin: 'https://id.example.test',
+    loginUiOrigin: 'https://login.example.test',
+  };
+  const bootstrapped = {
+    tenantId: 'default',
+    phase: 'prepared',
+    changed: {
+      phase: true,
+      signingKeys: true,
+      settings: ['oauth'],
+      loginClient: true,
+      approvedOrigin: true,
+      loginFlow: true,
+      regionShard: false,
+    },
+  };
+  const events = [];
+  let answer;
+  const fake = stdoutFunction((event) => {
+    events.push(event);
+    return [answer];
+  });
+  answer = bootstrapped;
+  await invokeTenantBootstrap({
+    aws: fake.aws,
+    functionArn,
+    directory,
+    layout: { ...layout, adminUiOrigin: 'https://admin.example.test' },
+    tokenFamilyId: FAMILY,
+  });
+  assert.deepEqual(events.at(-1), {
+    action: 'tenant-bootstrap',
+    tenantId: 'default',
+    layout,
+    tokenFamilyId: FAMILY,
+  });
+  assert.deepEqual(await readdir(directory), []);
+  // No token family id (or a malformed one): refused before any invocation.
+  for (const tokenFamilyId of [undefined, 'short', `${FAMILY}x`]) {
+    const before = events.length;
+    await assert.rejects(
+      invokeTenantBootstrap({ aws: fake.aws, functionArn, directory, layout, tokenFamilyId }),
+      { code: 'aws_setup_guided_tenant_token_family_invalid' }
+    );
+    assert.equal(events.length, before);
+  }
+  for (const bad of [
+    { ...bootstrapped, phase: 'bootstrapping' },
+    { ...bootstrapped, tenantId: 'other' },
+    { ...bootstrapped, extra: true },
+    { tenantId: 'default', phase: 'prepared' },
+    { ...bootstrapped, changed: { ...bootstrapped.changed, loginFlow: 'yes' } },
+    { ...bootstrapped, changed: { ...bootstrapped.changed, settings: [1] } },
+    { ...bootstrapped, changed: { phase: true } },
+  ]) {
+    answer = bad;
+    await assert.rejects(
+      invokeTenantBootstrap({
+        aws: fake.aws,
+        functionArn,
+        directory,
+        layout,
+        tokenFamilyId: FAMILY,
+      }),
+      { code: 'aws_setup_guided_tenant_response_invalid' }
+    );
+  }
+
+  answer = { tenantId: 'default', phase: 'enabled', changed: true };
+  await invokeTenantEnable({ aws: fake.aws, functionArn, directory });
+  assert.deepEqual(events.at(-1), { action: 'tenant-enable', tenantId: 'default' });
+  for (const bad of [
+    { tenantId: 'default', phase: 'prepared', changed: true },
+    { tenantId: 'default', phase: 'enabled' },
+    { tenantId: 'default', phase: 'enabled', changed: 1 },
+  ]) {
+    answer = bad;
+    await assert.rejects(invokeTenantEnable({ aws: fake.aws, functionArn, directory }), {
+      code: 'aws_setup_guided_tenant_response_invalid',
+    });
+  }
+
+  // Before the first tenant-bootstrap the job answers `bootstrapping`, not ready.
+  answer = {
+    tenantId: 'default',
+    phase: 'bootstrapping',
+    readiness: 'aws_tenant_bootstrap_incomplete',
+  };
+  assert.deepEqual(await tenantStatus({ aws: fake.aws, functionArn, directory }), {
+    phase: 'bootstrapping',
+    readiness: 'aws_tenant_bootstrap_incomplete',
+  });
+  assert.deepEqual(events.at(-1), { action: 'tenant-status', tenantId: 'default' });
+  answer = { tenantId: 'default', phase: 'enabled', readiness: 'aws_tenant_deployment_mismatch' };
+  assert.equal(
+    (await tenantStatus({ aws: fake.aws, functionArn, directory })).readiness,
+    'aws_tenant_deployment_mismatch'
+  );
+  for (const bad of [
+    { phase: 'enabled', readiness: 'ready' },
+    { tenantId: 'other', phase: 'enabled', readiness: 'ready' },
+    { tenantId: 'default', phase: 'enabled', readiness: 'ready', extra: 1 },
+    { tenantId: 'default', phase: 'enabled', readiness: 'connection refused' },
+    { tenantId: 'default', phase: 'unknown', readiness: 'ready' },
+  ]) {
+    answer = bad;
+    await assert.rejects(tenantStatus({ aws: fake.aws, functionArn, directory }), {
+      code: 'aws_setup_guided_tenant_status_invalid',
+    });
+  }
 });

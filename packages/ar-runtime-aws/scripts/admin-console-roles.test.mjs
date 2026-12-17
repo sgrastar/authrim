@@ -13,6 +13,7 @@ import {
   consoleStaticBucketName,
 } from './setup-console-config.mjs';
 import { ENVIRONMENT_NAME, ENVIRONMENT_STACK_SUFFIXES } from './setup-execution-plan.mjs';
+import { EDGE_RESOURCE_TYPES } from './setup-guided-hosts.mjs';
 
 const customTags = [
   { tag: '!Ref', resolve: (value) => ({ Ref: value }) },
@@ -66,16 +67,25 @@ test('a separate, small bootstrap-side stack: three resources, two outputs, unde
   }
 });
 
-test('no Route 53, no certificate requests, no other stack, no other hosted zone', () => {
+test('no Route 53, no certificate, no CloudFront, no other stack, no other hosted zone', () => {
   const every = all.flatMap(actions);
   assert.ok(!every.some((action) => action.startsWith('route53')));
+  // The console stack creates no distribution, origin access control, headers policy or custom
+  // domain any more (the edge stack, deployed by the bootstrap identity, serves the hosts): no
+  // CloudFront or ACM right at all, and no certificate parameter.
   assert.deepEqual(
-    every.filter((action) => action.startsWith('acm:')),
-    ['acm:DescribeCertificate']
+    every.filter((action) => /^(?:acm|cloudfront):/u.test(action)),
+    []
   );
-  assert.deepEqual(bySid('UseOnlyTheConsoleCertificate').Resource, {
-    Ref: 'ConsoleCertificateArn',
-  });
+  for (const sid of [
+    'CreateConsoleDistribution',
+    'ManageOnlyConsoleTaggedDistribution',
+    'ManageConsoleOriginAccessAndHeaders',
+    'UseOnlyTheConsoleCertificate',
+  ])
+    assert.equal(bySid(sid), undefined, sid);
+  assert.equal(template.Parameters.ConsoleCertificateArn, undefined);
+  assert.ok(!/cloudfront|:acm:|origin-access-control|response-headers-policy/u.test(body));
   assert.ok(!/hostedzone|FoundationStackName|WorkloadStackName|DbBootstrapStackName/u.test(body));
   // IAM: the service role only passes the function role (created here) to Lambda; it cannot
   // create, change or delete any role.
@@ -121,7 +131,7 @@ test('the function role: exact name, created by the bootstrap identity, its own 
 });
 
 test('every resource names the console stack or an exact parameter; wildcards are tag-bound', () => {
-  const exact = new Set(['WebAdapterLayerArn', 'ConsoleCertificateArn']);
+  const exact = new Set(['WebAdapterLayerArn']);
   for (const statement of all)
     for (const resource of list(statement.Resource)) {
       const value = text(resource);
@@ -148,17 +158,16 @@ test('every resource names the console stack or an exact parameter; wildcards ar
         assert.equal(statement.Sid, 'TagConsoleStageOnCreation');
         assert.deepEqual(actions(statement), ['apigateway:TagResource']);
         assert.equal(statement.Condition, undefined);
-      } else if (/::\/apis(?:\/\*)?"\}$|%2Fv2%2Fapis%2F\*"\}$|distribution\/\*"\}$/u.test(value)) {
-        // An id that only exists once created (an API, a distribution): bound by the stack tag.
+      } else {
+        // An id that only exists once created (the API): bound by the stack tag.
+        assert.match(value, /::\/apis(?:\/\*)?"\}$|%2Fv2%2Fapis%2F\*"\}$/u, value);
         const condition = text(statement.Condition);
         assert.ok(
           /aws:(?:Request|Resource)Tag\/authrim:stack/u.test(condition) &&
             condition.includes('"Ref":"ConsoleStackName"'),
           statement.Sid
         );
-      } else
-        // Not taggable and only created by this stack: origin access controls and header policies.
-        assert.match(value, /:(origin-access-control|response-headers-policy)\/\*"\}$/u, value);
+      }
     }
 });
 
@@ -244,7 +253,6 @@ test('parameters pin the stack name to the static bucket rule and the exact laye
     p.WebAdapterLayerArn.AllowedPattern,
     /:753240598075:layer:LambdaAdapterLayerArm64:/u
   );
-  assert.match(p.ConsoleCertificateArn.AllowedPattern, /:acm:us-east-1:/u);
   assert.match(p.OperatorRoleName.AllowedPattern, /-operator\$$/u);
 });
 
@@ -273,14 +281,6 @@ test('tagged creation: every tag write a new resource needs is allowed by the re
   assert.ok(
     template.Resources.ConsoleCfnServiceRole.Metadata['authrim:StageTaggingPermissionException']
   );
-  // Distribution: TagResource is allowed under the request tag, not only on tagged distributions.
-  const distribution = bySid('CreateConsoleDistribution');
-  assert.deepEqual(actions(distribution), [
-    'cloudfront:CreateDistribution',
-    'cloudfront:CreateDistributionWithTags',
-    'cloudfront:TagResource',
-  ]);
-  assert.deepEqual(distribution.Condition.StringEquals, stackTag);
   // Function, log group and bucket: tagging on the exact console names, no tag condition.
   for (const [sid, action] of [
     ['ManageConsoleFunction', 'lambda:TagResource'],
@@ -295,9 +295,6 @@ test('tagged creation: every tag write a new resource needs is allowed by the re
 test('a failed first deploy can roll back: every deletable console resource can be deleted', () => {
   const allowed = new Set(service.flatMap(actions));
   for (const action of [
-    'cloudfront:DeleteDistribution',
-    'cloudfront:DeleteOriginAccessControl',
-    'cloudfront:DeleteResponseHeadersPolicy',
     'apigateway:DELETE',
     'lambda:DeleteFunction',
     'lambda:RemovePermission',
@@ -305,10 +302,6 @@ test('a failed first deploy can roll back: every deletable console resource can 
     'logs:GetDataProtectionPolicy',
   ])
     assert.ok(allowed.has(action), action);
-  // Deleting a distribution is limited to the console's tagged one.
-  assert.deepEqual(bySid('ManageOnlyConsoleTaggedDistribution').Condition, {
-    StringEquals: { 'aws:ResourceTag/authrim:stack': { Ref: 'ConsoleStackName' } },
-  });
 });
 
 const workloadBody = await readFile(
@@ -357,11 +350,7 @@ test("no import, and only the console template's resource types, in any change s
 
 test('tag writes on creation carry the stack tag and no other tag key', () => {
   const keys = { 'aws:TagKeys': ['authrim:stack', 'aws:cloudformation:*'] };
-  for (const sid of [
-    'CreateConsoleHttpApi',
-    'TagConsoleHttpApiOnCreation',
-    'CreateConsoleDistribution',
-  ])
+  for (const sid of ['CreateConsoleHttpApi', 'TagConsoleHttpApiOnCreation'])
     assert.deepEqual(bySid(sid).Condition['ForAllValues:StringLike'], keys, sid);
   // The stage statement stays as recorded on real AWS (no tags in that request to condition on).
   assert.equal(bySid('TagConsoleStageOnCreation').Condition, undefined);
@@ -531,4 +520,24 @@ test('names that end in a stack suffix are refused, so no two environments share
       assert.equal(stacks.get(stack) ?? name, name, stack);
       stacks.set(stack, name);
     }
+});
+
+test("the edge stack: exactly its template's resource types, no IAM, under the <environment>-edge name only", async () => {
+  // Deployed by the bootstrap identity without a service role: what bounds it is the change set's
+  // ResourceTypes (CloudFormation refuses any other type) and the stack name setup derives.
+  const edgeBody = await readFile(
+    new URL('../deploy/public-host-edge.yaml', import.meta.url),
+    'utf8'
+  );
+  const edge = parse(edgeBody, { customTags });
+  const used = [...new Set(Object.values(edge.Resources).map((r) => r.Type))].sort();
+  assert.deepEqual([...EDGE_RESOURCE_TYPES].sort(), used);
+  assert.ok(!used.some((type) => /^Custom::|^AWS::IAM::|CloudFormation::/u.test(type)));
+  // None of the edge's types is one the console service role may deploy.
+  assert.ok(!used.some((type) => CONSOLE_RESOURCE_TYPES.includes(type)));
+  // `-edge` is a reserved suffix: no environment is named so that its own name, or a stack of
+  // its, is another environment's edge stack.
+  assert.ok(ENVIRONMENT_STACK_SUFFIXES.includes('-edge'));
+  for (const name of ['x-edge', 'fresh-test-edge']) assert.ok(!ENVIRONMENT_NAME.test(name), name);
+  for (const name of ['x-edgex', 'edge-x']) assert.ok(ENVIRONMENT_NAME.test(name), name);
 });

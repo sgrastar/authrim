@@ -34,16 +34,11 @@ import {
   aalToAcr,
   type AAL,
   type AssuranceLevel,
-  getAuthCodeShardIndex,
-  createShardedAuthCode,
-  buildAuthCodeShardInstanceName,
   getShardCount,
-  buildDOInstanceName,
   isAccountLifecycleUnavailable,
   getSessionStoreBySessionId,
   deriveOidcSid,
   isShardedSessionId,
-  parseShardedSessionId,
   getCachedUser,
   getCachedConsent,
   upsertOAuthClientConsent,
@@ -133,6 +128,8 @@ import {
   getTenantSigningKey,
   timingSafeEqual,
   type OIDCSigningAlgorithm,
+  hasSessionStore,
+  selectAuthCodeStoreForIssue,
 } from '@authrim/ar-lib-core';
 import type { CachedUser, CachedConsent } from '@authrim/ar-lib-core';
 import type { Session, SessionData, PARRequestData } from '@authrim/ar-lib-core';
@@ -3341,7 +3338,7 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
 
   // Only process sharded session IDs (new format: {shardIndex}_session_{uuid})
   // Legacy sessions without shard prefix are treated as invalid (user must re-login)
-  if (sessionId && c.env.SESSION_STORE && isShardedSessionId(sessionId)) {
+  if (sessionId && hasSessionStore(c.env) && isShardedSessionId(sessionId)) {
     try {
       const { stub: sessionStore } = getSessionStoreBySessionId(c.env, sessionId, tenantId);
 
@@ -5101,35 +5098,22 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
       () => getShardCount(c.env)
     );
 
-    // Session→AuthCode Sticky Routing: Use session's shard index for AuthCode
-    // This collocates Session and AuthCode on the same DO shard for locality,
-    // reducing cross-POD latency by ~700-1500ms per request
-    let authCodeStoreId: DurableObjectId;
-    let authCodeStoreInstanceName: string;
-    let authCodeShardIndex: number | null = null;
-    if (shardCount > 0) {
-      // Prefer session-based shard routing for locality
-      const parsedSession = sessionId ? parseShardedSessionId(sessionId) : null;
-      const shardIndex = parsedSession
-        ? parsedSession.shardIndex % shardCount // Session Sticky: same shard as session
-        : getAuthCodeShardIndex(sub, validClientId, shardCount); // Fallback: hash-based
-      authCodeShardIndex = shardIndex;
-      code = createShardedAuthCode(shardIndex, randomCode);
-      authCodeStoreInstanceName = buildAuthCodeShardInstanceName(
-        shardIndex,
-        getTenantIdFromContext(c)
-      );
-      authCodeStoreId = c.env.AUTH_CODE_STORE.idFromName(authCodeStoreInstanceName);
-    } else {
-      // Sharding disabled - use tenant-scoped legacy instance
-      code = randomCode;
-      authCodeStoreInstanceName = buildDOInstanceName('auth-code', getTenantIdFromContext(c));
-      authCodeStoreId = c.env.AUTH_CODE_STORE.idFromName(authCodeStoreInstanceName);
-    }
+    // Session→AuthCode Sticky Routing: the code goes to its session's shard (locality), else a
+    // hash of the user and client; with sharding disabled, the tenant's legacy instance.
+    const codeTarget = selectAuthCodeStoreForIssue(c.env, {
+      tenantId: getTenantIdFromContext(c),
+      sessionId,
+      sub,
+      clientId: validClientId,
+      randomCode,
+      shardCount,
+    });
+    code = codeTarget.code;
+    const authCodeShardIndex = codeTarget.shardIndex;
 
     // Store authorization code using AuthorizationCodeStore Durable Object (RPC)
     try {
-      const authCodeStore = c.env.AUTH_CODE_STORE.get(authCodeStoreId);
+      const authCodeStore = codeTarget.stub;
       // Code lifetime for the client or tenant, and the per-user code limit (Settings API, else
       // the older oauth-config value, else env, else the default); the code store's own values
       // apply otherwise.

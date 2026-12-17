@@ -2,6 +2,7 @@
 import type { LambdaContext, LambdaEvent } from 'hono/aws-lambda';
 import {
   createAwsSamlRuntime,
+  type AwsFreshIngressOptions,
   type AwsPlatformAdminRuntime,
   type AwsTenantRuntime,
 } from '../http-runtime';
@@ -12,6 +13,8 @@ export interface LoadedAwsSamlTenants {
   tenants: readonly AwsTenantRuntime[];
   /** A fresh environment's console host; see AwsSamlRuntimeOptions. */
   platformAdmin?: AwsPlatformAdminRuntime;
+  /** A fresh environment with its tenant (one `fresh` tenant); see AwsSamlRuntimeOptions. */
+  freshIngress?: AwsFreshIngressOptions;
   close(): Promise<void>;
 }
 
@@ -45,9 +48,14 @@ export function createLazyAwsSamlLambdaHandler(input: LazyAwsSamlLambdaHandlerIn
       const runtime = createAwsSamlRuntime({
         tenants: loaded.tenants,
         ...(loaded.platformAdmin === undefined ? {} : { platformAdmin: loaded.platformAdmin }),
+        ...(loaded.freshIngress === undefined ? {} : { freshIngress: loaded.freshIngress }),
       });
-      await Promise.all(loaded.tenants.map(assertAwsServingStartupReady));
-      // A fresh environment serves nothing but the console: its readiness is required.
+      // A fresh environment's tenant is never awaited at startup: its routes and readiness ask
+      // for it on each request, and the console must come up whatever state the tenant is in.
+      await Promise.all(
+        loaded.tenants.filter((tenant) => tenant.fresh !== true).map(assertAwsServingStartupReady)
+      );
+      // A fresh environment's console readiness is required.
       if (loaded.platformAdmin) await loaded.platformAdmin.admin.assertReady();
       return { loaded, handler: runtime.handler };
     } catch {

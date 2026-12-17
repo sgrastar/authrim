@@ -37,6 +37,14 @@ export const awsGuidedEn = {
   'awsGuided.q.mfaSerial': 'MFA device serial number (ARN)',
   'awsGuided.q.mfaCode': 'MFA code (6 digits)',
   'awsGuided.q.host': 'Console host name (for example console.example.com)',
+  'awsGuided.q.issuerHost':
+    'Issuer host name: the sign-in address applications use (Enter keeps the console host)',
+  'awsGuided.q.loginHost': 'Login screen host name (Enter keeps the issuer host)',
+  'awsGuided.invalid.hostLayout':
+    'The login screen can share the console host only when the issuer is on that host too. Choose another login host, or put the issuer on the console host.',
+  'awsGuided.hosts.permanent':
+    'The host choice is permanent for this environment: the hosts cannot be changed after the setup.',
+  'awsGuided.hosts.drTwin': 'A disaster-recovery twin of this environment must use the same hosts.',
   'awsGuided.q.database': 'Database engine',
   'awsGuided.q.email': 'E-mail address of the first administrator',
   'awsGuided.database.rds': 'RDS PostgreSQL (default)',
@@ -61,6 +69,7 @@ export const awsGuidedEn = {
   'awsGuided.step.enrolled': 'Passkey registered',
   'awsGuided.step.closed': 'Setup link closed',
   'awsGuided.step.finalized': 'Administrator access enabled',
+  'awsGuided.step.tenant': 'Sign-in side ready',
   'awsGuided.state.done': 'done',
   'awsGuided.state.todo': 'not yet',
   'awsGuided.state.running': 'in progress',
@@ -85,9 +94,13 @@ export const awsGuidedEn = {
   'awsGuided.domain.noRecordsYet': 'The certificate records are not ready yet. Checking again...',
   'awsGuided.domain.waitCerts':
     'Waiting for the certificates to be issued (this can take several minutes after the records exist)...',
-  'awsGuided.domain.certsIssued': 'Both certificates are issued.',
+  'awsGuided.domain.certsIssued': 'The certificates are issued.',
   'awsGuided.domain.hostRecord':
     'The console distribution now exists. Create this record so that {{host}} reaches it:',
+  'awsGuided.domain.hostRecords':
+    'The distributions now exist. Create these records so that each host reaches its distribution:',
+  'awsGuided.domain.loginPending':
+    'The login host {{host}} gets its certificate now. Its address record follows with a later version of the setup, when the login screen is deployed there.',
   'awsGuided.domain.waitHost': 'Waiting for {{host}} to resolve...',
   'awsGuided.domain.colName': 'Name',
   'awsGuided.domain.colType': 'Type',
@@ -101,6 +114,10 @@ export const awsGuidedEn = {
     'CloudFormation stacks for the roles, network, database, API and console',
   'awsGuided.summary.database': 'Database engine: {{database}}',
   'awsGuided.summary.console': 'Console: {{url}}',
+  'awsGuided.summary.issuer': 'Issuer: {{url}}',
+  'awsGuided.summary.login': 'Login screen: {{url}}',
+  'awsGuided.tenant.running': 'Preparing and enabling the sign-in side...',
+  'awsGuided.tenant.done': 'The sign-in side is ready.',
   'awsGuided.summary.dnsAuto': 'DNS: records are created automatically in Route 53',
   'awsGuided.summary.dnsManual':
     'DNS: you create the DNS records yourself; they are shown in the next step',
@@ -211,6 +228,12 @@ export const awsGuidedEn = {
     'Managing users (add, edit, suspend, lock, activate, delete) can be enabled only in an environment created by this version of the setup. This environment was set up before that existed: create a new environment to use it.',
   'awsGuided.blocked.writesDowngrade':
     'This environment was finished with user management (add, edit, suspend, lock, activate, delete), which cannot be narrowed afterwards. Run the same command with --writes users.',
+  'awsGuided.blocked.hostLayout':
+    'This host layout is not supported: the login screen can share the console host only when the issuer is on that host too, and an environment serves one tenant only. Choose other hosts for a new environment.',
+  'awsGuided.blocked.predatesOidc':
+    'This environment was created by an earlier version of the setup, which had no issuer or login hosts. It cannot be updated: create a new environment.',
+  'awsGuided.blocked.tenantNotReady':
+    'The sign-in side of the environment did not become ready (code {{code}}). The administrator console is not affected. Run the same command to try again; if it repeats, report the code.',
   'awsGuided.blocked.generic': 'The setup stopped with the code {{code}}.',
   'awsGuided.sourceMissing':
     'The setup engine was not found. Run this from the Authrim repository root, or pass --source.',
@@ -240,6 +263,11 @@ export const awsGuidedEn = {
   'awsGuided.phase.console-static': 'Publishing the console files',
   'awsGuided.phase.console-dns': 'Setting up the console DNS',
   'awsGuided.phase.console-ready': 'Waiting for the console to answer',
+  'awsGuided.phase.edge': 'Creating the public host distributions',
+  'awsGuided.phase.hosts-dns': 'Setting up the DNS of the other hosts',
+  'awsGuided.phase.tenant-bootstrap': 'Preparing the sign-in side',
+  'awsGuided.phase.tenant-enable': 'Enabling the sign-in side',
+  'awsGuided.phase.tenant-ready': 'Waiting for the sign-in side to answer',
 
   'awsWeb.platformDescription': 'Build a new Authrim environment in your AWS account.',
   'awsWeb.stepKicker': 'AWS setup — Step',
@@ -256,9 +284,9 @@ export const awsGuidedEn = {
   'awsWeb.step.3.aside':
     'The environment name starts the name of every AWS resource of this environment. It cannot be changed later.',
   'awsWeb.step.4.label': 'Domain',
-  'awsWeb.step.4.title': 'Console host name',
+  'awsWeb.step.4.title': 'Host names',
   'awsWeb.step.4.aside':
-    'The administrator console is served at this host name. With its Route 53 zone in this account, certificates and DNS records are created automatically.',
+    'The administrator console, the issuer and the login screen are served at these host names. With their Route 53 zones in this account, certificates and DNS records are created automatically.',
   'awsWeb.step.5.label': 'Database',
   'awsWeb.step.5.title': 'Database engine',
   'awsWeb.step.5.aside': 'Choose the PostgreSQL engine the environment runs on.',
@@ -309,6 +337,14 @@ export const awsGuidedEn = {
     'Review what will be created and confirm it before the build continues.',
   'awsWeb.phase.ca': 'Checking the RDS CA bundle...',
   'awsWeb.phase.awaitingAdmin': 'The AWS resources and the console are ready.',
+  'awsWeb.phase.tenant': 'Preparing and enabling the sign-in side...',
+  'awsWeb.hosts.title': 'Before you continue',
+  'awsWeb.hosts.help':
+    'The console, the issuer (the sign-in address applications use) and the login screen may share one host or use their own.',
+  'awsWeb.hosts.issuer': 'Issuer',
+  'awsWeb.hosts.login': 'Login screen',
+  'awsWeb.hosts.sameAsConsole': 'Leave empty to use the console host.',
+  'awsWeb.hosts.sameAsIssuer': 'Leave empty to use the issuer host.',
   'awsWeb.stop': 'Stop',
   'awsWeb.stopping':
     'Stopping. The request to AWS that is in progress is allowed to finish. Choose Stop again only if it must end now: AWS may then be left in the middle of a change.',
@@ -362,6 +398,8 @@ export const awsGuidedEn = {
     'The setup engine could not run. Check Node.js and the source folder.',
   'awsWeb.blocked.sourceMissing':
     'The setup engine was not found. Start the setup from the Authrim repository root.',
+  'awsWeb.blocked.tenantNotReady':
+    'The sign-in side of the environment did not become ready. The administrator console is not affected. Choose Try again; if it repeats, report the code below.',
 
   'awsWeb.run.heading': 'Building on AWS',
   'awsWeb.log.title': 'Setup log',
@@ -396,6 +434,11 @@ export const awsGuidedEn = {
   'awsWeb.stage.console-static': 'Console files',
   'awsWeb.stage.console-dns': 'Console DNS',
   'awsWeb.stage.console-ready': 'Console response check',
+  'awsWeb.stage.edge': 'Host distributions',
+  'awsWeb.stage.hosts-dns': 'Other hosts DNS',
+  'awsWeb.stage.tenant-bootstrap': 'Sign-in preparation',
+  'awsWeb.stage.tenant-enable': 'Sign-in activation',
+  'awsWeb.stage.tenant-ready': 'Sign-in response check',
   'awsWeb.summary.account': 'Account',
   'awsWeb.summary.region': 'Region',
   'awsWeb.summary.principal': 'Signed in as',
@@ -404,6 +447,8 @@ export const awsGuidedEn = {
   'awsWeb.summary.stacksGeneric': 'For the roles, network, database, API and console',
   'awsWeb.summary.database': 'Database engine',
   'awsWeb.summary.console': 'Console',
+  'awsWeb.summary.issuer': 'Issuer',
+  'awsWeb.summary.login': 'Login screen',
   'awsWeb.summary.dns': 'Certificates and DNS',
   'awsWeb.summary.dns.automatic': 'Created automatically in the Route 53 zone {{zone}}',
   'awsWeb.summary.dns.auto': 'Records are created automatically in Route 53',
@@ -498,6 +543,15 @@ export const awsGuidedJa: Record<AwsGuidedKey, string> = {
   'awsGuided.q.mfaSerial': 'MFAデバイスのシリアル番号（ARN）',
   'awsGuided.q.mfaCode': 'MFAコード（6桁）',
   'awsGuided.q.host': 'コンソールのホスト名（例: console.example.com）',
+  'awsGuided.q.issuerHost':
+    'Issuerのホスト名: アプリがサインインに使うアドレス（Enterでコンソールと同じホスト）',
+  'awsGuided.q.loginHost': 'ログイン画面のホスト名（EnterでIssuerと同じホスト）',
+  'awsGuided.invalid.hostLayout':
+    'ログイン画面がコンソールと同じホストを使えるのは、Issuerも同じホストにある場合だけです。ログイン画面に別のホストを選ぶか、Issuerをコンソールのホストにしてください。',
+  'awsGuided.hosts.permanent':
+    'ホストの選択はこの環境では変えられません。セットアップのあとでホストを変更することはできません。',
+  'awsGuided.hosts.drTwin':
+    'この環境の災害対策用の環境（DRツイン）も、同じホストを使う必要があります。',
   'awsGuided.q.database': 'データベースの種類',
   'awsGuided.q.email': '最初の管理者のメールアドレス',
   'awsGuided.database.rds': 'RDS PostgreSQL（標準）',
@@ -522,6 +576,7 @@ export const awsGuidedJa: Record<AwsGuidedKey, string> = {
   'awsGuided.step.enrolled': 'パスキーの登録',
   'awsGuided.step.closed': 'セットアップ用リンクの終了',
   'awsGuided.step.finalized': '管理者の操作の有効化',
+  'awsGuided.step.tenant': 'サインイン側の準備',
   'awsGuided.state.done': '完了',
   'awsGuided.state.todo': 'まだ',
   'awsGuided.state.running': '作業中',
@@ -546,9 +601,13 @@ export const awsGuidedJa: Record<AwsGuidedKey, string> = {
   'awsGuided.domain.noRecordsYet': '証明書用のレコードがまだ出ていません。もう一度確認します...',
   'awsGuided.domain.waitCerts':
     '証明書の発行を待っています（レコードを作ってから数分かかることがあります）...',
-  'awsGuided.domain.certsIssued': '2つの証明書が発行されました。',
+  'awsGuided.domain.certsIssued': '証明書が発行されました。',
   'awsGuided.domain.hostRecord':
     'コンソールの配信先ができました。{{host}} がそこへ向かうよう、次のレコードを作ってください。',
+  'awsGuided.domain.hostRecords':
+    '配信先ができました。各ホストがそれぞれの配信先へ向かうよう、次のレコードを作ってください。',
+  'awsGuided.domain.loginPending':
+    'ログイン画面のホスト {{host}} は、ここでは証明書だけを用意します。アドレスのレコードは、ログイン画面をそこへ配置する今後のバージョンのセットアップで追加します。',
   'awsGuided.domain.waitHost': '{{host}} の名前解決を待っています...',
   'awsGuided.domain.colName': '名前',
   'awsGuided.domain.colType': '種類',
@@ -562,6 +621,10 @@ export const awsGuidedJa: Record<AwsGuidedKey, string> = {
     'ロール・ネットワーク・データベース・API・コンソールのCloudFormationスタック',
   'awsGuided.summary.database': 'データベース: {{database}}',
   'awsGuided.summary.console': 'コンソール: {{url}}',
+  'awsGuided.summary.issuer': 'Issuer: {{url}}',
+  'awsGuided.summary.login': 'ログイン画面: {{url}}',
+  'awsGuided.tenant.running': 'サインイン側を準備して有効にしています...',
+  'awsGuided.tenant.done': 'サインイン側の準備ができました。',
   'awsGuided.summary.dnsAuto': 'DNS: Route 53にレコードを自動で作ります',
   'awsGuided.summary.dnsManual': 'DNS: DNSレコードはあなたが作ります。次の手順で内容を示します',
   'awsGuided.summary.dnsAutomatic':
@@ -673,6 +736,12 @@ export const awsGuidedJa: Record<AwsGuidedKey, string> = {
     'ユーザーの管理（追加・編集・停止・ロック・再開・削除）は、このバージョンのセットアップで作った環境でだけ有効にできます。この環境はそれより前に作られたため、使うには新しい環境を作ってください。',
   'awsGuided.blocked.writesDowngrade':
     'この環境はユーザーの管理（追加・編集・停止・ロック・再開・削除）ができる状態で仕上げ済みのため、あとから範囲を狭められません。--writes users を付けて同じコマンドを実行してください。',
+  'awsGuided.blocked.hostLayout':
+    'このホストの組み合わせには対応していません。ログイン画面がコンソールと同じホストを使えるのはIssuerも同じホストにある場合だけで、1つの環境が扱えるテナントは1つだけです。別のホストで新しい環境を作ってください。',
+  'awsGuided.blocked.predatesOidc':
+    'この環境は、Issuerやログインのホストがなかったころのセットアップで作られました。更新はできないため、新しい環境を作ってください。',
+  'awsGuided.blocked.tenantNotReady':
+    '環境のサインイン側の準備ができませんでした（コード {{code}}）。管理コンソールには影響ありません。同じコマンドをもう一度実行してください。繰り返す場合はこのコードを報告してください。',
   'awsGuided.blocked.generic': 'セットアップがコード {{code}} で止まりました。',
   'awsGuided.sourceMissing':
     'セットアップの処理が見つかりません。Authrimのリポジトリ直下で実行するか、--source で場所を指定してください。',
@@ -702,6 +771,11 @@ export const awsGuidedJa: Record<AwsGuidedKey, string> = {
   'awsGuided.phase.console-static': 'コンソールのファイルを公開中',
   'awsGuided.phase.console-dns': 'コンソールのDNSを設定中',
   'awsGuided.phase.console-ready': 'コンソールの応答を待機中',
+  'awsGuided.phase.edge': '公開ホストの配信を作成中',
+  'awsGuided.phase.hosts-dns': 'ほかのホストのDNSを設定中',
+  'awsGuided.phase.tenant-bootstrap': 'サインイン側を準備中',
+  'awsGuided.phase.tenant-enable': 'サインイン側を有効化中',
+  'awsGuided.phase.tenant-ready': 'サインイン側の応答を待機中',
 
   'awsWeb.platformDescription': 'AWSアカウントに、新しいAuthrim環境を作ります。',
   'awsWeb.stepKicker': 'AWSセットアップ — ステップ',
@@ -718,9 +792,9 @@ export const awsGuidedJa: Record<AwsGuidedKey, string> = {
   'awsWeb.step.3.aside':
     '環境名は、この環境で作るAWSのリソース名の先頭に付きます。あとから変えられません。',
   'awsWeb.step.4.label': 'ドメイン',
-  'awsWeb.step.4.title': 'コンソールのホスト名',
+  'awsWeb.step.4.title': 'ホスト名',
   'awsWeb.step.4.aside':
-    '管理コンソールはこのホスト名で公開します。このアカウントにRoute 53のゾーンがあれば、証明書とDNSレコードは自動で作ります。',
+    '管理コンソール、Issuer、ログイン画面はこれらのホスト名で公開します。このアカウントにRoute 53のゾーンがあれば、証明書とDNSレコードは自動で作ります。',
   'awsWeb.step.5.label': 'DB',
   'awsWeb.step.5.title': 'データベースの種類',
   'awsWeb.step.5.aside': '環境で使うPostgreSQLの種類を選びます。',
@@ -770,6 +844,14 @@ export const awsGuidedJa: Record<AwsGuidedKey, string> = {
   'awsWeb.review.confirmRequired': '作るものを確認して確定してから、構築を続けてください。',
   'awsWeb.phase.ca': 'RDS CA証明書を確認しています...',
   'awsWeb.phase.awaitingAdmin': 'AWSのリソースとコンソールができました。',
+  'awsWeb.phase.tenant': 'サインイン側を準備して有効にしています...',
+  'awsWeb.hosts.title': '続ける前に',
+  'awsWeb.hosts.help':
+    'コンソール、Issuer（アプリがサインインに使うアドレス）、ログイン画面は、1つのホストを共有することも、それぞれ別のホストにすることもできます。',
+  'awsWeb.hosts.issuer': 'Issuer',
+  'awsWeb.hosts.login': 'ログイン画面',
+  'awsWeb.hosts.sameAsConsole': '空欄ならコンソールと同じホストを使います。',
+  'awsWeb.hosts.sameAsIssuer': '空欄ならIssuerと同じホストを使います。',
   'awsWeb.stop': '止める',
   'awsWeb.stopping':
     '止めています。AWSへの要求で処理中のものは、終わるまで待ちます。すぐに終わらせる必要があるときだけ、もう一度「止める」を選んでください。その場合、AWSの変更が途中のまま残ることがあります。',
@@ -826,6 +908,8 @@ export const awsGuidedJa: Record<AwsGuidedKey, string> = {
     'セットアップの処理を実行できませんでした。Node.jsとソースの場所を確かめてください。',
   'awsWeb.blocked.sourceMissing':
     'セットアップの処理が見つかりません。Authrimのリポジトリ直下からセットアップを始めてください。',
+  'awsWeb.blocked.tenantNotReady':
+    '環境のサインイン側の準備ができませんでした。管理コンソールには影響ありません。「もう一度試す」を選んでください。繰り返す場合は下のコードを報告してください。',
 
   'awsWeb.run.heading': 'リソースを作成中',
   'awsWeb.log.title': 'セットアップのログ',
@@ -860,6 +944,11 @@ export const awsGuidedJa: Record<AwsGuidedKey, string> = {
   'awsWeb.stage.console-static': 'コンソールのファイル',
   'awsWeb.stage.console-dns': 'コンソールのDNS',
   'awsWeb.stage.console-ready': 'コンソールの応答確認',
+  'awsWeb.stage.edge': 'ホストの配信',
+  'awsWeb.stage.hosts-dns': 'ほかのホストのDNS',
+  'awsWeb.stage.tenant-bootstrap': 'サインインの準備',
+  'awsWeb.stage.tenant-enable': 'サインインの有効化',
+  'awsWeb.stage.tenant-ready': 'サインインの応答確認',
   'awsWeb.summary.account': 'アカウント',
   'awsWeb.summary.region': 'リージョン',
   'awsWeb.summary.principal': 'ログイン中',
@@ -868,6 +957,8 @@ export const awsGuidedJa: Record<AwsGuidedKey, string> = {
   'awsWeb.summary.stacksGeneric': 'ロール・ネットワーク・データベース・API・コンソール用',
   'awsWeb.summary.database': 'データベース',
   'awsWeb.summary.console': 'コンソール',
+  'awsWeb.summary.issuer': 'Issuer',
+  'awsWeb.summary.login': 'ログイン画面',
   'awsWeb.summary.dns': '証明書とDNS',
   'awsWeb.summary.dns.automatic': 'Route 53のゾーン {{zone}} に自動で作ります',
   'awsWeb.summary.dns.auto': 'Route 53にレコードを自動で作ります',

@@ -21,12 +21,22 @@ info:
     console origin, or a missing Origin on a request other than GET, is rejected with 403,
     and any Authorization header with 401. Admin passkey sign-in POSTs are limited per
     client IP and answered with 429 and Retry-After over the limit.
+    A new environment (one created by the current setup, with its tenant `default`) serves
+    its three public hosts (issuer, login UI and admin console, which may share hosts) behind
+    the CloudFront origin check. Every request there first passes that check: a request that
+    did not come through the environment's CloudFront distribution is refused with 403
+    `untrusted_ingress`, and one without a usable viewer address with 400 `untrusted_ingress`.
+    A host that is not one of the three, or a Host header that differs from the request host,
+    returns 404 `not_found`. On the issuer host the tenant routes below are served only while
+    the tenant is enabled; every refusal there carries Cache-Control no-store. Which
+    endpoints the discovery document lists grows as later releases serve more.
 servers:
   - url: /
 security: []
 tags:
   - name: Readiness
   - name: Browser login
+  - name: Discovery
 paths:
   /health/ready:
     get:
@@ -41,21 +51,195 @@ paths:
         interactive login is available.
       responses:
         '200':
-          description: The tenant runtime is ready to serve requests.
+          description: >-
+            The runtime is ready to serve requests. In a new environment, on a host with the
+            issuer role, the body also reports the console and the tenant: `tenant` is
+            `bootstrapping` until the tenant is enabled (the environment is healthy, but the
+            tenant routes below still answer 503) and `ready` once the tenant is enabled and
+            ready. A restored tenant, and a host that is only the console, answer
+            `{"status": "ready"}`.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/ReadinessReady'
+                  - $ref: '#/components/schemas/EnvironmentReadiness'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          description: >-
+            Not ready. In a new environment, on a host with the issuer role: the tenant phase
+            cannot be read, or the tenant is prepared or enabled and a readiness condition
+            fails, answered with `status: unavailable`, `admin: ready` and
+            `tenant: unavailable`; a console that is not ready answers
+            `temporarily_unavailable` (the body never says which condition failed; an operator
+            reads that with the `tenant-status` maintenance action). Elsewhere the error is
+            temporarily_unavailable.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/EnvironmentReadiness'
+                  - $ref: '#/components/schemas/Error'
+        '400':
+          $ref: '#/components/responses/UntrustedIngress'
+        '403':
+          $ref: '#/components/responses/UntrustedIngress'
+  /.well-known/openid-configuration:
+    get:
+      operationId: getAwsOpenIdConfiguration
+      tags: [Discovery]
+      summary: Return the OpenID Provider metadata of the tenant
+      description: >-
+        Served on the issuer host of a new environment once the tenant is enabled. The
+        document is the one the Discovery API describes, limited to what this deployment
+        serves: only endpoints, grant types, response types, response modes, token endpoint
+        authentication methods, logout and optional features that the deployment mounts are
+        listed, and the list grows as later releases add endpoints. Signing algorithms are
+        taken from the tenant's published signing keys. See the Discovery API for the field
+        definitions.
+      responses:
+        '200':
+          $ref: '#/components/responses/ProviderMetadata'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          $ref: '#/components/responses/TenantUnavailable'
+        '400':
+          $ref: '#/components/responses/UntrustedIngress'
+        '403':
+          $ref: '#/components/responses/UntrustedIngress'
+  /.well-known/oauth-authorization-server:
+    get:
+      operationId: getAwsOAuthAuthorizationServerMetadata
+      tags: [Discovery]
+      summary: Return the OAuth authorization server metadata of the tenant
+      description: >-
+        The same document and the same limits as /.well-known/openid-configuration.
+      responses:
+        '200':
+          $ref: '#/components/responses/ProviderMetadata'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          $ref: '#/components/responses/TenantUnavailable'
+        '400':
+          $ref: '#/components/responses/UntrustedIngress'
+        '403':
+          $ref: '#/components/responses/UntrustedIngress'
+  /.well-known/jwks.json:
+    get:
+      operationId: getAwsJwks
+      tags: [Discovery]
+      summary: Return the public signing keys of the tenant
+      description: >-
+        The public keys of the tenant's signing key set, read from the key store. Only
+        public parameters are returned, and the set carries no keys with `use: enc`
+        (encryption keys are not published). An empty or unreadable key set returns 503
+        `signing_keys_unavailable`; no other key stands in for it.
+      responses:
+        '200':
+          description: The JSON Web Key Set.
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                const: public, max-age=300
           content:
             application/json:
               schema:
                 type: object
                 additionalProperties: false
-                required: [status]
+                required: [keys]
                 properties:
-                  status:
-                    type: string
-                    const: ready
+                  keys:
+                    type: array
+                    minItems: 1
+                    items:
+                      type: object
+                      required: [kty]
+                      properties:
+                        kty:
+                          type: string
+                        kid:
+                          type: string
+                        use:
+                          type: string
+                          const: sig
+                        alg:
+                          type: string
         '404':
           $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
         '503':
-          $ref: '#/components/responses/Unavailable'
+          $ref: '#/components/responses/TenantUnavailable'
+        '400':
+          $ref: '#/components/responses/UntrustedIngress'
+        '403':
+          $ref: '#/components/responses/UntrustedIngress'
+  /.well-known/webfinger:
+    get:
+      operationId: getAwsWebFinger
+      tags: [Discovery]
+      summary: Return the issuer link of the tenant
+      description: >-
+        Returns the issuer of this host as an OpenID Connect issuer link. The `resource`
+        query parameter is echoed as `subject` (default: the issuer); it is not looked up.
+      parameters:
+        - name: resource
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        '200':
+          description: The WebFinger response.
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                const: public, max-age=300
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [subject, links]
+                properties:
+                  subject:
+                    type: string
+                  links:
+                    type: array
+                    items:
+                      type: object
+                      required: [rel, href]
+                      properties:
+                        rel:
+                          type: string
+                          const: http://openid.net/specs/connect/1.0/issuer
+                        href:
+                          type: string
+                          format: uri
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          $ref: '#/components/responses/TenantUnavailable'
+        '400':
+          $ref: '#/components/responses/UntrustedIngress'
+        '403':
+          $ref: '#/components/responses/UntrustedIngress'
   /login:
     get:
       operationId: getAwsSamlPasskeyLoginPage
@@ -120,6 +304,11 @@ paths:
         '503':
           $ref: '#/components/responses/Unavailable'
 components:
+  headers:
+    NoStore:
+      schema:
+        type: string
+        const: no-store
   parameters:
     SamlRequestId:
       name: saml_request_id
@@ -185,7 +374,112 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/Error'
+    ProviderMetadata:
+      description: >-
+        The provider metadata document, limited to what this deployment serves (see the
+        Discovery API for the fields).
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [issuer, jwks_uri]
+            additionalProperties: true
+            properties:
+              issuer:
+                type: string
+                format: uri
+              jwks_uri:
+                type: string
+                format: uri
+    RateLimited:
+      description: >-
+        The shared limit on public reads is exceeded; retry after Retry-After seconds.
+        The X-RateLimit-Limit, X-RateLimit-Remaining and X-RateLimit-Reset headers are set.
+      headers:
+        Retry-After:
+          schema:
+            type: integer
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [error, error_description, retry_after]
+            properties:
+              error:
+                type: string
+                const: rate_limit_exceeded
+              error_description:
+                type: string
+              retry_after:
+                type: integer
+    TenantUnavailable:
+      description: >-
+        The route cannot be served now; error is temporarily_unavailable and the response is
+        never cached. error_description is tenant_bootstrap_incomplete while the tenant is
+        not enabled (or its phase cannot be read), signing_keys_unavailable when the signing
+        key set is empty or unreadable, or oidc_protocol_surface_invalid when the declared
+        protocol surface is malformed. When the tenant is enabled but not ready, or the
+        request cannot be handled, error_description is absent.
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [error]
+            properties:
+              error:
+                type: string
+                const: temporarily_unavailable
+              error_description:
+                type: string
+                enum:
+                  - tenant_bootstrap_incomplete
+                  - signing_keys_unavailable
+                  - oidc_protocol_surface_invalid
+    UntrustedIngress:
+      description: >-
+        The request did not come through the environment's CloudFront distribution (403), or
+        carries no usable viewer address (400); error is untrusted_ingress.
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/json:
+          schema:
+            type: object
+            additionalProperties: false
+            required: [error]
+            properties:
+              error:
+                type: string
+                const: untrusted_ingress
   schemas:
+    ReadinessReady:
+      type: object
+      additionalProperties: false
+      required: [status]
+      properties:
+        status:
+          type: string
+          const: ready
+    EnvironmentReadiness:
+      type: object
+      additionalProperties: false
+      required: [status, admin, tenant]
+      properties:
+        status:
+          type: string
+          enum: [ready, unavailable]
+        admin:
+          type: string
+          const: ready
+        tenant:
+          type: string
+          enum: [bootstrapping, ready, unavailable]
     ContinuationIdentifier:
       type: string
       minLength: 1

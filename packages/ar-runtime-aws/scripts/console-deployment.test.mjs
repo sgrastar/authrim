@@ -41,26 +41,27 @@ test('required environment keys are present and the private key is never a varia
   ])
     assert.ok(key in variables, key);
   assert.ok(!body.includes('ADMIN_UI_BFF_PRIVATE_KEY_PEM'));
-  // The only dynamic reference is the origin-verify header (below): never in the function.
-  assert.ok(!JSON.stringify(resources.ConsoleFunction).includes('{{resolve:'));
-  assert.equal(body.split('{{resolve:').length, 2);
+  // The origin-verify header moved to the edge stack: no dynamic reference is left here.
+  assert.ok(!body.includes('{{resolve:'));
 });
 
-test('ORIGIN falls back to the distribution domain without a circular dependency', () => {
-  assert.deepEqual(variables.ORIGIN['Fn::If'], [
-    'HasConsoleOrigin',
-    { Ref: 'ConsoleOrigin' },
-    { 'Fn::Sub': 'https://${ConsoleDistribution.DomainName}' },
-  ]);
+test('ORIGIN is the console origin parameter and the stack has no distribution', () => {
+  assert.deepEqual(variables.ORIGIN, { Ref: 'ConsoleOrigin' });
+  assert.equal(template.Parameters.ConsoleOrigin.Default, undefined);
+  assert.ok(!Object.values(resources).some((item) => item.Type.startsWith('AWS::CloudFront::')));
+  assert.ok(!Object.values(resources).some((item) => item.Type === 'AWS::S3::BucketPolicy'));
+  assert.equal(template.Mappings, undefined);
+  for (const name of [
+    'PriceClass',
+    'ConsoleCertificateArn',
+    'AdminApiDomainName',
+    'AdminApiOriginVerifySecret',
+    'AdminApiOriginVerifySecretArn',
+    'AdminApiOriginVerifySecretVersionId',
+  ])
+    assert.equal(template.Parameters[name], undefined, name);
   assert.ok(!JSON.stringify(resources.ConsoleApi).includes('ConsoleFunction'));
-  const distribution = JSON.stringify(resources.ConsoleDistribution);
-  assert.ok(!distribution.includes('ConsoleFunction'));
-  assert.ok(!distribution.includes('ConsoleIntegration'));
-  assert.ok(distribution.includes('ConsoleApi'));
 });
-
-const distributionConfig = resources.ConsoleDistribution.Properties.DistributionConfig;
-const managed = template.Mappings.ManagedPolicies.Ids;
 
 test('the static bucket is private, encrypted and retained', () => {
   const bucket = resources.StaticBucket;
@@ -83,79 +84,6 @@ test('the static bucket is private, encrypted and retained', () => {
     'AES256'
   );
   assert.equal(bucket.Properties.OwnershipControls.Rules[0].ObjectOwnership, 'BucketOwnerEnforced');
-  const control = resources.StaticOriginAccessControl.Properties.OriginAccessControlConfig;
-  assert.equal(control.OriginAccessControlOriginType, 's3');
-  assert.equal(control.SigningProtocol, 'sigv4');
-  assert.equal(control.SigningBehavior, 'always');
-});
-
-test('the bucket policy admits only this distribution and requires TLS', () => {
-  const [allow, deny] = resources.StaticBucketPolicy.Properties.PolicyDocument.Statement;
-  assert.equal(allow.Effect, 'Allow');
-  assert.deepEqual(allow.Principal, { Service: 'cloudfront.amazonaws.com' });
-  assert.equal(allow.Action, 's3:GetObject');
-  assert.deepEqual(allow.Resource, { 'Fn::Sub': '${StaticBucket.Arn}/*' });
-  assert.equal(
-    allow.Condition.StringEquals['AWS:SourceArn']['Fn::Sub'],
-    'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${ConsoleDistribution}'
-  );
-  assert.equal(deny.Effect, 'Deny');
-  assert.deepEqual(deny.Condition, { Bool: { 'aws:SecureTransport': 'false' } });
-  assert.equal(resources.StaticBucketPolicy.Properties.PolicyDocument.Statement.length, 2);
-});
-
-test('hashed files go to S3 as GET/HEAD only and everything else to the console', () => {
-  assert.equal(distributionConfig.Enabled, true);
-  assert.equal(distributionConfig.HttpVersion, 'http2and3');
-  assert.equal(distributionConfig.IPV6Enabled, true);
-  // No alias unless the us-east-1 console certificate is given (see the console-host test).
-  assert.deepEqual(distributionConfig.Aliases['Fn::If'][0], 'HasConsoleAlias');
-  assert.deepEqual(distributionConfig.Aliases['Fn::If'][2], { Ref: 'AWS::NoValue' });
-  assert.equal(template.Parameters.PriceClass.Default, 'PriceClass_200');
-  assert.deepEqual(template.Parameters.PriceClass.AllowedValues, [
-    'PriceClass_100',
-    'PriceClass_200',
-    'PriceClass_All',
-  ]);
-  const origins = Object.fromEntries(distributionConfig.Origins.map((o) => [o.Id, o]));
-  assert.deepEqual(origins.static.S3OriginConfig, { OriginAccessIdentity: '' });
-  assert.deepEqual(origins.static.OriginPath, { Ref: 'StaticAssetsPrefix' });
-  assert.deepEqual(origins.static.DomainName, {
-    'Fn::GetAtt': ['StaticBucket', 'RegionalDomainName'],
-  });
-  assert.equal(origins.console.CustomOriginConfig.OriginProtocolPolicy, 'https-only');
-  assert.deepEqual(origins.console.CustomOriginConfig.OriginSSLProtocols, ['TLSv1.2']);
-  assert.equal(origins.console.CustomOriginConfig.OriginReadTimeout, 30);
-
-  // The second and third behaviors exist only with AdminApiDomainName (see the console-host test).
-  assert.equal(distributionConfig.CacheBehaviors.length, 3);
-  const [immutable, ...adminApi] = distributionConfig.CacheBehaviors;
-  for (const behavior of adminApi) {
-    assert.equal(behavior['Fn::If'][0], 'HasAdminApiOrigin');
-    assert.deepEqual(behavior['Fn::If'][2], { Ref: 'AWS::NoValue' });
-  }
-  assert.equal(immutable.PathPattern, '/_authrim_admin/immutable/*');
-  assert.equal(immutable.TargetOriginId, 'static');
-  assert.deepEqual(immutable.AllowedMethods, ['GET', 'HEAD']);
-  assert.equal(immutable.Compress, true);
-  assert.equal(immutable.ViewerProtocolPolicy, 'redirect-to-https');
-  assert.equal(immutable.CachePolicyId['Fn::FindInMap'][2], 'CachingOptimized');
-  assert.equal(managed.CachingOptimized, '658327ea-f89d-4fab-a63d-7e88639e58f6');
-  const headers = resources.StaticResponseHeadersPolicy.Properties.ResponseHeadersPolicyConfig;
-  assert.equal(headers.CustomHeadersConfig, undefined);
-  assert.equal(headers.SecurityHeadersConfig.ContentTypeOptions.Override, true);
-});
-
-test('the default behavior never caches and never forwards Host to API Gateway', () => {
-  const behavior = distributionConfig.DefaultCacheBehavior;
-  assert.equal(behavior.TargetOriginId, 'console');
-  assert.equal(behavior.AllowedMethods.length, 7);
-  assert.equal(behavior.Compress, true);
-  assert.equal(behavior.ViewerProtocolPolicy, 'redirect-to-https');
-  assert.equal(behavior.CachePolicyId['Fn::FindInMap'][2], 'CachingDisabled');
-  assert.equal(behavior.OriginRequestPolicyId['Fn::FindInMap'][2], 'AllViewerExceptHostHeader');
-  assert.equal(managed.CachingDisabled, '4135ea2d-6df8-44a3-9df3-4b5a84be39ad');
-  assert.equal(managed.AllViewerExceptHostHeader, 'b689b0a8-53d0-40ab-baf2-68738e2966ac');
 });
 
 test('reserved concurrency defaults to 20', () => {
@@ -254,16 +182,22 @@ test('the secret pair and BFF client rules exist', () => {
   assert.ok(JSON.stringify(rule).includes('ConsoleSecretArn'));
 });
 
-test('outputs expose the API, the effective origin and the function', () => {
+test('outputs expose the API, the origin, the function and what the edge stack reads', () => {
   assert.deepEqual(Object.keys(template.Outputs).sort(), [
     'ApiId',
     'ConsoleFunctionArn',
     'ConsoleOrigin',
-    'DistributionDomainName',
-    'DistributionId',
+    'ConsoleOriginDomainName',
     'StaticAssetsPrefix',
+    'StaticBucketDomainName',
     'StaticBucketName',
   ]);
+  assert.deepEqual(template.Outputs.ConsoleOriginDomainName.Value, {
+    'Fn::Sub': '${ConsoleApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}',
+  });
+  assert.deepEqual(template.Outputs.StaticBucketDomainName.Value, {
+    'Fn::GetAtt': ['StaticBucket', 'RegionalDomainName'],
+  });
 });
 
 test('the code object version is pinned without restricting the opaque S3 version ID', () => {
@@ -272,22 +206,6 @@ test('the code object version is pinned without restricting the opaque S3 versio
   assert.equal(version.Default, undefined);
   assert.equal(version.MinLength, 1);
   assert.equal(version.MaxLength, 1024);
-});
-
-test('the static origin and behavior are wired to the access control and the headers policy', () => {
-  const origin = distributionConfig.Origins.find((entry) => entry.Id === 'static');
-  assert.deepEqual(origin.OriginAccessControlId, {
-    'Fn::GetAtt': ['StaticOriginAccessControl', 'Id'],
-  });
-  assert.equal(origin.S3OriginConfig.OriginAccessIdentity, '');
-  const behavior = distributionConfig.CacheBehaviors.find(
-    (entry) => entry.TargetOriginId === 'static'
-  );
-  assert.deepEqual(behavior.ResponseHeadersPolicyId, { Ref: 'StaticResponseHeadersPolicy' });
-  const policy = resources.StaticResponseHeadersPolicy.Properties.ResponseHeadersPolicyConfig;
-  // Error responses get the policy too, so a long Cache-Control must never be set here.
-  assert.equal(policy.CustomHeadersConfig, undefined);
-  assert.equal(policy.SecurityHeadersConfig.ContentTypeOptions.Override, true);
 });
 
 function dependenciesOf(resource) {
@@ -339,107 +257,13 @@ test('the resource dependency graph has no cycle', () => {
     Object.entries(resources).map(([name, resource]) => [name, dependenciesOf(resource)])
   );
   assert.equal(findCycle(graph), undefined);
-  assert.ok(graph.ConsoleFunction.includes('ConsoleDistribution'));
-  assert.ok(graph.ConsoleDistribution.includes('StaticOriginAccessControl'));
+  assert.ok(graph.ConsoleIntegration.includes('ConsoleFunction'));
   // The checker itself must see indirect cycles through DependsOn.
   assert.deepEqual(
-    findCycle({ ...graph, StaticBucket: [...graph.StaticBucket, 'ConsoleFunction'] })?.includes(
-      'StaticBucket'
-    ),
+    findCycle({
+      ...graph,
+      ConsoleFunction: [...graph.ConsoleFunction, 'ConsoleIntegration'],
+    })?.includes('ConsoleIntegration'),
     true
   );
-});
-
-test('the console host carries /api/admin/* to the serving API with Host forwarded, nothing else', () => {
-  assert.deepEqual(distributionConfig.Aliases['Fn::If'][1], [
-    { 'Fn::Select': [2, { 'Fn::Split': ['/', { Ref: 'ConsoleOrigin' }] }] },
-  ]);
-  const certificate = distributionConfig.ViewerCertificate['Fn::If'];
-  assert.equal(certificate[0], 'HasConsoleAlias');
-  assert.deepEqual(certificate[1], {
-    AcmCertificateArn: { Ref: 'ConsoleCertificateArn' },
-    SslSupportMethod: 'sni-only',
-    MinimumProtocolVersion: 'TLSv1.2_2021',
-  });
-  assert.deepEqual(certificate[2], {
-    CloudFrontDefaultCertificate: true,
-    MinimumProtocolVersion: 'TLSv1',
-  });
-  assert.match(template.Parameters.ConsoleCertificateArn.AllowedPattern, /:acm:us-east-1:/u);
-  const origin = distributionConfig.Origins.find((item) => item['Fn::If'])['Fn::If'];
-  assert.equal(origin[0], 'HasAdminApiOrigin');
-  assert.deepEqual(origin[1].DomainName, { Ref: 'AdminApiDomainName' });
-  assert.equal(origin[1].CustomOriginConfig.OriginProtocolPolicy, 'https-only');
-  assert.deepEqual(origin[1].CustomOriginConfig.OriginSSLProtocols, ['TLSv1.2']);
-  const behavior = distributionConfig.CacheBehaviors[1]['Fn::If'][1];
-  assert.equal(behavior.PathPattern, '/api/admin/*');
-  assert.equal(behavior.TargetOriginId, 'admin-api');
-  assert.equal(behavior.ViewerProtocolPolicy, 'https-only');
-  assert.equal(behavior.CachePolicyId['Fn::FindInMap'][2], 'CachingDisabled');
-  // API Gateway picks the console host's custom domain by Host (all viewer headers); the runtime
-  // routes by that domain and takes the client from CloudFront-Viewer-Address, which only this
-  // managed policy adds (AllViewer does not).
-  assert.equal(behavior.OriginRequestPolicyId['Fn::FindInMap'][2], 'AllViewerAndCloudFrontHeaders');
-  assert.equal(managed.AllViewerAndCloudFrontHeaders, '33f36d7e-f396-46d9-90e0-52428a34d9dc');
-  // The origin-verify secret: a NoEcho parameter sent as an origin custom header, never an output.
-  const secret = template.Parameters.AdminApiOriginVerifySecret;
-  assert.equal(secret.NoEcho, true);
-  assert.equal(secret.Default, '');
-  assert.equal(secret.AllowedPattern, '^$|^[A-Za-z0-9_-]{43,128}$');
-  // Or, in its place, a dynamic reference CloudFormation resolves itself: the input secret's
-  // awsAdminIngressVerifySecret field at the pinned version, so no tool ever reads the value.
-  assert.deepEqual(origin[1].OriginCustomHeaders, [
-    {
-      HeaderName: 'X-Authrim-Origin-Verify',
-      HeaderValue: {
-        'Fn::If': [
-          'HasOriginVerifySecretReference',
-          {
-            'Fn::Sub':
-              '{{resolve:secretsmanager:${AdminApiOriginVerifySecretArn}:SecretString:awsAdminIngressVerifySecret::${AdminApiOriginVerifySecretVersionId}}}',
-          },
-          { Ref: 'AdminApiOriginVerifySecret' },
-        ],
-      },
-    },
-  ]);
-  assert.equal(template.Parameters.AdminApiOriginVerifySecretArn.Default, '');
-  assert.equal(template.Parameters.AdminApiOriginVerifySecretVersionId.Default, '');
-  assert.ok(!JSON.stringify(template.Outputs ?? {}).includes('AdminApiOriginVerifySecret'));
-  const needs = JSON.stringify(template.Rules.AdminApiNeedsOriginVerifySecret);
-  assert.ok(needs.includes('"AdminApiOriginVerifySecret"'));
-  assert.ok(needs.includes('"AdminApiOriginVerifySecretArn"'));
-  // One source only, and the reference always version-pinned.
-  const one = JSON.stringify(template.Rules.OriginVerifySecretOneSource);
-  assert.ok(one.includes('AdminApiOriginVerifySecretVersionId'));
-  assert.equal(template.Rules.OriginVerifySecretOneSource.Assertions.length, 2);
-  assert.match(
-    'd-abc123.execute-api.ap-northeast-1.amazonaws.com',
-    new RegExp(template.Parameters.AdminApiDomainName.AllowedPattern, 'u')
-  );
-  assert.doesNotMatch(
-    'evil.example.test',
-    new RegExp(template.Parameters.AdminApiDomainName.AllowedPattern, 'u')
-  );
-  // The Admin API needs the alias, and the alias needs the origin (deploy-time rules).
-  assert.ok(template.Rules.AdminApiNeedsConsoleAlias);
-  assert.ok(template.Rules.ConsoleAliasNeedsOrigin);
-});
-
-test('the console host carries GET /health/ready, uncached, to the serving API as /api/admin/* is', () => {
-  const [, adminApi, ready] = distributionConfig.CacheBehaviors.map((item) => item['Fn::If']?.[1]);
-  assert.equal(ready.PathPattern, '/health/ready');
-  assert.equal(ready.TargetOriginId, 'admin-api');
-  assert.equal(ready.ViewerProtocolPolicy, 'https-only');
-  assert.deepEqual(ready.AllowedMethods, ['GET', 'HEAD']);
-  assert.deepEqual(ready.CachedMethods, ['GET', 'HEAD']);
-  assert.equal(ready.CachePolicyId['Fn::FindInMap'][2], 'CachingDisabled');
-  // Same headers as the Admin API: Host selects the custom domain, CloudFront-Viewer-Address the client.
-  assert.deepEqual(ready.OriginRequestPolicyId, adminApi.OriginRequestPolicyId);
-  assert.deepEqual(ready.CachePolicyId, adminApi.CachePolicyId);
-  // No other path reaches the serving API.
-  const paths = distributionConfig.CacheBehaviors.filter(
-    (item) => item['Fn::If']?.[1]?.TargetOriginId === 'admin-api'
-  ).map((item) => item['Fn::If'][1].PathPattern);
-  assert.deepEqual(paths, ['/api/admin/*', '/health/ready']);
 });

@@ -9,6 +9,7 @@
  */
 import { awsGuidedEn } from '../i18n/locales/aws-guided.js';
 import {
+  GUIDED_CONSOLE_READY_STAGE,
   GUIDED_EMAIL,
   GUIDED_ENVIRONMENT_NAME,
   GUIDED_HOST,
@@ -148,7 +149,16 @@ export function getAwsGuidedMarkup(): string {
       `<section class="row">
         <div class="rowlabel"><h2 ${i18n('awsWeb.step.4.title')}</h2><span class="req" data-i18n="common.required">Required</span></div>
         <div class="rowbody">
+          <p class="f-help" ${i18n('awsWeb.hosts.help')}</p>
           ${field('aws-host', 'awsGuided.q.host', { error: 'awsGuided.invalid.host', placeholder: 'console.example.com' })}
+          ${field('aws-issuer-host', 'awsWeb.hosts.issuer', { help: 'awsWeb.hosts.sameAsConsole', error: 'awsGuided.invalid.host', placeholder: 'auth.example.com' })}
+          ${field('aws-login-host', 'awsWeb.hosts.login', { help: 'awsWeb.hosts.sameAsIssuer', error: 'awsGuided.invalid.host', placeholder: 'login.example.com' })}
+          <span id="aws-hosts-layout-error" class="field-error" role="alert" ${i18n('awsGuided.invalid.hostLayout')}</span>
+          <div id="aws-hosts-warning" class="alert">
+            <div class="a-head" ${i18n('awsWeb.hosts.title')}</div>
+            <p ${i18n('awsGuided.hosts.permanent')}</p>
+            <p ${i18n('awsGuided.hosts.drTwin')}</p>
+          </div>
           <button type="button" class="btn btn-ghost sm" id="btn-aws-check-host" ${i18n('awsWeb.domain.check')}</button>
           ${notices('aws-domain')}
         </div>
@@ -313,6 +323,8 @@ export const AWS_GUIDED_SCRIPT = String.raw`
     const AWS_GUIDED_SECTIONS = ${JSON.stringify(AWS_GUIDED_SECTIONS.map(([key]) => key))};
     // The engine's run stages in order (core/aws-guided-steps.ts, checked against the engine).
     const AWS_RUN_STAGES = ${JSON.stringify(GUIDED_RUN_STAGES)};
+    // The first stage of the sign-in side, run after the console and its administrator.
+    const AWS_TENANT_FROM = AWS_RUN_STAGES.indexOf(${JSON.stringify(GUIDED_CONSOLE_READY_STAGE)}) + 1;
     const AWS_LOG_LINES = 2000;
     const AWS_PHASE_TEXT = {
       status: 'awsGuided.status.checking', ca: 'awsWeb.phase.ca',
@@ -322,10 +334,12 @@ export const AWS_GUIDED_SCRIPT = String.raw`
       run: 'awsGuided.run.start', 'signing-keys': 'awsGuided.signing.running',
       'awaiting-admin': 'awsWeb.phase.awaitingAdmin', 'link-ended': 'awsGuided.admin.expired',
       'close-admin': 'awsGuided.close.running', finalize: 'awsGuided.finalize.running',
-      complete: 'awsGuided.finalize.done',
+      tenant: 'awsWeb.phase.tenant', complete: 'awsGuided.finalize.done',
     };
     const awsGuided = {
       initialized: false, profile: '', region: '', name: '', host: '', checkedHost: '',
+      // The issuer and login screen hosts ('' : the default, the same as the host above them).
+      issuerHost: '', loginHost: '',
       inputs: null, confirmed: false, resume: null, summary: null, snapshot: null,
       timer: null, epoch: 0, linkShown: false, reissuing: false, notices: new Map(),
       // The profile a saved environment runs with (from status / the snapshot), when resuming.
@@ -484,6 +498,7 @@ export const AWS_GUIDED_SCRIPT = String.raw`
         ['awsGuided.step.enrolled', mark(progress.enrolled)],
         ['awsGuided.step.closed', mark(progress.closed)],
         ['awsGuided.step.finalized', mark(progress.finalized === 'complete')],
+        ...(progress.tenant === undefined ? [] : [['awsGuided.step.tenant', progress.tenant === 'blocked' ? t('awsGuided.state.blocked') : mark(progress.tenant === 'complete', progress.tenant === 'inProgress')]]),
       ];
       rows.forEach(([key, state], index) => {
         const line = document.createElement('div');
@@ -552,18 +567,52 @@ export const AWS_GUIDED_SCRIPT = String.raw`
       } catch (error) { awsShowError('aws-basic', error); }
       finally { awsBusy(['btn-aws-basic-next'], false); }
     }
+    /**
+     * The three hosts of the host page, each checked: an empty issuer host is the console host, an empty
+     * login screen host the issuer host. Null when one is malformed or the engine would refuse the
+     * layout (the login screen on the console host without the issuer).
+     */
+    function awsReadHosts() {
+      const read = (id) => awsEl(id).value.trim().toLowerCase();
+      const host = read('aws-host');
+      const issuerHost = read('aws-issuer-host');
+      const loginHost = read('aws-login-host');
+      const valid = [
+        awsFieldError('aws-host', !awsRule('host', host)),
+        awsFieldError('aws-issuer-host', issuerHost !== '' && !awsRule('host', issuerHost)),
+        awsFieldError('aws-login-host', loginHost !== '' && !awsRule('host', loginHost)),
+      ];
+      if (valid.includes(false)) { awsShow('aws-hosts-layout-error', false); return null; }
+      const issuer = issuerHost || host;
+      const login = loginHost || issuer;
+      const layoutRefused = login === host && login !== issuer;
+      awsEl('aws-hosts-layout-error').style.display = layoutRefused ? 'block' : 'none';
+      awsEl('aws-login-host').setAttribute('aria-invalid', layoutRefused ? 'true' : 'false');
+      if (layoutRefused) return null;
+      return { host, issuerHost: issuer === host ? '' : issuer, loginHost: login === issuer ? '' : login };
+    }
+    /** The hosts as one value: a change to any of them needs a new check. */
+    function awsHostsKey(hosts) { return [hosts.host, hosts.issuerHost, hosts.loginHost].join(' '); }
+    /** The hosts for a request: the issuer and login screen hosts only when they are not the defaults. */
+    function awsHostFields(hosts) {
+      return {
+        host: hosts.host,
+        ...(hosts.issuerHost ? { issuerHost: hosts.issuerHost } : {}),
+        ...(hosts.loginHost ? { loginHost: hosts.loginHost } : {}),
+      };
+    }
     async function awsCheckHost() {
-      const host = awsEl('aws-host').value.trim().toLowerCase();
       awsGuided.checkedHost = '';
-      if (!awsFieldError('aws-host', !awsRule('host', host))) return;
+      const hosts = awsReadHosts();
+      if (!hosts) return;
       awsRenderSignIn('aws-domain', false);
       awsNotice('aws-domain', 'info', () => t('awsGuided.derive.checking'));
       awsBusy(['btn-aws-check-host', 'btn-aws-domain-next'], true);
       try {
-        const result = await awsCall('derive', { profile: awsGuided.profile, region: awsGuided.region, host });
+        const result = await awsCall('derive', { profile: awsGuided.profile, region: awsGuided.region, ...awsHostFields(hosts) });
         if (result.status === 'blocked') { awsShowReason('aws-domain', result); return; }
-        awsGuided.host = host;
-        awsGuided.checkedHost = host;
+        Object.assign(awsGuided, { host: hosts.host, issuerHost: hosts.issuerHost, loginHost: hosts.loginHost });
+        awsGuided.checkedHost = awsHostsKey(hosts);
         awsNotice('aws-domain', result.dns === 'manual' ? 'info' : 'ok', () =>
           result.dns === 'route53' && result.zone ? t('awsGuided.summary.dnsAutomatic', { zone: result.zone })
             : t(result.dns === 'manual' ? 'awsGuided.summary.dnsManual' : result.dns === 'route53' ? 'awsGuided.summary.dnsAuto' : 'awsGuided.summary.dnsUnknown'));
@@ -571,9 +620,9 @@ export const AWS_GUIDED_SCRIPT = String.raw`
       finally { awsBusy(['btn-aws-check-host', 'btn-aws-domain-next'], false); }
     }
     function awsDomainNext() {
-      const host = awsEl('aws-host').value.trim().toLowerCase();
-      if (!awsFieldError('aws-host', !awsRule('host', host))) return;
-      if (host !== awsGuided.checkedHost) { awsNotice('aws-domain', 'error', () => t('awsWeb.domain.checkFirst')); return; }
+      const hosts = awsReadHosts();
+      if (!hosts) return;
+      if (awsHostsKey(hosts) !== awsGuided.checkedHost) { awsNotice('aws-domain', 'error', () => t('awsWeb.domain.checkFirst')); return; }
       awsGoTo(5);
     }
     function awsEmailNext() {
@@ -581,7 +630,8 @@ export const AWS_GUIDED_SCRIPT = String.raw`
       if (!awsFieldError('aws-email', !(awsRule('email', email) && email.length <= 254))) return;
       awsEl('aws-admin-email').value = email;
       awsGuided.inputs = {
-        name: awsGuided.name, profile: awsGuided.profile, region: awsGuided.region, host: awsGuided.host,
+        name: awsGuided.name, profile: awsGuided.profile, region: awsGuided.region,
+        ...awsHostFields(awsGuided),
         database: document.querySelector('input[name="aws-database"]:checked')?.value === 'aurora-postgresql' ? 'aurora-postgresql' : 'postgresql',
         email,
         writes: document.querySelector('input[name="aws-writes"]:checked')?.value === 'users' ? 'users' : 'clients',
@@ -698,20 +748,26 @@ export const AWS_GUIDED_SCRIPT = String.raw`
       if (snapshot.job === 'admin') return 9;
       if (snapshot.phase === 'status') return Math.max(7, currentStep || 7);
       if (['run', 'signing-keys'].includes(snapshot.phase)) return 8;
-      if (['awaiting-admin', 'enrolment', 'link-ended', 'close-admin', 'finalize', 'complete'].includes(snapshot.phase)) return 9;
+      if (['awaiting-admin', 'enrolment', 'link-ended', 'close-admin', 'finalize', 'tenant', 'complete'].includes(snapshot.phase)) return 9;
       return 7;
     }
     function awsPhaseName(stage) {
       const key = 'awsGuided.phase.' + stage;
       return _translations[key] ? t(key) : stage;
     }
-    function awsRecordsTable(id, introKey, rows) {
+    /** The hosts whose DNS records the user creates (manual mode), from the snapshot. */
+    function awsManualHosts(snapshot) {
+      const hosts = Array.isArray(snapshot?.manualHosts) ? snapshot.manualHosts.filter((host) => typeof host === 'string' && awsRule('host', host)) : [];
+      return hosts.length ? hosts : snapshot?.host ? [snapshot.host] : [];
+    }
+    /** The records to create, under an intro; notes (such as a login host that comes later) below. */
+    function awsRecordsTable(id, introKey, rows, notes = []) {
       const container = awsEl(id);
       container.replaceChildren();
       container.classList.toggle('hidden', !rows.length);
       if (!rows.length) return;
       const intro = document.createElement('p');
-      intro.textContent = t(introKey, { host: awsGuided.snapshot?.host || '' });
+      intro.textContent = t(introKey, { host: awsManualHosts(awsGuided.snapshot).join(', ') });
       const table = document.createElement('table');
       const head = table.createTHead().insertRow();
       ['awsGuided.domain.colName', 'awsGuided.domain.colType', 'awsGuided.domain.colValue'].forEach((key) => {
@@ -723,12 +779,18 @@ export const AWS_GUIDED_SCRIPT = String.raw`
         [row.name, row.type, row.value].forEach((value) => { line.insertCell().textContent = String(value); });
       });
       container.append(intro, table);
+      notes.forEach((text) => { const note = document.createElement('p'); note.className = 'f-help'; note.textContent = text; container.appendChild(note); });
+    }
+    /** A separate login host gets only its certificate now: its address record comes later. */
+    function awsLoginPendingNotes(snapshot) {
+      const hosts = Array.isArray(snapshot?.loginPendingHosts) ? snapshot.loginPendingHosts : [];
+      return hosts.filter((host) => typeof host === 'string' && awsRule('host', host)).map((host) => t('awsGuided.domain.loginPending', { host }));
     }
     function awsStatusText(snapshot) {
       if (snapshot.state === 'stopping') return t('awsWeb.stopping');
       if (snapshot.state === 'cancelled') return t('awsWeb.stopped');
       if (snapshot.phase === 'enrolment' && snapshot.linkExpiresAt) return t('awsGuided.admin.waiting', { time: new Date(snapshot.linkExpiresAt).toLocaleString() });
-      if (snapshot.phase === 'run' && snapshot.stages.length) {
+      if ((snapshot.phase === 'run' || snapshot.phase === 'tenant') && snapshot.stages.length) {
         const last = snapshot.stages[snapshot.stages.length - 1];
         const phase = awsPhaseName(last.stage);
         return last.status === 'waiting' ? t('awsGuided.run.waiting', { phase }) : phase + '...';
@@ -742,13 +804,19 @@ export const AWS_GUIDED_SCRIPT = String.raw`
      * ones a resumed run skipped (runStart: where the saved run stood).
      */
     function awsStageStates(snapshot) {
+      if (!snapshot) return AWS_RUN_STAGES.map(() => 'done');
       const after = ['signing-keys', 'awaiting-admin', 'enrolment', 'link-ended', 'close-admin', 'finalize', 'complete'];
-      if (!snapshot || snapshot.job === 'admin' || after.includes(snapshot.phase)) return AWS_RUN_STAGES.map(() => 'done');
+      // The sign-in stages run last, after the administrator: until then only the console's are done.
+      const inTenant = snapshot.phase === 'tenant';
+      if (!inTenant && (snapshot.job === 'admin' || after.includes(snapshot.phase))) {
+        const signIn = snapshot.phase === 'complete' || snapshot.tenant === 'complete';
+        return AWS_RUN_STAGES.map((stage, index) => index < AWS_TENANT_FROM || signIn ? 'done' : 'todo');
+      }
       const events = (Array.isArray(snapshot.stages) ? snapshot.stages : []).filter((item) => AWS_RUN_STAGES.includes(item?.stage));
       const last = events[events.length - 1];
       let current = last ? AWS_RUN_STAGES.indexOf(last.stage) : -1;
-      current = Math.max(current, AWS_RUN_STAGES.indexOf(snapshot.runStart));
-      const inRun = snapshot.phase === 'run';
+      current = Math.max(current, AWS_RUN_STAGES.indexOf(snapshot.runStart), inTenant ? AWS_TENANT_FROM : -1);
+      const inRun = snapshot.phase === 'run' || inTenant;
       const ended = ['blocked', 'failed', 'cancelled'].includes(snapshot.state);
       if (current < 0 && inRun && !ended) current = 0;
       return AWS_RUN_STAGES.map((stage, index) => {
@@ -843,6 +911,8 @@ export const AWS_GUIDED_SCRIPT = String.raw`
       // The passkey is registered: the link is closed and administrator access is enabled. The
       // console answers with errors until that ends, so the page says so.
       const finishing = snapshot.job === 'admin' && running && ['close-admin', 'finalize'].includes(snapshot.phase);
+      // The sign-in side follows the administrator: the link is no longer of use.
+      const signIn = snapshot.phase === 'tenant';
       // After a reload the address is gone: say so, and offer waiting or a new link.
       const earlier = (awaiting && snapshot.linkIssuedEarlier === true) || (enrolling && !ui.linkShown);
       // The operator chose "new link": the form stays open while the old link is still awaited.
@@ -853,7 +923,7 @@ export const AWS_GUIDED_SCRIPT = String.raw`
         waitExisting: awaiting && snapshot.linkIssuedEarlier === true && !reissuing,
         form: reissuing || (awaiting && snapshot.linkIssuedEarlier !== true) || linkEnded,
         newLink: !reissuing && ((awaiting && snapshot.linkIssuedEarlier === true) || (enrolling && running)),
-        clearLink: complete || linkEnded || finishing,
+        clearLink: complete || linkEnded || finishing || signIn,
         finishing,
       };
     }
@@ -893,11 +963,11 @@ export const AWS_GUIDED_SCRIPT = String.raw`
       if (step === 7) {
         awsEl('btn-aws-confirm').disabled = true;
         awsShow('btn-aws-review-back', !running);
-        awsRecordsTable('aws-review-records', 'awsGuided.domain.manualIntro', snapshot.dnsMode === 'manual' ? snapshot.records : []);
+        awsRecordsTable('aws-review-records', 'awsGuided.domain.manualIntro', snapshot.dnsMode === 'manual' ? snapshot.records : [], awsLoginPendingNotes(snapshot));
       }
       if (step === 8 || snapshot.stages.length) awsRenderStages(snapshot);
       awsRenderLog(snapshot);
-      if (step === 8) awsRecordsTable('aws-run-records', 'awsGuided.domain.hostRecord', snapshot.hostRecords);
+      if (step === 8) awsRecordsTable('aws-run-records', awsManualHosts(snapshot).length > 1 ? 'awsGuided.domain.hostRecords' : 'awsGuided.domain.hostRecord', snapshot.hostRecords);
       if (step === 9) {
         const view = awsAdminView(snapshot, { linkShown: awsGuided.linkShown, reissuing: awsGuided.reissuing });
         if (view.complete) awsGuided.reissuing = false;
@@ -974,9 +1044,12 @@ export const AWS_GUIDED_SCRIPT = String.raw`
       if (!inputs || typeof inputs !== 'object') return null;
       const valid = awsRule('name', inputs.name) && awsRule('profile', inputs.profile) &&
         awsRule('region', inputs.region) && awsRule('host', inputs.host) &&
+        [inputs.issuerHost, inputs.loginHost].every((host) => host === undefined || awsRule('host', host)) &&
         awsRule('email', inputs.email) && ['postgresql', 'aurora-postgresql'].includes(inputs.database);
       return valid ? {
         name: inputs.name, profile: inputs.profile, region: inputs.region, host: inputs.host,
+        ...(inputs.issuerHost ? { issuerHost: inputs.issuerHost } : {}),
+        ...(inputs.loginHost ? { loginHost: inputs.loginHost } : {}),
         database: inputs.database, email: inputs.email,
         ...(inputs.writes === 'users' ? { writes: 'users' } : {}),
       } : null;
@@ -1004,8 +1077,9 @@ export const AWS_GUIDED_SCRIPT = String.raw`
       if (action === 'review') {
         const inputs = awsRestorableInputs(snapshot);
         awsGuided.inputs = inputs;
-        Object.assign(awsGuided, { name: inputs.name, profile: inputs.profile, region: inputs.region, host: inputs.host, checkedHost: inputs.host });
-        [['aws-name', inputs.name], ['aws-profile', inputs.profile], ['aws-region', inputs.region], ['aws-host', inputs.host], ['aws-email', inputs.email], ['aws-admin-email', inputs.email]]
+        const hosts = { host: inputs.host, issuerHost: inputs.issuerHost || '', loginHost: inputs.loginHost || '' };
+        Object.assign(awsGuided, { name: inputs.name, profile: inputs.profile, region: inputs.region, ...hosts, checkedHost: awsHostsKey(hosts) });
+        [['aws-name', inputs.name], ['aws-profile', inputs.profile], ['aws-region', inputs.region], ['aws-host', inputs.host], ['aws-issuer-host', hosts.issuerHost], ['aws-login-host', hosts.loginHost], ['aws-email', inputs.email], ['aws-admin-email', inputs.email]]
           .forEach(([id, value]) => { const element = awsEl(id); if (element) element.value = value; });
         const writesInput = document.querySelector('input[name="aws-writes"][value="' + (inputs.writes === 'users' ? 'users' : 'clients') + '"]');
         if (writesInput) writesInput.checked = true;
@@ -1168,7 +1242,7 @@ export const AWS_GUIDED_SCRIPT = String.raw`
         setupLogCopyButton('aws-run-log-copy-btn', 'aws-run-log-output');
         on('btn-aws-new-link', awsNewLink);
         on('btn-aws-wait-existing', () => awsLaunch('wait-admin', { name: awsGuided.name }, 'aws-admin'));
-        awsEl('aws-host')?.addEventListener('input', () => { awsGuided.checkedHost = ''; });
+        ['aws-host', 'aws-issuer-host', 'aws-login-host'].forEach((id) => awsEl(id)?.addEventListener('input', () => { awsGuided.checkedHost = ''; }));
         awsEl('aws-profile')?.addEventListener('input', () => { awsEl('btn-aws-prereq-next').disabled = true; });
       }
       // A reload (or coming back from the platform choice) re-attaches to this server's job.

@@ -1,15 +1,19 @@
 /**
- * Build the serving runtime of a fresh environment: no restored backup, no tenant runtime, only
- * the Admin API's console host for the platform tenant `default`.
+ * Build the serving runtime of a fresh environment: no restored backup; the Admin API's console
+ * host for the platform tenant `default`, and, when the manifest has its `oidc` block, the
+ * tenant runtime of that tenant (tenant/fresh-tenant-env.ts) beside it.
  *
  * Opened for serving: the restricted Admin runtime role, the SELECT-only Core and PII readers
  * (lazily, by the admin runtime) and the state database (rate limits, Admin WebAuthn challenges,
  * admin sessions' transient state and the audit writer), exactly as a restored tenant's admin
  * side uses them. The tenant Core and PII owner URLs are not part of this input at all. With the
  * Control database, also its SELECT-only runtime role (the release rollout fence's read); never
- * its owner.
+ * its owner. The tenant runtime opens only its two SELECT-only roles (Core end user, Admin
+ * settings reader) and its own small pool on the state database, all lazily, and KMS for Decrypt;
+ * the console's startup never waits for it.
  */
 import { Pool } from 'pg';
+import { KMSClient } from '@aws-sdk/client-kms';
 import type { LookupBlindIndexKey } from '@authrim/ar-lib-core/services/lookup-directory/blind-index';
 import type { DatabaseAdapter } from '@authrim/ar-lib-core/db/adapter';
 import { withReplicationSqlQueries } from '@authrim/ar-lib-core/services/deployment-replication/write-effects';
@@ -25,6 +29,30 @@ import type { AwsAdminChallengeKeyStore } from '../admin/admin-webauthn-challeng
 import { createAwsStateStores } from '../storage/create-state-stores';
 import { createPostgresAuditRuntimePorts } from '../storage/postgres-audit';
 import type { PostgresQueryClient } from '../storage/postgres-transient-state';
+import { createAwsAdminDatabaseAdapter } from '../admin/admin-database';
+import type { AwsFreshIngressOptions } from '../http-runtime';
+import { createKmsKeyStateDataKeys, type KmsKeyStateClient } from '../keys/kms-data-keys';
+import type { AwsFreshOidcManifest } from './deployment-config';
+import {
+  createAwsFreshTenantRuntime,
+  type AwsFreshTenantRuntime,
+  type AwsFreshTenantRuntimeOptions,
+} from '../tenant/fresh-tenant-env';
+import type { AwsTenantLoginFlowCheck } from '../tenant/tenant-readiness';
+
+/** The tenant runtime's inputs, from the manifest's `oidc` block and the pinned secret. */
+export interface LoadAwsFreshTenantInput {
+  manifest: AwsFreshOidcManifest;
+  /** `<core database>_end_user` (deployment secret tenantCoreEndUserDatabaseUrl). */
+  coreEndUserDatabaseUrl: string;
+  /** `<admin database>_settings_reader` (deployment secret adminSettingsReaderDatabaseUrl). */
+  settingsReaderDatabaseUrl: string;
+  flowHmacSecret: string;
+  loginUiProxySecret: string;
+}
+
+/** The tenant's own pool on the state database: separate from the console's. */
+export const DEFAULT_TENANT_STATE_POOL_MAX = 4;
 
 export interface LoadAwsFreshEnvironmentInput {
   environmentName: string;
@@ -38,6 +66,8 @@ export interface LoadAwsFreshEnvironmentInput {
   control?: { connectionString: string };
   /** The admin audit log store (deployment secret adminAuditLogStore), where present. */
   adminAuditLogStore?: AwsAdminAuditLogStore;
+  /** The manifest's `oidc` block with its secrets, where present. */
+  tenant?: LoadAwsFreshTenantInput;
 }
 
 export interface LoadAwsFreshEnvironmentDependencies {
@@ -48,6 +78,22 @@ export interface LoadAwsFreshEnvironmentDependencies {
   createDatabase?: (connectionString: string) => DatabaseAdapter & { close(): Promise<void> };
   /** The state database; production uses a small bounded pool. Also a test seam. */
   createStateDb?: (connectionString: string) => PostgresQueryClient & { end(): Promise<void> };
+  /** Skip the tenant runtime even when the input has one (the admin task function). */
+  withoutTenant?: boolean;
+  /** The tenant's two reader connections; production uses the bounded int8-as-number adapter. */
+  createTenantDatabase?: (connectionString: string) => DatabaseAdapter & { close(): Promise<void> };
+  /** The tenant's state pool; production: a pool of `tenantStatePoolMax` connections. */
+  createTenantStateDb?: (
+    connectionString: string,
+    max: number
+  ) => PostgresQueryClient & { end(): Promise<void> };
+  /** Default DEFAULT_TENANT_STATE_POOL_MAX. */
+  tenantStatePoolMax?: number;
+  /** The KMS client of the tenant's key state (Decrypt only); production: the SDK client. */
+  createKmsClient?: () => KmsKeyStateClient;
+  /** See tenant/tenant-readiness.ts; default: the passkey-only tenant-default Flow check. */
+  tenantLoginFlow?: AwsTenantLoginFlowCheck;
+  tenantOptions?: AwsFreshTenantRuntimeOptions;
 }
 
 export interface LoadedAwsFreshEnvironment {
@@ -57,13 +103,26 @@ export interface LoadedAwsFreshEnvironment {
    * loadAwsFreshEnvironment; optional for the loader seam's stand-ins).
    */
   transientState?: AwsAdminChallengeKeyStore;
+  /** The tenant runtime, where the manifest has its `oidc` block (and not withoutTenant). */
+  tenant?: AwsFreshTenantRuntime;
+  /** Set exactly when `tenant` is; pass both to createAwsSamlRuntime. */
+  freshIngress?: AwsFreshIngressOptions;
   close(): Promise<void>;
 }
 
-function createStateDb(connectionString: string) {
+function createStateDb(connectionString: string, max = 2) {
   return withReplicationSqlQueries(
-    new Pool({ connectionString, max: 2, connectionTimeoutMillis: 5_000 })
+    new Pool({ connectionString, max, connectionTimeoutMillis: 5_000 })
   );
+}
+
+function createKmsClient(): KmsKeyStateClient {
+  return new KMSClient({
+    region: process.env.AWS_REGION,
+    maxAttempts: 2,
+    ignoreConfiguredEndpointUrls: true,
+    requestHandler: { connectionTimeout: 3_000, requestTimeout: 10_000 },
+  });
 }
 
 /** Startup requires the admin side's readiness; each admin request asks it again. */
@@ -121,13 +180,61 @@ export async function loadAwsFreshEnvironment(
     });
     cleanup.push(() => admin.close());
     await admin.assertReady();
+    // Built after the console is ready and never asked for readiness here: nothing it does can
+    // delay or fail the console's startup (its connections open on first use).
+    const tenant =
+      input.tenant !== undefined && dependencies.withoutTenant !== true
+        ? openTenant(input, input.tenant, dependencies, cleanup)
+        : undefined;
     return {
       platformAdmin: { tenantId: PLATFORM_TENANT_ID, admin, ingress: { ...input.ingress } },
       transientState: stores.state,
+      ...(tenant ? { tenant, freshIngress: tenant.freshIngress } : {}),
       close,
     };
   } catch {
     await close();
     throw new Error('aws_fresh_environment_load_failed');
   }
+}
+
+function openTenant(
+  input: LoadAwsFreshEnvironmentInput,
+  tenant: LoadAwsFreshTenantInput,
+  dependencies: LoadAwsFreshEnvironmentDependencies,
+  cleanup: Array<() => Promise<void>>
+): AwsFreshTenantRuntime {
+  const poolMax = dependencies.tenantStatePoolMax ?? DEFAULT_TENANT_STATE_POOL_MAX;
+  if (!Number.isSafeInteger(poolMax) || poolMax < 1 || poolMax > 32)
+    throw new Error('aws_fresh_tenant_input_invalid');
+  const stateDb = (dependencies.createTenantStateDb ?? createStateDb)(
+    input.state.connectionString,
+    poolMax
+  );
+  cleanup.push(() => stateDb.end());
+  const openDatabase =
+    dependencies.createTenantDatabase ??
+    ((connectionString: string) => createAwsAdminDatabaseAdapter(connectionString));
+  const coreEndUserDb = openDatabase(tenant.coreEndUserDatabaseUrl);
+  cleanup.push(() => coreEndUserDb.close());
+  const settingsReaderDb = openDatabase(tenant.settingsReaderDatabaseUrl);
+  cleanup.push(() => settingsReaderDb.close());
+  return createAwsFreshTenantRuntime({
+    manifest: tenant.manifest,
+    environmentName: input.environmentName,
+    coreEndUserDb,
+    settingsReaderDb,
+    stateStores: createAwsStateStores({ backend: 'postgresql', db: stateDb }),
+    audit: createPostgresAuditRuntimePorts(stateDb, [tenant.manifest.tenantId]),
+    assertStateReady: () => assertAwsRuntimeSchemaReady(stateDb),
+    lookupReadKeys: input.lookupReadKeys,
+    dataKeys: createKmsKeyStateDataKeys({
+      client: (dependencies.createKmsClient ?? createKmsClient)(),
+      keyId: tenant.manifest.keyState.kmsKeyArn,
+    }),
+    flowHmacSecret: tenant.flowHmacSecret,
+    loginUiProxySecret: tenant.loginUiProxySecret,
+    ...(dependencies.tenantLoginFlow ? { loginFlow: dependencies.tenantLoginFlow } : {}),
+    ...(dependencies.tenantOptions ? { options: dependencies.tenantOptions } : {}),
+  });
 }

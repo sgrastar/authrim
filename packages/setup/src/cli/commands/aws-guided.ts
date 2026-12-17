@@ -30,7 +30,7 @@ import {
 } from './aws-guided-engine.js';
 import { CaBundleError, digestCaFile, ensureCaBundle, type CaFetcher } from './aws-guided-ca.js';
 import { createGuidedIo, type GuidedIo, type GuidedSpinner } from './aws-guided-io.js';
-import { blockedMessage, box, phaseName, recordRows, recordsTable } from './aws-guided-messages.js';
+import { blockedMessage, box, phaseName, recordsTable } from './aws-guided-messages.js';
 import {
   afterInfrastructure,
   buildGuidedAnswers,
@@ -38,6 +38,13 @@ import {
   DEFAULT_WEB_ADAPTER_LAYER_VERSION,
   deriveArguments,
   DNS_POLL_MS,
+  factHosts,
+  GUIDED_CONSOLE_READY_STAGE,
+  guidedHostLayoutError,
+  guidedManualHosts,
+  manualRecordRows,
+  pendingLoginHosts,
+  resolveGuidedHosts,
   DOMAIN_RECORD_RETRY_MS,
   ENROLMENT_POLL_MS,
   GUIDED_BUILD_STEPS,
@@ -84,6 +91,10 @@ export interface AwsInitOptions {
   webAdapterLayerVersion?: string;
   /** Absolute path of the RDS CA bundle (no copy exists in the repository). */
   caBundle?: string;
+  /** The issuer host (asked when omitted; default: the console host). */
+  issuerHost?: string;
+  /** The login screen host (asked when omitted; default: the issuer host). */
+  loginHost?: string;
   /** i18n is already initialised (the startup menu started this command). */
   initialized?: boolean;
 }
@@ -110,7 +121,7 @@ export interface AwsInitDependencies {
 // suffixes of this environment's own stack names, so a name ending in one would collide with
 // another environment's stacks.
 const ENVIRONMENT_NAME =
-  /^(?!.*(?:-bootstrap|-bootstrap-aurora|-bootstrap-kms|-bootstrap-task|-access|-db|-workload|-console|-console-roles)$)[a-z][a-z0-9-]{0,27}$/u;
+  /^(?!.*(?:-bootstrap|-bootstrap-aurora|-bootstrap-kms|-bootstrap-task|-access|-db|-workload|-console|-console-roles|-edge)$)[a-z][a-z0-9-]{0,27}$/u;
 const REGION = GUIDED_REGION;
 const HOST = GUIDED_HOST;
 const MFA_SERIAL = /^arn:aws:iam::\d{12}:mfa\/[A-Za-z0-9+=,.@_/-]{1,512}$/u;
@@ -146,6 +157,8 @@ class Flow {
   email?: string;
   dnsMode?: string;
   host?: string;
+  /** The manual hosts whose address records are shown once their distributions exist. */
+  private manualHosts: string[] = [];
   private hostRecordTask?: Promise<void>;
   private activeSpinner?: GuidedSpinner;
 
@@ -308,6 +321,13 @@ class Flow {
     } else {
       const layer = resolveWebAdapterLayerVersion(this.options);
       const { answers, facts } = await this.askAnswers(layer);
+      // Said before the confirmation and before configure writes anything: the hosts are fixed
+      // from here on.
+      this.log(
+        '',
+        chalk.yellow(t('awsGuided.hosts.permanent')),
+        chalk.yellow(t('awsGuided.hosts.drTwin'))
+      );
       // Nothing is created in AWS before this confirmation.
       await this.confirmSummary(facts);
       // `configure` packages the console and pins its digests into the plan, so the builds come
@@ -364,6 +384,18 @@ class Flow {
           progress = { ...progress, writes: (await this.probe())?.writes ?? writes };
           break;
         }
+        case 'tenant':
+          // The sign-in side: the rest of the run, after the console and its administrator.
+          await this.step(
+            t('awsGuided.tenant.running'),
+            (spinner) =>
+              this.call('run', ['--name', this.name], {
+                spinner,
+                onProgress: this.progressText(spinner),
+              }),
+            t('awsGuided.tenant.done')
+          );
+          break;
       }
     }
     if (!remaining.includes('finalize')) this.noteWritesMismatch(progress);
@@ -444,12 +476,21 @@ class Flow {
       `  ${t('awsGuided.step.enrolled')}: ${mark(progress.enrolled)}`,
       `  ${t('awsGuided.step.closed')}: ${mark(progress.closed)}`,
       `  ${t('awsGuided.step.finalized')}: ${mark(progress.finalized === 'complete')}`,
+      ...(progress.tenant === undefined
+        ? []
+        : [
+            `  ${t('awsGuided.step.tenant')}: ${
+              progress.tenant === 'blocked'
+                ? t('awsGuided.state.blocked')
+                : mark(progress.tenant === 'complete', progress.tenant === 'inProgress')
+            }`,
+          ]),
       ...(progress.writes
         ? [`  ${t('awsGuided.existing.writes')}: ${t(`awsGuided.final.writes.${progress.writes}`)}`]
         : []),
       ''
     );
-    if (progress.finalized === 'complete') return;
+    if (progress.finalized === 'complete' && progress.tenant === 'complete') return;
     const choice = await this.io.prompts.select({
       message: t('awsGuided.existing.continue'),
       choices: [
@@ -470,15 +511,22 @@ class Flow {
     });
   }
 
-  private async derive(profile: string, initialRegion?: string, consoleHost?: string) {
+  private async derive(
+    profile: string,
+    initialRegion?: string,
+    consoleHost?: string,
+    hosts: { issuerHost?: string; loginHost?: string } = {}
+  ) {
     let region = initialRegion;
     for (;;) {
       const spinner = this.io.spinner(t('awsGuided.derive.checking'));
       spinner.start();
       try {
-        const value = await this.call('derive', deriveArguments(profile, region, consoleHost), {
-          spinner,
-        });
+        const value = await this.call(
+          'derive',
+          deriveArguments(profile, region, consoleHost, hosts),
+          { spinner }
+        );
         spinner.stop();
         return value;
       } catch (error) {
@@ -557,8 +605,9 @@ class Flow {
     )
       .trim()
       .toLowerCase();
-    // Read-only: does the engine find a Route 53 zone for this host? (older engines omit `dns`)
-    const dnsInfo = await this.derive(this.profile, region, host);
+    const layout = await this.askHosts(host, saved);
+    // Read-only: does the engine find a Route 53 zone for the hosts? (older engines omit `dns`)
+    const dnsInfo = await this.derive(this.profile, region, host, layout);
     const database = await this.io.prompts.select<Database>({
       message: t('awsGuided.q.database'),
       choices: [
@@ -578,6 +627,8 @@ class Flow {
       region,
       profile: this.profile,
       host,
+      issuerHost: layout.issuerHost,
+      loginHost: layout.loginHost,
       layer,
       database,
       caPath: ca.path,
@@ -589,6 +640,7 @@ class Flow {
         region,
         principal,
         host,
+        ...factHosts(layout),
         database,
         layer,
         caPath: ca.path,
@@ -598,6 +650,58 @@ class Flow {
         stacks: [],
       },
     };
+  }
+
+  /**
+   * The issuer and login screen hosts: the flags, else asked (Enter keeps the default: the issuer
+   * on the console host, the login screen on the issuer host). A layout the engine refuses is
+   * refused here first, with its reason.
+   */
+  private async askHosts(consoleHost: string, saved: Record<string, unknown>) {
+    const text = (value: unknown) =>
+      typeof value === 'string' ? value.replace(/^https:\/\//u, '') : undefined;
+    const valid = (value: string) => HOST.test(value);
+    const flag = (value: string | undefined) => {
+      if (value === undefined) return undefined;
+      const host = value.trim().toLowerCase();
+      if (!valid(host)) throw new GuidedStop('failed', undefined, t('awsGuided.invalid.host'));
+      return host;
+    };
+    const ask = async (
+      message: string,
+      fallback: string,
+      other: (value: string) => { issuerHost?: string; loginHost?: string }
+    ) =>
+      (
+        await this.io.prompts.input({
+          message,
+          default: fallback,
+          validate: (value) => {
+            const host = value.trim().toLowerCase();
+            if (!valid(host)) return t('awsGuided.invalid.host');
+            return guidedHostLayoutError(resolveGuidedHosts({ host: consoleHost, ...other(host) }))
+              ? t('awsGuided.invalid.hostLayout')
+              : true;
+          },
+        })
+      )
+        .trim()
+        .toLowerCase();
+    const issuerHost =
+      flag(this.options.issuerHost) ??
+      (await ask(t('awsGuided.q.issuerHost'), text(saved.issuerOrigin) ?? consoleHost, (value) => ({
+        issuerHost: value,
+      })));
+    const loginHost =
+      flag(this.options.loginHost) ??
+      (await ask(t('awsGuided.q.loginHost'), text(saved.loginUiOrigin) ?? issuerHost, (value) => ({
+        issuerHost,
+        loginHost: value,
+      })));
+    const layout = resolveGuidedHosts({ host: consoleHost, issuerHost, loginHost });
+    if (guidedHostLayoutError(layout))
+      throw new GuidedStop('failed', undefined, t('awsGuided.invalid.hostLayout'));
+    return layout;
   }
 
   /** The CA bundle: the file named with --ca-bundle, else the downloaded (or saved) AWS bundle. */
@@ -668,8 +772,9 @@ class Flow {
 
   private async domainStep() {
     let described = await this.call('domain', ['--name', this.name]);
-    this.dnsMode = String(described.status);
     this.host = String(described.host);
+    this.manualHosts = guidedManualHosts(described);
+    this.dnsMode = this.manualHosts.length > 0 ? 'manual' : String(described.status);
     if (this.dnsMode !== 'manual') {
       this.log(t('awsGuided.domain.auto', { host: this.host }));
       return;
@@ -680,14 +785,16 @@ class Flow {
       await this.wait(DOMAIN_RECORD_RETRY_MS);
       described = await this.call('domain', ['--name', this.name]);
     }
-    const rows = recordRows(described.records);
+    const rows = manualRecordRows(described);
     if (rows.length > 0)
       this.log(
         '',
-        t('awsGuided.domain.manualIntro', { host: this.host }),
+        t('awsGuided.domain.manualIntro', { host: this.manualHosts.join(', ') }),
         ...recordsTable(rows),
         ''
       );
+    for (const host of pendingLoginHosts(described))
+      this.log(chalk.gray(t('awsGuided.domain.loginPending', { host })), '');
     if (issued(described)) return;
     const deadline = this.io.now() + GUIDED_WAIT_LIMIT_MS;
     await this.step(
@@ -704,16 +811,19 @@ class Flow {
     );
   }
 
-  /** Manual mode, once the distribution exists: the record that makes the host reach it. */
+  /** Manual mode, once the distributions exist: the records that make the hosts reach them. */
   private showHostRecord(spinner: GuidedSpinner): Promise<void> {
     return (async () => {
       const described = await this.call('domain', ['--name', this.name]);
-      const rows = hostRecordRows(described, this.host ?? '');
+      const hosts = this.manualHosts.length > 0 ? this.manualHosts : [this.host ?? ''];
+      const rows = hostRecordRows(described, hosts);
       if (rows.length === 0) return;
       spinner.stop();
       this.log(
         '',
-        t('awsGuided.domain.hostRecord', { host: this.host ?? '' }),
+        hosts.length > 1
+          ? t('awsGuided.domain.hostRecords')
+          : t('awsGuided.domain.hostRecord', { host: hosts[0] ?? '' }),
         ...recordsTable(rows),
         ''
       );
@@ -778,7 +888,11 @@ class Flow {
       const phase = phaseName(event.stage);
       spinner.text =
         event.status === 'waiting' ? t('awsGuided.run.waiting', { phase }) : `${phase}...`;
-      if (event.stage === 'console-dns' && event.status === 'waiting' && this.dnsMode === 'manual')
+      if (
+        (event.stage === 'console-dns' || event.stage === 'hosts-dns') &&
+        event.status === 'waiting' &&
+        this.dnsMode === 'manual'
+      )
         this.hostRecordTask ??= this.showHostRecord(spinner).catch(() => undefined);
     };
   }
@@ -787,7 +901,8 @@ class Flow {
     await this.step(
       t('awsGuided.run.start'),
       async (spinner) => {
-        await this.call('run', ['--name', this.name], {
+        // Up to the console: the sign-in side follows once the administrator exists.
+        await this.call('run', ['--name', this.name, '--through', GUIDED_CONSOLE_READY_STAGE], {
           spinner,
           onProgress: this.progressText(spinner),
         });

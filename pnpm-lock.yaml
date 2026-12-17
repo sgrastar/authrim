@@ -1069,6 +1069,9 @@ importers:
       '@authrim/ar-auth':
         specifier: workspace:*
         version: link:../ar-auth
+      '@authrim/ar-discovery':
+        specifier: workspace:*
+        version: link:../ar-discovery
       '@authrim/ar-lib-core':
         specifier: workspace:*
         version: link:../ar-lib-core

@@ -7,9 +7,14 @@
  *   issueGuidedAdminSetup's return value; its caller prints it once.
  * - `initialize-signing-keys`: no secret in the response, so the executor's file-based path
  *   (request and response files in the state's asset directory, deleted afterwards).
+ * - `tenant-bootstrap`, `tenant-enable`, `tenant-status`: the tenant `default`'s bootstrap
+ *   (prepared, then enabled) and where it stands; no secret in the request or the response, so
+ *   the same file-based path. Their shapes live in this file only (invokeTenantBootstrap,
+ *   invokeTenantEnable, tenantStatus), so an adjustment to the job's contract is made here.
  *
- * A function error is reported by its stable name only (`aws_admin_setup_*`, `aws_signing_keys_*`
- * or `aws_setup_maintenance_failed_<stage>`), never by any other text of the response.
+ * A function error is reported by its stable name only (`aws_admin_setup_*`, `aws_signing_keys_*`,
+ * `aws_tenant_*`, a tenant readiness code, or `aws_setup_maintenance_failed_<stage>`), never by
+ * any other text of the response.
  */
 import { mkdir, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -46,14 +51,27 @@ export async function checkGuidedJobFunction(aws, config, state) {
   return functionArn;
 }
 
+/**
+ * A tenant readiness code the job may name: its own `aws_tenant_*` refusals, the readiness
+ * refusals of the sign-in surface (src/tenant/tenant-readiness.ts) and the fixed runtime codes.
+ * Nothing else of a message passes. src/maintenance/tenant-action-codes.test.ts checks every code
+ * the runtime can name against this pattern.
+ */
+export const TENANT_READINESS_CODE =
+  /^(?:aws_(?:tenant|login|human_verification|par_required|event|registration|passkey|runtime_schema|region_shard|end_user_grants|settings_reader_grants)_[a-z0-9_]{1,60}|token_family_id_invalid|signing_keys_unavailable|oidc_protocol_surface_invalid|tenant_bootstrap_incomplete|tenant_phase_unavailable)$/u;
+
 /** The stable name of a function error, or a generic code: no other response text. */
 export function maintenanceFailureCode(payload) {
-  const match =
-    /^aws_database_maintenance_failed:([a-z_-]{1,40})(?::(aws_(?:admin_setup|signing_keys)_[a-z_]{1,60}))?$/u.exec(
-      typeof payload?.errorMessage === 'string' ? payload.errorMessage : ''
-    );
+  const match = /^aws_database_maintenance_failed:([a-z_-]{1,40})(?::([a-z0-9_]{1,80}))?$/u.exec(
+    typeof payload?.errorMessage === 'string' ? payload.errorMessage : ''
+  );
   if (!match) return 'aws_setup_maintenance_invocation_failed';
-  return match[2] ?? `aws_setup_maintenance_failed_${match[1].replaceAll('-', '_')}`;
+  const named =
+    match[2] !== undefined &&
+    (/^aws_(?:admin_setup|signing_keys)_[a-z0-9_]{1,60}$/u.test(match[2]) ||
+      TENANT_READINESS_CODE.test(match[2]));
+  if (match[2] !== undefined && !named) return 'aws_setup_maintenance_invocation_failed';
+  return named ? match[2] : `aws_setup_maintenance_failed_${match[1].replaceAll('-', '_')}`;
 }
 
 /**
@@ -173,16 +191,16 @@ export async function closeGuidedAdminSetup({ aws, functionArn, directory }) {
   return { revokedTokens: response.revokedTokens };
 }
 
-/** The idempotent `initialize-signing-keys`, by the file-based path (no secret in the response). */
-export async function initializeGuidedSigningKeys({ aws, functionArn, directory }) {
+/**
+ * An invocation whose request and response hold no secret: both go through 0600 files in the
+ * state's asset directory, deleted afterwards. Returns the response document.
+ */
+async function invokeGuidedFileBased({ aws, functionArn, directory, event }) {
   await mkdir(directory, { recursive: true, mode: 0o700 });
-  const payload = join(directory, 'initialize-signing-keys.request.json');
-  const response = join(directory, 'initialize-signing-keys.response.json');
+  const payload = join(directory, `${event.action}.request.json`);
+  const response = join(directory, `${event.action}.response.json`);
   try {
-    await writeSetupState(payload, {
-      action: 'initialize-signing-keys',
-      tenantId: PLATFORM_TENANT_ID,
-    });
+    await writeSetupState(payload, event);
     await writeSetupState(response, {});
     const metadata = await aws(
       'lambda',
@@ -193,11 +211,119 @@ export async function initializeGuidedSigningKeys({ aws, functionArn, directory 
     const value = await readSetupJson(response, { privateFile: true });
     if (metadata.FunctionError) throw new AwsSetupError(maintenanceFailureCode(value));
     if (metadata.StatusCode !== 200) fail('maintenance_invocation_failed');
-    return maintenanceReceipt(value, 'initialize-signing-keys', { tenantId: PLATFORM_TENANT_ID });
+    return value;
   } finally {
     for (const path of [payload, response])
       await unlink(path).catch((error) => {
         if (error.code !== 'ENOENT') throw error;
       });
   }
+}
+
+/** The idempotent `initialize-signing-keys`, by the file-based path (no secret in the response). */
+export async function initializeGuidedSigningKeys({ aws, functionArn, directory }) {
+  const value = await invokeGuidedFileBased({
+    aws,
+    functionArn,
+    directory,
+    event: { action: 'initialize-signing-keys', tenantId: PLATFORM_TENANT_ID },
+  });
+  return maintenanceReceipt(value, 'initialize-signing-keys', { tenantId: PLATFORM_TENANT_ID });
+}
+
+const TENANT_PHASES = ['bootstrapping', 'prepared', 'enabled'];
+const TOKEN_FAMILY_ID = /^[A-Za-z0-9_-]{22}$/u;
+const tenantResponseInvalid = () => {
+  throw new AwsSetupError('aws_setup_guided_tenant_response_invalid');
+};
+
+/**
+ * `tenant-status`: `{ phase, readiness }`, the phase `bootstrapping`, `prepared` or `enabled` and
+ * the readiness `ready` or a readiness code. Before the first `tenant-bootstrap` (no phase row) the
+ * job answers `bootstrapping` with `aws_tenant_bootstrap_incomplete`. Anything else is refused.
+ */
+export async function tenantStatus({ aws, functionArn, directory }) {
+  const value = await invokeGuidedFileBased({
+    aws,
+    functionArn,
+    directory,
+    event: { action: 'tenant-status', tenantId: PLATFORM_TENANT_ID },
+  });
+  if (
+    !exact(value, ['tenantId', 'phase', 'readiness']) ||
+    value.tenantId !== PLATFORM_TENANT_ID ||
+    !TENANT_PHASES.includes(value.phase) ||
+    typeof value.readiness !== 'string' ||
+    (value.readiness !== 'ready' && !TENANT_READINESS_CODE.test(value.readiness))
+  )
+    throw new AwsSetupError('aws_setup_guided_tenant_status_invalid');
+  return { phase: value.phase, readiness: value.readiness };
+}
+
+/**
+ * `tenant-bootstrap`: records the deployment (the layout's issuer and login origins and the token
+ * family id, the same values the serving manifest's `oidc` block carries), then the tenant's
+ * signing keys, settings, login client and approved origin, login Flow and region shard, then the
+ * phase `prepared`. Idempotent in the job; another deployment is refused there
+ * (`aws_tenant_layout_immutable`). The answer `{ tenantId, phase, changed }` is checked for its
+ * shape; the caller asks tenantStatus for the phase.
+ */
+export async function invokeTenantBootstrap({
+  aws,
+  functionArn,
+  directory,
+  layout,
+  tokenFamilyId,
+}) {
+  if (typeof tokenFamilyId !== 'string' || !TOKEN_FAMILY_ID.test(tokenFamilyId))
+    throw new AwsSetupError('aws_setup_guided_tenant_token_family_invalid');
+  const value = await invokeGuidedFileBased({
+    aws,
+    functionArn,
+    directory,
+    event: {
+      action: 'tenant-bootstrap',
+      tenantId: PLATFORM_TENANT_ID,
+      layout: { issuerOrigin: layout.issuerOrigin, loginUiOrigin: layout.loginUiOrigin },
+      tokenFamilyId,
+    },
+  });
+  const changed = value?.changed;
+  if (
+    !exact(value, ['tenantId', 'phase', 'changed']) ||
+    value.tenantId !== PLATFORM_TENANT_ID ||
+    !['prepared', 'enabled'].includes(value.phase) ||
+    !exact(changed, [
+      'phase',
+      'signingKeys',
+      'settings',
+      'loginClient',
+      'approvedOrigin',
+      'loginFlow',
+      'regionShard',
+    ]) ||
+    ['phase', 'signingKeys', 'loginClient', 'approvedOrigin', 'loginFlow', 'regionShard'].some(
+      (key) => typeof changed[key] !== 'boolean'
+    ) ||
+    !Array.isArray(changed.settings) ||
+    changed.settings.some((item) => typeof item !== 'string')
+  )
+    tenantResponseInvalid();
+}
+
+/** `tenant-enable`: from `prepared` to `enabled` after a fresh readiness pass in the job. */
+export async function invokeTenantEnable({ aws, functionArn, directory }) {
+  const value = await invokeGuidedFileBased({
+    aws,
+    functionArn,
+    directory,
+    event: { action: 'tenant-enable', tenantId: PLATFORM_TENANT_ID },
+  });
+  if (
+    !exact(value, ['tenantId', 'phase', 'changed']) ||
+    value.tenantId !== PLATFORM_TENANT_ID ||
+    value.phase !== 'enabled' ||
+    typeof value.changed !== 'boolean'
+  )
+    tenantResponseInvalid();
 }

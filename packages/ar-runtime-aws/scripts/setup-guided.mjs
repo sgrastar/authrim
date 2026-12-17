@@ -2,16 +2,17 @@
  * The guided AWS setup: non-interactive, JSON-in/JSON-out steps that a front end sequences, from
  * nothing to a new environment whose first administrator has enrolled a passkey.
  *
- *   derive        --bootstrap-profile <p> [--region <r>] [--console-host <h>]
- *                                                              read-only account facts; with a
+ *   derive        --bootstrap-profile <p> [--region <r>] [--console-host <h>
+ *                 [--issuer-host <h>] [--login-host <h>]]      read-only account facts; with a
  *                                                              host also `dns` (automatic|manual)
- *                                                              and `hostedZone` {id, name}
+ *                                                              and `hostedZone` {id, name}, and
+ *                                                              `hosts` (each distinct host's)
  *   configure     --answers <file> [--expected-account <id>] [--expected-principal <arn>]
  *                 [--writes <set>]                             (the write set a later finalize
  *                                                              without --writes takes, saved once)
  *                                                              the console package (pinned), the
  *                                                              input and origin-verify secrets,
- *                                                              the console host's zone and
+ *                                                              every public host's zone and
  *                                                              certificates, config.json; with
  *                                                              --expected-account (or
  *                                                              --expected-principal) it refuses
@@ -20,10 +21,12 @@
  *                                                              before any write when the profile
  *                                                              resolves to another account (or
  *                                                              bootstrap principal)
- *   domain        --name <n>                                   the console host's DNS records
- *   domain-status --name <n>                                   certificates issued? host resolves?
+ *   domain        --name <n>                                   the public hosts' DNS records
+ *   domain-status --name <n>                                   certificates issued? hosts resolve?
  *   run           --name <n> [--through <stage>]               plan, apply and resume to the end,
- *                                                              the console included
+ *                                                              the console and the tenant
+ *                                                              included (`--through console-ready`
+ *                                                              stops before the tenant stages)
  *   signing-keys  --name <n>                                   initialize-signing-keys (idempotent)
  *   issue-admin   --name <n> --email <e> [--display-name <d>] [--ttl-seconds <s>]
  *   admin-status  --name <n>                                   enrolled? pending token?
@@ -32,6 +35,11 @@
  *                 (default clients; users only in a new environment, and never narrowed after)
  *   status        --name <n>                                   where the environment is (and
  *                                                              `adminEmail` once a link is issued)
+ *
+ * The public hosts (console, issuer, login: setup-guided-hosts.mjs) are chosen once at configure
+ * and are permanent: a re-run with other hosts is refused, and an environment configured before
+ * they existed is refused as `aws_setup_guided_environment_predates_oidc` (new environments only;
+ * there is no update path).
  *
  * Commands that act as the operator also take `--mfa-serial <arn> --mfa-code <123456>` when the
  * bootstrap principal is an IAM user (the operator role's trust requires MFA); the code is used
@@ -83,19 +91,29 @@ import { createOperatorSession } from './setup-operator-session.mjs';
 import { interruptibleDependencies, runWithSignals } from './setup-guided-interrupt.mjs';
 import {
   aliasRecords,
-  CERTIFICATES,
   domainTransports,
   findHostedZone,
+  guidedDomains,
   hostResolvesTo,
   manualRecords,
   prepareGuidedDomain,
+  prepareGuidedHosts,
   readCertificates,
   validationRecords,
 } from './setup-guided-domain.mjs';
 import {
+  EDGE_STACK,
+  guidedHostLayout,
+  hostDistribution,
+  normalizeSetupOidc,
+  pendingLoginHost,
+} from './setup-guided-hosts.mjs';
+import {
+  CONSOLE_READY_STAGE,
   CONSOLE_STAGES,
   consolePackagePins,
   GUIDED_STAGES,
+  TENANT_STAGES,
   packageGuidedConsole,
   verifyConsolePackage,
   consoleStateSaver,
@@ -131,7 +149,7 @@ const MFA = ['mfa-serial', 'mfa-code'];
 const PRINCIPAL_ARN = /^arn:aws:iam::\d{12}:(?:role|user)\/[A-Za-z0-9/+=,.@_-]{1,512}$/u;
 const CONSOLE_HOST = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/u;
 const COMMANDS = {
-  derive: ['bootstrap-profile', 'region', 'console-host'],
+  derive: ['bootstrap-profile', 'region', 'console-host', 'issuer-host', 'login-host'],
   configure: ['answers', 'expected-account', 'expected-principal', 'writes'],
   domain: ['name'],
   'domain-status': ['name'],
@@ -171,12 +189,34 @@ async function loadEnvironment(home, name) {
   const paths = guidedPaths(home, name);
   const config = await readGuidedFile(paths.config);
   if (!config) fail('not_configured');
+  // Configured before the public hosts existed: no update path (new environments only).
+  if (config.freshEnvironment?.console !== undefined && config.freshEnvironment.oidc === undefined)
+    fail('environment_predates_oidc');
   return { paths, config: normalizeExecutionConfig(config), record: await readGuidedRecord(paths) };
 }
 
-async function withGuidedLock(paths, run) {
+/**
+ * The deployment token family id, generated once with the setup package's generator and kept in
+ * guided.json (`oidc.tokenFamilyId`): every re-run of configure finds the same one. Not a secret
+ * (every token carries it), but never printed.
+ */
+async function ensureTokenFamilyId(record, save, dependencies) {
+  if (record.oidc?.tokenFamilyId !== undefined) {
+    if (!/^[A-Za-z0-9_-]{22}$/u.test(record.oidc.tokenFamilyId)) fail('record_invalid');
+    return record.oidc.tokenFamilyId;
+  }
+  const generate =
+    dependencies.generateTokenFamilyId ??
+    (await import('../../setup/src/core/token-family-id.ts')).generateTokenFamilyId;
+  record.oidc = { tokenFamilyId: generate() };
+  await save();
+  return record.oidc.tokenFamilyId;
+}
+
+/** The lock taken; `run` then reads what it writes (guided.json included) again under it. */
+async function withGuidedLock(paths, dependencies, run) {
   await prepareGuidedDirectory(paths);
-  const unlock = await lockSetupState(paths.guided);
+  const unlock = await (dependencies.lockSetupState ?? lockSetupState)(paths.guided);
   try {
     return await run();
   } finally {
@@ -256,6 +296,7 @@ export function guidedRunStages(config) {
     'certificates',
     ...EXECUTION_STAGES.slice(split),
     ...CONSOLE_STAGES,
+    ...TENANT_STAGES,
   ];
 }
 
@@ -270,67 +311,189 @@ function runSegments(stages) {
   return segments;
 }
 
-/** The guided stages, polled until complete, blocked or out of time. */
-async function guidedPhase({ stages, context, dependencies }) {
+/**
+ * The guided stages, polled until complete, blocked or out of time: `observe(progress)` runs them
+ * once (runGuidedStages) and the phase waits between two observations.
+ */
+async function guidedPhase({ observe, dependencies }) {
   const now = dependencies.now ?? Date.now;
   const sleep = dependencies.sleep ?? ((ms) => new Promise((done) => setTimeout(done, ms)));
   const progress = dependencies.progress ?? (() => undefined);
   const deadline = now() + (dependencies.timeoutMs ?? GUIDED_RUN_TIMEOUT_MS);
   for (;;) {
     if (now() > deadline) fail('run_timeout');
-    const result = await runGuidedStages(stages, { ...context, progress });
+    const result = await observe(progress);
     if (result.status === 'complete') return result;
     progress({ stage: result.stage, status: 'waiting' });
     await sleep(dependencies.pollMs ?? GUIDED_POLL_MS);
   }
 }
 
-/** The console host's certificates, records and resolution, as the bootstrap identity. */
+/** What the guided stages read: the run's plan and session, the files as they are now. */
+async function guidedStageContext({
+  paths,
+  plan,
+  consoleState,
+  record,
+  root,
+  session,
+  dependencies,
+}) {
+  return {
+    plan,
+    phaseOne: (await readGuidedFile(paths.state)) ?? { stages: {} },
+    state: consoleState,
+    save: consoleStateSaver(paths.console, consoleState),
+    root,
+    directory: `${paths.console}.assets`,
+    record,
+    // The tenant stages' job function: the deployment it currently follows.
+    job: () => jobContext(paths, session),
+    session,
+    dependencies,
+  };
+}
+
+/**
+ * The tenant stages, polled without holding the guided lock while waiting: the administrator's
+ * commands (issue-admin, admin-status, close-admin, finalize) take it meanwhile. Each observation
+ * takes the lock and reads the console state and guided.json again under it (another command or
+ * another run may have changed them in between), so a stage another run completed is skipped and
+ * no stage state is written over a later one; the maintenance actions behind the stages are
+ * idempotent and each stage asks `tenant-status` first. When another live command holds the lock
+ * at the moment of an observation (`aws_setup_locked`), that observation is pending: the phase
+ * waits without the lock and observes again, within the same deadline. A stale or unreadable lock
+ * still stops the run.
+ */
+function tenantPhase({ stages, paths, plan, planSha256, root, session, dependencies }) {
+  let stage = stages[0];
+  return guidedPhase({
+    dependencies,
+    observe: async (progress) => {
+      let entered = false;
+      let result;
+      try {
+        result = await withGuidedLock(paths, dependencies, async () => {
+          entered = true;
+          const record = await readGuidedRecord(paths);
+          if (!record.domain) fail('domain_not_prepared');
+          const consoleState = await readConsoleState(paths.console, planSha256);
+          const context = await guidedStageContext({
+            paths,
+            plan,
+            consoleState,
+            record,
+            root,
+            session,
+            dependencies,
+          });
+          return runGuidedStages(stages, { ...context, progress });
+        });
+      } catch (error) {
+        // Only the lock's own refusal for a live holder: this observation never started.
+        if (!entered && error instanceof AwsSetupError && error.code === 'aws_setup_locked')
+          return { status: 'inProgress', stage };
+        throw error;
+      }
+      if (result.stage) stage = result.stage;
+      return result;
+    },
+  });
+}
+
+/**
+ * The public hosts' certificates, records and resolution, as the bootstrap identity. The top-level
+ * fields are the console host's (as before); `hosts` has every distinct host, the console host
+ * first, each with its roles, its own records and its distribution (or why there is none yet).
+ */
 async function describeDomain({ paths, config, record, dependencies, full }) {
   const domain = record.domain;
   if (!domain || config.freshEnvironment?.console === undefined) fail('domain_not_prepared');
-  const transports = domainTransports({
-    createAws: dependencies.createAws ?? createAwsSetupCli,
-    profile: config.identities.bootstrap.profile,
-    region: config.target.region,
-    domain,
-  });
-  await assertSetupIdentity(transports.regional, config.identities.bootstrap, config.target);
-  const certificates = await readCertificates(transports, domain);
-  const statuses = Object.fromEntries(
-    CERTIFICATES.map((which) => [which, certificates[which].status])
-  );
+  const oidc = normalizeSetupOidc(config, normalizeSetupAdminApi(config).origin);
+  const layout = oidc.layout;
+  const pending = pendingLoginHost(layout);
   const consoleState = await readGuidedFile(paths.console);
-  const distribution = consoleState?.stages?.console?.outputs?.DistributionDomainName;
-  const zone = domain.mode === 'route53' ? { hostedZoneId: domain.hostedZoneId } : {};
+  const edge = consoleState?.stages?.[EDGE_STACK]?.outputs;
+  const domains = guidedDomains(record);
+  if (domains.length !== layout.hosts.length) fail('domain_not_prepared');
+  const hosts = [];
+  for (const host of domains) {
+    const transports = domainTransports({
+      createAws: dependencies.createAws ?? createAwsSetupCli,
+      profile: config.identities.bootstrap.profile,
+      region: config.target.region,
+      domain: host,
+    });
+    if (host === domain)
+      await assertSetupIdentity(transports.regional, config.identities.bootstrap, config.target);
+    const certificates = await readCertificates(transports, host);
+    const statuses = Object.fromEntries(
+      Object.entries(certificates).map(([which, item]) => [which, item.status])
+    );
+    const roles = layout.hosts.find((item) => item.host === host.host)?.roles;
+    if (!roles) fail('domain_not_prepared');
+    const waiting = pending?.host === host.host;
+    const distribution = waiting ? undefined : hostDistribution(layout, edge, host.host);
+    const purpose =
+      host === domain ? 'console-host' : host.host === layout.issuer ? 'issuer-host' : 'login-host';
+    const zone = host.mode === 'route53' ? { hostedZoneId: host.hostedZoneId } : {};
+    if (full) {
+      hosts.push({
+        host: host.host,
+        roles,
+        mode: host.mode,
+        ...zone,
+        certificates: statuses,
+        // route53: what the tool creates in the zone; manual: what the owner must create.
+        records:
+          host.mode === 'manual'
+            ? manualRecords(certificates, host.host, distribution, purpose)
+            : [
+                ...validationRecords(certificates),
+                ...(distribution ? aliasRecords(host.host, distribution, purpose) : []),
+              ],
+        ...(distribution
+          ? { distribution }
+          : { pending: waiting ? pending.pending : 'distribution' }),
+      });
+      continue;
+    }
+    const resolves = distribution
+      ? await hostResolvesTo(host.host, distribution, dependencies.resolver)
+      : false;
+    const issued = Object.values(statuses).every((status) => status === 'ISSUED');
+    hosts.push({
+      host: host.host,
+      roles,
+      mode: host.mode,
+      certificates: statuses,
+      distribution: distribution ?? null,
+      resolves,
+      // A login host without its distribution yet only needs its certificate.
+      ready: issued && (waiting || resolves),
+      ...(waiting ? { pending: pending.pending } : {}),
+    });
+  }
+  const own = hosts[0];
   if (full)
     return {
       status: domain.mode,
       host: domain.host,
-      ...zone,
-      certificates: statuses,
-      // route53: what the tool creates in the zone; manual: what the owner must create.
-      records:
-        domain.mode === 'manual'
-          ? manualRecords(certificates, domain.host, distribution)
-          : [
-              ...validationRecords(certificates),
-              ...(distribution ? aliasRecords(domain.host, distribution) : []),
-            ],
-      ...(distribution ? { distribution } : { pending: 'distribution' }),
+      ...(domain.mode === 'route53' ? { hostedZoneId: domain.hostedZoneId } : {}),
+      certificates: own.certificates,
+      records: own.records,
+      ...(own.distribution ? { distribution: own.distribution } : { pending: 'distribution' }),
+      hosts,
     };
-  const resolves = distribution
-    ? await hostResolvesTo(domain.host, distribution, dependencies.resolver)
-    : false;
-  const issued = Object.values(statuses).every((status) => status === 'ISSUED');
   return {
     status: 'domain-status',
     host: domain.host,
     mode: domain.mode,
-    certificates: statuses,
-    distribution: distribution ?? null,
-    resolves,
-    ready: issued && resolves,
+    certificates: own.certificates,
+    distribution: own.distribution,
+    resolves: own.resolves,
+    ready: hosts.every((item) => item.ready),
+    hosts,
   };
 }
 
@@ -360,26 +523,49 @@ const commands = {
   async derive({ options, dependencies }) {
     if (!options['bootstrap-profile']) fail('arguments_invalid');
     const host = options['console-host'];
-    // The console host as `configure` will read it from the origin (lowercase, no port or dot).
-    if (host !== undefined && !CONSOLE_HOST.test(host)) fail('arguments_invalid');
+    // The hosts as `configure` will read them from the origins (lowercase, no port or dot).
+    for (const key of ['console-host', 'issuer-host', 'login-host'])
+      if (options[key] !== undefined && !CONSOLE_HOST.test(options[key])) fail('arguments_invalid');
+    // The issuer and login hosts only beside the console host they default to.
+    if (host === undefined && (options['issuer-host'] || options['login-host']))
+      fail('arguments_invalid');
+    let layout;
+    if (host !== undefined) {
+      const issuer = options['issuer-host'] ?? host;
+      layout = guidedHostLayout({
+        consoleOrigin: `https://${host}`,
+        issuerOrigin: `https://${issuer}`,
+        loginUiOrigin: `https://${options['login-host'] ?? issuer}`,
+      });
+    }
     const derived = await deriveGuidedTarget(
       { bootstrapProfile: options['bootstrap-profile'], region: options.region },
       dependencies
     );
     if (host === undefined) return derived;
-    // Read-only, nothing recorded: whether configure will find a zone for the host (automatic
-    // certificates and DNS) or list the records for the owner (manual).
-    const zone = await findHostedZone(
-      (dependencies.createAws ?? createAwsSetupCli)({
-        region: derived.region,
-        profile: options['bootstrap-profile'],
-        scope: { host },
-      }),
-      host
-    );
-    return zone
-      ? { ...derived, dns: 'automatic', hostedZone: { id: zone.hostedZoneId, name: zone.zoneName } }
-      : { ...derived, dns: 'manual' };
+    // Read-only, nothing recorded: whether configure will find a zone for each host (automatic
+    // certificates and DNS) or list the records for the owner (manual). One transport per host,
+    // scoped to it.
+    const hosts = [];
+    for (const item of layout.hosts) {
+      const zone = await findHostedZone(
+        (dependencies.createAws ?? createAwsSetupCli)({
+          region: derived.region,
+          profile: options['bootstrap-profile'],
+          scope: { host: item.host },
+        }),
+        item.host
+      );
+      hosts.push({
+        host: item.host,
+        roles: item.roles,
+        ...(zone
+          ? { dns: 'automatic', hostedZone: { id: zone.hostedZoneId, name: zone.zoneName } }
+          : { dns: 'manual' }),
+      });
+    }
+    const { host: _host, roles: _roles, ...own } = hosts[0];
+    return { ...derived, ...own, hosts };
   },
 
   async configure({ options, root, home, dependencies }) {
@@ -394,7 +580,7 @@ const commands = {
       fail('arguments_invalid');
     const answers = normalizeGuidedAnswers(await readSetupJson(resolve(options.answers)));
     const paths = guidedPaths(home, answers.name);
-    return withGuidedLock(paths, async () => {
+    return withGuidedLock(paths, dependencies, async () => {
       const saved = await readGuidedFile(paths.answers);
       if (saved && !same(saved, answers)) fail('answers_changed');
       const derived = await deriveGuidedTarget(
@@ -408,8 +594,18 @@ const commands = {
       // The same for the bootstrap principal: the operator role created later trusts it.
       if (expectedPrincipal !== undefined && derived.bootstrapPrincipalArn !== expectedPrincipal)
         fail('expected_principal_mismatch');
-      if (!saved) await writeGuidedFile(paths.answers, answers);
       const record = await readGuidedRecord(paths);
+      // A record (or config) from before the public hosts existed is not updated: new
+      // environments only. Checked before anything is written.
+      if (
+        record.oidc === undefined &&
+        (record.inputSecret !== undefined ||
+          record.domain !== undefined ||
+          (await readGuidedFile(paths.config)) !== undefined)
+      )
+        fail('environment_predates_oidc');
+      if (!saved) await writeGuidedFile(paths.answers, answers);
+      await ensureTokenFamilyId(record, () => writeGuidedFile(paths.guided, record), dependencies);
       // The write set chosen for finalize, kept in the guided record (not the config, so no plan
       // digest changes): set once; a re-run may repeat it or leave it out, not change it. Only
       // checked here; saved once every check of configure has passed.
@@ -448,18 +644,34 @@ const commands = {
         name: answers.name,
       });
       const secret = secrets.input;
+      const saveRecord = () => writeGuidedFile(paths.guided, record);
       const certificates = await prepareGuidedDomain({
         record,
-        save: () => writeGuidedFile(paths.guided, record),
+        save: saveRecord,
         answers,
         accountId: derived.accountId,
         createAws: dependencies.createAws ?? createAwsSetupCli,
         now: dependencies.now,
       });
-      const config = guidedConfiguration(answers, derived, secret, certificates, paths.config, {
-        originVerifySecret: secrets.originVerify,
-        package: consolePackage,
+      const layout = guidedHostLayout(answers);
+      const hostCertificates = await prepareGuidedHosts({
+        record,
+        save: saveRecord,
+        answers,
+        layout,
+        accountId: derived.accountId,
+        createAws: dependencies.createAws ?? createAwsSetupCli,
+        now: dependencies.now,
       });
+      const config = guidedConfiguration(
+        answers,
+        derived,
+        secret,
+        certificates,
+        paths.config,
+        { originVerifySecret: secrets.originVerify, package: consolePackage },
+        { tokenFamilyId: record.oidc.tokenFamilyId, hosts: hostCertificates }
+      );
       if (olderThanAdminTask) delete config.stacks[ADMIN_TASK_ROLES_STACK];
       if (existing && !same(existing, config)) fail('config_changed');
       // Every check has passed. The choice is saved before the config: a configure stopped between
@@ -487,6 +699,12 @@ const commands = {
           mode: record.domain.mode,
           ...(record.domain.hostedZoneId ? { hostedZoneId: record.domain.hostedZoneId } : {}),
         },
+        hosts: guidedDomains(record).map((host) => ({
+          host: host.host,
+          roles: layout.hosts.find((item) => item.host === host.host).roles,
+          mode: host.mode,
+          ...(host.hostedZoneId ? { hostedZoneId: host.hostedZoneId } : {}),
+        })),
       };
     });
   },
@@ -499,11 +717,14 @@ const commands = {
     // `complete` is the end of the whole sequence (the console included).
     if (!stages.includes(through)) fail('arguments_invalid');
     const target = through === 'complete' ? stages.length - 1 : stages.indexOf(through);
-    return withGuidedLock(paths, async () => {
+    // Everything up to the tenant stages under the guided lock; the tenant stages take it per
+    // observation only (tenantPhase).
+    const held = await withGuidedLock(paths, dependencies, async () => {
       const { plan, planSha256 } = await pinnedPlan(paths.plan, config, root, dependencies);
       const session = operatorSession(plan.config, options, dependencies);
       let consoleState;
       let origin;
+      let tenant = [];
       for (const segment of runSegments(stages)) {
         const first = stages.indexOf(segment.stages[0]);
         if (first > target) break;
@@ -522,27 +743,40 @@ const commands = {
           continue;
         }
         if (!record.domain) fail('domain_not_prepared');
+        // The tenant stages are the sequence's last.
+        tenant = upto.filter((stage) => TENANT_STAGES.includes(stage));
+        const before = upto.filter((stage) => !TENANT_STAGES.includes(stage));
+        if (before.length === 0) continue;
         consoleState ??= await readConsoleState(paths.console, planSha256);
-        await guidedPhase({
-          stages: upto,
+        const context = await guidedStageContext({
+          paths,
+          plan,
+          consoleState,
+          record,
+          root,
+          session,
           dependencies,
-          context: {
-            plan,
-            phaseOne: (await readGuidedFile(paths.state)) ?? { stages: {} },
-            state: consoleState,
-            save: consoleStateSaver(paths.console, consoleState),
-            root,
-            directory: `${paths.console}.assets`,
-            domain: record.domain,
-            session,
-            dependencies,
-          },
+        });
+        await guidedPhase({
+          dependencies,
+          observe: (progress) => runGuidedStages(before, { ...context, progress }),
         });
       }
-      if (target === stages.length - 1)
-        return { status: 'complete', stage: 'complete', name: options.name, origin };
-      return { status: 'inProgress', stage: through, name: options.name };
+      return { plan, planSha256, session, origin, tenant };
     });
+    if (held.tenant.length > 0)
+      await tenantPhase({
+        stages: held.tenant,
+        paths,
+        plan: held.plan,
+        planSha256: held.planSha256,
+        root,
+        session: held.session,
+        dependencies,
+      });
+    if (target === stages.length - 1)
+      return { status: 'complete', stage: 'complete', name: options.name, origin: held.origin };
+    return { status: 'inProgress', stage: through, name: options.name };
   },
 
   async domain({ options, home, dependencies }) {
@@ -556,9 +790,11 @@ const commands = {
   },
 
   async 'signing-keys'({ options, home, dependencies }) {
-    const { paths, config, record } = await loadEnvironment(home, options.name);
+    const { paths, config } = await loadEnvironment(home, options.name);
     if (normalizeSetupSigningKeyStore(config) === undefined) return { status: 'skipped' };
-    return withGuidedLock(paths, async () => {
+    return withGuidedLock(paths, dependencies, async () => {
+      // Read under the lock: the copy written below must not drop another command's change.
+      const record = await readGuidedRecord(paths);
       const job = await jobContext(paths, operatorSession(config, options, dependencies));
       const receipt = await initializeGuidedSigningKeys(job);
       record.signingKeys = { status: 'complete', revision: receipt.revision };
@@ -578,13 +814,15 @@ const commands = {
       fail('arguments_invalid');
     const ttl = options['ttl-seconds'];
     if (ttl !== undefined && !/^\d{1,6}$/u.test(ttl)) fail('arguments_invalid');
-    const { paths, config, record } = await loadEnvironment(home, options.name);
-    return withGuidedLock(paths, async () => {
+    const { paths, config } = await loadEnvironment(home, options.name);
+    return withGuidedLock(paths, dependencies, async () => {
+      const record = await readGuidedRecord(paths);
       if (record.closed || record.finalized) fail('admin_setup_closed');
-      // The setup URL must open: the console is deployed and answers on its host.
+      // The setup URL must open: the console is deployed and answers on its host. The tenant
+      // stages after it are not waited for.
       if (
         config.freshEnvironment?.console !== undefined &&
-        (await readGuidedFile(paths.console))?.status !== 'complete'
+        (await readGuidedFile(paths.console))?.stages?.[CONSOLE_READY_STAGE]?.status !== 'complete'
       )
         fail('console_not_ready');
       const job = await jobContext(paths, operatorSession(config, options, dependencies));
@@ -625,8 +863,9 @@ const commands = {
   },
 
   async 'admin-status'({ options, home, dependencies }) {
-    const { paths, config, record } = await loadEnvironment(home, options.name);
-    return withGuidedLock(paths, async () => {
+    const { paths, config } = await loadEnvironment(home, options.name);
+    return withGuidedLock(paths, dependencies, async () => {
+      const record = await readGuidedRecord(paths);
       const job = await jobContext(paths, operatorSession(config, options, dependencies));
       const result = await guidedAdminSetupStatus(job);
       if (result.enrolled && !record.enrolled) {
@@ -638,8 +877,9 @@ const commands = {
   },
 
   async 'close-admin'({ options, home, dependencies }) {
-    const { paths, config, record } = await loadEnvironment(home, options.name);
-    return withGuidedLock(paths, async () => {
+    const { paths, config } = await loadEnvironment(home, options.name);
+    return withGuidedLock(paths, dependencies, async () => {
+      const record = await readGuidedRecord(paths);
       const job = await jobContext(paths, operatorSession(config, options, dependencies));
       // After phase two started, close-admin-setup would re-apply read_only over the write grant.
       if (job.deployment.started) fail('finalize_started');
@@ -654,8 +894,9 @@ const commands = {
   async finalize({ options, root, home, dependencies }) {
     if (options.writes !== undefined && !FINALIZE_WRITES.includes(options.writes))
       fail('arguments_invalid');
-    const { paths, config, record } = await loadEnvironment(home, options.name);
-    return withGuidedLock(paths, async () => {
+    const { paths, config } = await loadEnvironment(home, options.name);
+    return withGuidedLock(paths, dependencies, async () => {
+      const record = await readGuidedRecord(paths);
       if (!record.closed) fail('finalize_requires_close');
       // Without --writes a finalize that already chose (a saved phase-two plan) keeps its choice,
       // whatever the default has become since; a first finalize takes the choice saved at
@@ -706,13 +947,16 @@ const commands = {
         session,
         dependencies,
       });
-      // The console is left alone; it only follows the workload's API custom domain, which an
-      // in-place update keeps. Should it ever differ, say so rather than leave a broken console.
+      // The edge and the tenant stages are left alone (phase two never runs them again); the
+      // edge only follows the workload's API custom domains, which an in-place update keeps.
+      // Should one ever differ, say so rather than leave a broken host.
       const consoleState = await readGuidedFile(paths.console);
-      if (consoleState?.stages?.console) {
+      const edge = consoleState?.stages?.[EDGE_STACK];
+      if (edge) {
         const updated = (await readGuidedFile(paths.state2)).stages.workload?.outputs;
         if (
-          consoleState.stages.console.parameters?.AdminApiDomainName !== updated?.RegionalDomainName
+          edge.parameters?.IssuerApiDomainName !== updated?.RegionalDomainName ||
+          (edge.parameters?.AdminApiDomainName || undefined) !== updated?.AdminRegionalDomainName
         )
           fail('console_dependency_changed');
       }
@@ -757,7 +1001,17 @@ const commands = {
         ...(withConsole
           ? {
               domain: record.domain?.mode ?? 'absent',
-              console: consoleState?.status ?? 'absent',
+              // Complete once the console answers: the tenant stages after it never hold it back.
+              console:
+                consoleState?.stages?.[CONSOLE_READY_STAGE]?.status === 'complete'
+                  ? 'complete'
+                  : (consoleState?.status ?? 'absent'),
+              tenant: tenantStep(consoleState),
+              ...(pendingLoginHost(
+                normalizeSetupOidc(config, normalizeSetupAdminApi(config).origin).layout
+              )
+                ? { loginHost: 'pending' }
+                : {}),
             }
           : {}),
         signingKeys: record.signingKeys?.status === 'complete',
@@ -768,7 +1022,9 @@ const commands = {
       },
       ...(state?.currentStage && state.status !== 'complete'
         ? { stage: state.currentStage }
-        : consoleState?.currentStage && consoleState.status !== 'complete'
+        : consoleState?.currentStage &&
+            consoleState.status !== 'complete' &&
+            consoleState.stages[consoleState.currentStage]?.status !== 'complete'
           ? { stage: consoleState.currentStage }
           : {}),
       ...(plan2 ? { writes: phaseTwoWrites(plan2) } : {}),
@@ -781,6 +1037,16 @@ const commands = {
     };
   },
 };
+
+/** Where the tenant stages stand: absent, inProgress, blocked or complete. */
+function tenantStep(consoleState) {
+  const stages = consoleState?.stages ?? {};
+  if (TENANT_STAGES.every((stage) => stages[stage]?.status === 'complete')) return 'complete';
+  const current = consoleState?.currentStage;
+  if (TENANT_STAGES.includes(current))
+    return consoleState.status === 'blocked' ? 'blocked' : 'inProgress';
+  return TENANT_STAGES.some((stage) => stages[stage]) ? 'inProgress' : 'absent';
+}
 
 /** `home` holds `.authrim/` (the repository root by default); `root` is the source root. */
 export async function runGuidedCommand(

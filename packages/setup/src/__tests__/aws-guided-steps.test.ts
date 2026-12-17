@@ -7,7 +7,11 @@ import {
   buildGuidedAnswers,
   DEFAULT_GUIDED_WRITES,
   certificatesIssued,
+  deriveArguments,
   GUIDED_ENVIRONMENT_NAME,
+  guidedHostLayoutError,
+  guidedHostRoles,
+  guidedManualHosts,
   GUIDED_PROFILE,
   guidedBlockedGroup,
   guidedDnsFacts,
@@ -15,12 +19,17 @@ import {
   guidedSummaryItems,
   guidedSummaryTable,
   guidedWebBlockedGroup,
+  isTenantNotReadyCode,
   GUIDED_RUN_STAGES,
   hostRecordRows,
+  manualRecordRows,
+  pendingLoginHosts,
   readAdminState,
   readGuidedProgress,
   readIssuedLink,
   resolveFinalizeWrites,
+  resolveGuidedHosts,
+  savedGuidedFacts,
   shouldAskForRecordsAgain,
   translateGuidedText,
   type GuidedProgress,
@@ -58,24 +67,43 @@ describe('guided AWS setup: shared steps', () => {
       readGuidedProgress({ writes: 'settings', steps: { run: 'complete', signingKeys: true } })
     ).toEqual(progress({ run: 'complete', signingKeys: true, writes: 'settings' }));
     expect(readGuidedProgress({ writes: 'everything' }).writes).toBeUndefined();
+    // The sign-in side is last: the administrator steps never wait for it.
     expect(guidedRemainingSteps(progress())).toEqual([
       'infrastructure',
       'signing-keys',
       'enrolment',
       'close-admin',
       'finalize',
+      'tenant',
     ]);
     expect(
       guidedRemainingSteps(progress({ run: 'complete', console: 'inProgress', signingKeys: true }))
-    ).toEqual(['infrastructure', 'enrolment', 'close-admin', 'finalize']);
+    ).toEqual(['infrastructure', 'enrolment', 'close-admin', 'finalize', 'tenant']);
     expect(
       guidedRemainingSteps(progress({ run: 'complete', signingKeys: true, enrolled: true }))
-    ).toEqual(['close-admin', 'finalize']);
+    ).toEqual(['close-admin', 'finalize', 'tenant']);
     expect(
       guidedRemainingSteps(
         progress({ run: 'complete', signingKeys: true, closed: true, finalized: 'complete' })
       )
+    ).toEqual(['tenant']);
+    expect(
+      guidedRemainingSteps(
+        progress({
+          run: 'complete',
+          signingKeys: true,
+          closed: true,
+          finalized: 'complete',
+          tenant: 'complete',
+        })
+      )
     ).toEqual([]);
+    expect(
+      readGuidedProgress({ steps: { tenant: 'blocked', loginHost: 'pending' } })
+    ).toMatchObject({ tenant: 'blocked', loginHostPending: true });
+    expect(readGuidedProgress({ steps: { loginHost: 'ready' } })).not.toHaveProperty(
+      'loginHostPending'
+    );
     expect(resolveFinalizeWrites(progress())).toBe('clients');
     expect(resolveFinalizeWrites(progress(), 'directory')).toBe('directory');
     expect(resolveFinalizeWrites(progress({ writes: 'none' }), 'settings')).toBe('none');
@@ -111,16 +139,171 @@ describe('guided AWS setup: shared steps', () => {
       region: 'ap-northeast-1',
       bootstrapProfile: 'admin',
       consoleOrigin: 'https://console.example.com',
+      // Both always written: the issuer on the console host, the login screen on the issuer's.
+      issuerOrigin: 'https://console.example.com',
+      loginUiOrigin: 'https://console.example.com',
       webAdapterLayerVersion: 30,
       database: 'postgresql',
       caBundlePath: '/x/rds-ca.pem',
     });
+    expect(
+      buildGuidedAnswers({
+        name: 'prod',
+        region: 'ap-northeast-1',
+        profile: 'admin',
+        host: 'console.example.com',
+        issuerHost: 'auth.example.com',
+        layer: 30,
+        database: 'postgresql',
+        caPath: '/x/rds-ca.pem',
+      })
+    ).toMatchObject({
+      issuerOrigin: 'https://auth.example.com',
+      loginUiOrigin: 'https://auth.example.com',
+    });
+    expect(deriveArguments('admin', 'ap-northeast-1', 'console.example.com')).toEqual([
+      '--bootstrap-profile',
+      'admin',
+      '--region',
+      'ap-northeast-1',
+      '--console-host',
+      'console.example.com',
+    ]);
+    expect(
+      deriveArguments('admin', undefined, 'console.example.com', {
+        issuerHost: 'auth.example.com',
+        loginHost: 'login.example.com',
+      })
+    ).toEqual([
+      '--bootstrap-profile',
+      'admin',
+      '--console-host',
+      'console.example.com',
+      '--issuer-host',
+      'auth.example.com',
+      '--login-host',
+      'login.example.com',
+    ]);
+    // Hosts that equal the console host are its default: not sent; nothing without a console host.
+    expect(
+      deriveArguments('admin', undefined, 'console.example.com', {
+        issuerHost: 'console.example.com',
+      })
+    ).not.toContain('--issuer-host');
+    expect(deriveArguments('admin', undefined, undefined, { issuerHost: 'a.example.com' })).toEqual(
+      ['--bootstrap-profile', 'admin']
+    );
     expect(guidedDnsFacts({ dns: 'automatic', hostedZone: { name: 'example.com' } })).toEqual({
       dns: 'route53',
       zone: 'example.com',
     });
     expect(guidedDnsFacts({ dns: 'manual' })).toEqual({ dns: 'manual' });
     expect(guidedDnsFacts({})).toEqual({ dns: 'unknown' });
+  });
+
+  it('resolves the host layout with its defaults and refuses what the engine refuses', () => {
+    expect(resolveGuidedHosts({ host: 'c.example.com' })).toEqual({
+      consoleHost: 'c.example.com',
+      issuerHost: 'c.example.com',
+      loginHost: 'c.example.com',
+    });
+    expect(resolveGuidedHosts({ host: 'c.example.com', issuerHost: 'i.example.com' })).toEqual({
+      consoleHost: 'c.example.com',
+      issuerHost: 'i.example.com',
+      loginHost: 'i.example.com',
+    });
+    const layout = (issuerHost: string, loginHost: string) =>
+      guidedHostLayoutError({ consoleHost: 'c.example.com', issuerHost, loginHost });
+    expect(layout('c.example.com', 'c.example.com')).toBeUndefined();
+    expect(layout('c.example.com', 'l.example.com')).toBeUndefined();
+    expect(layout('i.example.com', 'i.example.com')).toBeUndefined();
+    expect(layout('i.example.com', 'l.example.com')).toBeUndefined();
+    expect(layout('i.example.com', 'c.example.com')).toBe(
+      'aws_setup_guided_hosts_ui_without_issuer'
+    );
+    expect(
+      guidedHostRoles({
+        consoleHost: 'c.example.com',
+        issuerHost: 'i.example.com',
+        loginHost: 'i.example.com',
+      })
+    ).toEqual([
+      { host: 'c.example.com', roles: ['admin'] },
+      { host: 'i.example.com', roles: ['issuer', 'login'] },
+    ]);
+    // A saved environment's hosts: its origins, the defaults for an older answers file.
+    const facts = (answers: Record<string, unknown>) => savedGuidedFacts(answers, {}, progress());
+    expect(facts({ consoleOrigin: 'https://c.example.com' })).not.toHaveProperty('issuerHost');
+    expect(
+      facts({
+        consoleOrigin: 'https://c.example.com',
+        issuerOrigin: 'https://i.example.com',
+        loginUiOrigin: 'https://i.example.com',
+      })
+    ).toMatchObject({ host: 'c.example.com', issuerHost: 'i.example.com' });
+  });
+
+  it('reads every host of a domain result: certificates, manual records, the later login host', () => {
+    const domain = {
+      status: 'manual',
+      host: 'c.example.com',
+      certificates: { regional: 'ISSUED', global: 'ISSUED' },
+      records: [{ name: '_a.c.example.com', type: 'CNAME', value: 'x' }],
+      hosts: [
+        {
+          host: 'c.example.com',
+          roles: ['admin'],
+          mode: 'route53',
+          certificates: { regional: 'ISSUED', global: 'ISSUED' },
+          records: [{ name: '_a.c.example.com', type: 'CNAME', value: 'x' }],
+        },
+        {
+          host: 'i.example.com',
+          roles: ['issuer'],
+          mode: 'manual',
+          certificates: { global: 'PENDING_VALIDATION' },
+          records: [
+            { name: '_b.i.example.com', type: 'CNAME', value: 'y' },
+            { name: 'i.example.com', type: 'A', alias: 'd2.cloudfront.net' },
+          ],
+        },
+        {
+          host: 'l.example.com',
+          roles: ['login'],
+          mode: 'manual',
+          certificates: { global: 'ISSUED' },
+          records: [
+            { name: '_c.l.example.com', type: 'CNAME', value: 'z' },
+            { name: '_b.i.example.com', type: 'CNAME', value: 'y' },
+          ],
+          pending: 'login_host_pending',
+        },
+        { host: 'not a host', roles: [], certificates: {} },
+      ],
+    };
+    // Only the manual hosts' records, each once; the Route 53 host's are created automatically.
+    expect(guidedManualHosts(domain)).toEqual(['i.example.com', 'l.example.com']);
+    expect(manualRecordRows(domain)).toEqual([
+      { name: '_b.i.example.com', type: 'CNAME', value: 'y' },
+      { name: 'i.example.com', type: 'A', value: 'd2.cloudfront.net' },
+      { name: '_c.l.example.com', type: 'CNAME', value: 'z' },
+    ]);
+    expect(hostRecordRows(domain, ['i.example.com', 'l.example.com'])).toEqual([
+      { name: 'i.example.com', type: 'A', value: 'd2.cloudfront.net' },
+    ]);
+    expect(pendingLoginHosts(domain)).toEqual(['l.example.com']);
+    // Every host's certificate counts, the later login host's included.
+    expect(certificatesIssued(domain)).toBe(false);
+    const issued = {
+      ...domain,
+      hosts: domain.hosts.map((entry) => ({ ...entry, certificates: { global: 'ISSUED' } })),
+    };
+    expect(certificatesIssued(issued)).toBe(true);
+    // An older engine without `hosts`: the console host, from the top-level status.
+    expect(guidedManualHosts({ status: 'manual', host: 'c.example.com' })).toEqual([
+      'c.example.com',
+    ]);
+    expect(guidedManualHosts({ status: 'route53', host: 'c.example.com' })).toEqual([]);
   });
 
   it('decides the certificate and record polling like the terminal', () => {
@@ -172,6 +355,83 @@ describe('guided AWS setup: shared steps', () => {
     expect(guidedBlockedGroup('aws_setup_new_code')).toBeUndefined();
   });
 
+  it('names the host layout, the pre-sign-in environment and the sign-in side refusals', () => {
+    for (const code of [
+      'aws_setup_guided_hosts_ui_without_issuer',
+      'aws_setup_guided_multi_tenant_unsupported',
+    ])
+      expect(guidedBlockedGroup(code)).toBe('hostLayout');
+    expect(guidedBlockedGroup('aws_setup_guided_environment_predates_oidc')).toBe('predatesOidc');
+    for (const code of [
+      'aws_tenant_bootstrap_conflict',
+      'aws_login_flow_profile_invalid',
+      'aws_human_verification_unavailable',
+      'aws_par_required_mismatch',
+      'aws_event_outbox_unavailable',
+      'aws_registration_policy_invalid',
+      'token_family_id_invalid',
+      'signing_keys_unavailable',
+      'oidc_protocol_surface_invalid',
+      'tenant_bootstrap_incomplete',
+    ]) {
+      expect(guidedBlockedGroup(code), code).toBe('tenantNotReady');
+      expect(guidedWebBlockedGroup(code), code).toBe('tenantNotReady');
+    }
+    for (const code of [
+      'aws_tenant_',
+      'aws_tenantx',
+      'tenant_bootstrap_incomplete_x',
+      'AWS_TENANT_X',
+    ])
+      expect(guidedBlockedGroup(code), code).toBeUndefined();
+    expect(guidedWebBlockedGroup('aws_setup_guided_tenant_status_invalid')).toBe('unexpectedAws');
+    expect(guidedWebBlockedGroup('aws_kms_endpoint_required')).toBe('internal');
+    // The existing sign-in code keeps its own group.
+    expect(guidedBlockedGroup('aws_setup_login_required')).toBe('login');
+    for (const messages of [en, ja])
+      for (const group of ['hostLayout', 'predatesOidc', 'tenantNotReady'])
+        expect(messages).toHaveProperty([`awsGuided.blocked.${group}`]);
+    // The terminal message names the code to report.
+    expect(en['awsGuided.blocked.tenantNotReady']).toContain('{{code}}');
+    expect(ja['awsGuided.blocked.tenantNotReady']).toContain('{{code}}');
+  });
+
+  it("words every code of the runtime's tenant, signing-key and readiness list as the sign-in side's", () => {
+    // The runtime's one list (literals only), read as text: this package does not build it.
+    const list = readFileSync(
+      new URL('../../../ar-runtime-aws/src/maintenance/tenant-action-codes.ts', import.meta.url),
+      'utf8'
+    );
+    const codes = [...list.matchAll(/^\s+'([a-z][a-z0-9_]+)',$/gmu)].map((match) => match[1]);
+    expect(codes.length).toBeGreaterThan(50);
+    for (const code of [
+      'aws_tenant_deployment_mismatch',
+      'tenant_phase_unavailable',
+      'aws_passkey_settings_missing',
+      'aws_signing_keys_kms_key_not_configured',
+      'signing_keys_unavailable',
+    ])
+      expect(codes).toContain(code);
+    for (const code of codes) {
+      expect(guidedBlockedGroup(code as string), code).toBe('tenantNotReady');
+      expect(guidedWebBlockedGroup(code as string), code).toBe('tenantNotReady');
+    }
+    // The maintenance job's KMS and key readiness codes are the sign-in side's; the setup-time
+    // refusal for a missing KMS key keeps its own message.
+    for (const code of ['signing_keys_unavailable', 'aws_signing_keys_state_decrypt_failed'])
+      expect(guidedWebBlockedGroup(code), code).toBe('tenantNotReady');
+    expect(guidedBlockedGroup('aws_kms_endpoint_required')).toBeUndefined();
+    expect(guidedWebBlockedGroup('aws_kms_endpoint_required')).toBe('internal');
+    expect(isTenantNotReadyCode('aws_kms_endpoint_required')).toBe(false);
+  });
+
+  it('refuses environment names ending in a stack suffix, the edge stack included', () => {
+    for (const name of ['prod-edge', 'prod-console', 'prod-db'])
+      expect(GUIDED_ENVIRONMENT_NAME.test(name), name).toBe(false);
+    for (const name of ['prod', 'edge', 'prod-edges', 'edge-prod'])
+      expect(GUIDED_ENVIRONMENT_NAME.test(name), name).toBe(true);
+  });
+
   it('names the users refusals: an older environment, and narrowing after users', () => {
     for (const code of [
       'aws_setup_users_requires_new_environment',
@@ -207,6 +467,9 @@ describe('guided AWS setup: shared steps', () => {
     const lines = items.map((item) => translateGuidedText(item, translate));
     expect(lines).toContain('awsGuided.summary.database{"database":"awsGuided.database.aurora"}');
     expect(lines).toContain('awsGuided.summary.dnsAutomatic{"zone":"example.com"}');
+    // The issuer and the login screen, their defaults filled in.
+    expect(lines).toContain('awsGuided.summary.issuer{"url":"https://console.example.com"}');
+    expect(lines).toContain('awsGuided.summary.login{"url":"https://console.example.com"}');
     expect(lines).toContain('awsGuided.summary.stacksGeneric');
     expect(lines.some((line) => line.startsWith('awsGuided.summary.email'))).toBe(false);
   });
@@ -233,6 +496,29 @@ describe('guided AWS setup: shared steps', () => {
       { label: 'awsWeb.summary.account', value: '123456789012', code: true },
       { label: 'awsWeb.summary.region', value: 'ap-northeast-1', code: true },
     ]);
+    const separate = guidedSummaryTable(
+      {
+        account: '123456789012',
+        region: 'ap-northeast-1',
+        host: 'console.example.com',
+        issuerHost: 'auth.example.com',
+        loginHost: 'login.example.com',
+        database: 'postgresql',
+        layer: 30,
+        caPath: '/x/rds-ca.pem',
+        caDigest: 'abc',
+        dns: 'manual',
+        stacks: [],
+      },
+      'prod'
+    );
+    expect(separate.rows).toEqual(
+      expect.arrayContaining([
+        { label: 'awsWeb.summary.console', value: 'https://console.example.com' },
+        { label: 'awsWeb.summary.issuer', value: 'https://auth.example.com' },
+        { label: 'awsWeb.summary.login', value: 'https://login.example.com' },
+      ])
+    );
     expect(table.rows).toContainEqual({
       label: 'awsWeb.summary.dns',
       valueKey: 'awsWeb.summary.dns.automatic',

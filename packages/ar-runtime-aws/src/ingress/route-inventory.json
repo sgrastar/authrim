@@ -1,0 +1,337 @@
+{
+  "entries": [
+    {
+      "pattern": "/_authrim_admin/immutable/*",
+      "match": "prefix",
+      "role": "admin",
+      "origin": "console-static",
+      "servedOnSeparateLoginHost": false,
+      "servedFrom": "existing",
+      "aws": "supported"
+    },
+    {
+      "pattern": "/_authrim_admin/*",
+      "match": "prefix",
+      "role": "admin",
+      "origin": "console-lambda",
+      "servedOnSeparateLoginHost": false,
+      "servedFrom": "existing",
+      "cloudflareRouterList": "ADMIN",
+      "aws": "supported"
+    },
+    {
+      "pattern": "/admin",
+      "match": "exact",
+      "role": "admin",
+      "origin": "console-lambda",
+      "servedOnSeparateLoginHost": false,
+      "servedFrom": "existing",
+      "cloudflareRouterList": "ADMIN",
+      "aws": "supported"
+    },
+    {
+      "pattern": "/admin/*",
+      "match": "prefix",
+      "role": "admin",
+      "origin": "console-lambda",
+      "servedOnSeparateLoginHost": false,
+      "servedFrom": "existing",
+      "cloudflareRouterList": "ADMIN",
+      "aws": "supported"
+    },
+    {
+      "pattern": "/setup/*",
+      "match": "prefix",
+      "role": "admin",
+      "origin": "console-lambda",
+      "servedOnSeparateLoginHost": false,
+      "servedFrom": "existing",
+      "cloudflareRouterList": "ADMIN",
+      "aws": "supported"
+    },
+    {
+      "pattern": "/geo/*",
+      "match": "prefix",
+      "role": "admin",
+      "origin": "console-lambda",
+      "servedOnSeparateLoginHost": false,
+      "servedFrom": "existing",
+      "cloudflareRouterList": "ADMIN",
+      "aws": "supported"
+    },
+    {
+      "pattern": "/api/admin/*",
+      "match": "prefix",
+      "role": "admin",
+      "origin": "api",
+      "servedOnSeparateLoginHost": false,
+      "servedFrom": "existing",
+      "aws": "supported"
+    },
+    {
+      "pattern": "/_authrim_login/immutable/*",
+      "match": "prefix",
+      "role": "login-ui",
+      "origin": "login-static",
+      "servedOnSeparateLoginHost": true,
+      "servedFrom": "B1",
+      "aws": "supported"
+    },
+    {
+      "pattern": "/_authrim_login/*",
+      "match": "prefix",
+      "role": "login-ui",
+      "origin": "login-lambda",
+      "servedOnSeparateLoginHost": true,
+      "servedFrom": "B1",
+      "aws": "supported"
+    },
+    {
+      "pattern": "/login",
+      "match": "prefix",
+      "role": "login-ui",
+      "origin": "login-lambda",
+      "servedOnSeparateLoginHost": true,
+      "servedFrom": "B1",
+      "cloudflareRouterList": "LOGIN_UI_PATHS",
+      "aws": "supported"
+    },
+    {
+      "pattern": "/reauth",
+      "match": "prefix",
+      "role": "login-ui",
+      "origin": "login-lambda",
+      "servedOnSeparateLoginHost": true,
+      "servedFrom": "B1",
+      "cloudflareRouterList": "LOGIN_UI_PATHS",
+      "aws": "supported"
+    },
+    {
+      "pattern": "/consent",
+      "match": "prefix",
+      "role": "login-ui",
+      "origin": "login-lambda",
+      "servedOnSeparateLoginHost": true,
+      "servedFrom": "B1",
+      "cloudflareRouterList": "LOGIN_UI_PATHS",
+      "aws": "supported"
+    },
+    {
+      "pattern": "/error",
+      "match": "prefix",
+      "role": "login-ui",
+      "origin": "login-lambda",
+      "servedOnSeparateLoginHost": true,
+      "servedFrom": "B1",
+      "cloudflareRouterList": "LOGIN_UI_PATHS",
+      "aws": "supported"
+    },
+    {
+      "pattern": "/logged-out",
+      "match": "prefix",
+      "role": "login-ui",
+      "origin": "login-lambda",
+      "servedOnSeparateLoginHost": true,
+      "servedFrom": "B1",
+      "cloudflareRouterList": "LOGIN_UI_PATHS",
+      "aws": "supported"
+    },
+    {
+      "pattern": "/logout-complete",
+      "match": "prefix",
+      "role": "login-ui",
+      "origin": "login-lambda",
+      "servedOnSeparateLoginHost": true,
+      "servedFrom": "B1",
+      "cloudflareRouterList": "LOGIN_UI_PATHS",
+      "aws": "supported"
+    },
+    {
+      "pattern": "/statements",
+      "match": "prefix",
+      "role": "login-ui",
+      "origin": "login-lambda",
+      "servedOnSeparateLoginHost": true,
+      "servedFrom": "B1",
+      "cloudflareRouterList": "LOGIN_UI_PATHS",
+      "aws": "supported"
+    },
+    {
+      "pattern": "/api/set-language",
+      "match": "exact",
+      "role": "login-ui",
+      "origin": "login-lambda",
+      "servedOnSeparateLoginHost": true,
+      "servedFrom": "B1",
+      "cloudflareRouterList": "LOGIN_UI_PATHS",
+      "aws": "supported"
+    },
+    {
+      "pattern": "/enroll",
+      "match": "prefix",
+      "role": "login-ui",
+      "origin": "login-lambda",
+      "servedOnSeparateLoginHost": true,
+      "servedFrom": "B2",
+      "aws": "supported"
+    },
+    {
+      "pattern": "/discover",
+      "match": "prefix",
+      "role": "login-ui",
+      "origin": "login-lambda",
+      "servedOnSeparateLoginHost": false,
+      "servedFrom": "B1",
+      "cloudflareRouterList": "LOGIN_UI_PATHS",
+      "aws": "refused",
+      "refusedUntil": "G"
+    },
+    {
+      "pattern": "/invite",
+      "match": "prefix",
+      "role": "login-ui",
+      "origin": "login-lambda",
+      "servedOnSeparateLoginHost": false,
+      "servedFrom": "B1",
+      "cloudflareRouterList": "LOGIN_UI_PATHS",
+      "aws": "refused",
+      "refusedUntil": "F"
+    },
+    {
+      "pattern": "/signup",
+      "match": "prefix",
+      "role": "login-ui",
+      "origin": "login-lambda",
+      "servedOnSeparateLoginHost": false,
+      "servedFrom": "B1",
+      "cloudflareRouterList": "LOGIN_UI_PATHS",
+      "aws": "refused",
+      "refusedUntil": "F"
+    },
+    {
+      "pattern": "/device",
+      "match": "prefix",
+      "role": "login-ui",
+      "origin": "login-lambda",
+      "servedOnSeparateLoginHost": false,
+      "servedFrom": "B1",
+      "cloudflareRouterList": "LOGIN_UI_PATHS",
+      "aws": "refused",
+      "refusedUntil": "F"
+    },
+    {
+      "pattern": "/ciba",
+      "match": "prefix",
+      "role": "login-ui",
+      "origin": "login-lambda",
+      "servedOnSeparateLoginHost": false,
+      "servedFrom": "B1",
+      "cloudflareRouterList": "LOGIN_UI_PATHS",
+      "aws": "refused",
+      "refusedUntil": "F"
+    },
+    {
+      "pattern": "/verify-email-code",
+      "match": "prefix",
+      "role": "login-ui",
+      "origin": "login-lambda",
+      "servedOnSeparateLoginHost": false,
+      "servedFrom": "B1",
+      "cloudflareRouterList": "LOGIN_UI_PATHS",
+      "aws": "refused",
+      "refusedUntil": "F"
+    },
+    {
+      "pattern": "/callback",
+      "match": "prefix",
+      "role": "login-ui",
+      "origin": "login-lambda",
+      "servedOnSeparateLoginHost": false,
+      "servedFrom": "B1",
+      "cloudflareRouterList": "LOGIN_UI_PATHS",
+      "aws": "refused",
+      "refusedUntil": "F"
+    },
+    {
+      "pattern": "/.well-known/openid-configuration",
+      "match": "exact",
+      "role": "api",
+      "origin": "api",
+      "servedOnSeparateLoginHost": false,
+      "servedFrom": "A",
+      "aws": "supported"
+    },
+    {
+      "pattern": "/.well-known/oauth-authorization-server",
+      "match": "exact",
+      "role": "api",
+      "origin": "api",
+      "servedOnSeparateLoginHost": false,
+      "servedFrom": "A",
+      "aws": "supported"
+    },
+    {
+      "pattern": "/.well-known/jwks.json",
+      "match": "exact",
+      "role": "api",
+      "origin": "api",
+      "servedOnSeparateLoginHost": false,
+      "servedFrom": "A",
+      "aws": "supported"
+    },
+    {
+      "pattern": "/.well-known/webfinger",
+      "match": "exact",
+      "role": "api",
+      "origin": "api",
+      "servedOnSeparateLoginHost": false,
+      "servedFrom": "A",
+      "aws": "supported"
+    },
+    {
+      "pattern": "/health/ready",
+      "match": "exact",
+      "role": "api",
+      "origin": "api",
+      "servedOnSeparateLoginHost": false,
+      "servedFrom": "existing",
+      "aws": "supported"
+    },
+    {
+      "pattern": "/api/*",
+      "match": "prefix",
+      "role": "api",
+      "origin": "api",
+      "servedOnSeparateLoginHost": true,
+      "servedFrom": "C",
+      "aws": "supported"
+    },
+    {
+      "pattern": "/auth/*",
+      "match": "prefix",
+      "role": "api",
+      "origin": "api",
+      "servedOnSeparateLoginHost": true,
+      "servedFrom": "C",
+      "aws": "supported"
+    },
+    {
+      "pattern": "/authorize",
+      "match": "exact",
+      "role": "api",
+      "origin": "api",
+      "servedOnSeparateLoginHost": true,
+      "servedFrom": "C",
+      "aws": "supported"
+    },
+    {
+      "pattern": "/logout",
+      "match": "exact",
+      "role": "api",
+      "origin": "api",
+      "servedOnSeparateLoginHost": true,
+      "servedFrom": "C",
+      "aws": "supported"
+    }
+  ]
+}

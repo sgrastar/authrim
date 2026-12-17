@@ -138,7 +138,8 @@ const TABLE_GROUPS: Partial<
     // settings_documents with scope_kind='platform' holds platform-wide settings, logging policies,
     // and platform profiles (partitioned to external); admin_coordination_state with
     // namespace='settings_legacy_import' holds environment legacy import state (partitioned to
-    // external). Physical external DB connections, storage destinations, machine principals, and
+    // external), as does namespace='tenant_runtime_bootstrap' (a new environment's tenant runtime
+    // preparation). Physical external DB connections, storage destinations, machine principals, and
     // platform launchers belong to the target environment.
     external: `
       admin_machine_credentials admin_machine_principals external_database_connections
@@ -339,6 +340,9 @@ export const TENANT_DATASET_ROW_PARTITIONS: readonly TenantDatasetRowPartition[]
       { value: 'runtime_cache_generation', kind: 'tenant_state' },
       { value: 'operational_notification', kind: 'admin' },
       { value: 'settings_legacy_import', kind: 'external' },
+      // How far a new environment's tenant runtime was prepared, and the configuration documents
+      // its maintenance wrote for it: the environment's own, never exported or restored.
+      { value: 'tenant_runtime_bootstrap', kind: 'external' },
       // The account deletion's identifier write ban; restored with the tenant's accounts.
       { value: 'account_identifier_write', kind: 'users' },
       { value: 'runtime_probe', kind: 'ephemeral' },

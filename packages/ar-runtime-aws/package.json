@@ -27,13 +27,14 @@
     "test:packaging": "node --test scripts/package-serving.test.mjs",
     "test:browser-deployment": "node --test scripts/browser-deployment.test.mjs scripts/auth-state-deployment.test.mjs",
     "typecheck": "tsc --noEmit",
-    "test": "node --test scripts/setup-plan.test.mjs scripts/aws-preflight.test.mjs scripts/package-serving.test.mjs scripts/browser-deployment.test.mjs scripts/auth-state-deployment.test.mjs scripts/setup-executor.test.mjs scripts/setup-artifacts.test.mjs scripts/setup-plan-adoption.test.mjs scripts/setup-dsql.test.mjs scripts/setup-config.test.mjs scripts/setup-database-engine.test.mjs scripts/setup-new-environment.test.mjs scripts/setup-guided.test.mjs scripts/setup-guided-environment.test.mjs scripts/setup-guided-maintenance.test.mjs scripts/setup-guided-phase-two.test.mjs scripts/setup-operator-session.test.mjs scripts/replication-execute.test.mjs scripts/replication-authority-package.test.mjs scripts/replication-authority-deployment.test.mjs scripts/package-console.test.mjs scripts/console-deployment.test.mjs scripts/setup-admin-audit.test.mjs scripts/setup-control-database.test.mjs scripts/setup-signing-key-store.test.mjs scripts/admin-console-roles.test.mjs scripts/setup-guided-console.test.mjs scripts/setup-guided-safety.test.mjs && vitest run --fileParallelism=false",
+    "test": "node --test scripts/setup-plan.test.mjs scripts/aws-preflight.test.mjs scripts/package-serving.test.mjs scripts/browser-deployment.test.mjs scripts/auth-state-deployment.test.mjs scripts/setup-executor.test.mjs scripts/setup-artifacts.test.mjs scripts/setup-plan-adoption.test.mjs scripts/setup-dsql.test.mjs scripts/setup-config.test.mjs scripts/setup-database-engine.test.mjs scripts/setup-new-environment.test.mjs scripts/setup-guided.test.mjs scripts/setup-guided-environment.test.mjs scripts/setup-guided-maintenance.test.mjs scripts/setup-guided-phase-two.test.mjs scripts/setup-operator-session.test.mjs scripts/replication-execute.test.mjs scripts/replication-authority-package.test.mjs scripts/replication-authority-deployment.test.mjs scripts/package-console.test.mjs scripts/console-deployment.test.mjs scripts/setup-admin-audit.test.mjs scripts/setup-control-database.test.mjs scripts/setup-signing-key-store.test.mjs scripts/admin-console-roles.test.mjs scripts/setup-guided-console.test.mjs scripts/setup-guided-safety.test.mjs scripts/edge-behaviours.test.mjs scripts/workload-domains.test.mjs scripts/workload-kms.test.mjs && vitest run --fileParallelism=false",
     "test:mutation": "mutator",
     "test:mutation:diff": "mutator --since origin/develop --include-test-changes",
     "lint": "eslint src --pass-on-unpruned-suppressions"
   },
   "dependencies": {
     "@authrim/ar-auth": "workspace:*",
+    "@authrim/ar-discovery": "workspace:*",
     "@authrim/ar-lib-core": "workspace:*",
     "@authrim/ar-management": "workspace:*",
     "@authrim/ar-saml": "workspace:*",

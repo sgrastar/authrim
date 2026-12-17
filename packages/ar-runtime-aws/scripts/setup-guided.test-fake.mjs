@@ -3,8 +3,9 @@
 // two identities (a bootstrap profile, an operator on environment credentials), sts assume-role,
 // the S3 prefix list, Secrets Manager create/describe, CloudFormation CREATE and UPDATE change
 // sets, the job function's environment from the database stack, and the maintenance actions;
-// and the console host: Route 53 (one public zone, or none), ACM in two Regions, the console
-// roles and console stacks, the static bucket, DNS resolution and the readiness probe.
+// and the public hosts: Route 53 (one public zone, or none), ACM in two Regions, the console
+// roles, console and edge stacks, the static bucket, DNS resolution, the readiness probes and the
+// tenant's bootstrap actions.
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { AwsSetupError, createAwsSetupCli } from './setup-aws-cli.mjs';
@@ -27,6 +28,9 @@ export const ACCESS_KEY_ID = 'ASIAOPERATORTEST0001';
 export const HOST = 'console.example.test';
 export const ZONE_ID = 'Z0123456789ABCDEFGHIJ';
 export const DISTRIBUTION = 'd111111abcdef8.cloudfront.net';
+/** The edge stack's distribution of a separate console host (the issuer host's is DISTRIBUTION). */
+export const ADMIN_DISTRIBUTION = 'd222222abcdef8.cloudfront.net';
+export const TOKEN_FAMILY_ID = 'TokenFamilyIdFixture00';
 export const VALIDATION = {
   name: `_a1b2c3.${HOST}`,
   value: '_d4e5f6.abcdefghij.acm-validations.aws',
@@ -58,14 +62,27 @@ export function createFakeAws(root, { bootstrap = 'role', zone = true } = {}) {
     externalDns: { validation: false, host: undefined },
     readyRequests: [],
     packaged: 0,
+    // The tenant `default` as the job function sees it.
+    // `deployment` is what the first tenant-bootstrap recorded (no phase row before it).
+    tenant: {
+      phase: 'bootstrapping',
+      readiness: 'ready',
+      layout: undefined,
+      deployment: undefined,
+      calls: [],
+    },
+    jwks: { keys: [{ kty: 'EC', kid: 'sig-1', use: 'sig', alg: 'ES256' }] },
   };
   const hasRecord = (name, type) =>
     world.zone?.records.some(
       (record) => record.Name.replace(/\.$/u, '') === name && record.Type === type
     ) ?? false;
-  world.validated = () => world.externalDns.validation || hasRecord(VALIDATION.name, 'CNAME');
-  world.hostPointed = () =>
-    world.externalDns.host === DISTRIBUTION || (hasRecord(HOST, 'A') && hasRecord(HOST, 'AAAA'));
+  world.validated = (host = HOST) =>
+    world.externalDns.validation || hasRecord(`${VALIDATION.name.split('.')[0]}.${host}`, 'CNAME');
+  world.hostPointed = (host = HOST) =>
+    (world.externalDns[host] ?? (host === HOST ? world.externalDns.host : undefined)) !==
+      undefined ||
+    (hasRecord(host, 'A') && hasRecord(host, 'AAAA'));
   const role = (name) => `arn:aws:iam::${ACCOUNT}:role/authrim-dr/${name}`;
   const secret = (name) => `arn:aws:secretsmanager:${REGION}:${ACCOUNT}:secret:${name}-abcdef`;
   const outputs = {
@@ -89,6 +106,7 @@ export function createFakeAws(root, { bootstrap = 'role', zone = true } = {}) {
       DatabaseSecurityGroupId: 'sg-db',
       SecretsEndpointSecurityGroupId: 'sg-secrets',
       S3GatewayPrefixListId: 'pl-12345678',
+      KmsEndpointSecurityGroupId: 'sg-kms',
       HttpApiId: 'abcdefghij',
       DatabaseEndpointAddress: `fresh.${REGION}.rds.amazonaws.com`,
       DatabaseMasterSecretArn: secret('master'),
@@ -103,6 +121,10 @@ export function createFakeAws(root, { bootstrap = 'role', zone = true } = {}) {
       RegionalDomainName: `d-abc123.execute-api.${REGION}.amazonaws.com`,
       ApiId: 'abcdefghij',
     },
+    edge: {
+      IssuerDistributionId: 'E1234567890ABC',
+      IssuerDistributionDomainName: DISTRIBUTION,
+    },
     'console-roles': {
       ConsoleCfnServiceRoleArn: `arn:aws:iam::${ACCOUNT}:role/authrim-dr/cfn/${NAME}-console-roles-cfn`,
       ConsoleFunctionRoleArn: `arn:aws:iam::${ACCOUNT}:role/${NAME}-console-function`,
@@ -110,8 +132,8 @@ export function createFakeAws(root, { bootstrap = 'role', zone = true } = {}) {
     console: {
       ApiId: 'consoleapi',
       ConsoleOrigin: CONSOLE,
-      DistributionId: 'E1234567890ABC',
-      DistributionDomainName: DISTRIBUTION,
+      ConsoleOriginDomainName: `consoleapi.execute-api.${REGION}.amazonaws.com`,
+      StaticBucketDomainName: `${NAME}-console-static.s3.${REGION}.amazonaws.com`,
       StaticBucketName: `${NAME}-console-staticbucket-abc123def456`,
       StaticAssetsPrefix: '',
       ConsoleFunctionArn: `arn:aws:lambda:${REGION}:${ACCOUNT}:function:${NAME}-console`,
@@ -154,6 +176,34 @@ export function createFakeAws(root, { bootstrap = 'role', zone = true } = {}) {
         : {}),
     };
   };
+  const exactKeys = (value, required, optional = []) =>
+    value !== null &&
+    typeof value === 'object' &&
+    !Array.isArray(value) &&
+    required.every((key) => Object.hasOwn(value, key)) &&
+    Object.keys(value).every((key) => required.includes(key) || optional.includes(key));
+  const httpsOrigin = (value) => {
+    try {
+      const url = new URL(value);
+      return typeof value === 'string' && url.protocol === 'https:' && url.origin === value;
+    } catch {
+      return false;
+    }
+  };
+  const tenantInputValid = (event) => {
+    if (event.tenantId !== 'default') return false;
+    if (event.action === 'tenant-enable' || event.action === 'tenant-status')
+      return exactKeys(event, ['action', 'tenantId']);
+    return (
+      event.action === 'tenant-bootstrap' &&
+      exactKeys(event, ['action', 'tenantId', 'layout', 'tokenFamilyId'], ['regionShard']) &&
+      exactKeys(event.layout, ['issuerOrigin', 'loginUiOrigin']) &&
+      httpsOrigin(event.layout.issuerOrigin) &&
+      httpsOrigin(event.layout.loginUiOrigin) &&
+      typeof event.tokenFamilyId === 'string' &&
+      /^[A-Za-z0-9_-]{22}$/u.test(event.tokenFamilyId)
+    );
+  };
   const functionError = (stage, name) => ({
     errorType: 'Error',
     errorMessage: `aws_database_maintenance_failed:${stage}${name ? `:${name}` : ''}`,
@@ -190,6 +240,60 @@ export function createFakeAws(root, { bootstrap = 'role', zone = true } = {}) {
             }))
           : [],
       };
+    }
+    const tenant = world.tenant;
+    if (event.action.startsWith('tenant-')) {
+      // The job's own input check (tenant-bootstrap.ts parseTenantBootstrapActionInput): exact
+      // keys, the tenant `default`, HTTPS origins and one token family id; refused while
+      // validating, before anything is read.
+      if (!tenantInputValid(event)) return { error: functionError('validate') };
+      tenant.calls.push(event.action);
+      if (world.tenantRefusal?.[event.action])
+        return { error: functionError(event.action, world.tenantRefusal[event.action]) };
+    }
+    if (event.action === 'tenant-status')
+      // No phase row before the first tenant-bootstrap: `bootstrapping`, not ready.
+      return tenant.deployment === undefined
+        ? {
+            tenantId: 'default',
+            phase: 'bootstrapping',
+            readiness: 'aws_tenant_bootstrap_incomplete',
+          }
+        : { tenantId: 'default', phase: tenant.phase, readiness: tenant.readiness };
+    if (event.action === 'tenant-bootstrap') {
+      const deployment = JSON.stringify({
+        issuerOrigin: event.layout.issuerOrigin,
+        loginUiOrigin: event.layout.loginUiOrigin,
+        tokenFamilyId: event.tokenFamilyId,
+      });
+      if (tenant.deployment !== undefined && tenant.deployment !== deployment)
+        return { error: functionError('tenant-bootstrap', 'aws_tenant_layout_immutable') };
+      const first = tenant.deployment === undefined;
+      tenant.deployment = deployment;
+      tenant.layout = JSON.stringify(event.layout);
+      tenant.tokenFamilyId = event.tokenFamilyId;
+      const moved = tenant.phase === 'bootstrapping';
+      if (moved) tenant.phase = 'prepared';
+      return {
+        tenantId: 'default',
+        phase: tenant.phase,
+        changed: {
+          phase: moved,
+          signingKeys: first,
+          settings: first ? ['oauth', 'login-ui'] : [],
+          loginClient: first,
+          approvedOrigin: first,
+          loginFlow: first,
+          regionShard: first,
+        },
+      };
+    }
+    if (event.action === 'tenant-enable') {
+      if (tenant.deployment === undefined || tenant.phase === 'bootstrapping')
+        return { error: functionError('tenant-enable', 'aws_tenant_bootstrap_incomplete') };
+      const changed = tenant.phase !== 'enabled';
+      tenant.phase = 'enabled';
+      return { tenantId: 'default', phase: tenant.phase, changed };
     }
     if (event.action === 'issue-admin-setup') {
       if (p.AdminDatabaseProfile !== 'setup')
@@ -413,13 +517,13 @@ export function createFakeAws(root, { bootstrap = 'role', zone = true } = {}) {
             DomainName: found.host,
             Status:
               world.certificateStatus?.(found) ??
-              (found.given || world.validated() ? 'ISSUED' : 'PENDING_VALIDATION'),
+              (found.given || world.validated(found.host) ? 'ISSUED' : 'PENDING_VALIDATION'),
             DomainValidationOptions: [
               {
                 DomainName: found.host,
                 ValidationStatus: 'PENDING_VALIDATION',
                 ResourceRecord: {
-                  Name: `${VALIDATION.name}.`,
+                  Name: `${VALIDATION.name.split('.')[0]}.${found.host}.`,
                   Type: 'CNAME',
                   Value: `${VALIDATION.value}.`,
                 },
@@ -476,6 +580,20 @@ export function createFakeAws(root, { bootstrap = 'role', zone = true } = {}) {
         TemplateBody: change.TemplateBody,
         Outputs: Object.entries({
           ...outputs[change.kind],
+          // A separate console host gets its own distribution in the edge stack and its own API
+          // custom domain in the workload.
+          ...(change.kind === 'edge' &&
+          change.Parameters.find((p) => p.ParameterKey === 'AdminHost').ParameterValue !==
+            change.Parameters.find((p) => p.ParameterKey === 'IssuerHost').ParameterValue
+            ? {
+                AdminDistributionId: 'E2234567890ABC',
+                AdminDistributionDomainName: ADMIN_DISTRIBUTION,
+              }
+            : {}),
+          ...(change.kind === 'workload' &&
+          change.Parameters.some((p) => p.ParameterKey === 'AdminHost')
+            ? { AdminRegionalDomainName: `d-admin1.execute-api.${REGION}.amazonaws.com` }
+            : {}),
           // The console's bucket is the exact name the plan passed (StaticBucketName).
           ...(change.kind === 'console'
             ? {
@@ -596,17 +714,25 @@ export function createFakeAws(root, { bootstrap = 'role', zone = true } = {}) {
         static: { path: paths.static, filesSha256: pin.filesSha256, fileCount: pin.files.length },
       };
     },
+    generateTokenFamilyId: () => TOKEN_FAMILY_ID,
     resolver: {
-      resolveCname: async (host) =>
-        host === HOST && world.externalDns.host ? [world.externalDns.host] : [],
+      resolveCname: async (host) => {
+        const target = world.externalDns[host] ?? (host === HOST ? world.externalDns.host : '');
+        return target ? [target] : [];
+      },
       resolve4: async () => [],
       resolve6: async () => [],
     },
     httpsGet: async (url) => {
       world.readyRequests.push(url);
-      return world.hostPointed()
-        ? { statusCode: 200, body: '{"status":"ready"}' }
-        : { statusCode: 0, body: '' };
+      const { hostname, pathname } = new URL(url);
+      if (!world.hostPointed(hostname)) return { statusCode: 0, body: '' };
+      if (pathname === '/.well-known/jwks.json')
+        return world.tenant.phase === 'enabled'
+          ? { statusCode: 200, body: JSON.stringify(world.jwks) }
+          : { statusCode: 503, body: '{"error":"temporarily_unavailable"}' };
+      const tenant = world.tenant.phase === 'enabled' ? 'ready' : 'bootstrapping';
+      return { statusCode: 200, body: JSON.stringify({ status: 'ready', admin: 'ready', tenant }) };
     },
     sleep: async () => undefined,
     progress: (event) => progress.push(event),

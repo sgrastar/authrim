@@ -778,6 +778,9 @@ test('the signing-key store opt-in reaches the database stack, the job and the r
   assert.equal(plan.config.stacks.signingKey.name, 'fresh-test-bootstrap-kms');
   for (const name of ['fresh-test', 'fresh-test-workload'])
     assert.ok(!Object.keys(parameters(name)).some((key) => /SigningKey/u.test(key)), name);
+  // Without the public hosts the serving function does not reach KMS: no endpoint ingress right.
+  for (const name of ['fresh-test-workload', 'fresh-test-bootstrap'])
+    assert.ok(!Object.hasOwn(parameters(name), 'KmsEndpointSecurityGroupId'), name);
   for (const name of ['fresh-test-workload'])
     assert.ok(!Object.keys(parameters(name)).some((key) => /Kms/u.test(key)), name);
   // The job ran with the template's environment, the key ARN included (compared before invoking).

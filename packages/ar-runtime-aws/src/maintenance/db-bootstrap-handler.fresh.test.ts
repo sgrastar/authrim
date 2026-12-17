@@ -7,7 +7,10 @@ import { createHash } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { parseTombstoneHmacKeyring } from '@authrim/ar-lib-core/services/tombstone-hmac-keyring';
 import { canonicalRestoreJson } from '../import/restore-evidence';
-import { AWS_FRESH_ENVIRONMENT_KIND } from '../startup/deployment-config';
+import {
+  AWS_FRESH_ENVIRONMENT_KIND,
+  parseAwsSamlDeploymentSecrets,
+} from '../startup/deployment-config';
 
 const h = vi.hoisted(() => {
   class ResourceNotFoundException extends Error {
@@ -255,6 +258,8 @@ describe('fresh environment actions', () => {
       'authrim_dr_runtime_admin_runtime',
       'authrim_dr_runtime_core_reader',
       'authrim_dr_runtime_pii_reader',
+      'authrim_dr_runtime_core_end_user',
+      'authrim_dr_runtime_admin_settings_reader',
     ]);
     const initialized = h.initDatabases.mock.calls[0][0] as {
       adminRuntime?: { profile: string };
@@ -294,6 +299,156 @@ describe('fresh environment actions', () => {
       /^aws_database_maintenance_failed:read_runtime_secret$/u
     );
     expect(state.runtime).toBeUndefined();
+  });
+
+  const LOGIN_UI_SEED = {
+    ...SEED,
+    awsLoginUiProxySecret: 'p'.repeat(43),
+    awsLoginUiOriginVerifySecret: 'o'.repeat(43),
+  };
+
+  it('stores the login UI secrets of a five-key input secret under the runtime names, once', async () => {
+    state.seed = LOGIN_UI_SEED;
+    await run({ action: 'initialize' });
+    const first = state.runtime ?? '';
+    const stored = JSON.parse(first) as Record<string, unknown>;
+    expect(stored.loginUiProxySecret).toBe(LOGIN_UI_SEED.awsLoginUiProxySecret);
+    expect(stored.loginUiOriginVerifySecret).toBe(LOGIN_UI_SEED.awsLoginUiOriginVerifySecret);
+    expect(stored.adminIngressVerifySecret).toBe(SEED.awsAdminIngressVerifySecret);
+    expect(stored).not.toHaveProperty('awsLoginUiProxySecret');
+    expect(stored).not.toHaveProperty('awsLoginUiOriginVerifySecret');
+    // The runtime parser accepts what was stored.
+    expect(() => parseAwsSamlDeploymentSecrets(first, 'default')).not.toThrow();
+    // A later initialise, even with other input values, never rotates them.
+    state.seed = {
+      ...LOGIN_UI_SEED,
+      awsLoginUiProxySecret: 'q'.repeat(43),
+      awsLoginUiOriginVerifySecret: 'r'.repeat(43),
+    };
+    const result = await run({ action: 'initialize' });
+    expect(result).toMatchObject({ status: 'initialized' });
+    expect(state.runtime).toBe(first);
+    const response = JSON.stringify(result);
+    for (const value of [LOGIN_UI_SEED.awsLoginUiProxySecret, 'loginUi'])
+      expect(response).not.toContain(value);
+  });
+
+  it('keeps a three-key input secret working, with no login UI secrets stored', async () => {
+    await run({ action: 'initialize' });
+    const stored = JSON.parse(state.runtime ?? '{}') as Record<string, unknown>;
+    expect(stored).not.toHaveProperty('loginUiProxySecret');
+    expect(stored).not.toHaveProperty('loginUiOriginVerifySecret');
+  });
+
+  it.each([
+    [
+      'only the proxy secret',
+      { ...SEED, awsLoginUiProxySecret: LOGIN_UI_SEED.awsLoginUiProxySecret },
+    ],
+    [
+      'only the origin-verify secret',
+      { ...SEED, awsLoginUiOriginVerifySecret: LOGIN_UI_SEED.awsLoginUiOriginVerifySecret },
+    ],
+    ['a short proxy secret', { ...LOGIN_UI_SEED, awsLoginUiProxySecret: 'p'.repeat(42) }],
+    [
+      'an origin-verify secret with another alphabet',
+      { ...LOGIN_UI_SEED, awsLoginUiOriginVerifySecret: `${'o'.repeat(42)}+` },
+    ],
+    ['a long proxy secret', { ...LOGIN_UI_SEED, awsLoginUiProxySecret: 'p'.repeat(129) }],
+    ['a non-string proxy secret', { ...LOGIN_UI_SEED, awsLoginUiProxySecret: 42 }],
+    [
+      'the proxy secret equal to the console ingress secret',
+      { ...LOGIN_UI_SEED, awsLoginUiProxySecret: SEED.awsAdminIngressVerifySecret },
+    ],
+    [
+      'the origin-verify secret equal to the console ingress secret',
+      { ...LOGIN_UI_SEED, awsLoginUiOriginVerifySecret: SEED.awsAdminIngressVerifySecret },
+    ],
+    [
+      'the two login UI secrets equal',
+      {
+        ...LOGIN_UI_SEED,
+        awsLoginUiOriginVerifySecret: LOGIN_UI_SEED.awsLoginUiProxySecret,
+      },
+    ],
+    ['an unknown sixth key', { ...LOGIN_UI_SEED, awsLoginUiExtra: 'x'.repeat(43) }],
+  ])('refuses %s in the input secret and writes nothing', async (_label, seed) => {
+    state.seed = seed;
+    await expect(run({ action: 'initialize' })).rejects.toThrow(
+      /^aws_database_maintenance_failed:read_runtime_secret$/u
+    );
+    expect(state.runtime).toBeUndefined();
+  });
+
+  it('generates the tenant runtime readers once and hands them to every initialise', async () => {
+    await run({ action: 'initialize' });
+    const first = state.runtime ?? '';
+    const stored = JSON.parse(first) as Record<string, string>;
+    const endUser = new URL(stored.tenantCoreEndUserDatabaseUrl);
+    const settings = new URL(stored.adminSettingsReaderDatabaseUrl);
+    expect(decodeURIComponent(endUser.username)).toBe('authrim_dr_runtime_core_end_user');
+    expect(endUser.pathname).toBe('/authrim_dr_runtime_core');
+    expect(decodeURIComponent(settings.username)).toBe('authrim_dr_runtime_admin_settings_reader');
+    expect(settings.pathname).toBe('/authrim_dr_runtime_admin');
+    for (const reader of [endUser, settings]) {
+      expect(reader.searchParams.get('sslmode')).toBe('verify-full');
+      expect(decodeURIComponent(reader.password)).toMatch(/^[A-Za-z0-9_-]{43}$/u);
+    }
+    expect(endUser.password).not.toBe(settings.password);
+    const passed = h.initDatabases.mock.calls[0][0] as {
+      tenantRuntimeReaders?: {
+        coreEndUser: { user: string; connectionString: string };
+        settingsReader: { user: string; connectionString: string };
+      };
+    };
+    expect(passed.tenantRuntimeReaders?.coreEndUser).toMatchObject({
+      user: 'authrim_dr_runtime_core_end_user',
+      connectionString: stored.tenantCoreEndUserDatabaseUrl,
+    });
+    expect(passed.tenantRuntimeReaders?.settingsReader).toMatchObject({
+      user: 'authrim_dr_runtime_admin_settings_reader',
+      connectionString: stored.adminSettingsReaderDatabaseUrl,
+    });
+    // The response names no role, password or URL.
+    const result = await run({ action: 'initialize' });
+    const response = JSON.stringify(result);
+    for (const name of ['end_user', 'settings_reader', endUser.password, settings.password])
+      expect(response).not.toContain(name);
+    expect(
+      (h.initDatabases.mock.calls[1][0] as typeof passed).tenantRuntimeReaders?.coreEndUser.user
+    ).toBe('authrim_dr_runtime_core_end_user');
+    // Never regenerated.
+    expect(state.runtime).toBe(first);
+  });
+
+  it('keeps a secret stored before the tenant runtime readers existed, and refuses half a pair', async () => {
+    await run({ action: 'initialize' });
+    const stored = JSON.parse(state.runtime ?? '{}') as Record<string, unknown>;
+    const {
+      tenantCoreEndUserDatabaseUrl: endUser,
+      adminSettingsReaderDatabaseUrl: settings,
+      ...earlier
+    } = stored;
+    state.runtime = canonicalRestoreJson(earlier);
+    h.initDatabases.mockClear();
+    await expect(run({ action: 'initialize' })).resolves.toMatchObject({ status: 'initialized' });
+    expect(
+      (h.initDatabases.mock.calls[0][0] as Record<string, unknown>).tenantRuntimeReaders
+    ).toBeUndefined();
+    const otherUser = new URL(String(endUser));
+    otherUser.username = 'authrim_dr_runtime_core_reader';
+    for (const secret of [
+      { ...earlier, tenantCoreEndUserDatabaseUrl: endUser },
+      { ...earlier, adminSettingsReaderDatabaseUrl: settings },
+      { ...stored, tenantCoreEndUserDatabaseUrl: otherUser.toString() },
+    ]) {
+      state.runtime = canonicalRestoreJson(secret);
+      h.initDatabases.mockClear();
+      await expect(run({ action: 'initialize' })).rejects.toThrow(
+        /^aws_database_maintenance_failed:/u
+      );
+      expect(h.initDatabases).not.toHaveBeenCalled();
+    }
   });
 
   it('issues and closes the first administrator’s setup on the Admin database', async () => {
@@ -473,6 +628,8 @@ describe('fresh environment with the Control database', () => {
       'authrim_dr_runtime_core_reader',
       'authrim_dr_runtime_pii_reader',
       'authrim_dr_runtime_control_runtime',
+      'authrim_dr_runtime_core_end_user',
+      'authrim_dr_runtime_admin_settings_reader',
     ]);
     expect(h.loadMigrations.mock.calls.map(([family]) => family as string)).toEqual([
       'core',

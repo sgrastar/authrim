@@ -1,11 +1,12 @@
 // The guided engine's safety edges: the AWS CLI's command history (never on for a secret-bearing
 // call), Ctrl+C/SIGTERM (the in-flight request finishes, the locks are released, the same command
-// resumes; a crashed process's lock is still reported), hosted-zone paging, and the phase-two
-// writes in `status`.
+// resumes; a crashed process's lock is still reported), hosted-zone paging, the phase-two
+// writes in `status`, and the tenant stages (no secret in their requests or answers, nothing left
+// on disk, resumable after an interrupt).
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -725,4 +726,58 @@ test('own process group only for the guided engine; every other caller keeps the
   interruption.request();
   await rejectsWith(pending, INTERRUPTED);
   assert.ok(!options.some((call) => call.service === 'secretsmanager'));
+});
+
+// --- The tenant stages --------------------------------------------------------------------------
+
+async function allFiles(directory) {
+  const found = [];
+  for (const entry of await readdir(directory, { withFileTypes: true })) {
+    const path = join(directory, entry.name);
+    if (entry.isDirectory()) found.push(...(await allFiles(path)));
+    else found.push(path);
+  }
+  return found;
+}
+
+test('an interrupt during the tenant bootstrap: nothing left on disk, resume completes once', async (t) => {
+  const { fake, command, answersPath, read, locks, home, directory } = await environment(t);
+  await command(['configure', '--answers', answersPath]);
+  await command(['run', '--name', NAME, '--through', 'console-ready']);
+  const interruption = createInterruption();
+  const { createAws } = interruptAt(
+    fake,
+    interruption,
+    (call) => call.action === 'invoke' && fake.world.tenant.calls.at(-1) === 'tenant-bootstrap'
+  );
+  await rejectsWith(
+    command(['run', '--name', NAME], { interruption, createAws, sleep: async () => undefined }),
+    INTERRUPTED
+  );
+  assert.deepEqual(await locks(), []);
+  assert.equal((await read('console-state.json')).currentStage, 'tenant-bootstrap');
+  // Neither the request nor the answer file of a tenant action is left behind.
+  const leftover = (await allFiles(directory)).filter((path) =>
+    /tenant-[a-z]+\.(request|response)\.json$/u.test(path)
+  );
+  assert.deepEqual(leftover, []);
+  assert.equal((await command(['run', '--name', NAME])).status, 'complete');
+  // The job was asked to bootstrap once: the resume found the tenant prepared and went on.
+  assert.equal(fake.world.tenant.calls.filter((call) => call === 'tenant-bootstrap').length, 1);
+  assert.equal(fake.world.tenant.phase, 'enabled');
+  // The tenant requests carry the tenant and the layout only: no generated value anywhere.
+  const seed = fake.world.secretValues[0];
+  const values = [
+    seed.awsFlowRuntimeHmacSecret,
+    seed.awsAdminIngressVerifySecret,
+    seed.awsLoginUiProxySecret,
+    seed.awsLoginUiOriginVerifySecret,
+    seed.awsLookupReadKeys[0].secret,
+  ];
+  for (const path of await allFiles(home)) {
+    const text = await readFile(path, 'utf8');
+    for (const value of values) assert.ok(!text.includes(value), path);
+  }
+  for (const call of fake.world.calls)
+    for (const value of values) assert.ok(!call.args.join(' ').includes(value));
 });
