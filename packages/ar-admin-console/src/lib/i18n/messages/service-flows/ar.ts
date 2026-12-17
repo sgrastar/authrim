@@ -365,6 +365,17 @@ export const arServiceFlows: Record<keyof typeof jaServiceFlows, string> = {
 	'sf.import.usingFile': 'باستخدام {file}، الذي تم اختياره سابقًا.',
 
 	'sf.rp.nameHint': 'تظهر للمسؤولين لديك وعلى شاشة الموافقة.',
+	'sf.rp.scopesHint':
+		'النطاقات التي يمكن للتطبيق طلبها، مفصولة بفواصل. مثال: openid, profile, email',
+	'sf.rp.scopesOverridden':
+		'تم تعيين «النطاقات المتاحة لـ Client Credentials». يُتحقق من تسجيل الدخول وفق تلك القائمة.',
+	'sf.rp.scopesRequestable':
+		'لهذا التطبيق قائمة مسجّلة منفصلة بالنطاقات التي يمكن طلبها. يُتحقق من تسجيل الدخول وفق تلك القائمة، ولا تُطبَّق التغييرات هنا.',
+	'sf.rp.scopesComma':
+		'يحتوي أحد النطاقات المسجّلة على فاصلة، لذلك لا يمكن تعديل النطاقات هنا. غيّرها عبر Admin API.',
+	'sf.error.scopes': 'يحتوي أحد النطاقات على حرف غير مسموح به، أو أن العدد كبير جدًا.',
+	'sf.error.scopesOpenid': 'يتطلب تسجيل الدخول النطاق openid.',
+	'sf.error.scopesRequired': 'أدخل نطاقًا واحدًا على الأقل.',
 	'sf.rp.issuerNote': 'عنوان المُصدِر موحّد لجميع تطبيقات هذا المستأجر ولا يمكن تغييره هنا.',
 	'sf.rp.redirectHint': 'حيث يقوم Authrim بإعادة الأشخاص بعد تسجيل الدخول. العناوين الدقيقة فقط.',
 	'sf.rp.addRedirect': 'إضافة عنوان URI لإعادة التوجيه',

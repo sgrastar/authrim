@@ -384,6 +384,17 @@ export const jaServiceFlows = {
 
 	// An OpenID Connect app.
 	'sf.rp.nameHint': '管理者と同意画面に表示されます。',
+	'sf.rp.scopesHint':
+		'アプリが要求できるスコープを、コンマ区切りで入力します。例：openid, profile, email',
+	'sf.rp.scopesOverridden':
+		'「Client Credentials で使えるスコープ」が設定されています。サインイン時の確認には、そちらの一覧が使われます。',
+	'sf.rp.scopesRequestable':
+		'このアプリには、要求できるスコープの一覧が別に登録されています。サインイン時の確認にはそちらが使われ、この欄の変更は反映されません。',
+	'sf.rp.scopesComma':
+		'登録済みのスコープにコンマを含むものがあるため、この欄では編集できません。変更は Admin API から行ってください。',
+	'sf.error.scopes': 'スコープに使えない文字が含まれているか、数が多すぎます。',
+	'sf.error.scopesOpenid': 'サインインには openid が必要です。',
+	'sf.error.scopesRequired': 'スコープを 1 つ以上入力してください。',
 	'sf.rp.issuerNote':
 		'Issuer はこのテナント固有のものです。すべてのアプリで同じで、ここでは変更できません。',
 	'sf.rp.redirectHint':

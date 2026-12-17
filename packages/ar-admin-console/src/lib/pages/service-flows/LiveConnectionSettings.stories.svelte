@@ -107,6 +107,7 @@
 	const rpDisabled = fixture({ enabled: true });
 	const rp = fixture();
 	const callbacksMissing = fixture({ redirects: [] });
+	const scopesOnly = fixture({ scope: 'openid' });
 	const missingConfiguration = fixture({ redirects: [] });
 	const callbacksCleared = fixture();
 	const ciba = fixture({ enabled: true, redirects: [], ciba: true });
@@ -756,5 +757,36 @@
 			client_name: 'Legacy key renamed',
 			expected_updated_at: 1000
 		});
+	}}
+/>
+
+<!-- The scopes the app may request are typed with commas, checked as typed, and saved as OAuth registers them. -->
+<Story
+	name="RP scopes are typed with commas and saved as registered"
+	args={{ ...scopesOnly }}
+	play={async ({ canvas, userEvent }) => {
+		const field = await canvas.findByRole('textbox', { name: t('sf.row.scopes') });
+		await expect(field).toHaveValue('openid');
+		const save = canvas.getByRole('button', { name: t('common.save') });
+		await userEvent.clear(field);
+		await userEvent.type(field, 'profile, email');
+		await expect(canvas.getByText(t('sf.error.scopesOpenid'))).toBeVisible();
+		await expect(save).toBeDisabled();
+		await userEvent.clear(field);
+		await userEvent.type(field, 'openid, profile,email');
+		await expect(canvas.queryByText(t('sf.error.scopesOpenid'))).toBeNull();
+		await userEvent.click(save);
+		await canvas.findByText(t('sf.live.saved'));
+		await expect(scopesOnly.clients.updateBasics).toHaveBeenCalledWith('portal', {
+			scope: 'openid profile email',
+			expected_updated_at: 1000
+		});
+		await expect(field).toHaveValue('openid, profile, email');
+		// Retyping the separators changes nothing stored: no request, and the field is put back.
+		await userEvent.clear(field);
+		await userEvent.type(field, 'openid,profile,email');
+		await userEvent.click(save);
+		await waitFor(() => expect(field).toHaveValue('openid, profile, email'));
+		await expect(scopesOnly.clients.updateBasics).toHaveBeenCalledTimes(1);
 	}}
 />

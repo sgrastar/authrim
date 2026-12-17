@@ -386,6 +386,17 @@ export const deServiceFlows: Record<keyof typeof jaServiceFlows, string> = {
 	'sf.import.usingFile': 'Verwendet wird {file}, zuvor ausgewählt.',
 
 	'sf.rp.nameHint': 'Wird Ihren Administratoren und auf dem Einwilligungsbildschirm angezeigt.',
+	'sf.rp.scopesHint':
+		'Die Scopes, die die App anfordern darf, durch Kommas getrennt. Beispiel: openid, profile, email',
+	'sf.rp.scopesOverridden':
+		'„Scopes für Client Credentials“ ist gesetzt. Die Anmeldung wird stattdessen gegen diese Liste geprüft.',
+	'sf.rp.scopesRequestable':
+		'Für diese App ist eine eigene Liste anforderbarer Scopes registriert. Die Anmeldung wird gegen diese Liste geprüft; Änderungen hier wirken sich nicht aus.',
+	'sf.rp.scopesComma':
+		'Ein registrierter Scope enthält ein Komma, daher können die Scopes hier nicht bearbeitet werden. Ändern Sie sie über die Admin API.',
+	'sf.error.scopes': 'Ein Scope enthält ein unzulässiges Zeichen, oder es sind zu viele.',
+	'sf.error.scopesOpenid': 'Für die Anmeldung ist openid erforderlich.',
+	'sf.error.scopesRequired': 'Geben Sie mindestens einen Scope ein.',
 	'sf.rp.issuerNote':
 		'Der Aussteller gehört zu diesem Mandanten. Er ist für alle Apps gleich und lässt sich hier nicht ändern.',
 	'sf.rp.redirectHint':

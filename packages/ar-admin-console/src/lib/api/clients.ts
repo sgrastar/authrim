@@ -32,12 +32,18 @@ export interface ClientDetail extends ClientOption {
 	jwksUri?: string | null;
 	jwks?: Record<string, unknown> | null;
 	advanced?: Record<string, unknown>;
+	/** The scopes the client registered, space-separated as stored; null when it stored none. */
+	scope?: string | null;
+	/** A separate list of requestable scopes (dynamic registration); sign-in checks it first. */
+	requestableScopes?: string[];
 }
 export interface ClientBasicUpdate {
 	webauthn_related_origins?: string[];
 	enabled?: boolean;
 	client_name?: string;
 	redirect_uris?: string[];
+	/** Space-separated, as OAuth registers it. */
+	scope?: string;
 	token_endpoint_auth_method?: 'client_secret_basic' | 'client_secret_post' | 'private_key_jwt';
 	jwks_uri?: string | null;
 	jwks?: Record<string, unknown> | null;
@@ -127,6 +133,10 @@ function clientDetail(value: unknown): ClientDetail {
 				? Object.fromEntries(Object.entries(row.jwks))
 				: null,
 		advanced: Object.fromEntries(RP_FIELDS.map(({ key }) => [key, row[key] ?? null])),
+		scope: typeof row.scope === 'string' ? row.scope : null,
+		requestableScopes: Array.isArray(row.requestable_scopes)
+			? row.requestable_scopes.filter((v): v is string => typeof v === 'string')
+			: [],
 		name:
 			typeof row.client_name === 'string' && row.client_name.trim()
 				? row.client_name
@@ -191,6 +201,7 @@ export const httpClients: ClientsClient &
 				enabled: input.enabled,
 				client_name: input.client_name,
 				redirect_uris: input.redirect_uris,
+				scope: input.scope,
 				webauthn_related_origins: input.webauthn_related_origins,
 				token_endpoint_auth_method: input.token_endpoint_auth_method,
 				require_pkce: input.require_pkce,
