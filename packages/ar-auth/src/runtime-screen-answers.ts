@@ -231,8 +231,12 @@ export function hasSignInMethodPart(screen: unknown): boolean {
   return screen.fields.some((part) => isRecord(part) && blockTypeOf(part) === 'auth_widget');
 }
 
+/** The name's key as a part names it (a fixed value of the sign-up, never an attribute). */
+const NAME_PART_KEYS: ReadonlySet<string> = new Set(['name']);
+
 export type SignUpScreenFieldsRead =
-  | { ok: true }
+  /** `fields`: the parts the screen shows and stores to the profile, the fixed ones left out. */
+  | { ok: true; fields: string[] }
   | { ok: false; problem: RuntimeScreenAnswerProblem; field: string | null };
 
 /**
@@ -247,7 +251,12 @@ export type SignUpScreenFieldsRead =
 export function readSignUpScreenFields(
   screen: unknown,
   customFields: unknown,
-  isFixedKey: (field: string) => boolean
+  isFixedKey: (field: string) => boolean,
+  /**
+   * The fixed values the sign-up carries beside its attributes. Given, a required part for the
+   * name must have one (the name is sent as itself, so the attributes cannot answer it).
+   */
+  fixed?: { name?: unknown }
 ): SignUpScreenFieldsRead {
   if (customFields !== undefined && customFields !== null && !isRecord(customFields)) {
     return { ok: false, problem: 'invalid_input', field: null };
@@ -273,7 +282,19 @@ export function readSignUpScreenFields(
       return { ok: false, problem: 'required', field };
     }
   }
-  return { ok: true };
+  if (fixed) {
+    const named = typeof fixed.name === 'string' && fixed.name.trim() !== '';
+    for (const { part, conditional } of shownParts(screen)) {
+      const field = text(part.field) as string;
+      if (part.store_to_profile === false || !NAME_PART_KEYS.has(runtimeAttributeKey(field))) {
+        continue;
+      }
+      if (part.required === true && !conditional && !named) {
+        return { ok: false, problem: 'required', field };
+      }
+    }
+  }
+  return { ok: true, fields: [...byField.keys()] };
 }
 
 /**

@@ -120,12 +120,18 @@ describe('TOTP sign-up options: request validation', () => {
       name: 'New User',
     });
     expect((res.body.credential as { label: string }).label).toBe('Work phone');
-    expect(m.validateFields).toHaveBeenCalledWith(expect.anything(), 'default', {
-      email: 'mixed@example.com',
-      'field.canonical.email': 'mixed@example.com',
-      name: 'New User',
-      'field.canonical.name': 'New User',
-    });
+    // The last argument: the attributes the sign-up's screen asks for (no interaction, so none).
+    expect(m.validateFields).toHaveBeenCalledWith(
+      expect.anything(),
+      'default',
+      {
+        email: 'mixed@example.com',
+        'field.canonical.email': 'mixed@example.com',
+        name: 'New User',
+        'field.canonical.name': 'New User',
+      },
+      []
+    );
   });
 
   it.each([[undefined], [null], [7], ['   ']])(

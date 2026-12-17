@@ -65,6 +65,7 @@ import {
   persistRegistrationFieldValuesFromEnv,
   validateRegistrationFieldSubmissionFromEnv,
 } from './registration-field-utils';
+import { submittedSignUpName } from './signup-name';
 import { checkSignUpScreen, signUpScreenRefusalResponse } from './signup-screen-check';
 import {
   consumeAuthorizationChallengeContinuation,
@@ -409,7 +410,7 @@ export async function totpSignupOptionsHandler(c: Context<{ Bindings: Env }>) {
         variables: { field: 'email' },
       });
     }
-    const displayName = normalizeDisplayName(body.name);
+    const displayName = normalizeDisplayName(submittedSignUpName(body.name, body.custom_fields));
     const label = normalizeLabel(body.label) ?? 'Authenticator app';
     if (label.length > MAX_TOTP_LABEL_LENGTH) {
       return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_VALUE, {
@@ -445,7 +446,7 @@ export async function totpSignupOptionsHandler(c: Context<{ Bindings: Env }>) {
         : {};
     // The attributes against the screen of the Flow step they were entered on (see
     // signup-screen-check.ts).
-    const screenCheck = await checkSignUpScreen(c, tenantId, { customFields });
+    const screenCheck = await checkSignUpScreen(c, tenantId, { customFields, name: displayName });
     if (!screenCheck.ok) return signUpScreenRefusalResponse(c, screenCheck);
     // The registration Flow's policy (registration-policy-gate.ts): who may sign up, asked before
     // anything is looked up about the address.
@@ -481,7 +482,8 @@ export async function totpSignupOptionsHandler(c: Context<{ Bindings: Env }>) {
         email,
         'field.canonical.email': email,
         ...(displayName ? { name: displayName, 'field.canonical.name': displayName } : {}),
-      }
+      },
+      screenCheck.screenFields
     );
     if (!customFieldValidation.ok) {
       return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_FORMAT, {

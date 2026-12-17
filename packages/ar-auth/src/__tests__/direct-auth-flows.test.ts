@@ -5417,10 +5417,12 @@ describe('Direct Auth primary passkey and email-code flows', () => {
     expect(typeof body.attempt_id).toBe('string');
     expect(body.expires_in).toBe(300);
     expect(body).not.toHaveProperty('error');
-    expect(mocks.checkSignUpScreen).toHaveBeenCalledWith(expect.anything(), 'tenant_test', {
-      customFields: undefined,
-      interactionId: 'fi_1',
-    });
+    expect(mocks.checkSignUpScreen).toHaveBeenCalledWith(
+      expect.anything(),
+      'tenant_test',
+      // The name goes with it too (a required name part needs one).
+      expect.objectContaining({ customFields: undefined, interactionId: 'fi_1' })
+    );
     expect(mocks.validateRegistrationFieldSubmissionFromEnv).not.toHaveBeenCalled();
     expect(mocks.userCore.createUser).not.toHaveBeenCalled();
     expect(mocks.emailNotifier.send).not.toHaveBeenCalled();
@@ -6781,10 +6783,11 @@ describe('Direct Auth primary passkey and email-code flows', () => {
       );
       await directEmailCodeSendHandler(context as never);
 
-      expect(mocks.checkSignUpScreen).toHaveBeenCalledWith(expect.anything(), 'tenant_invited', {
-        customFields: undefined,
-        interactionId: null,
-      });
+      expect(mocks.checkSignUpScreen).toHaveBeenCalledWith(
+        expect.anything(),
+        'tenant_invited',
+        expect.objectContaining({ customFields: undefined, interactionId: null })
+      );
     });
 
     it('reserves a use, held by the address, for a new address and records it on the code', async () => {

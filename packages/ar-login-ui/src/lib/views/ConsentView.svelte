@@ -307,7 +307,7 @@
 										consentItemDecisions[item.statement_id] =
 											consentItemDecisions[item.statement_id] === 'granted' ? 'denied' : 'granted';
 									}}
-									class="mt-1 flex-shrink-0"
+									class="release-row__check mt-1"
 								/>
 							{/if}
 							<div class="flex-1 min-w-0">
@@ -376,7 +376,7 @@
 										consentItemDecisions[item.statement_id] =
 											consentItemDecisions[item.statement_id] === 'granted' ? 'denied' : 'granted';
 									}}
-									class="mt-1 flex-shrink-0"
+									class="release-row__check mt-1"
 								/>
 							{/if}
 							<div class="flex-1 min-w-0">
@@ -727,14 +727,70 @@
 		cursor: pointer;
 	}
 
+	/* The box is drawn here, not by the browser: a native box tinted with the theme's accent
+	   shows a pale tick on a pale fill on the dark palette, ticked and unticked looking alike.
+	   Unticked is an empty outlined box; ticked is filled with a tick in the button's text colour. */
 	.release-row__check {
+		appearance: none;
+		-webkit-appearance: none;
+		display: inline-grid;
+		place-content: center;
 		flex-shrink: 0;
+		width: 18px;
+		height: 18px;
 		margin: 0;
-		accent-color: var(--primary);
+		border: 2px solid var(--text-secondary);
+		border-radius: 4px;
+		background: transparent;
+		cursor: pointer;
 	}
 
+	.release-row__check.mt-1 {
+		margin-top: 0.25rem;
+	}
+
+	.release-row__check::before {
+		content: '';
+		width: 10px;
+		height: 10px;
+		background: var(--button-primary-text, var(--text-inverse));
+		clip-path: polygon(14% 44%, 0 65%, 50% 100%, 100% 16%, 80% 0%, 43% 62%);
+		transform: scale(0);
+	}
+
+	.release-row__check:checked {
+		border-color: var(--primary);
+		background: var(--primary);
+	}
+
+	.release-row__check:checked::before {
+		transform: scale(1);
+	}
+
+	.release-row__check:focus-visible {
+		outline: 2px solid var(--primary);
+		outline-offset: 2px;
+	}
+
+	/* A required item: ticked and fixed. It stays as clear as a ticked box, a little dimmed. */
 	.release-row__check:disabled {
 		cursor: not-allowed;
+		opacity: 0.75;
+	}
+
+	@media (forced-colors: active) {
+		.release-row__check {
+			border-color: CanvasText;
+		}
+
+		.release-row__check:checked {
+			border-color: Highlight;
+			background: Highlight;
+		}
+
+		.release-row__check::before {
+			background: HighlightText;
+		}
 	}
 
 	.release-row__label {

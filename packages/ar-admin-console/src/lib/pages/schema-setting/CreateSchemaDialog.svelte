@@ -49,7 +49,6 @@
 	let isRequired = $state(false);
 	let description = $state('');
 	let rules = $state(emptyRulesForm());
-	let showOnRegistration = $state(false);
 
 	let reserved = $state<ReadonlySet<string>>(new Set());
 	let taken = $state<ReadonlySet<string>>(new Set());
@@ -69,7 +68,6 @@
 		isRequired = false;
 		description = '';
 		rules = emptyRulesForm();
-		showOnRegistration = false;
 		submitted = false;
 		error = '';
 		void (async () => {
@@ -118,8 +116,7 @@
 				isPii,
 				isRequired,
 				...(description.trim() ? { description: description.trim() } : {}),
-				validation: rulesFromForm(type, rules),
-				showOnRegistration
+				validation: rulesFromForm(type, rules)
 			});
 			oncreated(created);
 		} catch (failure) {
@@ -182,12 +179,6 @@
 		label={t('ss.field.description')}
 		bind:value={description}
 		error={descriptionProblem ? t('ss.description.too_long') : undefined}
-	/>
-	<CheckRow
-		label={t('ss.section.registration')}
-		text={t('ss.reg.show')}
-		info={t('ss.reg.lead')}
-		bind:checked={showOnRegistration}
 	/>
 	<h3 class="section">
 		{t('ss.rules.title')}

@@ -23,6 +23,7 @@ export {
   type UpdateCustomClaimSchemaFieldsParams,
 } from './schema-admin';
 export {
+  listActiveFieldSchemas,
   listRegistrationFieldSchemas,
   parseRegistrationFieldDefinitions,
   listRegistrationFieldDefinitions,
