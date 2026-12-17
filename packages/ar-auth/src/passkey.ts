@@ -63,6 +63,7 @@ import {
   persistRegistrationFieldValuesFromEnv,
   validateRegistrationFieldSubmissionFromEnv,
 } from './registration-field-utils';
+import { submittedSignUpName } from './signup-name';
 import { checkSignUpScreen, signUpScreenRefusalResponse } from './signup-screen-check';
 import { resolveSessionTtl } from './session-ttl';
 import { sessionTtlForProfile } from './flow-session-profile';
@@ -306,7 +307,8 @@ export async function passkeyRegisterOptionsHandler(c: Context<{ Bindings: Env }
       resume_user_id?: string;
     }>();
 
-    const { email, userId, name, custom_fields, provisioning_token, resume_user_id } = body;
+    const { email, userId, custom_fields, provisioning_token, resume_user_id } = body;
+    const name = submittedSignUpName(body.name, custom_fields);
     if (userId) {
       return createErrorResponse(c, AR_ERROR_CODES.AUTH_LOGIN_REQUIRED);
     }
@@ -357,7 +359,10 @@ export async function passkeyRegisterOptionsHandler(c: Context<{ Bindings: Env }
     }
     // The attributes against the screen of the Flow step they were entered on (see
     // signup-screen-check.ts), a resumed provisioning's too: its attributes are sent again.
-    const screenCheck = await checkSignUpScreen(c, tenantId, { customFields: custom_fields });
+    const screenCheck = await checkSignUpScreen(c, tenantId, {
+      customFields: custom_fields,
+      name,
+    });
     if (!screenCheck.ok) return signUpScreenRefusalResponse(c, screenCheck);
     // Who may sign up, by the registration Flow's policy (registration-policy-gate.ts). This route
     // takes no invitation: a Flow that signs up the invited only is refused here.
@@ -386,7 +391,8 @@ export async function passkeyRegisterOptionsHandler(c: Context<{ Bindings: Env }
           ? { email: normalizedEmail, 'field.canonical.email': normalizedEmail }
           : {}),
         ...(name ? { name, 'field.canonical.name': name } : {}),
-      }
+      },
+      screenCheck.screenFields
     );
     if (!customFieldValidation.ok) {
       return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_FORMAT, {

@@ -87,20 +87,6 @@ describe('the change Save sends', () => {
 		form.rules = { ...form.rules, min: '', max: '' };
 		expect(changeOf(schema, form)).toEqual({ type: 'string', validation: null });
 	});
-
-	it('sends the registration order and example only for an attribute asked at sign-up', async () => {
-		const schema = await load('s-department');
-		const form = formOf(schema);
-		form.registrationOrder = '5';
-		form.registrationPlaceholder = 'x';
-		expect(changeOf(schema, form)).toEqual({});
-		form.showOnRegistration = true;
-		expect(changeOf(schema, form)).toEqual({
-			showOnRegistration: true,
-			registrationOrder: 5,
-			registrationPlaceholder: 'x'
-		});
-	});
 });
 
 describe('what cannot be sent', () => {
@@ -110,19 +96,9 @@ describe('what cannot be sent', () => {
 		expect(problemsOf(form)).toEqual({});
 		form.label = ' ';
 		form.rules.minLength = '9';
-		form.showOnRegistration = true;
-		form.registrationOrder = 'x';
 		expect(problemsOf(form)).toEqual({
 			label: 'empty',
-			registrationOrder: 'integer',
 			rules: { maxLength: 'length_order' }
 		});
-	});
-
-	it('does not check the order of a sign-up field that is not asked', async () => {
-		const schema = await load('s-department');
-		const form = formOf(schema);
-		form.registrationOrder = 'x';
-		expect(problemsOf(form)).toEqual({});
 	});
 });

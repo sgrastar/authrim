@@ -44,7 +44,12 @@ export type SignUpScreenRefusal =
   | RuntimeScreenAnswerProblem;
 
 export type SignUpScreenCheck =
-  | { ok: true }
+  /**
+   * `screenFields`: the attributes the screen asks for and stores to the profile, by their parts'
+   * keys (none without a screen). They are kept with the account although the registration list
+   * does not name them: the screen is what asked.
+   */
+  | { ok: true; screenFields: string[] }
   | { ok: false; reason: SignUpScreenRefusal; field: string | null };
 
 async function signUpFlowRequired(c: AuthContext, tenantId: string): Promise<boolean> {
@@ -61,6 +66,8 @@ export async function checkSignUpScreen(
   tenantId: string,
   input: {
     customFields: unknown;
+    /** The name the sign-up is made with: a required name part of the screen needs one. */
+    name?: unknown;
     /**
      * The interaction a route takes from its own body (an email code send): then the header is
      * not read, the body alone naming it, as for the rest of that route.
@@ -75,20 +82,23 @@ export async function checkSignUpScreen(
   if (named === null || named === '') {
     return (await signUpFlowRequired(c, tenantId))
       ? { ok: false, reason: 'flow_required', field: null }
-      : { ok: true };
+      : { ok: true, screenFields: [] };
   }
   if (!INTERACTION_ID.test(named)) {
     return { ok: false, reason: 'interaction_not_found', field: null };
   }
   const resolved = await resolveSignUpScreen(c, tenantId, named);
   if (resolved.kind === 'invalid') return { ok: false, reason: resolved.reason, field: null };
-  if (resolved.kind === 'built_in') return { ok: true };
+  if (resolved.kind === 'built_in') return { ok: true, screenFields: [] };
   const read = readSignUpScreenFields(
     resolved.screen,
     input.customFields,
-    isFixedRegistrationFieldKey
+    isFixedRegistrationFieldKey,
+    'name' in input ? { name: input.name } : undefined
   );
-  return read.ok ? { ok: true } : { ok: false, reason: read.problem, field: read.field };
+  return read.ok
+    ? { ok: true, screenFields: read.fields }
+    : { ok: false, reason: read.problem, field: read.field };
 }
 
 /** The answer a refused sign-up gets: the refusal, and the part it is about (never its value). */

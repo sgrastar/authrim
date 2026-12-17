@@ -31,10 +31,6 @@ export interface EditForm {
 	rules: RulesForm;
 	isSearchable: boolean;
 	isExportable: boolean;
-	showOnRegistration: boolean;
-	registrationRequired: boolean;
-	registrationOrder: string;
-	registrationPlaceholder: string;
 }
 
 export function formOf(schema: Schema): EditForm {
@@ -47,11 +43,7 @@ export function formOf(schema: Schema): EditForm {
 		description: schema.description ?? '',
 		rules: formFromRules(schema.validation),
 		isSearchable: schema.isSearchable,
-		isExportable: schema.isExportable,
-		showOnRegistration: schema.showOnRegistration,
-		registrationRequired: schema.registrationRequired,
-		registrationOrder: String(schema.registrationOrder),
-		registrationPlaceholder: schema.registrationPlaceholder ?? ''
+		isExportable: schema.isExportable
 	};
 }
 
@@ -59,12 +51,9 @@ export type EditProblems = Partial<{
 	label: 'empty' | 'too_long';
 	description: 'too_long';
 	rules: Partial<Record<string, RulesProblem>>;
-	registrationOrder: 'integer';
 }>;
 
-const isInteger = (value: string) => /^-?\d+$/.test(value.trim());
-
-/** What cannot be sent as it stands. The sign-up order of a field that is not asked is not checked. */
+/** What cannot be sent as it stands. */
 export function problemsOf(form: EditForm): EditProblems {
 	const problems: EditProblems = {};
 	const label = checkLabel(form.label);
@@ -72,8 +61,6 @@ export function problemsOf(form: EditForm): EditProblems {
 	if (checkLength(form.description, DESCRIPTION_MAX)) problems.description = 'too_long';
 	const rules = checkRules(form.type, form.rules);
 	if (Object.keys(rules).length > 0) problems.rules = rules;
-	if (form.showOnRegistration && !isInteger(form.registrationOrder))
-		problems.registrationOrder = 'integer';
 	return problems;
 }
 
@@ -107,19 +94,5 @@ export function changeOf(schema: Schema, form: EditForm): SchemaChange {
 		change.validation = rules;
 	if (form.isSearchable !== schema.isSearchable) change.isSearchable = form.isSearchable;
 	if (form.isExportable !== schema.isExportable) change.isExportable = form.isExportable;
-	if (form.showOnRegistration !== schema.showOnRegistration)
-		change.showOnRegistration = form.showOnRegistration;
-	if (form.registrationRequired !== schema.registrationRequired)
-		change.registrationRequired = form.registrationRequired;
-	if (form.showOnRegistration || schema.showOnRegistration) {
-		if (
-			isInteger(form.registrationOrder) &&
-			Number(form.registrationOrder) !== schema.registrationOrder
-		)
-			change.registrationOrder = Number(form.registrationOrder);
-		const placeholder = form.registrationPlaceholder === '' ? null : form.registrationPlaceholder;
-		if (placeholder !== schema.registrationPlaceholder)
-			change.registrationPlaceholder = placeholder;
-	}
 	return change;
 }

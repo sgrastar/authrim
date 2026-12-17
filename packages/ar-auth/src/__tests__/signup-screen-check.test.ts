@@ -45,7 +45,7 @@ describe('checkSignUpScreen', () => {
   it('leaves a sign-up that names no interaction to the Identity Schema, by default', async () => {
     await expect(
       checkSignUpScreen(contextWith(), 'tenant_1', { customFields: { anything: 'x' } })
-    ).resolves.toEqual({ ok: true });
+    ).resolves.toMatchObject({ ok: true });
     expect(mocks.resolveSignUpScreen).not.toHaveBeenCalled();
   });
 
@@ -65,7 +65,7 @@ describe('checkSignUpScreen', () => {
 
     await expect(
       checkSignUpScreen(c, 'tenant_1', { customFields: { company: 'Acme' } })
-    ).resolves.toEqual({ ok: true });
+    ).resolves.toMatchObject({ ok: true });
     expect(mocks.resolveSignUpScreen).toHaveBeenCalledWith(c, 'tenant_1', 'fi_1');
 
     await expect(
@@ -86,7 +86,7 @@ describe('checkSignUpScreen', () => {
 
     await expect(
       checkSignUpScreen(c, 'tenant_1', { customFields: { x: 1 }, interactionId: 'fi_body' })
-    ).resolves.toEqual({ ok: true });
+    ).resolves.toMatchObject({ ok: true });
     expect(mocks.resolveSignUpScreen).toHaveBeenCalledWith(c, 'tenant_1', 'fi_body');
 
     // A body that names none is a sign-up outside a Flow, whatever the header says.
