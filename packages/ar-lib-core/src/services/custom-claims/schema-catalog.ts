@@ -217,6 +217,38 @@ export async function listRegistrationFieldSchemas(
   }));
 }
 
+/**
+ * The active attributes `include` names, whatever their registration settings: those a sign-up
+ * screen asks for (a screen's part names the attribute it stores, and the attribute need not be
+ * on the registration list). Rows as `listRegistrationFieldSchemas` gives them.
+ */
+export async function listActiveFieldSchemas(
+  db: DatabaseSource,
+  tenantId: string,
+  include: (fieldKey: string) => boolean
+): Promise<RegistrationFieldSchemaRow[]> {
+  const rows = await getAdapter(db).query<RegistrationFieldSchemaRow>(
+    `SELECT field_key, display_label, field_type, cardinality, is_pii, registration_required,
+            registration_order, registration_placeholder, validation_rules
+     FROM custom_claim_schemas
+     WHERE tenant_id = ? AND is_active = 1
+     ORDER BY registration_order ASC, display_order ASC`,
+    [tenantId]
+  );
+  return rows
+    .filter((row) => include(row.field_key))
+    .map((row) => ({
+      ...row,
+      is_pii: row.is_pii === true ? 1 : row.is_pii === false ? 0 : row.is_pii,
+      registration_required:
+        row.registration_required === true
+          ? 1
+          : row.registration_required === false
+            ? 0
+            : row.registration_required,
+    }));
+}
+
 export function parseRegistrationFieldDefinitions(
   rows: RegistrationFieldSchemaRow[]
 ): RegistrationFieldDefinition[] {

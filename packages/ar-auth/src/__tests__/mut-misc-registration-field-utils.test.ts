@@ -3,6 +3,7 @@ import type { DatabaseSource, Env } from '@authrim/ar-lib-core';
 
 const mocks = vi.hoisted(() => ({
   listSchemas: vi.fn(),
+  listActive: vi.fn(),
   persist: vi.fn(),
   sources: vi.fn(),
 }));
@@ -12,6 +13,7 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
   return {
     ...actual,
     listRegistrationFieldSchemas: mocks.listSchemas,
+    listActiveFieldSchemas: mocks.listActive,
     persistCustomClaimWrite: mocks.persist,
     resolveCustomClaimRuntimeSourcesFromEnv: mocks.sources,
   };
@@ -23,6 +25,8 @@ import {
   validateRegistrationFieldSubmission,
   validateRegistrationFieldSubmissionFromEnv,
 } from '../registration-field-utils';
+
+import { submittedSignUpName } from '../signup-name';
 
 const db = { name: 'core' } as unknown as DatabaseSource;
 const piiDb = { name: 'pii' } as unknown as DatabaseSource;
@@ -230,6 +234,139 @@ describe('registration field validation', () => {
       ok: false,
       error: 'TAGS contains an invalid value',
     });
+  });
+});
+
+describe('the name a sign-up is made with', () => {
+  it('is the route name, else the name sent under the schema key among the attributes', () => {
+    expect(submittedSignUpName('Ada', { display_name: 'Other' })).toBe('Ada');
+    expect(submittedSignUpName('  ', { display_name: ' Ada ' })).toBe('Ada');
+    expect(submittedSignUpName(undefined, { 'field.canonical.display_name': 'Ada' })).toBe('Ada');
+    expect(submittedSignUpName(undefined, { 'field.canonical.Display_Name': 'Ada' })).toBe('Ada');
+    expect(submittedSignUpName(undefined, { nickname: 'Ada' })).toBeUndefined();
+    expect(submittedSignUpName(null, ['Ada'])).toBeUndefined();
+    expect(submittedSignUpName(7, undefined)).toBeUndefined();
+  });
+});
+
+describe('attributes a sign-up screen asks for', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    // The lookup as the catalog makes it: the active attributes the caller names.
+    mocks.listActive.mockImplementation(
+      async (_db: unknown, _tenant: string, include: (key: string) => boolean) =>
+        [schema('department'), schema('display_name'), schema('nickname')].filter((row) =>
+          include(row.field_key)
+        )
+    );
+  });
+
+  it('keeps an attribute that is on no registration list when the screen asks for it', async () => {
+    mocks.listSchemas.mockResolvedValue([schema('dept')]);
+    const result = await validateRegistrationFieldSubmission(
+      db,
+      'tenant-1',
+      { department: 'Sales', dept: 'D1' },
+      ['department']
+    );
+    expect(result).toMatchObject({ ok: true, values: { department: 'Sales', dept: 'D1' } });
+  });
+
+  it('drops the same attribute when no screen asks for it', async () => {
+    mocks.listSchemas.mockResolvedValue([]);
+    const result = await validateRegistrationFieldSubmission(db, 'tenant-1', {
+      department: 'Sales',
+    });
+    expect(result).toMatchObject({ ok: true, values: {} });
+    expect(mocks.listActive).not.toHaveBeenCalled();
+  });
+
+  it('reads an answer sent under its part key as the attribute it names', async () => {
+    mocks.listSchemas.mockResolvedValue([]);
+    const result = await validateRegistrationFieldSubmission(
+      db,
+      'tenant-1',
+      { 'field.canonical.Department': 'Sales' },
+      ['field.canonical.Department']
+    );
+    expect(result).toMatchObject({ ok: true, values: { department: 'Sales' } });
+  });
+
+  it('never takes the address or an identifier as a screen attribute', async () => {
+    mocks.listSchemas.mockResolvedValue([]);
+    mocks.listActive.mockImplementation(
+      async (_db: unknown, _tenant: string, include: (key: string) => boolean) =>
+        [schema('email'), schema('preferred_username'), schema('phone_number')].filter((row) =>
+          include(row.field_key)
+        )
+    );
+    const result = await validateRegistrationFieldSubmission(
+      db,
+      'tenant-1',
+      { email: 'a@example.com', preferred_username: 'ada', phone_number: '+10000000000' },
+      ['email', 'preferred_username', 'field.canonical.phone_number']
+    );
+    expect(result).toMatchObject({ ok: true, values: {} });
+    expect(mocks.listActive).not.toHaveBeenCalled();
+  });
+
+  it('keeps the display name attribute a screen asks for, and fills it from the name', async () => {
+    mocks.listSchemas.mockResolvedValue([]);
+    expect(
+      await validateRegistrationFieldSubmission(db, 'tenant-1', { display_name: 'Ada' }, [
+        'display_name',
+      ])
+    ).toMatchObject({ ok: true, values: { display_name: 'Ada' } });
+    // The screen's own answer, under its part key, is kept over the name sent beside it.
+    expect(
+      await validateRegistrationFieldSubmission(
+        db,
+        'tenant-1',
+        { name: 'Ada', 'field.canonical.display_name': 'Ada Lovelace' },
+        ['field.canonical.display_name']
+      )
+    ).toMatchObject({ ok: true, values: { display_name: 'Ada Lovelace' } });
+    expect(
+      await validateRegistrationFieldSubmission(db, 'tenant-1', { name: 'Ada' }, ['display_name'])
+    ).toMatchObject({ ok: true, values: { display_name: 'Ada' } });
+  });
+
+  it('applies the attribute rules to a screen attribute', async () => {
+    mocks.listSchemas.mockResolvedValue([]);
+    mocks.listActive.mockResolvedValue([
+      schema('department', { validation_rules: JSON.stringify({ max_length: 3 }) }),
+    ]);
+    const result = await validateRegistrationFieldSubmission(
+      db,
+      'tenant-1',
+      { department: 'Sales' },
+      ['department']
+    );
+    expect(result.ok).toBe(false);
+  });
+
+  it('requires the name under the schema key when the tenant requires display_name', async () => {
+    mocks.listSchemas.mockResolvedValue([schema('display_name', { registration_required: 1 })]);
+    expect((await validateRegistrationFieldSubmission(db, 'tenant-1', { name: 'A' })).ok).toBe(
+      true
+    );
+    expect((await validateRegistrationFieldSubmission(db, 'tenant-1', {})).ok).toBe(false);
+  });
+
+  it('stores a checked value of an attribute on no registration list, never a fixed one', async () => {
+    mocks.listSchemas.mockResolvedValue([schema('dept')]);
+    await persistRegistrationFieldValues(
+      db,
+      piiDb,
+      'tenant-1',
+      'user-1',
+      { department: 'Sales', dept: 'D1', name: 'A', email: 'a@example.com', unknown: 'x' },
+      db
+    );
+    const validation = (mocks.persist.mock.calls[0][0] as { validation: Record<string, unknown> })
+      .validation;
+    expect(validation.nonPiiValues).toEqual({ department: 'Sales', dept: 'D1' });
+    expect(validation.piiValues).toEqual({});
   });
 });
 

@@ -81,6 +81,7 @@ import {
   persistRegistrationFieldValuesFromEnv,
   validateRegistrationFieldSubmissionFromEnv,
 } from './registration-field-utils';
+import { submittedSignUpName } from './signup-name';
 import { checkSignUpScreen } from './signup-screen-check';
 import { sessionTtlForProfile } from './flow-session-profile';
 import { provisionTenantD1EmailAccount, usesRoutedAccountStorage } from './account-provisioning';
@@ -234,7 +235,8 @@ export async function emailCodeSendHandler(c: Context<{ Bindings: Env }>) {
         custom_fields?: Record<string, unknown>;
       }>();
 
-      const { email, name, custom_fields } = body;
+      const { email, custom_fields } = body;
+      const name = submittedSignUpName(body.name, custom_fields);
 
       if (!email) {
         return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_REQUIRED_FIELD, {
@@ -374,6 +376,7 @@ export async function emailCodeSendHandler(c: Context<{ Bindings: Env }>) {
           // tell that the address has no account.
           const screenCheck = await checkSignUpScreen(c, tenantId, {
             customFields: custom_fields,
+            name,
           });
           if (!screenCheck.ok) {
             log.warn(
@@ -410,7 +413,8 @@ export async function emailCodeSendHandler(c: Context<{ Bindings: Env }>) {
               email: normalizedEmail,
               'field.canonical.email': normalizedEmail,
               ...(name ? { name, 'field.canonical.name': name } : {}),
-            }
+            },
+            screenCheck.screenFields
           );
           if (!customFieldValidation.ok) {
             return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_FORMAT, {

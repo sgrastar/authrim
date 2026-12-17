@@ -180,45 +180,6 @@
 			/>
 		</RowStack>
 	</Card>
-
-	<Card title={t('ss.section.registration')} info={t('ss.reg.lead')}>
-		<RowStack ruled>
-			<CheckRow
-				label={t('ss.reg.show')}
-				text={t('ss.reg.show')}
-				bind:checked={draft.value.showOnRegistration}
-				field="showOnRegistration"
-				disabled={frozen}
-			/>
-			{#if draft.value.showOnRegistration}
-				<CheckRow
-					label={t('ss.reg.required')}
-					text={t('ss.reg.required')}
-					bind:checked={draft.value.registrationRequired}
-					field="registrationRequired"
-					disabled={frozen}
-				/>
-				<TextRow
-					label={t('ss.reg.order')}
-					inputmode="numeric"
-					bind:value={draft.value.registrationOrder}
-					field="registrationOrder"
-					disabled={frozen}
-					error={shows('registrationOrder')
-						? say(problems.registrationOrder, 'ss.reg.orderInvalid')
-						: undefined}
-				/>
-				<TextRow
-					label={t('ss.reg.placeholder')}
-					bind:value={draft.value.registrationPlaceholder}
-					field="registrationPlaceholder"
-					disabled={frozen}
-				/>
-			{:else}
-				<p class="muted">{t('ss.reg.showFirst')}</p>
-			{/if}
-		</RowStack>
-	</Card>
 </SaveScope>
 
 <style>

@@ -283,9 +283,11 @@ describe('readSignUpScreenFields', () => {
   it('accepts the attributes the screen shows and stores to the profile', () => {
     expect(read({ company: 'Acme', plan: 'dev', terms: 'true', legacy_ok: false })).toEqual({
       ok: true,
+      // The parts stored to the profile, by their keys: what the sign-up keeps with the account.
+      fields: ['company', 'plan', 'terms', 'legacy_ok', 'promo'],
     });
     // The fixed fields are the sign-up's own; numbers are left to the Identity Schema.
-    expect(read({ email: 'a@example.com', company: 42, terms: true })).toEqual({ ok: true });
+    expect(read({ email: 'a@example.com', company: 42, terms: true })).toMatchObject({ ok: true });
   });
 
   it('refuses an attribute the screen does not show or keeps off the profile', () => {
@@ -317,6 +319,29 @@ describe('readSignUpScreenFields', () => {
     });
   });
 
+  it('needs a name for a required name part', () => {
+    for (const field of ['name', 'field.canonical.name']) {
+      const screen = {
+        fields: [
+          { field, label: 'Name', required: true },
+          { field: 'signup', block_type: 'auth_widget', auth_method: 'passkey' },
+        ],
+      };
+      const isFixed = (key: string) => ['name', 'field.canonical.name'].includes(key);
+      expect(readSignUpScreenFields(screen, {}, isFixed, { name: ' ' })).toEqual({
+        ok: false,
+        problem: 'required',
+        field,
+      });
+      expect(readSignUpScreenFields(screen, {}, isFixed, { name: 'Ada' })).toEqual({
+        ok: true,
+        fields: [],
+      });
+      // A caller that carries no fixed values is not asked for the name.
+      expect(readSignUpScreenFields(screen, {}, isFixed)).toMatchObject({ ok: true });
+    }
+  });
+
   it('needs every required part, a required checkbox ticked', () => {
     expect(read({ terms: true })).toEqual({ ok: false, problem: 'required', field: 'company' });
     expect(read({ company: '  ', terms: true })).toMatchObject({ field: 'company' });
@@ -326,11 +351,11 @@ describe('readSignUpScreenFields', () => {
       field: 'terms',
     });
     // A part shown only for a method is not required here, nor a fixed field.
-    expect(read({ company: 'Acme', terms: true })).toEqual({ ok: true });
+    expect(read({ company: 'Acme', terms: true })).toMatchObject({ ok: true });
   });
 
   it('reads no attributes as none, and refuses what is not an object', () => {
-    expect(readSignUpScreenFields({ fields: [] }, undefined, fixed)).toEqual({ ok: true });
+    expect(readSignUpScreenFields({ fields: [] }, undefined, fixed)).toMatchObject({ ok: true });
     expect(read('company=Acme')).toEqual({ ok: false, problem: 'invalid_input', field: null });
   });
 

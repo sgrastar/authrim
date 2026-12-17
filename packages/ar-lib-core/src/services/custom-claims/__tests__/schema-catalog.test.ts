@@ -3,6 +3,7 @@ import {
   BUILTIN_PROFILE_CLAIM_KEYS,
   BUILTIN_PROFILE_CLAIM_SCHEMAS,
   listRegistrationFieldDefinitions,
+  listActiveFieldSchemas,
   listRegistrationFieldSchemas,
   parseRegistrationFieldDefinitions,
   seedBuiltinProfileClaimSchemas,
@@ -26,6 +27,31 @@ describe('schema-catalog', () => {
     mockAdapter.query.mockResolvedValue([]);
     mockAdapter.queryOne.mockResolvedValue(null);
     mockAdapter.execute.mockResolvedValue({ rowsAffected: 1 });
+  });
+
+  it('lists the active attributes a caller names, whatever their registration settings', async () => {
+    mockAdapter.query.mockResolvedValueOnce([
+      { field_key: 'department', display_label: 'Department', is_pii: false },
+      {
+        field_key: 'nickname',
+        display_label: 'Nickname',
+        is_pii: true,
+        registration_required: false,
+      },
+    ]);
+
+    const rows = await listActiveFieldSchemas(
+      mockAdapter,
+      'tenant-1',
+      (fieldKey) => fieldKey === 'nickname'
+    );
+    expect(rows).toEqual([
+      expect.objectContaining({ field_key: 'nickname', is_pii: 1, registration_required: 0 }),
+    ]);
+    const [sql, params] = mockAdapter.query.mock.calls[0] as [string, unknown[]];
+    expect(sql).toContain('is_active = 1');
+    expect(sql).not.toContain('show_on_registration');
+    expect(params).toEqual(['tenant-1']);
   });
 
   it('lists registration field schemas through the shared query', async () => {

@@ -23,6 +23,11 @@ import { rawScreenOf } from './flow-driver';
 
 const NAME_KEYS: ReadonlySet<string> = new Set(['name', 'field.canonical.name']);
 const EMAIL_KEYS: ReadonlySet<string> = new Set(['email', 'field.canonical.email']);
+// The Identity Schema's built-in attribute for the name: its answer is the account's name too.
+const DISPLAY_NAME_KEYS: ReadonlySet<string> = new Set([
+	'display_name',
+	'field.canonical.display_name'
+]);
 const GIVEN_NAME_KEYS: ReadonlySet<string> = new Set([
 	'given_name',
 	'first_name',
@@ -105,5 +110,5 @@ export function readLiteSignupProfile(
 			.find(([key, value]) => keys.has(normalized(key)) && value.trim())?.[1]
 			?.trim() ?? '';
 	const composite = [byKeys(GIVEN_NAME_KEYS), byKeys(FAMILY_NAME_KEYS)].filter(Boolean).join(' ');
-	return { displayName: name || composite || null, customFields };
+	return { displayName: name || byKeys(DISPLAY_NAME_KEYS) || composite || null, customFields };
 }

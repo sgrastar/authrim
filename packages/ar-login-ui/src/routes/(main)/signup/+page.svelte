@@ -454,6 +454,12 @@
 	);
 	const NAME_REGISTRATION_FIELD_KEYS = new Set(['name', 'field.canonical.name']);
 	const EMAIL_REGISTRATION_FIELD_KEYS = new Set(['email', 'field.canonical.email']);
+	// The Identity Schema's built-in attribute for the name: a screen's part stores to it, and
+	// its answer is the name the account is made with.
+	const DISPLAY_NAME_REGISTRATION_FIELD_KEYS = new Set([
+		'display_name',
+		'field.canonical.display_name'
+	]);
 	const GIVEN_NAME_REGISTRATION_FIELD_KEYS = new Set([
 		'given_name',
 		'first_name',
@@ -1191,6 +1197,8 @@
 	function getSubmittedDisplayName(): string {
 		const explicitName = name.trim();
 		if (explicitName) return explicitName;
+		const displayName = getCustomFieldValueByKeys(DISPLAY_NAME_REGISTRATION_FIELD_KEYS);
+		if (displayName) return displayName;
 		const givenName = getCustomFieldValueByKeys(GIVEN_NAME_REGISTRATION_FIELD_KEYS);
 		const familyName = getCustomFieldValueByKeys(FAMILY_NAME_REGISTRATION_FIELD_KEYS);
 		const compositeName = [givenName, familyName].filter(Boolean).join(' ').trim();

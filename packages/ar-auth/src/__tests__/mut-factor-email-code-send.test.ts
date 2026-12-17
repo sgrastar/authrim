@@ -190,12 +190,18 @@ describe('email code send: a new address', () => {
       error_code: 'AR130002',
       missing_required_fields: [{ field_key: 'team', label: 'Team', field_type: 'text' }],
     });
-    expect(em.validateRegistration).toHaveBeenCalledWith(expect.anything(), 'tenant-1', {
-      email: 'new@example.com',
-      'field.canonical.email': 'new@example.com',
-      name: 'New',
-      'field.canonical.name': 'New',
-    });
+    // The last argument: the attributes the sign-up's screen asks for (this mock names none).
+    expect(em.validateRegistration).toHaveBeenCalledWith(
+      expect.anything(),
+      'tenant-1',
+      {
+        email: 'new@example.com',
+        'field.canonical.email': 'new@example.com',
+        name: 'New',
+        'field.canonical.name': 'New',
+      },
+      undefined
+    );
   });
 
   it('provisions a routed account with its name', async () => {

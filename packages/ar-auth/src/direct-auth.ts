@@ -183,6 +183,7 @@ import {
   persistRegistrationFieldValuesFromEnv,
   validateRegistrationFieldSubmissionFromEnv,
 } from './registration-field-utils';
+import { submittedSignUpName } from './signup-name';
 import { checkSignUpScreen, signUpScreenRefusalResponse } from './signup-screen-check';
 import {
   readDeclaredHumanVerificationScreen,
@@ -2399,7 +2400,7 @@ export async function directPasskeySignupStartHandler(c: Context<{ Bindings: Env
     const {
       client_id,
       email,
-      display_name,
+      display_name: submittedDisplayName,
       code_challenge,
       code_challenge_method,
       channel,
@@ -2415,6 +2416,8 @@ export async function directPasskeySignupStartHandler(c: Context<{ Bindings: Env
       invite_token,
       invitation_email_proof,
     } = body;
+    // The name, also when a form sends it under the Identity Schema's key among the attributes.
+    const display_name = submittedSignUpName(submittedDisplayName, custom_fields);
 
     if (!client_id || !code_challenge || code_challenge_method !== 'S256' || !channel) {
       return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_REQUIRED_FIELD, {
@@ -2607,7 +2610,10 @@ export async function directPasskeySignupStartHandler(c: Context<{ Bindings: Env
 
     // The attributes against the screen of the Flow step they were entered on (see
     // signup-screen-check.ts), a resumed provisioning's too: its attributes are sent again.
-    const screenCheck = await checkSignUpScreen(c, tenantId, { customFields: custom_fields });
+    const screenCheck = await checkSignUpScreen(c, tenantId, {
+      customFields: custom_fields,
+      name: display_name,
+    });
     if (!screenCheck.ok) return signUpScreenRefusalResponse(c, screenCheck);
 
     const customFieldValidation = await validateRegistrationFieldSubmissionFromEnv(
@@ -2619,7 +2625,8 @@ export async function directPasskeySignupStartHandler(c: Context<{ Bindings: Env
           ? { email: normalizedEmail, 'field.canonical.email': normalizedEmail }
           : {}),
         ...(display_name ? { name: display_name, 'field.canonical.name': display_name } : {}),
-      }
+      },
+      screenCheck.screenFields
     );
     if (!customFieldValidation.ok) {
       return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_FORMAT, {
@@ -3726,8 +3733,10 @@ export async function directEmailCodeSendHandler(c: Context<{ Bindings: Env }>) 
       runtime_interaction_id.length <= 128
         ? runtime_interaction_id
         : undefined;
-    const rawDisplayName =
-      typeof display_name === 'string' ? display_name : typeof name === 'string' ? name : undefined;
+    const rawDisplayName = submittedSignUpName(
+      typeof display_name === 'string' ? display_name : typeof name === 'string' ? name : undefined,
+      custom_fields
+    );
     const displayName = rawDisplayName?.trim() || null;
 
     // Check/create user
@@ -4122,12 +4131,16 @@ export async function directEmailCodeSendHandler(c: Context<{ Bindings: Env }>) 
     // its account was made is that sign-up still: its attributes, sent again, are checked (and
     // kept with its code) the same way.
     const signsUp = !user || resumedSend?.usage === 'signup';
+    // The attributes the sign-up's screen asks for: kept with the account as the registration
+    // list's are.
+    let signUpScreenFields: string[] = [];
     if (signsUp && !suppressEmailCodeSend) {
       // The tenant the account is made in (an invitation may name another; one bound to an
       // interaction cannot, above), and the interaction from the body only, as for the rest of
       // this send.
       const screenCheck = await checkSignUpScreen(c, tenantId, {
         customFields: custom_fields,
+        name: displayName,
         interactionId: boundRuntimeInteractionId ?? null,
       });
       if (!screenCheck.ok) {
@@ -4137,6 +4150,8 @@ export async function directEmailCodeSendHandler(c: Context<{ Bindings: Env }>) 
           reason: 'signup_screen',
           refusal: screenCheck.reason,
         });
+      } else {
+        signUpScreenFields = screenCheck.screenFields;
       }
     }
     if (signsUp && !suppressEmailCodeSend) {
@@ -4148,7 +4163,8 @@ export async function directEmailCodeSendHandler(c: Context<{ Bindings: Env }>) 
           email: normalizedEmail,
           'field.canonical.email': normalizedEmail,
           ...(displayName ? { name: displayName, 'field.canonical.name': displayName } : {}),
-        }
+        },
+        signUpScreenFields
       );
       if (!customFieldValidation.ok) {
         suppressEmailCodeSend = true;
