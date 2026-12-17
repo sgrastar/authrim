@@ -89,7 +89,12 @@ export type { PARRequestData, StorePARRequest, ConsumePARRequest } from './PARRe
 
 export type { DPoPJTIRecord, CheckAndStoreJTIRequest } from './DPoPJTIStore';
 
-export type { RevokedTokenRecord, RevokeTokenRequest } from './TokenRevocationStore';
+export type {
+  RevokedTokenRecord,
+  RevokeTokenRequest,
+  RevokeTokenAcknowledgement,
+  BulkRevokeTokensAcknowledgement,
+} from './TokenRevocationStore';
 
 export type {
   RuntimeState,

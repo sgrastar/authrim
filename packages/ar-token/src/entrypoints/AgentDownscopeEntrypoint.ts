@@ -173,7 +173,8 @@ async function defaultSignToken(
     key,
     keyData.kid,
     DOWNSCOPE_TTL_SECONDS,
-    generateSecureRandomString(96)
+    generateSecureRandomString(96),
+    { tokenFamily: env }
   );
   return {
     accessToken: issued.token,

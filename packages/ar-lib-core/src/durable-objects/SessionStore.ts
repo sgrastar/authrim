@@ -30,6 +30,7 @@ import {
   getSessionRevocationStore,
   SESSION_REVOCATION_AUTHORITY,
 } from '../services/session-revocation-store';
+import { SESSION_BOUND_REFUSED } from './SessionRevocationStore';
 import {
   admitByAccountLifecycle,
   createCoreAccountLifecycleGateReader,
@@ -95,6 +96,57 @@ export interface SessionData {
 /**
  * Session creation request
  */
+/**
+ * How a new session gets its grant bound.
+ * - `derived` (Tier 1): the session carries its source's bound (`boundAtMs`, from a proof
+ *   artifact or a source session) exactly; it is registered in exact mode and never raised. An
+ *   epoch at or past it refuses the creation (`session_bound_refused`).
+ * - `unchanged` (Tier 2): today's behaviour, registered at the storage instant
+ *   (`max(now, revokedAfterMs + 1)`). `path` names the caller for diagnostics.
+ * Absent (a caller that predates the contract): as `unchanged`.
+ */
+export type SessionBoundInput =
+  | { kind: 'derived'; boundAtMs: number; source: 'artifact' | 'session' }
+  | { kind: 'unchanged'; path: string };
+
+/** The bound contract a `createSessionRpc` response proves; previous code returns none. */
+export const SESSION_BOUND_CONTRACT = 'v1' as const;
+
+/**
+ * A `createSessionRpc` result: the session and the bound contract it was created under. The
+ * contract is optional in the type: a store that predates it (or another runtime's store) answers
+ * without it, and a derived creator then refuses.
+ */
+export type CreatedSession = Session & { boundContract?: typeof SESSION_BOUND_CONTRACT };
+
+export { SESSION_BOUND_REFUSED };
+
+const SESSION_BOUND_PATH = /^[a-z0-9][a-z0-9._:/-]{0,127}$/u;
+
+function validateSessionBoundInput(bound: unknown): SessionBoundInput | undefined {
+  if (bound === undefined) return undefined;
+  if (bound === null || typeof bound !== 'object') throw new Error('session_bound_input_invalid');
+  const input = bound as Record<string, unknown>;
+  if (input.kind === 'derived') {
+    if (
+      typeof input.boundAtMs !== 'number' ||
+      !Number.isSafeInteger(input.boundAtMs) ||
+      input.boundAtMs < 1 ||
+      (input.source !== 'artifact' && input.source !== 'session')
+    ) {
+      throw new Error('session_bound_input_invalid');
+    }
+    return { kind: 'derived', boundAtMs: input.boundAtMs, source: input.source };
+  }
+  if (input.kind === 'unchanged') {
+    if (typeof input.path !== 'string' || !SESSION_BOUND_PATH.test(input.path)) {
+      throw new Error('session_bound_input_invalid');
+    }
+    return { kind: 'unchanged', path: input.path };
+  }
+  throw new Error('session_bound_input_invalid');
+}
+
 export interface CreateSessionRequest {
   sessionId: string; // Required: Sharded session ID from session-helper
   tenantId: string;
@@ -208,9 +260,11 @@ export class SessionStore extends DurableObject<Env> {
     userId: string,
     ttl: number,
     data: SessionData | undefined,
-    tenantId: string
-  ): Promise<Session> {
-    return this.createSession(sessionId, userId, ttl, data, tenantId);
+    tenantId: string,
+    bound?: SessionBoundInput
+  ): Promise<CreatedSession> {
+    const session = await this.createSession(sessionId, userId, ttl, data, tenantId, bound);
+    return { ...session, boundContract: SESSION_BOUND_CONTRACT };
   }
 
   /**
@@ -568,8 +622,11 @@ export class SessionStore extends DurableObject<Env> {
     userId: string,
     ttl: number,
     data: SessionData | undefined,
-    tenantId: string
+    tenantId: string,
+    bound?: SessionBoundInput
   ): Promise<Session> {
+    const boundInput = validateSessionBoundInput(bound);
+    if (!boundInput) log.info('session_bound_input_absent');
     const resolvedTenantId = this.requireTenantId(tenantId, 'Session creation');
     await this.setTenantContext(resolvedTenantId);
 
@@ -578,18 +635,38 @@ export class SessionStore extends DurableObject<Env> {
     const createdAt = Date.now();
     const expiresAt = createdAt + ttl * 1000;
     const revocationStore = getSessionRevocationStore(this.env, resolvedTenantId, userId);
-    const registration = await revocationStore.registerSessionRpc(
-      resolvedTenantId,
-      userId,
-      accountId,
-      createdAt,
-      sessionId,
-      expiresAt,
-      {
-        ipAddress: data?.ipAddress,
-        userAgent: data?.userAgent,
-      }
-    );
+    const derived = boundInput?.kind === 'derived' ? boundInput : null;
+    const metadata = {
+      ipAddress: data?.ipAddress,
+      userAgent: data?.userAgent,
+    };
+    // `createdAt` and `expiresAt` stay the storage instant; only the bound input differs.
+    const registration = derived
+      ? await revocationStore.registerSessionRpc(
+          resolvedTenantId,
+          userId,
+          accountId,
+          derived.boundAtMs,
+          sessionId,
+          expiresAt,
+          metadata,
+          { mode: 'exact' }
+        )
+      : await revocationStore.registerSessionRpc(
+          resolvedTenantId,
+          userId,
+          accountId,
+          createdAt,
+          sessionId,
+          expiresAt,
+          metadata
+        );
+    // A revocation store that predates exact mode applies `max`: a different bound means an
+    // epoch reached the requested one. Withdraw the registration and refuse.
+    if (derived && registration.revocationBoundAtMs !== derived.boundAtMs) {
+      await this.compensateRegistration(revocationStore, resolvedTenantId, userId, sessionId);
+      throw new Error(SESSION_BOUND_REFUSED);
+    }
     const session: Session = {
       id: sessionId,
       tenantId: resolvedTenantId,
@@ -608,18 +685,27 @@ export class SessionStore extends DurableObject<Env> {
     try {
       await this.persistSession(session);
     } catch (error) {
-      try {
-        await revocationStore.unregisterSessionRpc(resolvedTenantId, userId, accountId, sessionId);
-      } catch (cleanupError) {
-        log.warn('Failed to compensate session index registration', {
-          error: cleanupError instanceof Error ? cleanupError.message : 'unknown_error',
-        });
-      }
+      await this.compensateRegistration(revocationStore, resolvedTenantId, userId, sessionId);
       throw new Error('session_storage_write_failed', { cause: error });
     }
     this.sessionCache.set(sessionId, session);
 
     return session;
+  }
+
+  private async compensateRegistration(
+    revocationStore: ReturnType<typeof getSessionRevocationStore>,
+    tenantId: string,
+    userId: string,
+    sessionId: string
+  ): Promise<void> {
+    try {
+      await revocationStore.unregisterSessionRpc(tenantId, userId, `account:${userId}`, sessionId);
+    } catch (cleanupError) {
+      log.warn('Failed to compensate session index registration', {
+        error: cleanupError instanceof Error ? cleanupError.message : 'unknown_error',
+      });
+    }
   }
 
   /**
@@ -863,19 +949,20 @@ export class SessionStore extends DurableObject<Env> {
     const accountId = `account:${newUserId}`;
     const tenantId = this.requireTenantId(current.tenantId, 'Session user update');
     await this.assertAccountAdmitsNewSession(tenantId, newUserId);
-    const registeredAt = Date.now();
     const revocationStore = getSessionRevocationStore(this.env, tenantId, newUserId);
+    // The session keeps its bound (exact mode): a rebind never raises it.
     const registration = await revocationStore.registerSessionRpc(
       tenantId,
       newUserId,
       accountId,
-      registeredAt,
+      current.revocationBoundAtMs,
       sessionId,
       current.expiresAt,
       {
         ipAddress: current.data?.ipAddress,
         userAgent: current.data?.userAgent,
-      }
+      },
+      { mode: 'exact' }
     );
     const compensate = async (): Promise<void> => {
       try {
@@ -886,6 +973,11 @@ export class SessionStore extends DurableObject<Env> {
         });
       }
     };
+    // A revocation store that predates exact mode applies `max`: an epoch reached the bound.
+    if (registration.revocationBoundAtMs !== current.revocationBoundAtMs) {
+      await compensate();
+      throw new Error(SESSION_BOUND_REFUSED);
+    }
     // The registration awaited another actor: rebind only if the session is still the one read.
     const outcome = await this.actorCtx.blockConcurrencyWhile(async () => {
       const stored = await this.actorCtx.storage.get<Session>(this.buildSessionKey(sessionId));
@@ -966,7 +1058,23 @@ export class SessionStore extends DurableObject<Env> {
 
       // POST /session - Create new session
       if (path === '/session' && request.method === 'POST') {
-        const body = await request.json<Partial<CreateSessionRequest>>();
+        const body = await request.json<Partial<CreateSessionRequest> & { bound?: unknown }>();
+
+        // No derived creator uses HTTP: its response carries no bound contract.
+        if (
+          body.bound !== undefined &&
+          (body.bound === null ||
+            typeof body.bound !== 'object' ||
+            (body.bound as { kind?: unknown }).kind !== 'unchanged')
+        ) {
+          return new Response(
+            JSON.stringify({ error: 'session_bound_input_unsupported_over_http' }),
+            {
+              status: 400,
+              headers: { 'Content-Type': 'application/json' },
+            }
+          );
+        }
 
         if (!body.sessionId || !body.userId || !body.ttl || !body.tenantId) {
           return new Response(
@@ -983,7 +1091,8 @@ export class SessionStore extends DurableObject<Env> {
           body.userId,
           body.ttl,
           body.data,
-          body.tenantId
+          body.tenantId,
+          body.bound as SessionBoundInput | undefined
         );
 
         return new Response(JSON.stringify(this.sanitizeSession(session)), {

@@ -245,6 +245,7 @@ describe('elevation grant subject tokens', () => {
     iss: 'https://auth.example.com',
     sub: 'user-1',
     aud: [SERVICE_CLIENT],
+    iat: Math.floor(Date.now() / 1000) - 60,
     exp: Math.floor(Date.now() / 1000) + 300,
     jti: 'subject-jti-1',
     token_use: 'elevation_grant_subject',

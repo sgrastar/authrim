@@ -21,7 +21,10 @@ import {
   isMultiTenantEnabled,
   validateTenantExistsAsync,
 } from '../utils/issuer';
-import { validateTenantRequestBinding } from '../utils/tenant-binding-policy';
+import {
+  evaluateTenantRequestBinding,
+  type TenantBindingPolicy,
+} from '../utils/tenant-binding-policy';
 import {
   classifyTenantRequestPath,
   extractTenantAdminOpenPathTenantId,
@@ -284,6 +287,26 @@ async function resolveExternalCallbackRelayOrigin(
 export function getExternalCallbackRelayOrigin(c: object): string | null {
   const value = (c as unknown as RelayOriginContext).get(EXTERNAL_CALLBACK_RELAY_ORIGIN);
   return typeof value === 'string' && value ? value : null;
+}
+
+const TENANT_BINDING_POLICY = 'tenantBindingPolicy';
+
+interface TenantBindingPolicyContext {
+  get(key: typeof TENANT_BINDING_POLICY): unknown;
+  set(key: typeof TENANT_BINDING_POLICY, value: TenantBindingPolicy): void;
+}
+
+/**
+ * The tenant binding policy the request context middleware read to admit this request; null when
+ * the request was not checked against one (no read is made here).
+ */
+export function getTenantBindingPolicyFromContext(c: object): TenantBindingPolicy | null {
+  const value = (c as unknown as TenantBindingPolicyContext).get(TENANT_BINDING_POLICY);
+  if (!value || typeof value !== 'object') return null;
+  const policy = value as Partial<TenantBindingPolicy>;
+  return Array.isArray(policy.allowedHosts) && Array.isArray(policy.allowedIdentifiers)
+    ? (policy as TenantBindingPolicy)
+    : null;
 }
 
 function isPublicAuthenticationMethodsPath(path: string): boolean {
@@ -668,10 +691,13 @@ export function requestContextMiddleware(options: RequestContextMiddlewareOption
       !!tenantId &&
       tenantResult.success;
 
+    let tenantBindingPolicy: TenantBindingPolicy | null = null;
     if (shouldValidateTenantBinding) {
-      const bindingAllowed = await timeDiagnosticSpan(timingSpans, 'rc_binding', () =>
-        validateTenantRequestBinding(c.req.raw, c.env.AUTHRIM_CONFIG, c.env, tenantId)
+      const binding = await timeDiagnosticSpan(timingSpans, 'rc_binding', () =>
+        evaluateTenantRequestBinding(c.req.raw, c.env.AUTHRIM_CONFIG, c.env, tenantId)
       );
+      const bindingAllowed = binding.allowed;
+      tenantBindingPolicy = binding.policy;
       if (!bindingAllowed) {
         const errorLogger = createLogger({ requestId, tenantId: 'unknown' });
         errorLogger.warn('Tenant host or identifier binding check failed', {
@@ -741,6 +767,9 @@ export function requestContextMiddleware(options: RequestContextMiddlewareOption
         EXTERNAL_CALLBACK_RELAY_ORIGIN,
         externalCallbackRelayOrigin
       );
+    }
+    if (tenantBindingPolicy) {
+      (c as unknown as TenantBindingPolicyContext).set(TENANT_BINDING_POLICY, tenantBindingPolicy);
     }
     // Log request start
     logger.debug('Request started', {

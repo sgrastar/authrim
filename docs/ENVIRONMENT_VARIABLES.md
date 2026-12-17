@@ -459,6 +459,14 @@ takes precedence).
 | `AUTHRIM_SESSION_SHARDS`   | number | `1`     | Session DO shards (for high load)            |
 | `AUTHRIM_CHALLENGE_SHARDS` | number | `1`     | Challenge DO shards (for high load)          |
 
+### Token Family
+
+`AUTHRIM_TOKEN_FAMILY_ID` (string, no default) is the comma-separated list of this deployment's
+token family ids (22 base64url characters each). Setup generates it once and writes it into every
+Worker; it is public (every own token carries it in the `authrim_own` header). Unset, every
+Authrim-marked assertion is refused (`token_family_id_unset`). See
+[Grant bounds](operations/grant-bounds.md).
+
 ### Rate Limiting
 
 | Variable             | Type    | Default    | Description                                           |

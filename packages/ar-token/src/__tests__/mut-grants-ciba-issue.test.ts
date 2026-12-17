@@ -163,6 +163,8 @@ describe('CIBA grant: issuance', () => {
       consentGeneration: 0,
       releaseApproval: [],
       issuedSubject: 'user-123',
+      // A0 Tier 2: the family takes the bound the access token was minted with.
+      bound: { kind: 'bound', ms: 1 },
     });
     // A CIBA refresh token is bound to the client certificate only, never to the DPoP key.
     expect(mocks.createRefreshToken.mock.calls[0][0]).toEqual({
@@ -346,6 +348,53 @@ describe('CIBA grant: issuance', () => {
       const segment = idToken.split('.')[0].replace(/-/g, '+').replace(/_/g, '/');
       const header = JSON.parse(atob(segment)) as Record<string, unknown>;
       expect(header).toMatchObject({ alg: 'RSA-OAEP-256', enc: 'A256GCM' });
+    });
+  });
+
+  describe('A0 Tier 2 (CIBA; M22)', () => {
+    const options = () =>
+      (mocks.createAccessToken.mock.calls[0] as unknown[])[5] as Record<string, unknown>;
+    const family = () =>
+      (mocks.createRefreshTokenFamily.mock.calls[0] as unknown[])[1] as Record<string, unknown>;
+
+    it('mints with the Tier-2 bound E + 1 and starts the family with it; admits nothing', async () => {
+      mocks.tier2BoundMs.mockResolvedValue({ kind: 'bound', ms: 4_242 });
+      expect((await redeem()).status).toBe(200);
+      expect(mocks.tier2BoundMs).toHaveBeenCalledWith(expect.anything(), {
+        tenantId: 'default',
+        userId: 'user-123',
+      });
+      expect(options()).toMatchObject({ grantBoundMs: 4_242 });
+      expect(family().bound).toEqual({ kind: 'bound', ms: 4_242 });
+      expect(mocks.admitGrant).not.toHaveBeenCalled();
+    });
+
+    it('mints unmarked and leaves the family bound to the rotator when the Tier-2 read fails', async () => {
+      mocks.tier2BoundMs.mockResolvedValue({ kind: 'unmarked' });
+      expect((await redeem()).status).toBe(200);
+      expect(options()).not.toHaveProperty('grantBoundMs');
+      expect(options()).toHaveProperty('tokenFamily');
+      expect(family()).not.toHaveProperty('bound');
+    });
+
+    it('gives an account id that begins with agf_ its Tier-2 bound, on the mint and the family', async () => {
+      mocks.tier2BoundMs.mockResolvedValue({ kind: 'bound', ms: 5_005 });
+      const account = 'agf_Zx9-QwErTy_12345a';
+      expect((await redeem(metadata({ sub: account }))).status).toBe(200);
+      expect(mocks.tier2BoundMs).toHaveBeenCalledWith(expect.anything(), {
+        tenantId: 'default',
+        userId: account,
+      });
+      expect(options()).toMatchObject({ grantBoundMs: 5_005 });
+      expect(family().bound).toEqual({ kind: 'bound', ms: 5_005 });
+    });
+
+    it('reads no epoch and passes no bound for an admin agent family owner (full agf_ key)', async () => {
+      const response = await redeem(metadata({ sub: 'agf_3f2b8c1e-9d4a-4b6e-8a1f-2c3d4e5f6a7b' }));
+      expect(response.status).toBe(200);
+      expect(mocks.tier2BoundMs).not.toHaveBeenCalled();
+      expect(options()).not.toHaveProperty('grantBoundMs');
+      expect(family()).not.toHaveProperty('bound');
     });
   });
 });

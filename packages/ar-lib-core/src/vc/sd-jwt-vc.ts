@@ -22,6 +22,7 @@ import {
   type SDJWTDisclosure,
 } from '../utils/sd-jwt';
 import { timingSafeEqual } from '../utils/crypto';
+import { ownProtectedHeader, type TokenFamilyEnv } from '../utils/token-family';
 import type { ECAlgorithm } from '../utils/ec-keys';
 import type { HaipPolicy, HaipSignatureAlgorithm } from './haip-policy';
 
@@ -252,18 +253,21 @@ export async function createSDJWTVC(
   privateKey: CryptoKey,
   algorithm: ECAlgorithm,
   kid: string,
-  options: SDJWTVCCreateOptions
+  options: SDJWTVCCreateOptions,
+  signing: { tokenFamily?: TokenFamilyEnv } = {}
 ): Promise<SDJWTVC> {
   return createSDJWTVCWithSigner(
     claims,
     issuer,
     async (payload) =>
       new SignJWT(payload)
-        .setProtectedHeader({
-          alg: algorithm,
-          typ: 'dc+sd-jwt',
-          kid,
-        })
+        .setProtectedHeader(
+          ownProtectedHeader(signing.tokenFamily, {
+            alg: algorithm,
+            typ: 'dc+sd-jwt',
+            kid,
+          })
+        )
         .sign(privateKey),
     options
   );

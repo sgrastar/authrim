@@ -15,6 +15,7 @@ import { Context } from 'hono';
 import { getCookie, setCookie } from 'hono/cookie';
 import type { Env, Session } from '@authrim/ar-lib-core';
 import {
+  createDerivedSession,
   generateCheckSessionIframeHtml,
   getSessionStoreBySessionId,
   readTenantSessionSettingsStrict,
@@ -293,20 +294,34 @@ export async function verifySessionTokenHandler(c: Context<{ Bindings: Env }>) {
       );
     }
 
-    // Create new session linked to the same user via RPC
+    // Create new session linked to the same user via RPC. It carries the source session's bound
+    // exactly (exact mode, never raised): an epoch that reached it refuses the child (§4.8).
     try {
       const rpSessionTtl = await resolveSessionTtl(c.env, getTenantIdFromContext(c), 'default');
-      const newSession = (await sessionStore.createSessionRpc(
-        crypto.randomUUID(), // Generate new session ID
-        session.userId,
-        rpSessionTtl.seconds,
-        {
+      const derived = await createDerivedSession(sessionStore, {
+        sessionId: crypto.randomUUID(), // Generate new session ID
+        userId: session.userId,
+        ttlSeconds: rpSessionTtl.seconds,
+        data: {
           ...getSessionClientMetadata(c.req.raw),
           rpOrigin: normalizedRpOrigin,
           parentSessionId: session.id,
         },
-        getTenantIdFromContext(c)
-      )) as Session;
+        tenantId: getTenantIdFromContext(c),
+        boundAtMs: session.revocationBoundAtMs,
+        source: 'session',
+      });
+      if (derived.outcome === 'unavailable') return lifecycleUnavailable(c);
+      if (derived.outcome === 'refused') {
+        return c.json(
+          {
+            error: 'session_expired',
+            error_description: 'Original session is no longer valid',
+          },
+          401
+        );
+      }
+      const newSession = derived.session;
       if (newSession.id === session.id) throw new Error('RP session reused OP session');
       return c.json({
         session_id: newSession.id,

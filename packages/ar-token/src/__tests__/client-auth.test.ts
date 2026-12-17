@@ -234,6 +234,9 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
       return sub && mapped.ok ? { ok: true as const, claims: { ...mapped.claims, sub } } : mapped;
     },
     ensureAccountAuthenticationState: mocks.mockEnsureAccountAuthenticationState,
+    // A0 grant admission: allowed with no epoch; Tier 2 reads no epoch (bound 1).
+    admitGrant: vi.fn(async () => ({ outcome: 'allow', revokedAfterMs: null })),
+    tier2BoundMs: vi.fn(async () => ({ kind: 'bound', ms: 1 })),
     findCanonicalAccountAuthenticationState: vi.fn(async (_adapter, _tenantId, userId) => ({
       userId,
       accountType: 'user',
@@ -1853,7 +1856,8 @@ describe('Client Authentication Tests', () => {
         expect.anything(),
         expect.any(String),
         expect.any(Number),
-        'RS256'
+        'RS256',
+        expect.objectContaining({ tokenFamily: expect.anything() as unknown })
       );
       const paths = fetch.mock.calls.map(([request]) => new URL((request as Request).url).pathname);
       expect(paths).toContain('/mark-token-issued');
@@ -2523,7 +2527,8 @@ describe('Client Authentication Tests', () => {
           expect.anything(),
           expect.any(String),
           expect.any(Number),
-          expect.any(String)
+          expect.any(String),
+          expect.objectContaining({ tokenFamily: expect.anything() as unknown })
         );
       });
 
@@ -2545,7 +2550,8 @@ describe('Client Authentication Tests', () => {
           expect.anything(),
           expect.any(String),
           expect.any(Number),
-          expect.any(String)
+          expect.any(String),
+          expect.objectContaining({ tokenFamily: expect.anything() as unknown })
         );
       });
 
@@ -2917,7 +2923,8 @@ describe('Client Authentication Tests', () => {
         expect.anything(),
         expect.any(String),
         expect.any(Number),
-        expect.any(String)
+        expect.any(String),
+        expect.objectContaining({ tokenFamily: expect.anything() as unknown })
       );
       expect(consumeArtifactRpcMock).toHaveBeenCalledWith({
         id: 'direct_auth:direct-artifact-001',
@@ -3111,7 +3118,8 @@ describe('Client Authentication Tests', () => {
         expect.anything(),
         expect.any(String),
         expect.any(Number),
-        expect.any(String)
+        expect.any(String),
+        expect.objectContaining({ tokenFamily: expect.anything() as unknown })
       );
       expect(mocks.mockCreateRefreshToken).not.toHaveBeenCalled();
     });
@@ -3428,7 +3436,8 @@ describe('Client Authentication Tests', () => {
         expect.anything(),
         expect.any(String),
         expect.any(Number),
-        'RS256'
+        'RS256',
+        expect.objectContaining({ tokenFamily: expect.anything() as unknown })
       );
     });
 
@@ -6665,7 +6674,8 @@ describe('Client Authentication Tests', () => {
         expect.any(String),
         expect.any(Number),
         expect.any(String),
-        expect.any(Number)
+        expect.any(Number),
+        expect.objectContaining({ tokenFamily: expect.anything() as unknown })
       );
     });
 
@@ -7111,7 +7121,8 @@ describe('Client Authentication Tests', () => {
         expect.anything(),
         expect.any(String),
         expect.any(Number),
-        expect.any(String)
+        expect.any(String),
+        expect.objectContaining({ tokenFamily: expect.anything() as unknown })
       );
     });
 
@@ -7134,7 +7145,8 @@ describe('Client Authentication Tests', () => {
         expect.anything(),
         expect.any(String),
         expect.any(Number),
-        expect.any(String)
+        expect.any(String),
+        expect.objectContaining({ tokenFamily: expect.anything() as unknown })
       );
     });
 
@@ -7490,7 +7502,8 @@ describe('Client Authentication Tests', () => {
         expect.anything(),
         expect.any(String),
         1800,
-        expect.any(String)
+        expect.any(String),
+        expect.objectContaining({ tokenFamily: expect.anything() as unknown })
       );
     });
 
@@ -7663,7 +7676,8 @@ describe('Client Authentication Tests', () => {
         expect.anything(),
         expect.any(String),
         600,
-        expect.any(String)
+        expect.any(String),
+        expect.objectContaining({ tokenFamily: expect.anything() as unknown })
       );
     });
 
@@ -7718,7 +7732,8 @@ describe('Client Authentication Tests', () => {
         expect.anything(),
         expect.any(String),
         expect.any(Number),
-        expect.any(String)
+        expect.any(String),
+        expect.objectContaining({ tokenFamily: expect.anything() as unknown })
       );
     });
 
@@ -7898,7 +7913,8 @@ describe('Client Authentication Tests', () => {
         expect.anything(),
         expect.any(String),
         600,
-        expect.any(String)
+        expect.any(String),
+        expect.objectContaining({ tokenFamily: expect.anything() as unknown })
       );
     });
 
@@ -8017,7 +8033,8 @@ describe('Client Authentication Tests', () => {
         expect.anything(),
         expect.any(String),
         600,
-        expect.any(String)
+        expect.any(String),
+        expect.objectContaining({ tokenFamily: expect.anything() as unknown })
       );
     });
 
@@ -8107,7 +8124,8 @@ describe('Client Authentication Tests', () => {
         expect.anything(),
         expect.any(String),
         600,
-        expect.any(String)
+        expect.any(String),
+        expect.objectContaining({ tokenFamily: expect.anything() as unknown })
       );
     });
 
@@ -8170,7 +8188,8 @@ describe('Client Authentication Tests', () => {
         expect.anything(),
         expect.any(String),
         600,
-        expect.any(String)
+        expect.any(String),
+        expect.objectContaining({ tokenFamily: expect.anything() as unknown })
       );
     });
 
@@ -8232,7 +8251,8 @@ describe('Client Authentication Tests', () => {
         expect.anything(),
         expect.any(String),
         600,
-        expect.any(String)
+        expect.any(String),
+        expect.objectContaining({ tokenFamily: expect.anything() as unknown })
       );
     });
 
@@ -8468,7 +8488,8 @@ describe('Client Authentication Tests', () => {
         expect.anything(),
         expect.any(String),
         expect.any(Number),
-        expect.any(String)
+        expect.any(String),
+        expect.objectContaining({ tokenFamily: expect.anything() as unknown })
       );
     });
 

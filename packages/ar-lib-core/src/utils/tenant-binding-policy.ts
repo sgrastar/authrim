@@ -182,8 +182,21 @@ export async function validateTenantRequestBinding(
   env: Partial<Env>,
   tenantId: string
 ): Promise<boolean> {
+  return (await evaluateTenantRequestBinding(request, kv, env, tenantId)).allowed;
+}
+
+/**
+ * validateTenantRequestBinding, with the policy it read (kept on the request context so later
+ * steps can use it without another read).
+ */
+export async function evaluateTenantRequestBinding(
+  request: Request,
+  kv: KVNamespace | undefined,
+  env: Partial<Env>,
+  tenantId: string
+): Promise<{ allowed: boolean; policy: TenantBindingPolicy }> {
   const policy = await getTenantBindingPolicy(kv, env, tenantId);
-  return requestMatchesBindingPolicy(policy, request, env, tenantId);
+  return { allowed: requestMatchesBindingPolicy(policy, request, env, tenantId), policy };
 }
 
 /**

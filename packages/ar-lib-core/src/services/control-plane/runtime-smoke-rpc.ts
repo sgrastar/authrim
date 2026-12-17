@@ -10,6 +10,7 @@ import {
   buildReadShardMetadataQuery,
   parseShardMetadataCoordinationRow,
 } from './coordination-state';
+import { encodeInternalSignedStateClaims } from '../../utils/internal-signed-state';
 
 export const RUNTIME_SMOKE_JWS_TYPE = 'authrim-smoke-rpc+jws';
 export const RUNTIME_SMOKE_TTL_SECONDS = 30;
@@ -314,7 +315,7 @@ export async function signRuntimeSmokeRequest(input: {
   } catch {
     throw new Error('runtime_smoke_private_jwk_import_failed');
   }
-  return new CompactSign(new TextEncoder().encode(JSON.stringify(claims)))
+  return new CompactSign(encodeInternalSignedStateClaims(claims))
     .setProtectedHeader({ alg: 'EdDSA', typ: RUNTIME_SMOKE_JWS_TYPE, kid: keyId })
     .sign(key);
 }

@@ -3191,7 +3191,12 @@ describe('Settings API v2', () => {
       });
 
       it('never accepts refresh_token for Token Exchange, and only https ID-JAG issuers', async () => {
-        const { app, mockEnv } = createTestApp({ kv: createMockKV() });
+        // The own-issuer check (A0 D17) reads the tenant's primary custom domain: none, cached.
+        const { app, mockEnv } = createTestApp({
+          kv: createMockKV({
+            'v1:tenant-primary-vanity-domain:tenant_123': '__authrim_no_primary_vanity_domain__',
+          }),
+        });
         for (const url of [
           '/api/admin/platform/settings/tokens',
           '/api/admin/tenants/tenant_123/settings/tokens',
@@ -3216,6 +3221,123 @@ describe('Settings API v2', () => {
           });
           expect(res.status, url).toBe(200);
         }
+      });
+
+      describe('A0 D17: ID-JAG issuers that name this deployment (M38 a, b)', () => {
+        const TENANT_URL = '/api/admin/tenants/tenant_123/settings/tokens';
+        const PLATFORM_URL = '/api/admin/platform/settings/tokens';
+        const noVanity = {
+          'v1:tenant-primary-vanity-domain:tenant_123': '__authrim_no_primary_vanity_domain__',
+        };
+
+        /** A database whose tenant registry lists `ids` (or fails to read). */
+        function registryDB(ids: string[], fail = false): D1Database {
+          return {
+            prepare: vi.fn().mockImplementation((sql: string) => {
+              const statement = {
+                bind: vi.fn(() => statement),
+                run: vi.fn().mockResolvedValue({ success: true }),
+                all: vi.fn(async () => {
+                  if (!sql.includes('FROM tenants')) return { results: [] };
+                  if (fail) throw new Error('registry down');
+                  return { results: ids.map((id) => ({ id })) };
+                }),
+                first: vi.fn().mockResolvedValue(null),
+              };
+              return statement;
+            }),
+            batch: vi.fn(),
+            dump: vi.fn(),
+            exec: vi.fn(),
+          } as unknown as D1Database;
+        }
+
+        async function save(
+          url: string,
+          issuers: string[],
+          options: { ids?: string[]; fail?: boolean; kv?: Record<string, string> } = {}
+        ) {
+          const { app, mockEnv } = createTestApp({
+            kv: createMockKV(options.kv ?? noVanity),
+            db: registryDB(options.ids ?? ['tenant_123', 'tenant_other'], options.fail),
+          });
+          const res = await patchAt(app, mockEnv, url, {
+            'tokens.id_jag_allowed_issuers': issuers,
+          });
+          const body: Record<string, unknown> = await res.json();
+          return { status: res.status, body };
+        }
+
+        it.each([
+          ["this tenant's canonical issuer", 'https://tenant_123.example.com'],
+          [
+            'the same issuer in another case, with a trailing slash',
+            'HTTPS://Tenant_123.Example.com/',
+          ],
+          ["this tenant's admin agent issuer", 'https://tenant_123.example.com/oauth/admin-agent'],
+          ["a registered tenant's canonical issuer", 'https://tenant_other.example.com'],
+          ["a registered tenant's VCI issuer", 'https://tenant_other.example.com/vci'],
+        ])('refuses %s (a)', async (_label, issuer) => {
+          const result = await save(TENANT_URL, ['https://idp.example.org', issuer]);
+          expect(result.status).toBe(400);
+          expect(result.body).toMatchObject({ error: 'own_issuer_not_allowed', issuer });
+        });
+
+        it("refuses a registered tenant's canonical issuer at the platform too", async () => {
+          const result = await save(PLATFORM_URL, ['https://tenant_other.example.com']);
+          expect(result.status).toBe(400);
+          expect(result.body.error).toBe('own_issuer_not_allowed');
+        });
+
+        it.each([
+          ['an unregistered candidate under BASE_DOMAIN', 'https://no-such-tenant.example.com'],
+          ['an external IdP on a one-label host under BASE_DOMAIN', 'https://login.example.com'],
+          ["another tenant's custom issuer", 'https://login.customer-domain.example'],
+          ['a former alias, which the check cannot know', 'https://old-alias.example'],
+        ])('saves %s (b)', async (_label, issuer) => {
+          expect((await save(TENANT_URL, [issuer])).status).toBe(200);
+        });
+
+        it('answers 503 when the tenant registry or the custom domain cannot be read', async () => {
+          for (const options of [{ fail: true }, { kv: {} }]) {
+            const result = await save(TENANT_URL, ['https://idp.example.org'], options);
+            expect(result.status, JSON.stringify(options)).toBe(503);
+            expect(result.body.error).toBe('own_issuer_check_unavailable');
+          }
+        });
+
+        it('reads nothing when the save does not set the ID-JAG issuers', async () => {
+          const { app, mockEnv } = createTestApp({
+            kv: createMockKV(),
+            db: registryDB([], true),
+          });
+          const res = await patchAt(app, mockEnv, TENANT_URL, {
+            'tokens.exchange_allowed_subject_token_types': 'access_token',
+          });
+          expect(res.status).toBe(200);
+        });
+
+        it('saves another tokens change over an already-saved list it would refuse, without a read', async () => {
+          // No vanity cache and a failing registry: any read would answer 503.
+          const { app, mockEnv } = createTestApp({
+            kv: createMockKV({
+              'settings:tenant:tenant_123:tokens': JSON.stringify({
+                'tokens.id_jag_allowed_issuers': ['https://tenant_123.example.com'],
+              }),
+            }),
+            db: registryDB(['tenant_123'], true),
+          });
+          const res = await patchAt(app, mockEnv, TENANT_URL, {
+            'tokens.exchange_allowed_subject_token_types': 'access_token',
+          });
+          expect(res.status).toBe(200);
+          const saved = JSON.parse(
+            (await mockEnv.AUTHRIM_CONFIG!.get('settings:tenant:tenant_123:tokens')) ?? '{}'
+          ) as Record<string, unknown>;
+          expect(saved['tokens.id_jag_allowed_issuers']).toEqual([
+            'https://tenant_123.example.com',
+          ]);
+        });
       });
 
       it('accepts only usable signing algorithm lists and DPoP nonce choices', async () => {

@@ -798,7 +798,9 @@ describe('SessionStore', () => {
       'user_123',
       expect.any(Number), // ttl
       { amr: ['pwd'] },
-      'default'
+      'default',
+      // Today's registration, declared (the bound input contract).
+      { kind: 'unchanged', path: 'storage-adapter:create' }
     );
     getSessionStoreForNewSessionSpy.mockRestore();
   });

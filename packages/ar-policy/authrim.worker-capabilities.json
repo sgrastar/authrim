@@ -62,6 +62,11 @@
       "required": true
     },
     {
+      "name": "SESSION_REVOCATION_STORE",
+      "kind": "durable_object_namespace",
+      "required": true
+    },
+    {
       "name": "PLUGIN_RUNNER",
       "kind": "service",
       "required": true,

@@ -281,13 +281,41 @@ export function coreLifecycleToAdopt(snapshot: CoreLifecycleSnapshot): {
   };
 }
 
-/** A new transition's version: past now, Core's recorded one and the auth state's. */
+/** What the revoking-epoch rule reads from an authentication state. */
+export interface RevocationEpochState {
+  revokedAfterMs: number | null;
+  lastLoginAtMs: number | null;
+}
+
+/**
+ * The epoch a revoking move sets (a denying lifecycle apply or adoption, a revoke-all), with no
+ * clock term. Every bound handed out before the move is at or below it:
+ * - an epoch-relative bound (Tier 2, or a clamped clock-derived one) is at most prev + 1;
+ * - a registered or reserved bound is at most the watermark `lastLoginAtMs`.
+ * `versionMs` keeps the epoch at or past the transition version, as before.
+ */
+export function nextRevocationEpoch(state: RevocationEpochState, versionMs: number): number {
+  return Math.max((state.revokedAfterMs ?? 0) + 2, (state.lastLoginAtMs ?? 0) + 1, versionMs);
+}
+
+/**
+ * A new transition's version: past now, Core's recorded one, the auth state's, and the auth
+ * state's epoch and watermark (so a new denying transition is never read as already settled by an
+ * epoch that a revoke-all or a bound ahead of the clock moved past the clock).
+ */
 export function nextTransitionVersion(
   nowMs: number,
   coreVersionMs: number | null,
-  authVersionMs: number | null
+  authVersionMs: number | null,
+  authState?: RevocationEpochState | null
 ): number {
-  return Math.max(nowMs, (coreVersionMs ?? 0) + 1, (authVersionMs ?? 0) + 1);
+  return Math.max(
+    nowMs,
+    (coreVersionMs ?? 0) + 1,
+    (authVersionMs ?? 0) + 1,
+    (authState?.revokedAfterMs ?? 0) + 2,
+    (authState?.lastLoginAtMs ?? 0) + 1
+  );
 }
 
 export interface LifecycleTransitionRequest {

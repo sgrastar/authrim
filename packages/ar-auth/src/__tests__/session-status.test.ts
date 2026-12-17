@@ -492,6 +492,7 @@ describe('ITP session token lifecycle', () => {
       userId: 'user_123',
       createdAt: 1700000000000,
       expiresAt: 1700003600000,
+      revocationBoundAtMs: 1700000000000,
       data: {},
     });
     mocks.sessionStore.createSessionRpc.mockResolvedValue({
@@ -499,6 +500,8 @@ describe('ITP session token lifecycle', () => {
       userId: 'user_123',
       createdAt: 1700000000000,
       expiresAt: 1700001800000,
+      revocationBoundAtMs: 1700000000000,
+      boundContract: 'v1',
       data: {},
     });
     const { verifySessionTokenHandler } = await import('../session-management');
@@ -528,7 +531,8 @@ describe('ITP session token lifecycle', () => {
         rpOrigin: 'https://rp.example.com',
         parentSessionId: '0_session_123',
       },
-      'default'
+      'default',
+      { kind: 'derived', boundAtMs: 1700000000000, source: 'session' }
     );
   });
 

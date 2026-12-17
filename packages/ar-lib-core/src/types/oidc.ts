@@ -683,6 +683,22 @@ export interface RefreshTokenData {
   family_release_approval?: string[];
   /** The sub the grant's ID token carried; a refresh must give the same one (OIDC Core 12.2). */
   family_issued_subject?: string;
+  /** The JWT ID the family was issued with (its `fid`); absent for older families. */
+  family_first_jti?: string;
+  /** The family's rotation version. */
+  family_version?: number;
+  /**
+   * The provenance of the family's grant bound; absent for an account family stored before A0,
+   * `'non_account'` for an admin-agent family (no bound, ever).
+   */
+  family_bound_source?:
+    | import('../durable-objects/refresh-family-bound').FamilyBoundSource
+    | 'non_account';
+  /**
+   * The family's grant bound: a number, `'none'` when it has none (a pre-A0 or `store_unbounded`
+   * family), or `'malformed'` (refused with `invalid_grant`).
+   */
+  family_revocation_bound_at_ms?: number | 'none' | 'malformed';
 }
 
 /**

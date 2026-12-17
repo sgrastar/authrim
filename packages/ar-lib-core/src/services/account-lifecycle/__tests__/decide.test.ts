@@ -289,7 +289,8 @@ describe('the authentication state adopting Core', () => {
       lifecycle: 'suspended',
       lifecycleVersionMs: 60,
       lifecycleOperationId: 'op-s',
-      revokedAfterMs: 70,
+      // Past the watermark (nextRevocationEpoch): a bound registered at 70 is overtaken.
+      revokedAfterMs: 71,
     });
   });
 

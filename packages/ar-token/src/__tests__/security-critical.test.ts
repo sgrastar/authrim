@@ -273,6 +273,9 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
         : Promise.resolve(override as Awaited<ReturnType<typeof actual.loadClientContractCached>>);
     },
     ensureAccountAuthenticationState: vi.fn(async () => ({ lifecycle: 'active' })),
+    // A0 grant admission: allowed with no epoch; Tier 2 reads no epoch (bound 1).
+    admitGrant: vi.fn(async () => ({ outcome: 'allow', revokedAfterMs: null })),
+    tier2BoundMs: vi.fn(async () => ({ kind: 'bound', ms: 1 })),
     findCanonicalAccountAuthenticationState: vi.fn(async (_adapter, _tenantId, userId) => ({
       userId,
       accountType: 'user',
@@ -662,7 +665,8 @@ describe('Security-Critical Tests', () => {
         expect.anything(),
         'oidc-es256-token',
         expect.any(Number),
-        'ES256'
+        'ES256',
+        expect.objectContaining({ tokenFamily: expect.anything() as unknown })
       );
     });
 
@@ -794,7 +798,8 @@ describe('Security-Critical Tests', () => {
         expect.anything(),
         expect.any(String),
         600,
-        expect.any(String)
+        expect.any(String),
+        expect.objectContaining({ tokenFamily: expect.anything() as unknown })
       );
       const body = await parseJsonResponse<{ expires_in: number }>(response);
       expect(body.expires_in).toBe(3600);
@@ -849,7 +854,8 @@ describe('Security-Critical Tests', () => {
         expect.anything(),
         'oidc-ps256-tenant',
         expect.any(Number),
-        'PS256'
+        'PS256',
+        expect.objectContaining({ tokenFamily: expect.anything() as unknown })
       );
     });
 
@@ -1018,7 +1024,8 @@ describe('Security-Critical Tests', () => {
         expect.anything(),
         expect.anything(),
         expect.anything(),
-        expect.anything()
+        expect.anything(),
+        expect.objectContaining({ tokenFamily: expect.anything() as unknown })
       );
     });
 
@@ -2921,7 +2928,8 @@ describe('Security-Critical Tests', () => {
           expect.anything(),
           expect.anything(),
           expect.anything(),
-          expect.anything()
+          expect.anything(),
+          expect.objectContaining({ tokenFamily: expect.anything() as unknown })
         );
       });
 
@@ -3043,7 +3051,8 @@ describe('Security-Critical Tests', () => {
         expect.anything(),
         expect.anything(),
         expect.anything(),
-        expect.anything()
+        expect.anything(),
+        expect.objectContaining({ tokenFamily: expect.anything() as unknown })
       );
     });
 
@@ -3086,7 +3095,8 @@ describe('Security-Critical Tests', () => {
         expect.anything(),
         expect.anything(),
         expect.anything(),
-        expect.anything()
+        expect.anything(),
+        expect.objectContaining({ tokenFamily: expect.anything() as unknown })
       );
     });
 
@@ -4423,7 +4433,8 @@ describe('Security-Critical Tests', () => {
             expect.anything(),
             1234,
             expect.anything(),
-            expect.anything()
+            expect.anything(),
+            expect.objectContaining({ tokenFamily: expect.anything() as unknown })
           );
         });
 

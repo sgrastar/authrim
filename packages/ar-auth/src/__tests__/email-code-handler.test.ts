@@ -1208,7 +1208,8 @@ describe('email code handlers through HTTP', () => {
         'user-1',
         86_400,
         expect.objectContaining({ email: 'user@example.com', amr: ['otp'] }),
-        'tenant-1'
+        'tenant-1',
+        { kind: 'unchanged', path: 'email-code:verify' }
       );
       expect(response.headers.get('set-cookie')).toContain('authrim_otp_session=;');
       expect(response.headers.get('set-cookie')).toContain('authrim_session=session-1');
@@ -1399,7 +1400,8 @@ describe('email code handlers through HTTP', () => {
         'user-1',
         expect.any(Number),
         expect.objectContaining({ email: 'user@example.com', amr: ['otp'] }),
-        'tenant-1'
+        'tenant-1',
+        { kind: 'unchanged', path: 'email-code:verify' }
       );
     });
 

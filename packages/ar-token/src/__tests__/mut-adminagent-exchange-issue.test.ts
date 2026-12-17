@@ -186,7 +186,8 @@ describe('Mode B token exchange: issued token', () => {
       {},
       'kid-1',
       300,
-      anyString()
+      anyString(),
+      expect.objectContaining({ tokenFamily: expect.anything() as unknown })
     );
     const accessJti = callArg<unknown>(mocks.createAccessToken, 4);
     expect(mocks.writeAudit).toHaveBeenCalledWith({

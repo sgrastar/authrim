@@ -131,6 +131,8 @@ vi.mock('@authrim/ar-lib-core', async () => ({
     redirectUrl: '/',
     behavior: 'home',
   }),
+  // A0: a bridge code is Tier 2 (the store answers the bound of today's epoch).
+  tier2CodeBound: vi.fn(async () => ({ kind: 'bound', ms: 1_800_000_000_004 })),
 }));
 
 import { handleHandoffFinalize, handleHandoffVerify } from '../handlers/handoff';
@@ -353,6 +355,7 @@ describe('handleHandoffVerify', () => {
     expect(mocks.createSessionRpc).not.toHaveBeenCalled();
     expect(mocks.storeCodeRpc).toHaveBeenCalledWith(
       expect.objectContaining({
+        bound: { kind: 'bound', ms: 1_800_000_000_004 },
         code: result.direct_auth_artifact,
         codeChallenge: 'a'.repeat(43),
         codeChallengeMethod: 'S256',
@@ -463,7 +466,8 @@ describe('handleHandoffVerify', () => {
         token_type: 'DPoP',
         cnf: { jkt: 'jkt-123' },
       }),
-      'tenant-123'
+      'tenant-123',
+      { kind: 'unchanged', path: 'bridge:handoff' }
     );
   });
 
@@ -490,7 +494,8 @@ describe('handleHandoffVerify', () => {
         reauth_proven_amr: ['external_idp'],
         reauth_proven_at: 1_700_000_000_000,
       }),
-      'tenant-123'
+      'tenant-123',
+      { kind: 'unchanged', path: 'bridge:handoff' }
     );
   });
 
@@ -736,7 +741,8 @@ describe('handleHandoffVerify', () => {
       expect.objectContaining({
         token_type: 'Cookie',
       }),
-      'tenant-123'
+      'tenant-123',
+      { kind: 'unchanged', path: 'bridge:handoff' }
     );
     expect(mocks.createSessionRpc.mock.calls.at(-1)?.[3]).not.toHaveProperty('cnf');
   });
@@ -765,7 +771,8 @@ describe('handleHandoffVerify', () => {
       expect.objectContaining({
         token_type: 'Cookie',
       }),
-      'tenant-123'
+      'tenant-123',
+      { kind: 'unchanged', path: 'bridge:handoff' }
     );
   });
 

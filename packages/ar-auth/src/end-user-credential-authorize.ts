@@ -116,6 +116,11 @@ export interface EndUserCredentialAuthorizeInput {
   /** The signed-in user (`sub`), the session that proved it and when (seconds). */
   userId: string;
   sessionId: string | undefined;
+  /**
+   * The grant bound of that session (A0 Tier 1), carried unchanged into the code. Absent for a
+   * session without one: the code then has no bound and the token endpoint refuses it.
+   */
+  sessionGrantBound?: number;
   authTime: number | undefined;
   isGuestSession: boolean;
   /** The wallet type's name on the allowlist, shown on the consent screen. */
@@ -411,6 +416,9 @@ export async function handleEndUserCredentialAuthorize(
       policyRevision: prepared.policyRevision,
       consentId: confirmed.consent_id,
       ...(input.pushedSignedRequest ? { pushedSignedRequest: true } : {}),
+      ...(input.sessionGrantBound !== undefined
+        ? { bound: { kind: 'bound', ms: input.sessionGrantBound } }
+        : {}),
     });
   } catch (error) {
     log.error('Credential authorization code could not be issued', {}, error as Error);

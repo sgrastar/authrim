@@ -153,7 +153,8 @@ describe('Admin Agent refresh: issued tokens', () => {
       {},
       'kid-1',
       900,
-      anyString()
+      anyString(),
+      expect.objectContaining({ tokenFamily: expect.anything() as unknown })
     );
     expect(mocks.createRefreshToken).toHaveBeenCalledWith(
       {
@@ -175,7 +176,8 @@ describe('Admin Agent refresh: issued tokens', () => {
       'kid-1',
       600000,
       'rt_rotated',
-      2
+      2,
+      expect.objectContaining({ tokenFamily: expect.anything() as unknown })
     );
     expect(mocks.writeAudit).toHaveBeenCalledWith({
       id: matching(/^audit_/u),

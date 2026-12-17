@@ -39,6 +39,12 @@ import {
   type ApprovalRedactionLevel,
   verifyToken,
   getClientCached,
+  admitPresentedAccessToken,
+  presentedAccountFromUserId,
+  classifyGrantSubject,
+  grantBoundMs,
+  openGrantSubjectAccount,
+  verifiedProtectedHeader,
 } from '@authrim/ar-lib-core';
 import { getTenantIdFromContext } from '@authrim/ar-lib-core';
 
@@ -890,7 +896,46 @@ async function verifyProtectedCustomerProfileToken(input: {
       false
   )
     throw new Error('Invalid token client');
+  await admitProtectedCustomerProfileGrant(input.c.env, tenantId, payload);
   return payload;
+}
+
+/**
+ * A0 (§4.3): a marked account token is admitted against its account's revocation epoch, also when
+ * its elevation policy allows offline verification. Read from the header and payload verifyToken
+ * parsed; an unmarked token takes no read. A refusal or an unreadable state throws, which the
+ * downstream grant middleware treats as no offline decision (the online check, when configured,
+ * applies the same admission; otherwise the request is denied).
+ */
+async function admitProtectedCustomerProfileGrant(
+  env: Env,
+  tenantId: string,
+  payload: Record<string, unknown>
+): Promise<void> {
+  const verifiedHeader = verifiedProtectedHeader(payload);
+  if (verifiedHeader === undefined) return;
+  const header: Readonly<Record<string, unknown>> = verifiedHeader;
+  if (grantBoundMs(header, payload) === 'unmarked') return;
+  // The account the token names: its sealed reference opened when it carries one, else its sub
+  // (as the shared introspector resolves it).
+  let accountUserId: string | null = typeof payload.sub === 'string' ? payload.sub : null;
+  if (
+    payload[SUBJECT_REFERENCE_CLAIM] !== undefined &&
+    classifyGrantSubject(payload).class === 'account'
+  ) {
+    const account = await openGrantSubjectAccount(env, tenantId, payload);
+    if (account.kind === 'unavailable') throw new Error('grant_admission_unavailable');
+    if (account.kind === 'deny') throw new Error('grant_subject_invalid');
+    accountUserId = account.userId;
+  }
+  const admission = await admitPresentedAccessToken(env, {
+    tenantId,
+    header,
+    payload,
+    account: presentedAccountFromUserId(accountUserId),
+  });
+  if (admission.outcome === 'unavailable') throw new Error('grant_admission_unavailable');
+  if (admission.outcome === 'deny') throw new Error(`grant_admission_${admission.reason}`);
 }
 
 async function introspectProtectedCustomerProfileToken(input: {

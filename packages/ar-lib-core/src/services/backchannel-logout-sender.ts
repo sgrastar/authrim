@@ -29,6 +29,7 @@ import type {
 } from '../types/logout';
 import type { SessionClientWithDetails } from '../repositories/core/session-client';
 import { createLogger } from '../utils/logger';
+import { ownProtectedHeader, type TokenFamilyEnv } from '../utils/token-family';
 import { readResponseTextPreview, safeFetch } from '../utils/url-security';
 
 const log = createLogger().module('BACKCHANNEL-LOGOUT');
@@ -66,7 +67,8 @@ export interface CreateLogoutTokenParams {
 export async function createLogoutToken(
   params: CreateLogoutTokenParams,
   privateKey: CryptoKey,
-  kid: string
+  kid: string,
+  signing: { tokenFamily?: TokenFamilyEnv } = {}
 ): Promise<string> {
   const now = Math.floor(Date.now() / 1000);
   const jti = crypto.randomUUID();
@@ -99,7 +101,7 @@ export async function createLogoutToken(
 
   // Sign the token (RS256 only, 'none' is not allowed)
   const token = await new SignJWT(claims as unknown as Record<string, unknown>)
-    .setProtectedHeader({ alg: 'RS256', typ: 'JWT', kid })
+    .setProtectedHeader(ownProtectedHeader(signing.tokenFamily, { alg: 'RS256', typ: 'JWT', kid }))
     .sign(privateKey);
 
   return token;

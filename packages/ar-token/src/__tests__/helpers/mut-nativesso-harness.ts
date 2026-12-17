@@ -68,6 +68,8 @@ export function createHarnessMocks() {
     mockCreateRefreshToken: vi
       .fn()
       .mockResolvedValue({ token: 'mock-refresh-token', jti: 'rt-jti-001' }),
+    // A0 Tier 2: the epoch read is not wired in these tests (as before: unmarked).
+    mockTier2BoundMs: vi.fn().mockResolvedValue({ kind: 'unmarked' }),
     mockVerifyToken: vi.fn().mockResolvedValue({ valid: true, payload: {} }),
     mockParseToken: vi.fn().mockReturnValue({}),
     mockParseTokenHeader: vi.fn().mockReturnValue({ alg: 'RS256', kid: 'test-kid' }),
@@ -232,6 +234,7 @@ export function arLibCoreMock(actual: ArLibCore, mocks: HarnessMocks) {
     }),
     getChallengeStoreByChallengeId: mocks.mockGetChallengeStoreByChallengeId,
     createAccessToken: mocks.mockCreateAccessToken,
+    tier2BoundMs: mocks.mockTier2BoundMs,
     createIDToken: mocks.mockCreateIDToken,
     createRefreshToken: mocks.mockCreateRefreshToken,
     verifyToken: mocks.mockVerifyToken,
@@ -324,6 +327,7 @@ export function resetHarnessMocks(mocks: HarnessMocks): void {
   });
 
   // Reset token operation mocks
+  mocks.mockTier2BoundMs.mockReset().mockResolvedValue({ kind: 'unmarked' });
   mocks.mockCreateAccessToken
     .mockReset()
     .mockResolvedValue({ token: 'mock-access-token', jti: 'at-jti-001' });

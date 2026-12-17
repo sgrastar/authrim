@@ -192,6 +192,8 @@ export const RESERVED_CLAIMS = [
   // What a wallet grant is for and whose sign-in produced it: written by the token endpoint only.
   'authrim_grant_purpose',
   'authrim_grant_subject_type',
+  // An access token's grant bound (ms): written by the token signer only, with its header marker.
+  'authrim_grant_bound_ms',
   // What the end user consented to (identity purpose): written by the token endpoint only.
   'authrim_end_user_grant',
   'original_issuer',

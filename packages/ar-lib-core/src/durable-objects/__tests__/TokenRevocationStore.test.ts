@@ -527,7 +527,7 @@ describe('TokenRevocationStore', () => {
     });
   });
 
-  describe('retention of a repeated revocation (characterization, AWS portability P1)', () => {
+  describe('retention of a repeated revocation (max-expiry-v1)', () => {
     const post = (path: string, body: unknown) =>
       store.fetch(
         new Request(`http://localhost${path}`, {
@@ -545,17 +545,71 @@ describe('TokenRevocationStore', () => {
         }>()
       ).revoked;
 
-    it('the expiry of the LAST revoke wins and is counted from that call: a shorter ttl shortens the retention', async () => {
-      expect((await post('/revoke', { jti: 'jti-x', ttl: 3600 })).status).toBe(201);
-      expect(await check('jti-x')).toBe(true);
+    it('a shorter later ttl never shortens a live marker; revokedAt and reason are kept', async () => {
+      const first = await post('/revoke', { jti: 'jti-x', ttl: 3600, reason: 'first' });
+      expect(first.status).toBe(201);
+      const firstAck = await first.json<{ expiresAt: number }>();
       vi.advanceTimersByTime(1_000_000);
-      // A repeated revoke with a short ttl, 1,000 s after the first one.
-      expect((await post('/revoke', { jti: 'jti-x', ttl: 10 })).status).toBe(201);
-      vi.advanceTimersByTime(9_999);
-      expect(await check('jti-x')).toBe(true);
+      // A legacy-style short write (60 s), 1,000 s after the first one.
+      const second = await post('/revoke', { jti: 'jti-x', ttl: 60, reason: 'second' });
+      expect(await second.json()).toEqual({
+        success: true,
+        semantics: 'max-expiry-v1',
+        expiresAt: firstAck.expiresAt,
+      });
+      vi.advanceTimersByTime(3600 * 1000 - 1_000_000 - 1);
+      const record = await (
+        await store.fetch(new Request('http://localhost/check?jti=jti-x'))
+      ).json<{
+        revoked: boolean;
+        revokedAt: number;
+        reason: string;
+      }>();
+      expect(record).toMatchObject({
+        revoked: true,
+        revokedAt: new Date('2024-01-01T00:00:00Z').getTime(),
+        reason: 'first',
+      });
       vi.advanceTimersByTime(1);
-      // Today the longer retention (3,600 s from the first call) is gone.
       expect(await check('jti-x')).toBe(false);
+    });
+
+    it('a shorter bulk write never shortens a live marker and acknowledges per JTI', async () => {
+      expect((await post('/revoke', { jti: 'jti-long', ttl: 3600 })).status).toBe(201);
+      const now = Date.now();
+      const bulk = await post('/bulk-revoke', {
+        jtis: ['jti-long', 'jti-new'],
+        ttl: 60,
+        reason: 'replay',
+      });
+      expect(bulk.status).toBe(201);
+      expect(await bulk.json()).toEqual({
+        success: true,
+        revoked: 2,
+        semantics: 'max-expiry-v1',
+        expiresAt: { 'jti-long': now + 3600 * 1000, 'jti-new': now + 60 * 1000 },
+      });
+      vi.advanceTimersByTime(61 * 1000);
+      expect(await check('jti-long')).toBe(true);
+      expect(await check('jti-new')).toBe(false);
+    });
+
+    it('an expired marker counts as absent: a new write starts a new marker', async () => {
+      expect((await post('/revoke', { jti: 'jti-z', ttl: 10, reason: 'old' })).status).toBe(201);
+      vi.advanceTimersByTime(20 * 1000);
+      const ack = await (
+        await post('/revoke', { jti: 'jti-z', ttl: 10, reason: 'new' })
+      ).json<{
+        expiresAt: number;
+      }>();
+      expect(ack.expiresAt).toBe(Date.now() + 10 * 1000);
+      const record = await (
+        await store.fetch(new Request('http://localhost/check?jti=jti-z'))
+      ).json<{
+        revokedAt: number;
+        reason: string;
+      }>();
+      expect(record).toMatchObject({ revokedAt: Date.now(), reason: 'new' });
     });
 
     it('a longer ttl extends it', async () => {
@@ -676,7 +730,7 @@ describe('TokenRevocationStore', () => {
         })
       );
 
-      // Second revocation - should update
+      // Second revocation with a longer expiry - updates the reason
       await store.fetch(
         new Request('http://localhost/revoke', {
           method: 'POST',

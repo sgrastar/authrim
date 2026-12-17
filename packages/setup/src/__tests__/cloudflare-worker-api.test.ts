@@ -166,6 +166,21 @@ describe('Worker secret, version and deployment REST helpers', () => {
     });
   });
 
+  it('deploys <env>-ar-lib-core with the immediate Durable Object code update strategy', async () => {
+    install(() => workersApiResult({ id: 'deployment-1' }));
+
+    await createWorkerDeployment('test-ar-lib-core', [
+      { versionId: 'version-new', percentage: 100 },
+    ]);
+    const [call] = api.calls;
+    expect(call?.url.pathname).toBe(
+      `/client/v4/accounts/${TEST_ACCOUNT_ID}/workers/scripts/test-ar-lib-core/deployments`
+    );
+    expect((call?.body as { code_update_strategy?: unknown }).code_update_strategy).toEqual({
+      mode: 'immediate',
+    });
+  });
+
   it('refuses traffic that does not total 100% without sending anything', async () => {
     await expect(
       createWorkerDeployment(WORKER, [{ versionId: 'version-1', percentage: 50 }])

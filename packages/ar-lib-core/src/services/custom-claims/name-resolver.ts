@@ -53,6 +53,7 @@ const STANDARD_CLAIM_NAMES = new Set([
   'authrim_subject_ref',
   'authrim_subject_account',
   'authrim_subject_principal',
+  'authrim_grant_bound_ms',
   'original_issuer',
   // A person's identity assurance: computed from their evidence, never a custom attribute.
   'eduperson_assurance',

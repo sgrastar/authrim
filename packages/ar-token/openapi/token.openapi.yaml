@@ -135,6 +135,30 @@ paths:
         A poll with another client's device_code or auth_req_id answers invalid_grant and changes
         nothing. When the request store cannot record the poll, the response is 503
         temporarily_unavailable.
+        Grant bounds: every grant that issues tokens for an account (an authorization code, a
+        refresh token family, the subject and the actor of a token exchange) carries a grant
+        bound and is admitted against the account's revocation epoch before any token is minted,
+        and admitted again before the response; a refused grant mints nothing. A grant handed out
+        before a later suspension, lock, deletion or revoke-all answers 400 invalid_grant, as do a
+        refresh family created before grant bounds existed once the account has a revocation
+        epoch, a malformed bound, a refused exchange subject or actor (the actor logged as
+        actor_grant_revoked), and the loser of a concurrent redemption of the same authorization
+        code ("Authorization code is already being consumed"; the winner is not revoked). An
+        account state, authentication state or authorization-code store that cannot be read
+        answers 503 temporarily_unavailable. Device code, CIBA, Native SSO, and externally
+        asserted subjects (JWT bearer, external ID-JAG) are Tier 2 and gain no new refusal: their
+        tokens are bound to the account's revocation epoch plus one, and when the authentication
+        state cannot be read they are issued unmarked instead of failing (no 503 for that read).
+        Access tokens issued for an account carry the
+        authrim_grant_bound_ms claim and the authrim_gb protected header parameter; every token
+        this deployment signs carries the authrim_own protected header parameter (its public token
+        family id); no crit parameter is set, so verifiers that do not know them ignore them.
+        Own tokens as assertions: the JWT bearer grant and the ID-JAG subject of a token exchange
+        refuse a token this deployment issued with 400 invalid_grant before its signature is
+        verified, when its protected header carries this deployment's authrim_own marker or its
+        iss exactly equals one of this deployment's own issuers (also with no trusted issuer
+        configured). Use token exchange to derive a token from one of this deployment's own
+        tokens. A deployment without a token family id refuses every Authrim-marked assertion.
       requestBody:
         required: true
         content:

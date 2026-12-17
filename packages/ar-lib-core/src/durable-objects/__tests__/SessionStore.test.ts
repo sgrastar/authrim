@@ -824,10 +824,12 @@ describe('SessionStore', () => {
     it('does not write a rebound session back, and withdraws its new registration', async () => {
       const id = '0_session_race_rebind';
       await create(id);
-      sessionRevocationStub.registerSessionRpc.mockImplementationOnce(async () => {
-        await sessionStore.invalidateSessionRpc(id);
-        return { revokedAfterMs: null, revocationBoundAtMs: Date.now() };
-      });
+      sessionRevocationStub.registerSessionRpc.mockImplementationOnce(
+        async (...args: unknown[]) => {
+          await sessionStore.invalidateSessionRpc(id);
+          return { revokedAfterMs: null, revocationBoundAtMs: args[3] as number };
+        }
+      );
       sessionRevocationStub.unregisterSessionRpc.mockClear();
 
       await expect(sessionStore.updateSessionUserIdRpc(id, 'user_456')).resolves.toBeNull();
@@ -843,9 +845,10 @@ describe('SessionStore', () => {
     it('keeps the index entry of concurrent rebinds to the same user', async () => {
       const id = '0_session_race_rebind_twice';
       await create(id);
-      sessionRevocationStub.registerSessionRpc.mockImplementation(async () => {
+      // A rebind registers in exact mode: the store answers the requested bound.
+      sessionRevocationStub.registerSessionRpc.mockImplementation(async (...args: unknown[]) => {
         await new Promise((resolve) => setTimeout(resolve, 5));
-        return { revokedAfterMs: null, revocationBoundAtMs: Date.now() };
+        return { revokedAfterMs: null, revocationBoundAtMs: args[3] as number };
       });
       sessionRevocationStub.registerSessionRpc.mockClear();
       sessionRevocationStub.unregisterSessionRpc.mockClear();
@@ -1576,6 +1579,201 @@ describe('SessionStore', () => {
       );
       expect(sessionRevocationStub.registerSessionRpc).not.toHaveBeenCalled();
       await expect(sessionStore.getSessionRpc(id)).resolves.toMatchObject({ userId: 'user_123' });
+    });
+  });
+
+  describe('the session bound contract (A0)', () => {
+    const tenantId = 'tenant-a';
+    const echoRequested = () =>
+      sessionRevocationStub.registerSessionRpc.mockImplementation(async (...args: unknown[]) => ({
+        revokedAfterMs: null,
+        revocationBoundAtMs: args[3] as number,
+      }));
+
+    it("keeps today's registration without a bound input or with unchanged, and proves the contract", async () => {
+      echoRequested();
+      for (const [id, bound] of [
+        ['0_bound_absent', undefined],
+        ['0_bound_unchanged', { kind: 'unchanged', path: 'email-code' } as const],
+      ] as const) {
+        sessionRevocationStub.registerSessionRpc.mockClear();
+        const before = Date.now();
+        const session = await sessionStore.createSessionRpc(
+          id,
+          'user_123',
+          3600,
+          undefined,
+          tenantId,
+          bound
+        );
+        expect(session.boundContract).toBe('v1');
+        const call = sessionRevocationStub.registerSessionRpc.mock.calls[0];
+        // Today's call: requested = the storage instant, no mode argument.
+        expect(call).toHaveLength(7);
+        expect(call[3]).toBe(session.createdAt);
+        expect(session.createdAt).toBeGreaterThanOrEqual(before);
+        expect(session.revocationBoundAtMs).toBe(session.createdAt);
+        // The contract is in the RPC answer only, never persisted.
+        expect(await mockState.storage.get(`session:${id}`)).not.toHaveProperty('boundContract');
+      }
+    });
+
+    it('registers a derived bound in exact mode and never raises it', async () => {
+      echoRequested();
+      const boundAtMs = Date.now() + 86_400_000;
+      const session = await sessionStore.createSessionRpc(
+        '0_bound_derived',
+        'user_123',
+        3600,
+        undefined,
+        tenantId,
+        { kind: 'derived', boundAtMs, source: 'artifact' }
+      );
+      const call = sessionRevocationStub.registerSessionRpc.mock.calls[0];
+      expect(call[3]).toBe(boundAtMs);
+      expect(call[7]).toEqual({ mode: 'exact' });
+      expect(session).toMatchObject({ revocationBoundAtMs: boundAtMs, boundContract: 'v1' });
+      // createdAt and expiresAt stay the storage instant.
+      expect(session.expiresAt - session.createdAt).toBe(3600 * 1000);
+      expect(session.createdAt).toBeLessThan(boundAtMs);
+    });
+
+    it('withdraws and refuses when the revocation store answers another bound (old store, epoch)', async () => {
+      const boundAtMs = Date.now() - 1_000;
+      sessionRevocationStub.registerSessionRpc.mockResolvedValue({
+        revokedAfterMs: boundAtMs + 10,
+        revocationBoundAtMs: boundAtMs + 11,
+      });
+      await expect(
+        sessionStore.createSessionRpc('0_bound_moved', 'user_123', 3600, undefined, tenantId, {
+          kind: 'derived',
+          boundAtMs,
+          source: 'session',
+        })
+      ).rejects.toThrow('session_bound_refused');
+      expect(sessionRevocationStub.unregisterSessionRpc).toHaveBeenCalledWith(
+        tenantId,
+        'user_123',
+        'account:user_123',
+        '0_bound_moved'
+      );
+      await expect(mockState.storage.get('session:0_bound_moved')).resolves.toBeUndefined();
+    });
+
+    it('passes a store refusal through and stores nothing', async () => {
+      sessionRevocationStub.registerSessionRpc.mockRejectedValue(
+        new Error('session_bound_refused')
+      );
+      await expect(
+        sessionStore.createSessionRpc('0_bound_refused', 'user_123', 3600, undefined, tenantId, {
+          kind: 'derived',
+          boundAtMs: 5,
+          source: 'session',
+        })
+      ).rejects.toThrow('session_bound_refused');
+      await expect(mockState.storage.get('session:0_bound_refused')).resolves.toBeUndefined();
+    });
+
+    it.each([
+      [
+        'a derived bound that is not a positive safe integer',
+        { kind: 'derived', boundAtMs: 1.5, source: 'artifact' },
+      ],
+      ['a derived bound of 0', { kind: 'derived', boundAtMs: 0, source: 'artifact' }],
+      ['an unknown source', { kind: 'derived', boundAtMs: 5, source: 'clock' }],
+      ['an unchanged input without a path', { kind: 'unchanged' }],
+      ['an unknown kind', { kind: 'max', boundAtMs: 5 }],
+      ['null', null],
+    ])('refuses %s before registering', async (_label, bound) => {
+      await expect(
+        sessionStore.createSessionRpc(
+          '0_bound_invalid',
+          'user_123',
+          3600,
+          undefined,
+          tenantId,
+          bound as never
+        )
+      ).rejects.toThrow('session_bound_input_invalid');
+      expect(sessionRevocationStub.registerSessionRpc).not.toHaveBeenCalled();
+    });
+
+    it('keeps HTTP POST /session as today and refuses a derived input there', async () => {
+      const post = (body: Record<string, unknown>) =>
+        sessionStore.fetch(
+          new Request('http://localhost/session', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ userId: 'user_123', ttl: 3600, tenantId, ...body }),
+          })
+        );
+      const derived = await post({
+        sessionId: '0_http_derived',
+        bound: { kind: 'derived', boundAtMs: 5, source: 'artifact' },
+      });
+      expect(derived.status).toBe(400);
+      expect(sessionRevocationStub.registerSessionRpc).not.toHaveBeenCalled();
+      const unchanged = await post({
+        sessionId: '0_http_unchanged',
+        bound: { kind: 'unchanged', path: 'saml-acs' },
+      });
+      expect(unchanged.status).toBe(201);
+      const body = await unchanged.json<Record<string, unknown>>();
+      expect(body).not.toHaveProperty('boundContract');
+      expect(body).not.toHaveProperty('revocationBoundAtMs');
+    });
+
+    it('rebinds in exact mode with the existing bound, and refuses when it moved', async () => {
+      echoRequested();
+      const created = await sessionStore.createSessionRpc(
+        '0_rebind_exact',
+        'user_123',
+        3600,
+        undefined,
+        tenantId
+      );
+      sessionRevocationStub.registerSessionRpc.mockClear();
+      const rebound = await sessionStore.updateSessionUserIdRpc('0_rebind_exact', 'user_456');
+      const call = sessionRevocationStub.registerSessionRpc.mock.calls[0];
+      expect(call[3]).toBe(created.revocationBoundAtMs);
+      expect(call[7]).toEqual({ mode: 'exact' });
+      expect(rebound).toMatchObject({
+        userId: 'user_456',
+        revocationBoundAtMs: created.revocationBoundAtMs,
+      });
+
+      await sessionStore.createSessionRpc('0_rebind_moved', 'user_123', 3600, undefined, tenantId);
+      sessionRevocationStub.registerSessionRpc.mockImplementation(async (...args: unknown[]) => ({
+        revokedAfterMs: (args[3] as number) + 5,
+        revocationBoundAtMs: (args[3] as number) + 6,
+      }));
+      sessionRevocationStub.unregisterSessionRpc.mockClear();
+      await expect(
+        sessionStore.updateSessionUserIdRpc('0_rebind_moved', 'user_456')
+      ).rejects.toThrow('session_bound_refused');
+      expect(sessionRevocationStub.unregisterSessionRpc).toHaveBeenCalledWith(
+        tenantId,
+        'user_456',
+        'account:user_456',
+        '0_rebind_moved'
+      );
+      await expect(sessionStore.getSessionRpc('0_rebind_moved')).resolves.toMatchObject({
+        userId: 'user_123',
+      });
+    });
+
+    it('never changes the bound on extension', async () => {
+      echoRequested();
+      const created = await sessionStore.createSessionRpc(
+        '0_extend_bound',
+        'user_123',
+        3600,
+        undefined,
+        tenantId,
+        { kind: 'derived', boundAtMs: Date.now() + 1_000, source: 'session' }
+      );
+      const extended = await sessionStore.extendSessionRpc('0_extend_bound', 600);
+      expect(extended?.revocationBoundAtMs).toBe(created.revocationBoundAtMs);
     });
   });
 });

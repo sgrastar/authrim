@@ -82,8 +82,8 @@ const databaseUrl = (globalThis as { process?: { env?: Record<string, string | u
       expect(await a.getAccountStateRpc(...legacy)).toMatchObject({
         lifecycle: 'locked',
         lifecycleVersionMs: 3_001,
-        // Every session issued until the denial landed (now = 4000).
-        revokedAfterMs: 4_000,
+        // nextRevocationEpoch: no epoch, no sign-in, so the version (no caller-sampled now).
+        revokedAfterMs: 3_001,
       });
       await a.adoptCoreLifecycleRpc(...ids, 'deleting', 5_000, 'op-d', 5_000);
       await expect(b.adoptCoreLifecycleRpc(...ids, 'active', 6_000, 'op-x', 6_000)).rejects.toThrow(

@@ -17,6 +17,7 @@ import {
   redirectedError,
   challengeMap,
   seedSession,
+  sessionMap,
   SESSION_ID,
 } from './helpers/mut-authorize-env';
 
@@ -322,6 +323,33 @@ describe('authorize: the fail-closed guard (availability on in the test, no hand
     expect(par._consumeRequestRpc).not.toHaveBeenCalled();
     expect(input.continuation.max_age).toBe('900');
     expect(mocks.adminHandler).not.toHaveBeenCalled();
+  });
+
+  it("hands the identity handler the signed-in session's grant bound (A0 Tier 1), none without one", async () => {
+    mocks.identityHandler.mockImplementation(async () => new Response('identity-handler'));
+    seedSession(env);
+    const session = sessionMap(env).get(SESSION_ID) as Record<string, unknown>;
+    session.revocationBoundAtMs = 9_001;
+    await (env.SETTINGS as unknown as { put(k: string, v: string): Promise<void> }).put(
+      `settings:client:default:${WALLET_ID}:client`,
+      JSON.stringify({ 'client.sso_enabled': true })
+    );
+    usePar(pushedWallet(IDENTITY_SCOPE));
+    const request = () =>
+      app.request(
+        `/authorize?request_uri=${encodeURIComponent(REQUEST_URI)}&client_id=${WALLET_ID}`,
+        { method: 'GET', headers: { Cookie: `authrim_session=${encodeURIComponent(SESSION_ID)}` } },
+        env
+      );
+    await request();
+    const bound = (call: number) =>
+      ((mocks.identityHandler.mock.calls[call] as unknown[])[1] as { sessionGrantBound?: number })
+        .sessionGrantBound;
+    expect(bound(0)).toBe(9_001);
+    delete session.revocationBoundAtMs;
+    usePar(pushedWallet(IDENTITY_SCOPE));
+    await request();
+    expect(bound(1)).toBeUndefined();
   });
 
   it('does not give the administrator handler a request that also asks for the identity scope', async () => {

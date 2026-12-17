@@ -574,7 +574,8 @@ describe('AccountLifecycleService on the real Core schema', () => {
       { core: d1Like(core.adapter), authState: follower },
       { tenantId: TENANT, userId: USER }
     );
-    expect(settled?.state).toMatchObject({ lifecycle: 'suspended', revokedAfterMs: 80 });
+    // Past the last sign-in's bound (nextRevocationEpoch: the watermark 80 + 1), no clock term.
+    expect(settled?.state).toMatchObject({ lifecycle: 'suspended', revokedAfterMs: 81 });
     expect(holder.state.lifecycleVersionMs).toBe(51);
   });
 
