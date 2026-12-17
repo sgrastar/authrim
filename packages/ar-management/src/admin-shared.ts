@@ -13,6 +13,7 @@ import {
   type AdminAuditLogCreateInput,
 } from '@authrim/ar-lib-core';
 import type { Env } from '@authrim/ar-lib-core';
+import { waitForAdminAuditWrite, type AdminAuditDeliveryWait } from './admin-audit-wait';
 
 export interface ImageTypeInfo {
   mimeType: string;
@@ -328,8 +329,19 @@ export async function buildAdminAuditRow(
   };
 }
 
-/** Stores a finished admin audit row. A failure is thrown, never swallowed. */
-export async function writeAdminAuditRowOrThrow(env: Env, row: AdminAuditRow): Promise<string> {
+/**
+ * Stores a finished admin audit row. A failure is thrown, never swallowed.
+ *
+ * With `wait`, a log store write that has not finished in time throws
+ * `AdminAuditDeliveryTimeoutError` and goes on in the background: the caller treats it as it
+ * treats any record that could not be confirmed. A co-committed record is one database
+ * transaction and is never left behind, so `wait` does not apply to it.
+ */
+export async function writeAdminAuditRowOrThrow(
+  env: Env,
+  row: AdminAuditRow,
+  wait?: AdminAuditDeliveryWait
+): Promise<string> {
   const auditRepo = new AdminAuditLogRepository(
     requireAdminDatabaseAdapter(env, 'admin-shared'),
     env
@@ -343,13 +355,19 @@ export async function writeAdminAuditRowOrThrow(env: Env, row: AdminAuditRow): P
   if (coCommit !== undefined && coCommit !== 'enabled')
     throw new Error('settings_audit_co_commit_invalid');
   if (coCommit === 'enabled') return auditRepo.commitAuditLogWithReceipt(row);
-  await auditRepo.createAuditLog(row);
+  const write = auditRepo.createAuditLog(row);
+  if (!wait) {
+    await write;
+    return row.id;
+  }
+  await waitForAdminAuditWrite(write, wait, row.action);
   return row.id;
 }
 
 /**
  * Records an admin audit row and answers its ID, or null when it could not be stored. Callers
- * that must not proceed without the record check for null.
+ * that must not proceed without the record check for null, so this waits for the log store's own
+ * answer: a record must not land after a caller acted on its absence.
  */
 export async function writeAdminAuditLog(
   c: Context<any, any, any>,
