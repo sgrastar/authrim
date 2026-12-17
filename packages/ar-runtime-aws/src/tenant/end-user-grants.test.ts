@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { DatabaseAdapter } from '@authrim/ar-lib-core/db/adapter';
 import {
   AWS_END_USER_GRANTS_INVALID,
+  AWS_PII_END_USER_GRANTS_INVALID,
   AWS_SETTINGS_READER_GRANTS_INVALID,
   assertAwsFreshEndUserGrantsReady,
 } from './end-user-grants';
@@ -48,8 +49,11 @@ function postgres(input: {
   } as unknown as DatabaseAdapter;
 }
 
-const ready = (coreEndUser: DatabaseAdapter, settingsReader = postgres({})) =>
-  assertAwsFreshEndUserGrantsReady({ coreEndUser, settingsReader });
+const ready = (
+  coreEndUser: DatabaseAdapter,
+  settingsReader = postgres({}),
+  piiEndUser = postgres({})
+) => assertAwsFreshEndUserGrantsReady({ coreEndUser, settingsReader, piiEndUser });
 
 describe('assertAwsFreshEndUserGrantsReady', () => {
   it('passes roles that hold exactly SELECT on their tables', async () => {
@@ -60,6 +64,9 @@ describe('assertAwsFreshEndUserGrantsReady', () => {
     const sqlite = { getType: () => 'sqlite' } as unknown as DatabaseAdapter;
     await expect(ready(sqlite)).rejects.toThrow(AWS_END_USER_GRANTS_INVALID);
     await expect(ready(postgres({}), sqlite)).rejects.toThrow(AWS_SETTINGS_READER_GRANTS_INVALID);
+    await expect(ready(postgres({}), postgres({}), sqlite)).rejects.toThrow(
+      AWS_PII_END_USER_GRANTS_INVALID
+    );
     const failing = () => {
       throw new Error('down');
     };
@@ -111,6 +118,9 @@ describe('assertAwsFreshEndUserGrantsReady', () => {
     await expect(ready(postgres({}), postgres({ answer }))).rejects.toThrow(
       AWS_SETTINGS_READER_GRANTS_INVALID
     );
+    await expect(ready(postgres({}), postgres({}), postgres({ answer }))).rejects.toThrow(
+      AWS_PII_END_USER_GRANTS_INVALID
+    );
   });
 
   it('checks effective rights of current_user, PUBLIC and memberships included', async () => {
@@ -123,5 +133,76 @@ describe('assertAwsFreshEndUserGrantsReady', () => {
     const defaults = probes.find((probe) => probe.sql.includes('pg_default_acl'));
     expect(defaults?.sql).toContain('a.grantee = 0');
     expect(defaults?.sql).toContain("pg_has_role(current_user, r.oid, 'MEMBER')");
+  });
+});
+
+describe('the PII end-user role', () => {
+  const THREE = ['account_pii_records', 'linked_identities', 'subject_identifiers'];
+  const piiOnly = (piiEndUser: DatabaseAdapter) => ready(postgres({}), postgres({}), piiEndUser);
+
+  it('is asked about exactly its three tables, and no other', async () => {
+    const seen: Probe[][] = [];
+    await piiOnly(postgres({ seen }));
+    const probes = seen[0];
+    const named = new Set(
+      probes
+        .filter(
+          (probe) => probe.sql.startsWith('has_table_privilege(') && probe.params.length === 2
+        )
+        .map((probe) => String(probe.params[0]))
+    );
+    expect([...named].sort()).toEqual(THREE.map((name) => `public.${name}`));
+    // The "any other relation of public" probe excludes these three and nothing else.
+    const other = probes.find((probe) => probe.sql.includes('c.relname NOT IN'));
+    expect([...(other?.params ?? [])].sort()).toEqual(THREE);
+  });
+
+  it('passes a role holding exactly SELECT on the three tables', async () => {
+    await expect(piiOnly(postgres({}))).resolves.toBeUndefined();
+  });
+
+  it.each(THREE)('refuses a role missing SELECT on %s', async (table) => {
+    const answer = (probe: Probe) =>
+      exactGrants(probe) &&
+      !(probe.params[0] === `public.${table}` && probe.params[1] === 'SELECT');
+    await expect(piiOnly(postgres({ answer }))).rejects.toThrow(AWS_PII_END_USER_GRANTS_INVALID);
+  });
+
+  it('refuses a role that can read another table (another PII table among them)', async () => {
+    const answer = (probe: Probe) => exactGrants(probe) || probe.sql.includes('c.relname NOT IN');
+    await expect(piiOnly(postgres({ answer }))).rejects.toThrow(AWS_PII_END_USER_GRANTS_INVALID);
+  });
+
+  it.each(['INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER'])(
+    'refuses a role holding %s on a listed table',
+    async (privilege) => {
+      const answer = (probe: Probe) =>
+        exactGrants(probe) ||
+        (probe.params[0] === 'public.account_pii_records' && probe.params[1] === privilege);
+      await expect(piiOnly(postgres({ answer }))).rejects.toThrow(AWS_PII_END_USER_GRANTS_INVALID);
+    }
+  );
+
+  it('refuses a role on a sequence of public', async () => {
+    const answer = (probe: Probe) => exactGrants(probe) || probe.sql.includes("c.relkind = 'S'");
+    await expect(piiOnly(postgres({ answer }))).rejects.toThrow(AWS_PII_END_USER_GRANTS_INVALID);
+  });
+
+  it('refuses a role that is absent: the catalogue cannot be read', async () => {
+    const absent = {
+      getType: () => 'postgres',
+      queryOne: async (sql: string) => {
+        if (sql.includes('server_version_num')) return { version: '170002' };
+        throw new Error('password authentication failed');
+      },
+    } as unknown as DatabaseAdapter;
+    await expect(piiOnly(absent)).rejects.toThrow(AWS_PII_END_USER_GRANTS_INVALID);
+  });
+
+  it('is checked after the other two, whose failure is named first', async () => {
+    const answer = (probe: Probe) => exactGrants(probe) || probe.sql.includes('pg_default_acl');
+    await expect(ready(postgres({}), postgres({ answer }), postgres({ answer }))).rejects.toThrow(
+      AWS_SETTINGS_READER_GRANTS_INVALID
+    );
   });
 });

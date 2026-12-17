@@ -19,6 +19,7 @@ const options = {
     'replication-scheduler': 'src/replication/scheduler-cli.ts',
     'replication-authority': 'src/replication/authority-lambda.ts',
     'admin-console-start': 'src/console/start.ts',
+    'login-ui-start': 'src/login-ui/start.ts',
   },
   outdir: 'dist',
   outExtension: { '.js': '.mjs' },
@@ -80,6 +81,26 @@ for (const [outputPath, output] of Object.entries(result.metafile.outputs)) {
   ) {
     throw new Error('privileged_rehearsal_in_browser_sp_bundle');
   }
+}
+// The login UI's start entry runs beside the UI with its secrets: it may hold its own code, the
+// API ingress's viewer-address parser, the route inventory and the UI's edge-context module, and
+// nothing else of this package (no tenant, admin or maintenance runtime).
+const LOGIN_UI_START_INPUTS = new Set([
+  'src/login-ui/start.ts',
+  'src/admin/admin-http.ts',
+  'src/ingress/route-inventory.ts',
+  'src/ingress/route-inventory.json',
+  'src/stage.ts',
+  '../ar-login-ui/src/lib/edge-context-header.ts',
+]);
+for (const [outputPath, output] of Object.entries(result.metafile.outputs)) {
+  if (!/\/login-ui-start\.mjs$/u.test(outputPath)) continue;
+  if (
+    Object.keys(output.inputs).some(
+      (input) => !input.includes('/node_modules/') && !LOGIN_UI_START_INPUTS.has(input)
+    )
+  )
+    throw new Error('login_ui_start_bundle_unexpected_input');
 }
 await mkdir(new URL('../dist/', import.meta.url), { recursive: true });
 await writeFile(new URL('../dist/metafile.json', import.meta.url), JSON.stringify(result.metafile));

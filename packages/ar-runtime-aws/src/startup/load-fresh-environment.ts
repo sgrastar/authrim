@@ -47,6 +47,8 @@ export interface LoadAwsFreshTenantInput {
   coreEndUserDatabaseUrl: string;
   /** `<admin database>_settings_reader` (deployment secret adminSettingsReaderDatabaseUrl). */
   settingsReaderDatabaseUrl: string;
+  /** `<pii database>_end_user` (deployment secret tenantPiiEndUserDatabaseUrl). */
+  piiEndUserDatabaseUrl: string;
   flowHmacSecret: string;
   loginUiProxySecret: string;
 }
@@ -219,11 +221,14 @@ function openTenant(
   cleanup.push(() => coreEndUserDb.close());
   const settingsReaderDb = openDatabase(tenant.settingsReaderDatabaseUrl);
   cleanup.push(() => settingsReaderDb.close());
+  const piiEndUserDb = openDatabase(tenant.piiEndUserDatabaseUrl);
+  cleanup.push(() => piiEndUserDb.close());
   return createAwsFreshTenantRuntime({
     manifest: tenant.manifest,
     environmentName: input.environmentName,
     coreEndUserDb,
     settingsReaderDb,
+    piiEndUserDb,
     stateStores: createAwsStateStores({ backend: 'postgresql', db: stateDb }),
     audit: createPostgresAuditRuntimePorts(stateDb, [tenant.manifest.tenantId]),
     assertStateReady: () => assertAwsRuntimeSchemaReady(stateDb),

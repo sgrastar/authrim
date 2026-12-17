@@ -1,4 +1,4 @@
-// The tenant runtime's two SELECT-only roles on real PostgreSQL Core and Admin databases, migrated
+// The tenant runtime's three SELECT-only roles on real PostgreSQL Core, Admin and PII databases, migrated
 // as a fresh install and granted exactly as the bootstrap grants them: every granted table exists
 // (a grant naming a missing table fails), each role may SELECT its tables and nothing else, the
 // server refuses every write and every other table (migration_metadata included), the start-up
@@ -25,17 +25,20 @@ import { createAwsAdminDatabaseAdapter } from '../admin/admin-database';
 import { freshInstallMigrationFiles } from '../migrations/fresh-install-files';
 import {
   AWS_END_USER_GRANTS_INVALID,
+  AWS_PII_END_USER_GRANTS_INVALID,
   AWS_SETTINGS_READER_GRANTS_INVALID,
   assertAwsFreshEndUserGrantsReady,
 } from '../tenant/end-user-grants';
 import {
   ADMIN_SETTINGS_READER_TABLES,
+  PII_END_USER_TABLES,
   adminSettingsReaderGrantStatements,
   tenantCoreEndUserGrantStatements,
+  tenantPiiEndUserGrantStatements,
 } from './database';
 
-type Family = 'admin' | 'core';
-const FAMILIES: readonly Family[] = ['admin', 'core'];
+type Family = 'admin' | 'core' | 'pii';
+const FAMILIES: readonly Family[] = ['admin', 'core', 'pii'];
 const migrationsOf = (family: Family) =>
   new URL(`../../../../migrations/${family}/postgresql/`, import.meta.url);
 const databaseUrl = process.env.AUTHRIM_AWS_TEST_DATABASE_URL;
@@ -64,14 +67,17 @@ async function migrate(url: string, family: Family) {
   const roles = {
     core: `${names.core}_end_user`,
     admin: `${names.admin}_settings_reader`,
+    pii: `${names.pii}_end_user`,
   } as const satisfies Record<Family, string>;
   const grantsOf: Record<Family, () => readonly string[]> = {
     core: () => tenantCoreEndUserGrantStatements(roles.core),
     admin: () => adminSettingsReaderGrantStatements(roles.admin),
+    pii: () => tenantPiiEndUserGrantStatements(roles.pii),
   };
   const readable: Record<Family, readonly string[]> = {
     core: CORE_RUNTIME_PERMISSION_MANIFEST.tables,
     admin: ADMIN_SETTINGS_READER_TABLES,
+    pii: PII_END_USER_TABLES,
   };
   const password = randomUUID().replaceAll('-', '');
   let master: Pool;
@@ -105,6 +111,7 @@ async function migrate(url: string, family: Family) {
     assertAwsFreshEndUserGrantsReady({
       coreEndUser: adapters.core,
       settingsReader: adapters.admin,
+      piiEndUser: adapters.pii,
     });
 
   beforeAll(async () => {
@@ -186,6 +193,42 @@ async function migrate(url: string, family: Family) {
     }
   });
 
+  it('refuses the PII role another PII table, another schema, and another database', async () => {
+    const piiTables = await owners.pii.query<{ name: string }>(
+      `SELECT c.relname AS name FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = 'public' AND c.relkind = 'r' ORDER BY c.relname`
+    );
+    const others = piiTables.rows
+      .map((row) => row.name)
+      .filter((name) => !PII_END_USER_TABLES.some((table) => table === name));
+    // The PII audit, outbox, tombstone and screen-response tables are among them.
+    for (const table of ['pii_audit_events', 'pii_erasure_tombstones', 'screen_responses'])
+      expect(others).toContain(table);
+    await owners.pii.query('CREATE SCHEMA other_schema');
+    await owners.pii.query('CREATE TABLE other_schema.account_pii_records (id text)');
+    try {
+      await as('pii', async (client) => {
+        for (const table of others)
+          await expect(client.query(`SELECT 1 FROM "${table}" LIMIT 1`), table).rejects.toThrow(
+            REFUSED
+          );
+        await expect(
+          client.query('SELECT 1 FROM other_schema.account_pii_records')
+        ).rejects.toThrow(REFUSED);
+      });
+    } finally {
+      await owners.pii.query('DROP SCHEMA other_schema CASCADE');
+    }
+    // No CONNECT to the Core or Admin database (the bootstrap revokes PUBLIC's on every database
+    // it creates; do the same here, so only a grant to the role itself could open one).
+    for (const database of [names.core, names.admin]) {
+      await master.query(`REVOKE ALL ON DATABASE "${database}" FROM PUBLIC`);
+      const client = new Client({ connectionString: urlOf(database, roles.pii) });
+      await expect(client.connect(), database).rejects.toThrow(REFUSED);
+      await client.end().catch(() => undefined);
+    }
+  });
+
   it('passes the start-up grant check, and fails it once either role holds more', async () => {
     await expect(ready()).resolves.toBeUndefined();
     await owners.admin.query(`GRANT INSERT ON settings_documents TO "${roles.admin}"`);
@@ -207,6 +250,20 @@ async function migrate(url: string, family: Family) {
     await owners.admin.query(`REVOKE SELECT ON admin_coordination_state FROM "${roles.admin}"`);
     await expect(ready()).rejects.toThrow(AWS_SETTINGS_READER_GRANTS_INVALID);
     await regrant('admin');
+    await expect(ready()).resolves.toBeUndefined();
+    // The PII role: a write, another PII table, the migration ledger, a missing table.
+    await owners.pii.query(`GRANT INSERT ON account_pii_records TO "${roles.pii}"`);
+    await expect(ready()).rejects.toThrow(AWS_PII_END_USER_GRANTS_INVALID);
+    await regrant('pii');
+    await owners.pii.query(`GRANT SELECT ON pii_audit_events TO "${roles.pii}"`);
+    await expect(ready()).rejects.toThrow(AWS_PII_END_USER_GRANTS_INVALID);
+    await regrant('pii');
+    await owners.pii.query(`GRANT SELECT ON migration_metadata TO "${roles.pii}"`);
+    await expect(ready()).rejects.toThrow(AWS_PII_END_USER_GRANTS_INVALID);
+    await regrant('pii');
+    await owners.pii.query(`REVOKE SELECT ON linked_identities FROM "${roles.pii}"`);
+    await expect(ready()).rejects.toThrow(AWS_PII_END_USER_GRANTS_INVALID);
+    await regrant('pii');
     await expect(ready()).resolves.toBeUndefined();
   });
 

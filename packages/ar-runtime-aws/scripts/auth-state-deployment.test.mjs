@@ -258,6 +258,7 @@ test('admin task roles: the schedule role invokes only the task function; the wo
     'AdminTaskScheduleRole',
     'WorkloadSchedulePolicy',
     'WorkloadAdminDomainPolicy',
+    'WorkloadLoginDomainPolicy',
   ]);
   const role = template.Resources.AdminTaskScheduleRole;
   assert.equal(role.Type, 'AWS::IAM::Role');
@@ -385,6 +386,37 @@ test('admin task roles: with a console host of its own, the workload role manage
     issuer.Resource.map((r) => r['Fn::Sub'].replaceAll('${IssuerHost}', '${AdminHost}'))
   );
   assert.ok(!JSON.stringify(policy).includes('iam:'));
+});
+
+test('admin task roles: with a login host of its own, the workload role manages only that domain', () => {
+  const template = templates['saml-idp-admin-task-roles'];
+  assert.deepEqual(template.Parameters.LoginHost, {
+    ...template.Parameters.AdminHost,
+    Description: template.Parameters.LoginHost.Description,
+  });
+  const admin = template.Resources.WorkloadAdminDomainPolicy;
+  const login = template.Resources.WorkloadLoginDomainPolicy;
+  assert.equal(login.Condition, 'HasLoginHost');
+  assert.equal(evaluate(template, { Condition: 'HasLoginHost' }, {}), false);
+  assert.equal(
+    evaluate(template, { Condition: 'HasLoginHost' }, { LoginHost: 'login.example.test' }),
+    true
+  );
+  assert.deepEqual(login.Properties.ManagedPolicyName, {
+    'Fn::Sub': '${AWS::StackName}-login-domain',
+  });
+  assert.equal(login.Properties.Path, admin.Properties.Path);
+  assert.deepEqual(login.Properties.Roles, admin.Properties.Roles);
+  // The admin domain's statement with the login host in place of the admin host, nothing else.
+  const [statement] = login.Properties.PolicyDocument.Statement;
+  assert.equal(login.Properties.PolicyDocument.Statement.length, 1);
+  const [adminStatement] = admin.Properties.PolicyDocument.Statement;
+  assert.equal(statement.Sid, 'ManageOnlyExactLoginDomain');
+  assert.deepEqual(statement.Action, adminStatement.Action);
+  assert.deepEqual(
+    statement.Resource.map((r) => r['Fn::Sub']),
+    adminStatement.Resource.map((r) => r['Fn::Sub'].replaceAll('${AdminHost}', '${LoginHost}'))
+  );
 });
 
 test('bootstrap roles: the KMS endpoint ingress and the serving decrypt exist only with their bindings', () => {

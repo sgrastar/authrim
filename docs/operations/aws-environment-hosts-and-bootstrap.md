@@ -42,10 +42,41 @@ before you run setup.
 
 ### A separate login host
 
-When the login UI has a host of its own, setup accepts it and prepares its DNS and certificate.
-At this release no public distribution is created for that host and it serves nothing yet; it
-is served in a later release. The tenant discovery, key and WebFinger routes are served on the
-issuer host only.
+When the login UI has a host of its own, setup prepares its DNS and two certificates (one for
+CloudFront, one in the environment's Region for the API's custom domain on that host), and
+gives it a CloudFront distribution of its own.
+That host serves the login UI and forwards the login UI's public reads to the API: the
+authentication methods (`/api/auth/authentication-methods`), the tenant status
+(`/api/auth/tenant-status`), the tenant discovery entry (`GET /api/auth/discovery`) and a
+published consent statement (`GET /api/v1/consent-statements/<slug>`). No other API path is
+forwarded there yet; sign-in itself comes in a later release. The tenant discovery, key and
+WebFinger routes are served on the issuer host only.
+
+The login UI's server may send these reads with its signed statement of the browser it acts
+for. The API uses that statement only when it verifies; otherwise the read is answered for the
+address CloudFront saw.
+
+### The login UI
+
+Guided setup deploys the login UI with the other stacks, after the console and before the
+CloudFront distributions:
+
+| Stage              | What it does                                                                                   |
+| ------------------ | ---------------------------------------------------------------------------------------------- |
+| `login-ui-bind`    | Creates the login UI's function role and deployment role (`deploy/login-ui-roles.yaml`).       |
+| `login-ui-package` | Checks the login UI package `configure` built for this environment against the plan.           |
+| `login-ui-upload`  | Uploads the package to the assets bucket.                                                      |
+| `login-ui`         | Deploys the login UI's function, HTTP API and static bucket (`deploy/login-ui-workload.yaml`). |
+| `login-ui-static`  | Uploads the login UI's static files to its bucket.                                             |
+
+`configure` builds the login UI with the environment's values: the issuer origin, the login
+client `login-ui`, and the login UI's own origin as the API base. It also creates a secret,
+`<name>-login-ui-secret`, that holds the login UI's two values (the same values the job input
+secret gives the API). The login UI function can read only that secret. CloudFront sends the
+login UI's origin-verify value to the login UI, together with the login host, and the login UI
+refuses every request that does not carry both (403 `untrusted_ingress`). It also refuses API
+paths, which go to the API through CloudFront, and the login pages this release does not serve
+(404 `aws_login_ui_path_unsupported`).
 
 ## Tenant phases
 
@@ -65,8 +96,9 @@ stateDiagram-v2
 | `prepared`      | Keys, settings, the login client and the login flow exist and pass the readiness check. |
 | `enabled`       | The tenant serves its routes. Only this phase serves them.                              |
 
-Until the phase is `enabled` the discovery, key and WebFinger routes answer 503
-`temporarily_unavailable` with `error_description` `tenant_bootstrap_incomplete`. A phase that
+Until the phase is `enabled` the discovery, key and WebFinger routes and the login UI's public
+reads answer 503 `temporarily_unavailable` with `error_description`
+`tenant_bootstrap_incomplete`. A phase that
 cannot be read counts as not enabled, so the environment fails closed.
 
 ## Maintenance actions

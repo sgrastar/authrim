@@ -8,6 +8,10 @@
     "./aws-admin-api": {
       "types": "./src/aws-admin-api.public.d.ts",
       "default": "./src/aws-admin-api.ts"
+    },
+    "./aws-public-bootstrap": {
+      "types": "./src/aws-public-bootstrap.public.d.ts",
+      "default": "./src/aws-public-bootstrap.ts"
     }
   },
   "scripts": {

@@ -193,7 +193,7 @@ async function lookupHostDomain({ host, answers, createAws }) {
  * guided.json under `hosts.issuer` / `hosts.login` exactly as the console host is under `domain`:
  * its own zone (or the manual mode), its own transports scoped to it, and the certificates it
  * needs (`kinds`). A given ARN comes from `answers.certificates[<host>]`. Returns
- * `{ issuer?: {regional, global}, login?: {global} }`.
+ * `{ issuer?: {regional, global}, login?: {regional, global} }`.
  */
 export async function prepareGuidedHosts({
   record,

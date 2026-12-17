@@ -20,7 +20,7 @@ import {
 	EMAIL_VERIFICATION_ORIGIN_TRIAL_TOKENS,
 	EMAIL_VERIFICATION_ORIGIN_TRIAL_TOKEN
 } from '$app/env/private';
-import { sequence, type Handle } from '@sveltejs/kit/hooks';
+import { sequence, type Handle, type HandleFetch } from '@sveltejs/kit/hooks';
 
 import {
 	LOGIN_TENANT_HOST_COOKIE,
@@ -51,9 +51,16 @@ import {
 } from '#lib/server/account-page-initial-data.js';
 import { sanitizeColor } from '#lib/utils/url-validation.js';
 import { getPlatformEnv } from '#lib/server/platform-env.js';
+import {
+	upstreamApiFetch,
+	upstreamBaseUrl,
+	visitorAddress
+} from '#lib/server/upstream-api-fetch.js';
+import { isNodeTarget } from '#lib/build-target.js';
 import { createLiteHandleFetch, isLiteRoute, liteGuardHandle } from '#lib/server/lite/guard.js';
 import { liteTransformPageChunk } from '#lib/server/lite/document.js';
-import { isLiteModeAnswer, type LiteModeAnswer } from '#lib/lite/routing.js';
+import { isLiteModeAnswer, LITE_MODE_PROBE_URL, type LiteModeAnswer } from '#lib/lite/routing.js';
+import { behindEdgeEntry, EDGE_CONTEXT_HEADER } from '#lib/edge-context-header.js';
 import {
 	buildFirstPaintThemeScript,
 	LOGIN_UI_THEME_HINT_COOKIE,
@@ -64,10 +71,6 @@ import {
 import { readPalette } from '#lib/palettes.js';
 
 type ContentSecurityPolicyHumanVerificationProvider = HumanVerificationProvider | 'all';
-
-interface ServiceBinding {
-	fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response>;
-}
 
 type ServerFetch = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
 
@@ -356,17 +359,6 @@ function getCacheKeyOrigin(apiBackendUrl: string): string {
 	}
 }
 
-function getForwardedHostApiBackendUrl(apiBackendUrl: string, forwardedHost: string): string {
-	try {
-		const url = new URL(apiBackendUrl);
-		url.protocol = 'https:';
-		url.host = forwardedHost;
-		return url.toString();
-	} catch {
-		return apiBackendUrl;
-	}
-}
-
 export function buildAuthenticationMethodsCacheKey(
 	apiBackendUrl: string,
 	forwardedHost: string
@@ -382,24 +374,17 @@ async function fetchAuthenticationMethodsForRequest(
 	clientId?: string | null
 ): Promise<AuthenticationMethodsResponse | null> {
 	try {
-		const apiBinding =
-			(platformEnv?.AR_ROUTER as ServiceBinding | undefined) ??
-			(platformEnv?.API_SERVICE as ServiceBinding | undefined) ??
-			null;
-
-		const upstreamBaseUrl = apiBinding
-			? getForwardedHostApiBackendUrl(apiBackendUrl, forwardedHost)
-			: apiBackendUrl;
-		const upstreamUrl = new URL('/api/auth/authentication-methods', upstreamBaseUrl);
+		const upstreamUrl = new URL(
+			'/api/auth/authentication-methods',
+			upstreamBaseUrl(platformEnv, apiBackendUrl, forwardedHost)
+		);
 		if (clientId) {
 			upstreamUrl.searchParams.set('client_id', clientId);
 		}
 		const headers = buildProxyHeaders(event, platformEnv, forwardedHost);
 		headers.set('Accept', 'application/json');
 
-		const response = apiBinding
-			? await apiBinding.fetch(upstreamUrl.toString(), { headers })
-			: await fetch(new Request(upstreamUrl.toString(), { headers }));
+		const response = await upstreamApiFetch(event, upstreamUrl, { headers }, platformEnv);
 		if (!response.ok) return null;
 
 		return (await response.json()) as AuthenticationMethodsResponse;
@@ -422,21 +407,12 @@ export async function fetchPublicApiForPageRequest(
 	const platformEnv = getPlatformEnv(event);
 	const apiBackendUrl = getApiBackendUrl(platformEnv);
 	const forwardedHost = getForwardedHost(event, platformEnv);
-	const apiBinding =
-		(platformEnv?.AR_ROUTER as ServiceBinding | undefined) ??
-		(platformEnv?.API_SERVICE as ServiceBinding | undefined) ??
-		null;
 	try {
-		const base = apiBinding
-			? getForwardedHostApiBackendUrl(apiBackendUrl, forwardedHost)
-			: apiBackendUrl;
-		const url = new URL(path, base);
+		const url = new URL(path, upstreamBaseUrl(platformEnv, apiBackendUrl, forwardedHost));
 		const headers = buildProxyHeaders(event, platformEnv, forwardedHost);
 		for (const name of ['cookie', 'authorization', 'dpop']) headers.delete(name);
 		headers.set('Accept', 'application/json');
-		const response = apiBinding
-			? await apiBinding.fetch(url.toString(), { headers })
-			: await fetch(new Request(url.toString(), { headers }));
+		const response = await upstreamApiFetch(event, url, { headers }, platformEnv);
 		return { status: response.status, json: await response.json().catch(() => null) };
 	} catch {
 		return null;
@@ -475,14 +451,7 @@ export function createAccountPageBootstrapFetch(
 ): ServerFetch {
 	const apiBackendUrl = getApiBackendUrl(platformEnv);
 	const forwardedHost = getForwardedHost(event, platformEnv);
-	const apiBinding =
-		(platformEnv?.AR_ROUTER as ServiceBinding | undefined) ??
-		(platformEnv?.API_SERVICE as ServiceBinding | undefined) ??
-		null;
-
-	const upstreamBaseUrl = apiBinding
-		? getForwardedHostApiBackendUrl(apiBackendUrl, forwardedHost)
-		: apiBackendUrl;
+	const upstreamBase = upstreamBaseUrl(platformEnv, apiBackendUrl, forwardedHost);
 
 	return async (input, init) => {
 		const sourceUrl =
@@ -493,7 +462,7 @@ export function createAccountPageBootstrapFetch(
 			throw new TypeError('Account bootstrap requests must use a same-origin account API path');
 		}
 
-		const upstreamUrl = new URL(sourceUrl.pathname + sourceUrl.search, upstreamBaseUrl);
+		const upstreamUrl = new URL(sourceUrl.pathname + sourceUrl.search, upstreamBase);
 		const headers = buildProxyHeaders(event, platformEnv, forwardedHost);
 		new Headers(init?.headers).forEach((value, name) => headers.set(name, value));
 		const requestInit: RequestInit = {
@@ -502,9 +471,7 @@ export function createAccountPageBootstrapFetch(
 			redirect: 'manual'
 		};
 
-		return apiBinding
-			? apiBinding.fetch(upstreamUrl.toString(), requestInit)
-			: fetch(new Request(upstreamUrl.toString(), requestInit));
+		return upstreamApiFetch(event, upstreamUrl, requestInit, platformEnv);
 	};
 }
 
@@ -525,21 +492,14 @@ export async function fetchLoginChallengeThemeTargetForPageRequest(
 	try {
 		const apiBackendUrl = getApiBackendUrl(platformEnv);
 		const forwardedHost = getForwardedHost(event, platformEnv);
-		const apiBinding =
-			(platformEnv?.AR_ROUTER as ServiceBinding | undefined) ??
-			(platformEnv?.API_SERVICE as ServiceBinding | undefined) ??
-			null;
-
-		const upstreamBaseUrl = apiBinding
-			? getForwardedHostApiBackendUrl(apiBackendUrl, forwardedHost)
-			: apiBackendUrl;
-		const upstreamUrl = new URL('/auth/login-challenge', upstreamBaseUrl);
+		const upstreamUrl = new URL(
+			'/auth/login-challenge',
+			upstreamBaseUrl(platformEnv, apiBackendUrl, forwardedHost)
+		);
 		upstreamUrl.searchParams.set('challenge_id', challengeId);
 		const headers = buildProxyHeaders(event, platformEnv, forwardedHost);
 		headers.set('Accept', 'application/json');
-		const response = apiBinding
-			? await apiBinding.fetch(upstreamUrl.toString(), { headers })
-			: await fetch(new Request(upstreamUrl.toString(), { headers }));
+		const response = await upstreamApiFetch(event, upstreamUrl, { headers }, platformEnv);
 		if (!response.ok) {
 			return { challengeId, valid: false, clientId: null };
 		}
@@ -1003,7 +963,7 @@ export function buildProxyHeaders(
 	}
 	setProxyBrowserOriginHeaders(headers, event, forwardedHost);
 
-	const clientIP = event.getClientAddress();
+	const clientIP = visitorAddress(event);
 	if (clientIP) {
 		headers.set('X-Forwarded-For', clientIP);
 	}
@@ -1158,15 +1118,10 @@ export const apiProxyHandle: Handle = async ({ event, resolve }) => {
 		return new Response('Request body too large', { status: 413 });
 	}
 
-	const apiBinding =
-		(platformEnv?.AR_ROUTER as ServiceBinding | undefined) ??
-		(platformEnv?.API_SERVICE as ServiceBinding | undefined) ??
-		null;
-
-	const upstreamBaseUrl = apiBinding
-		? getForwardedHostApiBackendUrl(apiBackendUrl, forwardedHost)
-		: apiBackendUrl;
-	const upstreamUrl = new URL(event.url.pathname + event.url.search, upstreamBaseUrl);
+	const upstreamUrl = new URL(
+		event.url.pathname + event.url.search,
+		upstreamBaseUrl(platformEnv, apiBackendUrl, forwardedHost)
+	);
 	const proxyHeaders = buildProxyHeaders(event, platformEnv, forwardedHost);
 
 	const requestInit: RequestInit = {
@@ -1180,9 +1135,7 @@ export const apiProxyHandle: Handle = async ({ event, resolve }) => {
 		requestInit.body = body;
 	}
 
-	const response = apiBinding
-		? await apiBinding.fetch(upstreamUrl.toString(), requestInit)
-		: await fetch(new Request(upstreamUrl.toString(), requestInit));
+	const response = await upstreamApiFetch(event, upstreamUrl, requestInit, platformEnv);
 
 	return buildProxyResponse(response);
 };
@@ -1452,12 +1405,33 @@ export const localeHandle: Handle = async ({ event, resolve }) => {
 
 /** The request's lite Login UI mode, from the tenant's authentication methods answer. */
 async function readLiteModeForRequest(event: RequestEvent): Promise<LiteModeAnswer> {
+	// The lite Login UI is not offered on the Node build: no backend call, nothing is rerouted.
+	if (isNodeTarget()) return 'off';
 	const methods = await getCachedAuthenticationMethodsForRequest(event, getPlatformEnv(event));
 	const mode = methods?.ui.lite?.mode;
 	return isLiteModeAnswer(mode) ? mode : 'off';
 }
 
-export const handleFetch = createLiteHandleFetch(readLiteModeForRequest);
+const liteHandleFetch = createLiteHandleFetch(readLiteModeForRequest);
+
+/**
+ * A server-side `event.fetch('/api/...')` runs the hooks again on a new request that carries none
+ * of the visitor's headers, so on the Node build the entry's verified context would be missing
+ * and every such call would be refused. The parent request's context is handed to a same-origin
+ * sub-request only: the parent's header is the entry's (it removes a visitor's copy), and it must
+ * never go to another origin. Nothing changes on the Cloudflare build.
+ */
+export const handleFetch: HandleFetch = async ({ event, request, fetch }) => {
+	if (isNodeTarget() && behindEdgeEntry() && request.url !== LITE_MODE_PROBE_URL) {
+		const context = event.request.headers.get(EDGE_CONTEXT_HEADER);
+		if (context !== null && new URL(request.url).origin === event.url.origin) {
+			const headers = new Headers(request.headers);
+			headers.set(EDGE_CONTEXT_HEADER, context);
+			request = new Request(request, { headers });
+		}
+	}
+	return liteHandleFetch({ event, request, fetch });
+};
 
 export const handle = sequence(
 	httpsRedirectHandle,

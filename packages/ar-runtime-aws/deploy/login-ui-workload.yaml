@@ -1,0 +1,306 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description:
+  Authrim login UI (SvelteKit adapter-node) on AWS Lambda behind the Lambda Web Adapter and one
+  HTTP API, with hashed static files held in a private S3 bucket. The public CloudFront
+  distribution that serves the login host lives in the public-host edge stack, which reads this
+  stack's outputs. Upload the static directory of the login UI package to the static bucket before
+  pointing users at a new login UI ZIP.
+Metadata:
+  AWSToolsMetrics:
+    AWSAgentToolkit: aws-cloudformation@3
+  com.aws.cloudformation.Context:
+    must:
+      - Pin the Lambda Web Adapter layer version and the code object version; never use latest.
+      - The login UI secret (the UI's proxy secret and the CloudFront origin-verify value) is read
+        by the start entry from a version-pinned secret; it is never a template parameter,
+        environment variable or dynamic reference here.
+      - No IAM resource (the role is passed in as LoginRoleArn), so the guided path's change sets
+        need no capability and can carry ResourceTypes.
+      - No VPC attachment; the role passed in allows nothing beyond logging and the one secret.
+      - The HTTP API's execute-api endpoint stays reachable, but the start entry refuses every
+        request without the origin-verify header CloudFront adds (403), before the UI sees it.
+      - Upload the static directory (login-ui-static) to the static bucket BEFORE pointing users at
+        a new login UI ZIP, with the Cache-Control the package receipt gives as object metadata.
+Parameters:
+  AssetsBucketName:
+    Type: String
+    AllowedPattern: ^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$
+  LoginUiArtifactKey:
+    Type: String
+    AllowedPattern: ^[A-Za-z0-9!_.()-]+(/[A-Za-z0-9!_.()-]+)*$
+  LoginUiArtifactObjectVersion:
+    Type: String
+    MinLength: 1
+    MaxLength: 1024
+    Description: S3 version IDs are opaque; only the length is checked.
+  WebAdapterLayerArn:
+    Type: String
+    AllowedPattern: ^arn:(aws|aws-cn|aws-us-gov):lambda:[a-z0-9-]+:753240598075:layer:LambdaAdapterLayerArm64:[0-9]+$
+    Description: Pinned Lambda Web Adapter arm64 layer version; there is no default on purpose.
+  LoginHost:
+    Type: String
+    AllowedPattern: ^([a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z][a-z0-9-]*[a-z0-9]$
+    Description: >-
+      The login host (no scheme or port). The UI's origin is https://<LoginHost>; the start entry
+      accepts only requests CloudFront marks with this host.
+  IssuerOrigin:
+    Type: String
+    AllowedPattern: ^https://[a-z0-9.-]+$
+    Description: The issuer's origin, the UI's PUBLIC_AUTHRIM_ISSUER.
+  LoginUiSecretArn:
+    Type: String
+    AllowedPattern: ^arn:(aws|aws-cn|aws-us-gov):secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9/_+=.@!-]+$
+    Description: Secret holding {"loginUiProxySecret":"...","loginUiOriginVerifySecret":"..."}.
+  LoginUiSecretVersionId:
+    Type: String
+    AllowedPattern: ^[A-Za-z0-9-]{32,64}$
+  ReservedConcurrency:
+    Type: Number
+    Default: 20
+    MinValue: 1
+    MaxValue: 100
+    Description: Static files do not reach Lambda; each execution environment serves one request at a time.
+  StaticBucketName:
+    Type: String
+    Default: ''
+    AllowedPattern: ^$|^[a-z][a-z0-9-]{0,35}-static-[a-f0-9]{16}$
+    Description: >-
+      Optional exact name of the static bucket (the guided path's, granted exactly by
+      login-ui-roles.yaml). Empty keeps a generated name.
+  LoginRoleArn:
+    Type: String
+    AllowedPattern: ^arn:(aws|aws-cn|aws-us-gov):iam::[0-9]{12}:role/[A-Za-z0-9+=,.@_/-]{1,512}$
+    Description: >-
+      The login UI function's role, created outside this stack (login-ui-roles.yaml): it must allow
+      logging to /authrim/aws-login-ui/<this stack>:* and reading LoginUiSecretArn.
+Conditions:
+  HasStaticBucketName:
+    Fn::Not:
+      - Fn::Equals:
+          - Ref: StaticBucketName
+          - ''
+Resources:
+  LoginApi:
+    Type: AWS::ApiGatewayV2::Api
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: One HTTP API in front of the login UI Lambda; CloudFront's login origin is its execute-api name.
+        must:
+          - Do not use Target or quick-create; the integration, routes and stage are explicit.
+          - No custom domain here; the start entry's origin-verify check guards the endpoint.
+    Properties:
+      Name:
+        Fn::Sub: ${AWS::StackName}
+      ProtocolType: HTTP
+      Tags:
+        authrim:stack:
+          Ref: AWS::StackName
+  LoginLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Stores login UI server and adapter diagnostics.
+        must:
+          - No cookies, tokens, secrets or request bodies in logs.
+    Properties:
+      LogGroupName:
+        Fn::Sub: /authrim/aws-login-ui/${AWS::StackName}
+      RetentionInDays: 14
+  StaticBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Holds the hashed, immutable login UI files that the login host's CloudFront distribution serves.
+        must:
+          - Private; only the edge stack's distribution reads it, through origin access control and
+            the bucket policy that stack attaches.
+          - Retained, so a stack delete never removes files an older login UI ZIP still references.
+    Properties:
+      BucketName:
+        Fn::If:
+          - HasStaticBucketName
+          - Ref: StaticBucketName
+          - Ref: AWS::NoValue
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      Tags:
+        - Key: authrim:stack
+          Value:
+            Ref: AWS::StackName
+  LoginFunction:
+    Type: AWS::Lambda::Function
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Runs the start entry (the checks in front of the UI) and the adapter-node handler behind the Lambda Web Adapter layer.
+        must:
+          - ORIGIN is the login host's origin, otherwise every form post fails SvelteKit's origin check.
+          - AWS_LWA_READINESS_CHECK_PATH is the start entry's own readiness path, answered without
+            CloudFront's headers; every other path needs them.
+          - The secret is loaded from the pinned version by the start entry, not from here.
+    Properties:
+      FunctionName:
+        Fn::Sub: ${AWS::StackName}
+      Description: Authrim login UI
+      Runtime: nodejs24.x
+      Architectures:
+        - arm64
+      Handler: run.sh
+      Layers:
+        - Ref: WebAdapterLayerArn
+      Role:
+        Ref: LoginRoleArn
+      Code:
+        S3Bucket:
+          Ref: AssetsBucketName
+        S3Key:
+          Ref: LoginUiArtifactKey
+        S3ObjectVersion:
+          Ref: LoginUiArtifactObjectVersion
+      MemorySize: 1024
+      Timeout: 30
+      ReservedConcurrentExecutions:
+        Ref: ReservedConcurrency
+      Environment:
+        Variables:
+          AWS_LAMBDA_EXEC_WRAPPER: /opt/bootstrap
+          AWS_LWA_PORT: '8080'
+          AWS_LWA_READINESS_CHECK_PATH: /__authrim_login_entry_ready
+          PORT: '8080'
+          AWS_LWA_HOST: 127.0.0.1
+          NODE_ENV: production
+          ORIGIN:
+            Fn::Sub: https://${LoginHost}
+          BODY_SIZE_LIMIT: 1M
+          PUBLIC_API_BASE_URL:
+            Fn::Sub: https://${LoginHost}
+          PUBLIC_AUTHRIM_ISSUER:
+            Ref: IssuerOrigin
+          AUTHRIM_AWS_LOGIN_UI_PUBLIC_HOST:
+            Ref: LoginHost
+          AUTHRIM_AWS_LOGIN_UI_SECRET_ARN:
+            Ref: LoginUiSecretArn
+          AUTHRIM_AWS_LOGIN_UI_SECRET_VERSION_ID:
+            Ref: LoginUiSecretVersionId
+      LoggingConfig:
+        LogFormat: JSON
+        ApplicationLogLevel: WARN
+        SystemLogLevel: WARN
+        LogGroup:
+          Ref: LoginLogGroup
+      Tags:
+        - Key: authrim:stack
+          Value:
+            Ref: AWS::StackName
+  LoginIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Forwards every request to the login UI through Lambda payload v2.
+        must:
+          - Keep the original path and headers; the adapter rebuilds the HTTP request from the event.
+    Properties:
+      ApiId:
+        Ref: LoginApi
+      IntegrationType: AWS_PROXY
+      IntegrationMethod: POST
+      IntegrationUri:
+        Fn::Sub: arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${LoginFunction.Arn}/invocations
+      PayloadFormatVersion: '2.0'
+      TimeoutInMillis: 30000
+  LoginInvokePermission:
+    Type: AWS::Lambda::Permission
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Allows only this account and this API to invoke the login UI.
+        must:
+          - No wildcard API ID and no function URL.
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName:
+        Ref: LoginFunction
+      Principal: apigateway.amazonaws.com
+      SourceAccount:
+        Ref: AWS::AccountId
+      SourceArn:
+        Fn::Sub: arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${LoginApi}/*/*
+  LoginRootRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Routes the root path to the login UI.
+        must:
+          - AuthorizationType NONE is intentional; the start entry checks CloudFront's provenance.
+    Properties:
+      ApiId:
+        Ref: LoginApi
+      RouteKey: ANY /
+      AuthorizationType: NONE
+      Target:
+        Fn::Join:
+          - /
+          - - integrations
+            - Ref: LoginIntegration
+  LoginProxyRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Routes every other path to the login UI.
+        must:
+          - AuthorizationType NONE is intentional; the start entry checks CloudFront's provenance.
+    Properties:
+      ApiId:
+        Ref: LoginApi
+      RouteKey: ANY /{proxy+}
+      AuthorizationType: NONE
+      Target:
+        Fn::Join:
+          - /
+          - - integrations
+            - Ref: LoginIntegration
+  LoginStage:
+    Type: AWS::ApiGatewayV2::Stage
+    DependsOn:
+      - LoginRootRoute
+      - LoginProxyRoute
+    Properties:
+      ApiId:
+        Ref: LoginApi
+      StageName: $default
+      AutoDeploy: true
+Outputs:
+  ApiId:
+    Value:
+      Ref: LoginApi
+  LoginOriginDomainName:
+    Description: Execute-api domain of the login UI HTTP API; the edge stack's LoginOriginDomainName.
+    Value:
+      Fn::Sub: ${LoginApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}
+  StaticBucketDomainName:
+    Description: Regional domain of the static bucket; the edge stack's LoginStaticBucketDomainName.
+    Value:
+      Fn::GetAtt:
+        - StaticBucket
+        - RegionalDomainName
+  StaticBucketName:
+    Description: The edge stack's LoginStaticBucketName (it attaches the bucket policy).
+    Value:
+      Ref: StaticBucket
+  LoginFunctionArn:
+    Value:
+      Fn::GetAtt:
+        - LoginFunction
+        - Arn

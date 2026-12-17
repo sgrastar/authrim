@@ -99,8 +99,6 @@ export const awsGuidedEn = {
     'The console distribution now exists. Create this record so that {{host}} reaches it:',
   'awsGuided.domain.hostRecords':
     'The distributions now exist. Create these records so that each host reaches its distribution:',
-  'awsGuided.domain.loginPending':
-    'The login host {{host}} gets its certificate now. Its address record follows with a later version of the setup, when the login screen is deployed there.',
   'awsGuided.domain.waitHost': 'Waiting for {{host}} to resolve...',
   'awsGuided.domain.colName': 'Name',
   'awsGuided.domain.colType': 'Type',
@@ -202,6 +200,14 @@ export const awsGuidedEn = {
     'The saved plan no longer matches the settings or the source files. Use the same answers and the same source as before, or choose a new environment name.',
   'awsGuided.blocked.consoleBuild':
     'The console is not built. Run "pnpm --filter @authrim/ar-admin-console run build:node", then run the same command.',
+  'awsGuided.blocked.loginUiBuild':
+    'The login screen could not be built for this environment. Remove any .env file from packages/ar-login-ui, run "pnpm install", then run the same command.',
+  'awsGuided.blocked.secretConflict':
+    'A secret with the name this setup would create (<name>-db-input, <name>-console-origin-verify or <name>-login-ui-secret) already exists in Secrets Manager, but this setup did not write it, or it is scheduled for deletion. The setup stopped without reading, using or changing it. Check in the AWS console what the secret belongs to. If it is left from an earlier attempt with this environment name and nothing uses it, delete it and wait until the name is free (a secret scheduled for deletion keeps its name until its recovery window ends); otherwise start with a new environment name. Then run the same command.',
+  'awsGuided.blocked.packageBuildLocked':
+    'Another setup run in this checkout is building the console or the login screen. Wait for it to end, then run the same command.',
+  'awsGuided.blocked.packageBuildLockStale':
+    'An earlier setup run in this checkout ended while building the console or the login screen, and left its lock (.authrim/package-build.lock). Make sure no other setup is running in this checkout, remove that file, then run the same command.',
   'awsGuided.blocked.dnsConflict':
     'A DNS record with a different value already exists for the console host. Remove or fix it, then run the same command.',
   'awsGuided.blocked.cli': 'The AWS CLI was not found. Install it, then run the same command.',
@@ -261,6 +267,11 @@ export const awsGuidedEn = {
   'awsGuided.phase.console-upload': 'Uploading the console',
   'awsGuided.phase.console': 'Creating the console',
   'awsGuided.phase.console-static': 'Publishing the console files',
+  'awsGuided.phase.login-ui-bind': 'Creating the login screen roles',
+  'awsGuided.phase.login-ui-package': 'Checking the login screen package',
+  'awsGuided.phase.login-ui-upload': 'Uploading the login screen',
+  'awsGuided.phase.login-ui': 'Creating the login screen',
+  'awsGuided.phase.login-ui-static': 'Publishing the login screen files',
   'awsGuided.phase.console-dns': 'Setting up the console DNS',
   'awsGuided.phase.console-ready': 'Waiting for the console to answer',
   'awsGuided.phase.edge': 'Creating the public host distributions',
@@ -382,6 +393,14 @@ export const awsGuidedEn = {
     'The setup waited too long for AWS (two hours). Check the AWS console, then choose Try again.',
   'awsWeb.blocked.consoleBuild':
     'The console is not built. Run "pnpm --filter @authrim/ar-admin-console run build:node" in a terminal, then choose Try again.',
+  'awsWeb.blocked.loginUiBuild':
+    'The login screen could not be built for this environment. Remove any .env file from packages/ar-login-ui, run "pnpm install" in a terminal, then choose Try again.',
+  'awsWeb.blocked.secretConflict':
+    'A secret with the name this setup would create (<name>-db-input, <name>-console-origin-verify or <name>-login-ui-secret) already exists in Secrets Manager, but this setup did not write it, or it is scheduled for deletion. The setup stopped without reading, using or changing it. Check in the AWS console what the secret belongs to. If it is left from an earlier attempt with this environment name and nothing uses it, delete it and wait until the name is free (a secret scheduled for deletion keeps its name until its recovery window ends); otherwise start with a new environment name. Then choose Try again.',
+  'awsWeb.blocked.packageBuildLocked':
+    'Another setup run in this checkout is building the console or the login screen. Wait for it to end, then choose Try again.',
+  'awsWeb.blocked.packageBuildLockStale':
+    'An earlier setup run in this checkout ended while building the console or the login screen, and left its lock (.authrim/package-build.lock). Make sure no other setup is running in this checkout, remove that file, then choose Try again.',
   'awsWeb.blocked.dnsConflict':
     'A DNS record with a different value already exists for the console host. Remove or fix it, then choose Try again.',
   'awsWeb.blocked.cli': 'The AWS CLI was not found. Install it, then choose Try again.',
@@ -432,6 +451,11 @@ export const awsGuidedEn = {
   'awsWeb.stage.console-upload': 'Console upload',
   'awsWeb.stage.console': 'Console',
   'awsWeb.stage.console-static': 'Console files',
+  'awsWeb.stage.login-ui-bind': 'Login screen roles',
+  'awsWeb.stage.login-ui-package': 'Login screen package',
+  'awsWeb.stage.login-ui-upload': 'Login screen upload',
+  'awsWeb.stage.login-ui': 'Login screen',
+  'awsWeb.stage.login-ui-static': 'Login screen files',
   'awsWeb.stage.console-dns': 'Console DNS',
   'awsWeb.stage.console-ready': 'Console response check',
   'awsWeb.stage.edge': 'Host distributions',
@@ -606,8 +630,6 @@ export const awsGuidedJa: Record<AwsGuidedKey, string> = {
     'コンソールの配信先ができました。{{host}} がそこへ向かうよう、次のレコードを作ってください。',
   'awsGuided.domain.hostRecords':
     '配信先ができました。各ホストがそれぞれの配信先へ向かうよう、次のレコードを作ってください。',
-  'awsGuided.domain.loginPending':
-    'ログイン画面のホスト {{host}} は、ここでは証明書だけを用意します。アドレスのレコードは、ログイン画面をそこへ配置する今後のバージョンのセットアップで追加します。',
   'awsGuided.domain.waitHost': '{{host}} の名前解決を待っています...',
   'awsGuided.domain.colName': '名前',
   'awsGuided.domain.colType': '種類',
@@ -710,6 +732,14 @@ export const awsGuidedJa: Record<AwsGuidedKey, string> = {
     '保存した計画が、今の設定またはソースと合いません。前と同じ答えと同じソースで実行するか、新しい環境名にしてください。',
   'awsGuided.blocked.consoleBuild':
     'コンソールがビルドされていません。「pnpm --filter @authrim/ar-admin-console run build:node」を実行してから、同じコマンドを実行してください。',
+  'awsGuided.blocked.loginUiBuild':
+    'この環境用のログイン画面をビルドできませんでした。packages/ar-login-ui に .env ファイルがあれば取り除き、「pnpm install」を実行してから、同じコマンドを実行してください。',
+  'awsGuided.blocked.secretConflict':
+    'このセットアップが作るはずの名前（<環境名>-db-input、<環境名>-console-origin-verify、<環境名>-login-ui-secret）のシークレットがSecrets Managerにすでにありますが、このセットアップが書いたものではないか、削除が予定されています。セットアップは読まず、使わず、変えずに止めました。AWSのコンソールで、そのシークレットが何に使われているかを確かめてください。同じ環境名で以前に試したときの残りで、何にも使われていなければ、削除して名前が空くのを待ってください（削除が予定されたシークレットは、復旧期間が終わるまで名前を使い続けます）。そうでなければ、新しい環境名で始めてください。そのあと、同じコマンドを実行してください。',
+  'awsGuided.blocked.packageBuildLocked':
+    'このチェックアウトで別のセットアップがコンソールかログイン画面をビルドしています。終わるのを待ってから、同じコマンドを実行してください。',
+  'awsGuided.blocked.packageBuildLockStale':
+    'このチェックアウトで以前のセットアップが、コンソールかログイン画面のビルド中に終わり、ロック（.authrim/package-build.lock）を残しました。このチェックアウトでほかのセットアップが動いていないことを確かめ、そのファイルを消してから、同じコマンドを実行してください。',
   'awsGuided.blocked.dnsConflict':
     'コンソールのホスト名に、値の違うDNSレコードがすでにあります。消すか直してから、同じコマンドを実行してください。',
   'awsGuided.blocked.cli': 'AWS CLIが見つかりません。入れてから、同じコマンドを実行してください。',
@@ -769,6 +799,11 @@ export const awsGuidedJa: Record<AwsGuidedKey, string> = {
   'awsGuided.phase.console-upload': 'コンソールをアップロード中',
   'awsGuided.phase.console': 'コンソールを作成中',
   'awsGuided.phase.console-static': 'コンソールのファイルを公開中',
+  'awsGuided.phase.login-ui-bind': 'ログイン画面のロールを作成中',
+  'awsGuided.phase.login-ui-package': 'ログイン画面のパッケージを確認中',
+  'awsGuided.phase.login-ui-upload': 'ログイン画面をアップロード中',
+  'awsGuided.phase.login-ui': 'ログイン画面を作成中',
+  'awsGuided.phase.login-ui-static': 'ログイン画面のファイルを公開中',
   'awsGuided.phase.console-dns': 'コンソールのDNSを設定中',
   'awsGuided.phase.console-ready': 'コンソールの応答を待機中',
   'awsGuided.phase.edge': '公開ホストの配信を作成中',
@@ -892,6 +927,14 @@ export const awsGuidedJa: Record<AwsGuidedKey, string> = {
     'AWSの処理を待つ時間（2時間）を超えました。AWSの画面で状況を確かめてから、「もう一度試す」を選んでください。',
   'awsWeb.blocked.consoleBuild':
     'コンソールがビルドされていません。ターミナルで「pnpm --filter @authrim/ar-admin-console run build:node」を実行してから、「もう一度試す」を選んでください。',
+  'awsWeb.blocked.loginUiBuild':
+    'この環境用のログイン画面をビルドできませんでした。packages/ar-login-ui に .env ファイルがあれば取り除き、ターミナルで「pnpm install」を実行してから、「もう一度試す」を選んでください。',
+  'awsWeb.blocked.secretConflict':
+    'このセットアップが作るはずの名前（<環境名>-db-input、<環境名>-console-origin-verify、<環境名>-login-ui-secret）のシークレットがSecrets Managerにすでにありますが、このセットアップが書いたものではないか、削除が予定されています。セットアップは読まず、使わず、変えずに止めました。AWSのコンソールで、そのシークレットが何に使われているかを確かめてください。同じ環境名で以前に試したときの残りで、何にも使われていなければ、削除して名前が空くのを待ってください（削除が予定されたシークレットは、復旧期間が終わるまで名前を使い続けます）。そうでなければ、新しい環境名で始めてください。そのあと、「もう一度試す」を選んでください。',
+  'awsWeb.blocked.packageBuildLocked':
+    'このチェックアウトで別のセットアップがコンソールかログイン画面をビルドしています。終わるのを待ってから、「もう一度試す」を選んでください。',
+  'awsWeb.blocked.packageBuildLockStale':
+    'このチェックアウトで以前のセットアップが、コンソールかログイン画面のビルド中に終わり、ロック（.authrim/package-build.lock）を残しました。このチェックアウトでほかのセットアップが動いていないことを確かめ、そのファイルを消してから、「もう一度試す」を選んでください。',
   'awsWeb.blocked.dnsConflict':
     'コンソールのホスト名に、値の違うDNSレコードがすでにあります。消すか直してから、「もう一度試す」を選んでください。',
   'awsWeb.blocked.cli': 'AWS CLIが見つかりません。入れてから、「もう一度試す」を選んでください。',
@@ -942,6 +985,11 @@ export const awsGuidedJa: Record<AwsGuidedKey, string> = {
   'awsWeb.stage.console-upload': 'コンソールのアップロード',
   'awsWeb.stage.console': 'コンソール',
   'awsWeb.stage.console-static': 'コンソールのファイル',
+  'awsWeb.stage.login-ui-bind': 'ログイン画面のロール',
+  'awsWeb.stage.login-ui-package': 'ログイン画面のパッケージ',
+  'awsWeb.stage.login-ui-upload': 'ログイン画面のアップロード',
+  'awsWeb.stage.login-ui': 'ログイン画面',
+  'awsWeb.stage.login-ui-static': 'ログイン画面のファイル',
   'awsWeb.stage.console-dns': 'コンソールのDNS',
   'awsWeb.stage.console-ready': 'コンソールの応答確認',
   'awsWeb.stage.edge': 'ホストの配信',

@@ -126,14 +126,16 @@ export interface AwsSamlDeploymentSecrets {
    */
   adminAuditLogStore?: AwsAdminAuditLogStore;
   /**
-   * A fresh environment with the Admin database only, both or neither: the tenant runtime's
-   * SELECT-only login roles, `<core database>_end_user` (every Core manifest table) and
-   * `<admin database>_settings_reader` (settings documents and coordination rows). A secret
-   * written before they existed has neither. Never an owner user, never another served role's
+   * A fresh environment with the Admin database only, all three or none: the tenant runtime's
+   * SELECT-only login roles, `<core database>_end_user` (every Core manifest table),
+   * `<admin database>_settings_reader` (settings documents and coordination rows) and
+   * `<pii database>_end_user` (the account PII record and the two identifier tables). A secret
+   * written before they existed has none. Never an owner user, never another served role's
    * user; a restored tenant's loader refuses either.
    */
   tenantCoreEndUserDatabaseUrl?: string;
   adminSettingsReaderDatabaseUrl?: string;
+  tenantPiiEndUserDatabaseUrl?: string;
   /**
    * A fresh environment only, both or neither: the login UI server's shared secret (the API
    * verifies the statements it signs) and the CloudFront origin-verify secret of the login UI's
@@ -391,6 +393,9 @@ export function parseAwsSamlDeploymentSecrets(
       ...(Object.hasOwn(value, 'adminSettingsReaderDatabaseUrl')
         ? ['adminSettingsReaderDatabaseUrl']
         : []),
+      ...(Object.hasOwn(value, 'tenantPiiEndUserDatabaseUrl')
+        ? ['tenantPiiEndUserDatabaseUrl']
+        : []),
       ...(Object.hasOwn(value, 'loginUiProxySecret') ? ['loginUiProxySecret'] : []),
       ...(Object.hasOwn(value, 'loginUiOriginVerifySecret') ? ['loginUiOriginVerifySecret'] : []),
     ]);
@@ -439,11 +444,13 @@ export function parseAwsSamlDeploymentSecrets(
         !Object.hasOwn(value, 'adminLookupWriterDatabaseUrl'))
     )
       invalid();
-    // Both or neither, only beside the Admin database and its readers, and only in a fresh
+    // All three or none, only beside the Admin database and its readers, and only in a fresh
     // environment's secret (the one that has the console ingress secret).
     if (
       Object.hasOwn(value, 'tenantCoreEndUserDatabaseUrl') !==
         Object.hasOwn(value, 'adminSettingsReaderDatabaseUrl') ||
+      Object.hasOwn(value, 'tenantCoreEndUserDatabaseUrl') !==
+        Object.hasOwn(value, 'tenantPiiEndUserDatabaseUrl') ||
       (Object.hasOwn(value, 'tenantCoreEndUserDatabaseUrl') &&
         (!Object.hasOwn(value, 'adminDatabaseUrl') ||
           !Object.hasOwn(value, 'adminDatabaseOwnerUrl') ||
@@ -506,6 +513,9 @@ export function parseAwsSamlDeploymentSecrets(
         : []),
       ...(Object.hasOwn(value, 'adminSettingsReaderDatabaseUrl')
         ? [value.adminSettingsReaderDatabaseUrl]
+        : []),
+      ...(Object.hasOwn(value, 'tenantPiiEndUserDatabaseUrl')
+        ? [value.tenantPiiEndUserDatabaseUrl]
         : []),
     ])
       assertAwsDatabaseTlsUrl(url);

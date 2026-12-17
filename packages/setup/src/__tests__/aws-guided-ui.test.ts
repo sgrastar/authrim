@@ -965,26 +965,22 @@ describe('web wizard AWS path: the public hosts and the sign-in side', () => {
     ).toBeNull();
   });
 
-  it('names every manual host in the records, and the login host that comes later', () => {
+  it('names every manual host in the records', () => {
     const harness = scriptHarness();
     const snapshot = {
       host: 'console.example.com',
-      manualHosts: ['console.example.com', 'auth.example.com'],
-      loginPendingHosts: ['login.example.com'],
+      manualHosts: ['console.example.com', 'auth.example.com', 'login.example.com'],
     };
     vm.runInContext(
       `awsGuided.snapshot = ${JSON.stringify(snapshot)};
        awsRecordsTable('aws-review-records', 'awsGuided.domain.manualIntro',
-         [{ name: '_a.auth.example.com', type: 'CNAME', value: '_a.acm.aws' }],
-         awsLoginPendingNotes(awsGuided.snapshot));`,
+         [{ name: '_a.auth.example.com', type: 'CNAME', value: '_a.acm.aws' }]);`,
       harness.context
     );
     const text = harness.get('aws-review-records').text;
-    expect(text).toContain('console.example.com, auth.example.com');
+    expect(text).toContain('console.example.com, auth.example.com, login.example.com');
     expect(text).toContain('_a.auth.example.com');
-    expect(text).toContain(
-      en['awsGuided.domain.loginPending'].replace('{{host}}', 'login.example.com')
-    );
+    expect(vm.runInContext('typeof awsLoginPendingNotes', harness.context)).toBe('undefined');
   });
 
   it('runs the sign-in side on the administrator page after the administrator, and says where it stands', () => {

@@ -11,13 +11,20 @@
  *   console-upload   (operator)  its ZIP, content-addressed and version-pinned in the assets bucket
  *   console          (operator)  deploy/admin-console-workload.yaml through the console service role
  *   console-static   (operator)  the hashed static files into the stack's static bucket
+ *   login-ui-bind    (bootstrap) deploy/login-ui-roles.yaml: the login UI service role and the
+ *                                login UI function's role (the login UI stack has no IAM)
+ *   login-ui-package (local)     the private copy of the login UI package (built by `configure`
+ *                                with this environment's values) matches the plan's pins
+ *   login-ui-upload  (operator)  its ZIP, content-addressed and version-pinned in the assets bucket
+ *   login-ui         (operator)  deploy/login-ui-workload.yaml through the login UI service role
+ *   login-ui-static  (operator)  the hashed static files into the login UI's static bucket
  *   edge             (bootstrap) deploy/public-host-edge.yaml: one distribution per public host
- *                                (the console host's included), the static bucket's policy
+ *                                (the console and login hosts included), the static buckets'
+ *                                policies
  *   console-dns      (bootstrap) the console host: route53 mode A/AAAA aliases to its
  *                                distribution, then waits until Route 53 reports the change in
  *                                sync; manual mode waits until it resolves
- *   hosts-dns        (bootstrap) the same for a separate issuer host; a separate login host has no
- *                                distribution at this runtime stage (`login_host_pending`)
+ *   hosts-dns        (bootstrap) the same for a separate issuer host and a separate login host
  *   console-ready    (none)      GET <console origin>/health/ready over HTTPS answers ready
  *   tenant-bootstrap (operator)  maintenance `tenant-bootstrap`: the tenant is `prepared`
  *   tenant-enable    (operator)  maintenance `tenant-enable`: the tenant is `enabled`
@@ -41,11 +48,13 @@
  * config (so in the plan); the ZIP and the static files deployed are private copies in the
  * `.assets` directory, checked against those pins by every stage that reads them, on every run.
  * A rebuild of the console after planning therefore cannot change what is deployed; a copy that
- * differs is refused as `aws_setup_guided_console_package_changed`.
+ * differs is refused as `aws_setup_guided_console_package_changed`. The login UI package follows
+ * the same rule (`aws_setup_guided_login_ui_package_changed`).
  *
- * The origin-verify value never passes through this tool here: the edge stack gets the console's
- * own origin-verify secret's ARN and version (never the job input secret), and CloudFormation
- * resolves the value itself (a dynamic reference in the template, that secret and version only).
+ * The origin-verify values never pass through this tool here: the edge stack gets the console's
+ * own origin-verify secret's and the login UI secret's ARNs and versions (never the job input
+ * secret), and CloudFormation resolves the values itself (dynamic references in the template,
+ * those secrets and versions only). The login UI function reads its secret itself, pinned.
  */
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -54,7 +63,12 @@ import { dirname, join, relative, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { AwsSetupError, createAwsSetupCli } from './setup-aws-cli.mjs';
 import { executeSetupStack } from './setup-cloudformation.mjs';
-import { readSetupFile, readSetupJson, setupDigest } from './setup-execution-state.mjs';
+import {
+  lockSetupState,
+  readSetupFile,
+  readSetupJson,
+  setupDigest,
+} from './setup-execution-state.mjs';
 import { normalizeSetupAdminApi } from './setup-admin-api.mjs';
 import { uploadExecutionObject } from './setup-artifacts.mjs';
 import {
@@ -84,9 +98,16 @@ import {
   edgeStackParameters,
   hostDistribution,
   normalizeSetupOidc,
-  pendingLoginHost,
 } from './setup-guided-hosts.mjs';
 import { readGuidedFile, writeGuidedFile } from './setup-guided-layout.mjs';
+import {
+  LOGIN_UI_RESOURCE_TYPES,
+  LOGIN_UI_ROLES_STACK,
+  LOGIN_UI_STACK,
+  loginRoleArn,
+  loginStaticBucketName,
+  normalizeSetupLoginUi,
+} from './setup-login-ui-config.mjs';
 import {
   invokeTenantBootstrap,
   invokeTenantEnable,
@@ -103,6 +124,11 @@ export const CONSOLE_STAGES = [
   'console-upload',
   'console',
   'console-static',
+  'login-ui-bind',
+  'login-ui-package',
+  'login-ui-upload',
+  'login-ui',
+  'login-ui-static',
   'edge',
   'console-dns',
   'hosts-dns',
@@ -116,6 +142,33 @@ export const CONSOLE_READY_STAGE = 'console-ready';
 /** The JWKS answer may hold several keys: a larger cap than the readiness answer's. */
 const JWKS_MAX_BYTES = 64 * 1024;
 const STATIC_PREFIX = '_authrim_admin/immutable/';
+/**
+ * What differs between the console's and the login UI's private copies (package-console.mjs).
+ * The refusal codes are written out whole so that the setup wizard's wording test finds them.
+ */
+export const CONSOLE_COPY = Object.freeze({
+  name: 'admin-console',
+  staticPrefix: STATIC_PREFIX,
+  codes: Object.freeze({
+    staticInvalid: 'aws_setup_guided_console_static_invalid',
+    staticMismatch: 'aws_setup_guided_console_static_mismatch',
+    packageInvalid: 'aws_setup_guided_console_package_invalid',
+    packageChanged: 'aws_setup_guided_console_package_changed',
+  }),
+});
+export const LOGIN_UI_COPY = Object.freeze({
+  name: 'login-ui',
+  staticPrefix: '_authrim_login/immutable/',
+  codes: Object.freeze({
+    staticInvalid: 'aws_setup_guided_login_ui_static_invalid',
+    staticMismatch: 'aws_setup_guided_login_ui_static_mismatch',
+    packageInvalid: 'aws_setup_guided_login_ui_package_invalid',
+    packageChanged: 'aws_setup_guided_login_ui_package_changed',
+  }),
+});
+const refuse = (code) => {
+  throw new AwsSetupError(code);
+};
 const STATIC_CACHE_CONTROL = 'public, max-age=31536000, immutable';
 const CONTENT_TYPES = {
   js: 'text/javascript; charset=utf-8',
@@ -166,28 +219,33 @@ async function pinnedTemplate(root, plan, id) {
 }
 
 /** Regular files under `directory`, as sorted POSIX paths; links and other kinds refused. */
-async function listFiles(directory, base = directory) {
+async function listFiles(directory, codes, base = directory) {
   const files = [];
   for (const entry of await readdir(directory, { withFileTypes: true })) {
     const path = join(directory, entry.name);
     const info = await lstat(path);
-    if (info.isSymbolicLink()) fail('console_static_invalid');
-    if (info.isDirectory()) files.push(...(await listFiles(path, base)));
+    if (info.isSymbolicLink()) refuse(codes.staticInvalid);
+    if (info.isDirectory()) files.push(...(await listFiles(path, codes, base)));
     else if (info.isFile()) files.push(relative(base, path).split(sep).join('/'));
-    else fail('console_static_invalid');
+    else refuse(codes.staticInvalid);
   }
   return files.sort();
 }
 
 /** package-console.mjs's static digest: `<name>\n<sha256>\n` for each file, in order. */
-export async function staticDigest(directory) {
-  const files = await listFiles(directory);
+export async function staticDigest(directory, copy = CONSOLE_COPY) {
+  const files = await listFiles(directory, copy.codes);
   const lines = [];
   const entries = [];
   for (const name of files) {
-    if (!name.startsWith(STATIC_PREFIX) || !/^[A-Za-z0-9!_.()/-]+$/u.test(name))
-      fail('console_static_invalid');
-    const bytes = await readSetupFile(join(directory, name), { maxBytes: 32 * 1024 * 1024 });
+    if (!name.startsWith(copy.staticPrefix) || !/^[A-Za-z0-9!_.()/-]+$/u.test(name))
+      refuse(copy.codes.staticInvalid);
+    // Vite can emit an empty chunk (the login UI's build has some); readSetupFile refuses empty
+    // files, and an empty one has nothing to read. listFiles has refused links already.
+    const bytes =
+      (await lstat(join(directory, name))).size === 0
+        ? Buffer.alloc(0)
+        : await readSetupFile(join(directory, name), { maxBytes: 32 * 1024 * 1024 });
     const sha256 = setupDigest(bytes);
     lines.push(`${name}\n${sha256}\n`);
     entries.push({ name, sha256, size: bytes.length });
@@ -201,14 +259,15 @@ export async function staticDigest(directory) {
  * (`pnpm --filter @authrim/ar-admin-console run build:node`, a workspace build this tool does not
  * run) must exist: refused as `aws_setup_guided_console_build_missing` otherwise.
  */
+const exists = async (path) => {
+  try {
+    return (await lstat(path)).isFile();
+  } catch {
+    return false;
+  }
+};
+
 export async function packageGuidedConsole({ root, directory }) {
-  const exists = async (path) => {
-    try {
-      return (await lstat(path)).isFile();
-    } catch {
-      return false;
-    }
-  };
   if (!(await exists(join(root, 'packages/ar-admin-console/build-node/index.js'))))
     fail('console_build_missing');
   try {
@@ -234,29 +293,41 @@ export async function packageGuidedConsole({ root, directory }) {
   } catch {
     fail('console_package_failed');
   }
+  return privatePackageCopy({ root, directory, copy: CONSOLE_COPY });
+}
+
+/**
+ * The package script's output (packages/ar-runtime-aws/dist/<name>.zip, <name>-artifact.json and
+ * <name>-static/) checked against its receipt and copied into the private asset directory.
+ */
+async function privatePackageCopy({ root, directory, copy }) {
   const dist = join(root, 'packages/ar-runtime-aws/dist');
-  const receipt = await readSetupJson(join(dist, 'admin-console-artifact.json'));
+  const receipt = await readSetupJson(join(dist, `${copy.name}-artifact.json`));
   if (
     receipt.formatVersion !== 2 ||
-    receipt.file !== 'admin-console.zip' ||
-    receipt.static?.directory !== 'admin-console-static' ||
-    receipt.static.prefix !== STATIC_PREFIX ||
+    receipt.file !== `${copy.name}.zip` ||
+    receipt.static?.directory !== `${copy.name}-static` ||
+    receipt.static.prefix !== copy.staticPrefix ||
     receipt.static.cacheControl !== STATIC_CACHE_CONTROL
   )
-    fail('console_package_invalid');
+    refuse(copy.codes.packageInvalid);
   const zip = await readSetupFile(join(dist, receipt.file), { maxBytes: 64 * 1024 * 1024 });
   const sha256 = setupDigest(zip);
-  if (sha256 !== receipt.sha256) fail('console_package_invalid');
+  if (sha256 !== receipt.sha256) refuse(copy.codes.packageInvalid);
   await mkdir(directory, { recursive: true, mode: 0o700 });
   // Private copies (0600), as every file of the environment directory.
-  const zipPath = consolePackagePaths(directory, { sha256 }).zip;
+  const zipPath = consolePackagePaths(directory, { sha256 }, copy).zip;
   await copyFile(join(dist, receipt.file), zipPath);
   await chmod(zipPath, 0o600);
   const source = join(dist, receipt.static.directory);
-  const { filesSha256, files } = await staticDigest(source);
+  const { filesSha256, files } = await staticDigest(source, copy);
   if (filesSha256 !== receipt.static.filesSha256 || files.length !== receipt.static.fileCount)
-    fail('console_package_invalid');
-  const staticPath = consolePackagePaths(directory, { staticFilesSha256: filesSha256 }).static;
+    refuse(copy.codes.packageInvalid);
+  const staticPath = consolePackagePaths(
+    directory,
+    { staticFilesSha256: filesSha256 },
+    copy
+  ).static;
   for (const file of files) {
     await mkdir(dirname(join(staticPath, file.name)), { recursive: true, mode: 0o700 });
     await copyFile(join(source, file.name), join(staticPath, file.name));
@@ -268,11 +339,111 @@ export async function packageGuidedConsole({ root, directory }) {
   };
 }
 
+/**
+ * The console's and the login UI's packaging write to directories the whole checkout shares
+ * (packages/ar-login-ui/.svelte-kit and build-node, packages/ar-runtime-aws/dist and the
+ * packagers' work directories), while the guided lock is per environment. The login UI is built
+ * with each environment's values, so two configure runs for different environments could
+ * otherwise package each other's build. One lock for the checkout, held from the first build
+ * until the private copies exist; it is the setup state lock, on a path of its own
+ * (`<root>/.authrim/package-build.lock`). A live holder is refused as
+ * `aws_setup_guided_package_build_locked`, a holder that cannot be named or is gone as
+ * `aws_setup_guided_package_build_lock_stale` (a person removes the lock file); nothing is waited
+ * for and nothing is taken over.
+ */
+export async function withPackageBuildLock({ root, lock = lockSetupState }, run) {
+  let unlock;
+  try {
+    unlock = await lock(join(root, '.authrim', 'package-build'));
+  } catch (error) {
+    if (error?.code === 'aws_setup_locked') fail('package_build_locked');
+    if (error?.code === 'aws_setup_stale_lock_requires_review') fail('package_build_lock_stale');
+    throw error;
+  }
+  try {
+    return await run();
+  } finally {
+    await unlock();
+  }
+}
+
+/**
+ * Builds the login UI's Node target with this environment's values (Vite inlines `PUBLIC_*` into
+ * the client at build time, so each environment needs its own build), packages it and keeps a
+ * private copy as the console's. `buildEnvironment` is loginUiBuildEnvironment's result; every
+ * other `PUBLIC_*` / `VITE_*` variable of this process is left out, and a `.env*` file in the
+ * login UI package (which Vite would read) is refused. The built client must carry the issuer
+ * origin it was given (`aws_setup_guided_login_ui_build_values_missing` otherwise).
+ */
+export async function packageGuidedLoginUi({ root, directory, buildEnvironment }) {
+  const ui = join(root, 'packages/ar-login-ui');
+  if ((await readdir(ui)).some((name) => name.startsWith('.env')))
+    fail('login_ui_env_file_present');
+  const vite = join(root, 'node_modules/vite/bin/vite.js');
+  if (!(await exists(vite))) fail('login_ui_build_missing');
+  const env = Object.fromEntries(
+    Object.entries(process.env).filter(([key]) => !/^(?:PUBLIC_|VITE_)/u.test(key))
+  );
+  try {
+    // A fixed Node entry point; its output is not forwarded.
+    await execute(process.execPath, [vite, 'build'], {
+      cwd: ui,
+      shell: false,
+      timeout: 600_000,
+      maxBuffer: 16 * 1024 * 1024,
+      env: { ...env, ...buildEnvironment, AUTHRIM_LOGIN_UI_TARGET: 'node', NODE_ENV: 'production' },
+    });
+  } catch {
+    fail('login_ui_build_failed');
+  }
+  if (!(await exists(join(ui, 'build-node/handler.js')))) fail('login_ui_build_missing');
+  try {
+    // The login UI's start entry (dist/login-ui-start.mjs) comes from this package's build.
+    await execute(process.execPath, [join(root, 'packages/ar-runtime-aws/scripts/build.mjs')], {
+      cwd: root,
+      shell: false,
+      timeout: 180_000,
+      maxBuffer: 4 * 1024 * 1024,
+    });
+  } catch {
+    fail('login_ui_start_build_failed');
+  }
+  if (!(await exists(join(root, 'packages/ar-runtime-aws/dist/login-ui-start.mjs'))))
+    fail('login_ui_start_missing');
+  try {
+    await execute(
+      process.execPath,
+      [join(root, 'packages/ar-runtime-aws/scripts/package-login-ui.mjs')],
+      { cwd: root, shell: false, timeout: 300_000, maxBuffer: 4 * 1024 * 1024 }
+    );
+  } catch {
+    fail('login_ui_package_failed');
+  }
+  const result = await privatePackageCopy({ root, directory, copy: LOGIN_UI_COPY });
+  await assertLoginUiBuildValues(result.static.path, buildEnvironment);
+  return result;
+}
+
+/** The issuer origin the client was built with appears in its static files (Vite inlines it). */
+export async function assertLoginUiBuildValues(staticPath, buildEnvironment) {
+  const { files } = await staticDigest(staticPath, LOGIN_UI_COPY);
+  for (const file of files) {
+    if (!/\.m?js$/u.test(file.name) || file.size === 0) continue;
+    const text = (
+      await readSetupFile(join(staticPath, file.name), { maxBytes: 32 * 1024 * 1024 })
+    ).toString('utf8');
+    // As a whole string literal (the minifier picks the quotes).
+    const issuer = buildEnvironment.PUBLIC_AUTHRIM_ISSUER;
+    if (['"', "'", '`'].some((quote) => text.includes(`${quote}${issuer}${quote}`))) return;
+  }
+  fail('login_ui_build_values_missing');
+}
+
 /** Where `configure` keeps the private copies, named by their digests. */
-export function consolePackagePaths(directory, pin) {
+export function consolePackagePaths(directory, pin, copy = CONSOLE_COPY) {
   return {
-    zip: join(directory, `admin-console-${pin.sha256}.zip`),
-    static: join(directory, `admin-console-static-${pin.staticFilesSha256}`),
+    zip: join(directory, `${copy.name}-${pin.sha256}.zip`),
+    static: join(directory, `${copy.name}-static-${pin.staticFilesSha256}`),
   };
 }
 
@@ -290,17 +461,16 @@ export function consolePackagePins(receipt) {
  * The private copies checked against the plan's pins: the ZIP's bytes and every static file.
  * Returns `{ zip, static }` as the later stages use them; refuses a copy that differs.
  */
-export async function verifyConsolePackage(directory, pin) {
-  const paths = consolePackagePaths(directory, pin);
+export async function verifyConsolePackage(directory, pin, copy = CONSOLE_COPY) {
+  const paths = consolePackagePaths(directory, pin, copy);
   let zip;
   let files;
   try {
     zip = await readSetupFile(paths.zip, { maxBytes: 64 * 1024 * 1024 });
-    files = await staticDigest(paths.static);
+    files = await staticDigest(paths.static, copy);
   } catch (error) {
-    if (error instanceof AwsSetupError && error.code === 'aws_setup_guided_console_static_invalid')
-      throw error;
-    fail('console_package_changed');
+    if (error instanceof AwsSetupError && error.code === copy.codes.staticInvalid) throw error;
+    refuse(copy.codes.packageChanged);
   }
   if (
     setupDigest(zip) !== pin.sha256 ||
@@ -308,7 +478,7 @@ export async function verifyConsolePackage(directory, pin) {
     files.filesSha256 !== pin.staticFilesSha256 ||
     files.files.length !== pin.staticFileCount
   )
-    fail('console_package_changed');
+    refuse(copy.codes.packageChanged);
   return {
     zip: { path: paths.zip, sha256: pin.sha256, size: pin.size },
     static: {
@@ -321,7 +491,7 @@ export async function verifyConsolePackage(directory, pin) {
 }
 
 /** One hashed static file, immutable: written once, otherwise the exact object is confirmed. */
-async function putStaticFile({ aws, bucket, owner, directory, file }) {
+async function putStaticFile({ aws, bucket, owner, directory, file, codes = CONSOLE_COPY.codes }) {
   const extension = file.name.split('.').at(-1).toLowerCase();
   const checksum = Buffer.from(file.sha256, 'hex').toString('base64');
   let result;
@@ -350,9 +520,9 @@ async function putStaticFile({ aws, bucket, owner, directory, file }) {
       ExpectedBucketOwner: owner,
       ChecksumMode: 'ENABLED',
     });
-    if (result.ContentLength !== file.size) fail('console_static_mismatch');
+    if (result.ContentLength !== file.size) refuse(codes.staticMismatch);
   }
-  if (result.ChecksumSHA256 !== checksum) fail('console_static_mismatch');
+  if (result.ChecksumSHA256 !== checksum) refuse(codes.staticMismatch);
 }
 
 /**
@@ -569,33 +739,143 @@ async function runStage(stage, context) {
       });
     return { bucket, fileCount: files.length, filesSha256 };
   }
+  const loginUiConfig = normalizeSetupLoginUi(config);
+  if (loginUiConfig === undefined) fail('console_not_planned');
+  const loginStackName = config.stacks[LOGIN_UI_STACK].name;
+  const loginBucketName = loginStaticBucketName({
+    accountId: config.target.accountId,
+    region: config.target.region,
+    loginStackName,
+  });
+  const loginPinned = () => verifyConsolePackage(directory, loginUiConfig.package, LOGIN_UI_COPY);
+  if (stage === 'login-ui-bind')
+    return stack(
+      LOGIN_UI_ROLES_STACK,
+      {
+        OperatorRoleName: config.identities.operator.principalArn.split('/').at(-1),
+        LoginStackName: loginStackName,
+        StaticBucketName: loginBucketName,
+        AssetsBucketName: foundation('AssetsBucketName'),
+        AssetPrefix: config.assets.prefix,
+        WebAdapterLayerArn: consoleConfig.webAdapterLayerArn,
+      },
+      await session.bootstrap()
+    );
+  if (stage === 'login-ui-package') {
+    const { zip, static: files } = await loginPinned();
+    return { receipt: { zip, static: files } };
+  }
+  if (stage === 'login-ui-upload') {
+    const { zip } = await loginPinned();
+    const aws = await session.operator();
+    const versioning = await aws('s3api', 'get-bucket-versioning', {
+      Bucket: foundation('AssetsBucketName'),
+      ExpectedBucketOwner: config.target.accountId,
+    });
+    if (versioning.Status !== 'Enabled')
+      throw new AwsSetupError('aws_setup_bucket_versioning_required');
+    return {
+      receipt: await uploadExecutionObject({
+        aws,
+        bucket: foundation('AssetsBucketName'),
+        owner: config.target.accountId,
+        prefix: config.assets.prefix,
+        path: zip.path,
+        expectedSha256: zip.sha256,
+      }),
+    };
+  }
+  if (stage === 'login-ui') {
+    await loginPinned();
+    const artifact = state.stages['login-ui-upload'].receipt;
+    if (artifact.sha256 !== undefined && artifact.sha256 !== loginUiConfig.package.sha256)
+      fail('login_ui_package_changed');
+    const bind = state.stages['login-ui-bind'];
+    // The roles stack's function role, checked against the name the plan derives.
+    const functionRoleArn = output(bind, 'LoginFunctionRoleArn');
+    if (functionRoleArn !== loginRoleArn({ accountId: config.target.accountId, loginStackName }))
+      fail('console_output_invalid');
+    return stack(
+      LOGIN_UI_STACK,
+      {
+        AssetsBucketName: foundation('AssetsBucketName'),
+        LoginUiArtifactKey: artifact.key,
+        LoginUiArtifactObjectVersion: artifact.versionId,
+        WebAdapterLayerArn: consoleConfig.webAdapterLayerArn,
+        LoginHost: oidc.layout.login,
+        IssuerOrigin: oidc.issuerOrigin,
+        // The ARN and version only; the function reads the value itself.
+        LoginUiSecretArn: loginUiConfig.secretArn,
+        LoginUiSecretVersionId: loginUiConfig.secretVersionId,
+        StaticBucketName: loginBucketName,
+        LoginRoleArn: functionRoleArn,
+      },
+      await session.operator(),
+      output(bind, 'LoginCfnServiceRoleArn'),
+      // The operator's login UI policy requires exactly this list (login-ui-roles.yaml).
+      [...LOGIN_UI_RESOURCE_TYPES]
+    );
+  }
+  if (stage === 'login-ui-static') {
+    const { static: pin, files } = await loginPinned();
+    const aws = await session.operator();
+    const bucket = output(state.stages['login-ui'], 'StaticBucketName');
+    if (bucket !== loginBucketName) fail('console_output_invalid');
+    for (const file of files)
+      await putStaticFile({
+        aws,
+        bucket,
+        owner: config.target.accountId,
+        directory: pin.path,
+        file,
+        codes: LOGIN_UI_COPY.codes,
+      });
+    return { bucket, fileCount: files.length, filesSha256: pin.filesSha256 };
+  }
   if (stage === 'edge') {
     const consoleOutputs = state.stages.console;
     const bucket = output(consoleOutputs, 'StaticBucketName');
     if (bucket !== staticBucketName) fail('console_output_invalid');
+    const loginOutputs = state.stages['login-ui'];
+    const loginBucket = output(loginOutputs, 'StaticBucketName');
+    if (loginBucket !== loginBucketName) fail('console_output_invalid');
+    const loginOrigin = output(loginOutputs, 'LoginOriginDomainName');
+    if (
+      !new RegExp(
+        `^[a-z0-9]+\\.execute-api\\.${config.target.region}\\.amazonaws\\.com$`,
+        'u'
+      ).test(loginOrigin)
+    )
+      fail('console_output_invalid');
     const workload = phaseOne.stages.workload;
     const separateAdmin = oidc.layout.admin !== oidc.layout.issuer;
+    const separateLogin = oidc.certificates.login !== undefined;
     const parameters = edgeStackParameters({
       oidc,
       consoleConfig,
+      loginUiConfig,
       workload: {
         issuer: output(workload, 'RegionalDomainName'),
         ...(separateAdmin ? { admin: output(workload, 'AdminRegionalDomainName') } : {}),
+        ...(separateLogin ? { login: output(workload, 'LoginRegionalDomainName') } : {}),
       },
       console: {
         originDomainName: output(consoleOutputs, 'ConsoleOriginDomainName'),
         bucketName: bucket,
         bucketDomainName: output(consoleOutputs, 'StaticBucketDomainName'),
       },
+      login: {
+        originDomainName: loginOrigin,
+        bucketName: loginBucket,
+        bucketDomainName: output(loginOutputs, 'StaticBucketDomainName'),
+      },
     });
     // The bootstrap identity deploys it, as it does the console roles stack: no deployment role
     // may create CloudFront distributions or set the static bucket's policy. The change set
     // carries exactly the edge template's resource types.
-    const result = await stack(EDGE_STACK, parameters, await session.bootstrap(), undefined, [
+    return stack(EDGE_STACK, parameters, await session.bootstrap(), undefined, [
       ...EDGE_RESOURCE_TYPES,
     ]);
-    const pending = pendingLoginHost(oidc.layout);
-    return pending ? { ...result, pending: [pending] } : result;
   }
   const distributionOf = (host) => {
     const value = hostDistribution(oidc.layout, state.stages.edge?.outputs, host);
@@ -643,15 +923,10 @@ async function runStage(stage, context) {
     return result ?? { status: 'inProgress' };
   }
   if (stage === 'hosts-dns') {
-    const pending = pendingLoginHost(oidc.layout);
     const hosts = [];
     for (const key of ['issuer', 'login']) {
       const host = record.hosts?.[key];
       if (!host) continue;
-      if (pending?.host === host.host) {
-        hosts.push({ host: host.host, pending: pending.pending });
-        continue;
-      }
       const result = await pointHost(host, distributionOf(host.host), `${key}-host`, key);
       if (!result) return { status: 'inProgress' };
       hosts.push({ host: host.host, ...result });
@@ -694,7 +969,7 @@ async function runStage(stage, context) {
       if (current.readiness !== 'ready') throw new AwsSetupError(current.readiness);
       return { phase: current.phase };
     }
-    // tenant-ready: the issuer host answers for the tenant (a pending login host is not waited for).
+    // tenant-ready: the issuer host answers for the tenant.
     const issuer = oidc.issuerOrigin;
     if (!(await tenantReady(issuer, dependencies.httpsGet))) return { status: 'inProgress' };
     return { origin: issuer };

@@ -1,11 +1,17 @@
 import type { DatabaseAdapter } from '@authrim/ar-lib-core/db/adapter';
 import { CORE_RUNTIME_PERMISSION_MANIFEST } from '@authrim/ar-lib-core/db/runtime-role-permissions';
-import { ADMIN_SETTINGS_READER_TABLES } from './tenant-reader-tables';
+import { ADMIN_SETTINGS_READER_TABLES, PII_END_USER_TABLES } from './tenant-reader-tables';
 
 /** The connected Core end-user role holds other rights than SELECT on the Core manifest tables. */
 export const AWS_END_USER_GRANTS_INVALID = 'aws_end_user_grants_invalid';
 /** The connected settings reader holds other rights than SELECT on its two Admin tables. */
 export const AWS_SETTINGS_READER_GRANTS_INVALID = 'aws_settings_reader_grants_invalid';
+/**
+ * The connected PII end-user role holds other rights than SELECT on its three PII tables. Named
+ * under the `aws_end_user_grants_` prefix so the guided setup's readiness pattern already
+ * recognises it.
+ */
+export const AWS_PII_END_USER_GRANTS_INVALID = 'aws_end_user_grants_pii_invalid';
 
 /**
  * The connected role reads exactly `tables` and can do nothing else: SELECT on each of them; no
@@ -162,14 +168,17 @@ async function assertSelectOnlyGrants(
 }
 
 /**
- * The tenant runtime's two SELECT-only roles hold exactly their grants: the Core end-user role
+ * The tenant runtime's three SELECT-only roles hold exactly their grants: the Core end-user role
  * SELECT on every Core manifest table and nothing else (AWS_END_USER_GRANTS_INVALID), the
  * settings reader SELECT on the settings documents and the coordination rows and nothing else
- * (AWS_SETTINGS_READER_GRANTS_INVALID). Checked in that order; the first failure is thrown.
+ * (AWS_SETTINGS_READER_GRANTS_INVALID), the PII end-user role SELECT on the account PII record
+ * and the two identifier tables and nothing else (AWS_PII_END_USER_GRANTS_INVALID). Checked in
+ * that order; the first failure is thrown.
  */
 export async function assertAwsFreshEndUserGrantsReady(input: {
   coreEndUser: DatabaseAdapter;
   settingsReader: DatabaseAdapter;
+  piiEndUser: DatabaseAdapter;
 }): Promise<void> {
   await assertSelectOnlyGrants(
     input.coreEndUser,
@@ -180,5 +189,10 @@ export async function assertAwsFreshEndUserGrantsReady(input: {
     input.settingsReader,
     ADMIN_SETTINGS_READER_TABLES,
     AWS_SETTINGS_READER_GRANTS_INVALID
+  );
+  await assertSelectOnlyGrants(
+    input.piiEndUser,
+    PII_END_USER_TABLES,
+    AWS_PII_END_USER_GRANTS_INVALID
   );
 }

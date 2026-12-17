@@ -40,6 +40,7 @@ function input(overrides: Partial<AwsTenantReadinessInput> = {}): AwsTenantReadi
     env: fixture.runtime.env,
     coreEndUserDb: databases.coreEndUser,
     settingsReaderDb: databases.settingsReader,
+    piiEndUserDb: databases.piiEndUser,
     loginUiOrigin: LOGIN,
     assertStateReady: fixture.assertStateReady,
     kmsProbe: createKmsProbe({
@@ -100,10 +101,20 @@ describe('tenant readiness', () => {
     expect(fixture.assertGrantsReady).toHaveBeenCalledWith({
       coreEndUser: databases.coreEndUser,
       settingsReader: databases.settingsReader,
+      piiEndUser: databases.piiEndUser,
     });
   });
 
-  it('checks the two reader roles (the real check refuses a role it cannot verify)', async () => {
+  it('names the PII end-user role when its grants are invalid', async () => {
+    const grants = vi.fn(async () => {
+      throw new Error('aws_end_user_grants_pii_invalid');
+    });
+    expect(await codeOf(assertAwsFreshTenantReady(input({ assertGrantsReady: grants })))).toBe(
+      'aws_end_user_grants_pii_invalid'
+    );
+  });
+
+  it('checks the three reader roles (the real check refuses a role it cannot verify)', async () => {
     const grants = vi.fn(async () => {
       throw new Error('aws_settings_reader_grants_invalid');
     });

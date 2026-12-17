@@ -885,6 +885,8 @@ describe('the tenant runtime readers in the deployment secret', () => {
       'postgres://core_end_user:test@core.example.test/core?sslmode=verify-full',
     adminSettingsReaderDatabaseUrl:
       'postgres://admin_settings_reader:test@admin.example.test/admin?sslmode=verify-full',
+    tenantPiiEndUserDatabaseUrl:
+      'postgres://pii_end_user:test@pii.example.test/pii?sslmode=verify-full',
   };
 
   it('are optional, and accepted by the shared parser together in a fresh secret only', () => {
@@ -899,6 +901,12 @@ describe('the tenant runtime readers in the deployment secret', () => {
     for (const bad of [
       { ...fresh, tenantCoreEndUserDatabaseUrl: readers.tenantCoreEndUserDatabaseUrl },
       { ...fresh, adminSettingsReaderDatabaseUrl: readers.adminSettingsReaderDatabaseUrl },
+      { ...fresh, tenantPiiEndUserDatabaseUrl: readers.tenantPiiEndUserDatabaseUrl },
+      {
+        ...fresh,
+        tenantCoreEndUserDatabaseUrl: readers.tenantCoreEndUserDatabaseUrl,
+        adminSettingsReaderDatabaseUrl: readers.adminSettingsReaderDatabaseUrl,
+      },
       // Only beside the Admin database and the console ingress secret of a fresh environment.
       restoredShape,
       { ...secret, ...readers },
@@ -911,6 +919,10 @@ describe('the tenant runtime readers in the deployment secret', () => {
         ...value,
         adminSettingsReaderDatabaseUrl:
           'postgres://admin_settings_reader:test@admin.example.test/admin?sslmode=require',
+      },
+      {
+        ...value,
+        tenantPiiEndUserDatabaseUrl: 'postgres://pii_end_user:test@pii.example.test/pii',
       },
       { ...value, adminSettingsReaderDatabaseUrl: 42 },
     ])

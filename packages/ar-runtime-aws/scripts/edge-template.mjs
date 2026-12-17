@@ -8,6 +8,10 @@
  * - a console-only host gets its own distribution when its host differs from the issuer's;
  * - a login-only host gets its own distribution when its host differs and the login origin is given.
  *
+ * The login UI's origin (its HTTP API's execute-api name) gets two fixed headers wherever it is
+ * used: the origin-verify secret its start entry checks, and the login host, which the start entry
+ * cannot learn from Host (the execute-api endpoint needs its own).
+ *
  * One template serves every layout: the layout is the three host parameters.
  */
 const ref = (name) => ({ Ref: name });
@@ -54,8 +58,9 @@ function behaviourFields(origin, pathPattern) {
       ResponseHeadersPolicyId: ref('StaticResponseHeadersPolicy'),
     };
   }
-  if (origin === 'console-lambda') {
-    // Never cached; the viewer Host is not forwarded to the console's execute-api endpoint.
+  if (origin === 'console-lambda' || origin === 'login-lambda') {
+    // Never cached; the viewer Host is not forwarded to the UI's execute-api endpoint (it answers
+    // only to its own name). CloudFront's headers, the viewer address among them, still are.
     return {
       TargetOriginId: targetOriginId,
       ViewerProtocolPolicy: 'redirect-to-https',
@@ -65,16 +70,16 @@ function behaviourFields(origin, pathPattern) {
       OriginRequestPolicyId: policyId('AllViewerExceptHostHeader'),
     };
   }
-  // The API and the login Lambda are reached through a regional custom domain chosen by Host:
-  // all viewer headers plus CloudFront's own (CloudFront-Viewer-Address is the client address the
-  // runtime uses). Never cached.
+  // The API is reached through a regional custom domain chosen by Host: all viewer headers plus
+  // CloudFront's own (CloudFront-Viewer-Address is the client address the runtime uses). Never
+  // cached.
   const readOnly = pathPattern === READINESS_PATH;
   return {
     TargetOriginId: targetOriginId,
-    ViewerProtocolPolicy: origin === 'api' ? 'https-only' : 'redirect-to-https',
+    ViewerProtocolPolicy: 'https-only',
     AllowedMethods: readOnly ? READ_METHODS : ALL_METHODS,
     ...(readOnly ? { CachedMethods: READ_METHODS } : {}),
-    Compress: origin === 'login-lambda',
+    Compress: false,
     CachePolicyId: policyId('CachingDisabled'),
     OriginRequestPolicyId: policyId('AllViewerAndCloudFrontHeaders'),
   };
@@ -127,7 +132,22 @@ const consoleOrigins = () => [
   staticOrigin('console-static', 'ConsoleStaticBucketDomainName', 'ConsoleStaticAssetsPrefix'),
 ];
 const loginOrigins = () => [
-  customOrigin('login', ref('LoginOriginDomainName')),
+  customOrigin('login', ref('LoginOriginDomainName'), {
+    OriginCustomHeaders: [
+      {
+        HeaderName: 'x-authrim-ui-origin-verify',
+        HeaderValue: ifThen(
+          'HasLoginOriginVerifySecretReference',
+          {
+            'Fn::Sub':
+              '{{resolve:secretsmanager:${LoginOriginVerifySecretArn}:SecretString:loginUiOriginVerifySecret::${LoginOriginVerifySecretVersionId}}}',
+          },
+          ref('LoginOriginVerifySecret')
+        ),
+      },
+      { HeaderName: 'x-authrim-public-host', HeaderValue: ref('LoginHost') },
+    ],
+  }),
   staticOrigin('login-static', 'LoginStaticBucketDomainName'),
 ];
 
@@ -207,7 +227,7 @@ function parameters() {
       `^$|${API_DOMAIN_PATTERN.slice(1)}`
     ),
     LoginApiDomainName: optional(
-      'Regional domain name of the serving API custom domain for a separate login host; empty until the stage that forwards API paths there.',
+      'Regional domain name of the serving API custom domain for a separate login host; required with the login UI on such a host.',
       `^$|${API_DOMAIN_PATTERN.slice(1)}`
     ),
     OriginVerifySecret: {
@@ -242,12 +262,32 @@ function parameters() {
       '^$|^/[A-Za-z0-9!_.()-]+(/[A-Za-z0-9!_.()-]+)*$'
     ),
     LoginOriginDomainName: optional(
-      'Domain of the login UI Lambda origin; empty while no login UI is deployed (no login origin or behaviour is created).',
-      `^$|${API_DOMAIN_PATTERN.slice(1)}`
+      'Execute-api domain of the login UI stack (its LoginOriginDomainName output); empty while no login UI is deployed (no login origin or behaviour is created).',
+      `^$|${EXECUTE_API_PATTERN}`
+    ),
+    LoginStaticBucketName: optional(
+      'Name of the login UI static bucket (the login UI stack output); set together with LoginOriginDomainName.',
+      '^$|^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$'
     ),
     LoginStaticBucketDomainName: optional(
       'Regional domain of the login UI static bucket; set together with LoginOriginDomainName.',
       `^$|${BUCKET_DOMAIN_PATTERN.slice(1)}`
+    ),
+    LoginOriginVerifySecret: {
+      Type: 'String',
+      Default: '',
+      NoEcho: true,
+      AllowedPattern: '^$|^[A-Za-z0-9_-]{43,128}$',
+      Description:
+        'The login UI origin-verify secret, sent to the login UI origin as x-authrim-ui-origin-verify. With a login origin, give this or LoginOriginVerifySecretArn.',
+    },
+    LoginOriginVerifySecretArn: optional(
+      'In place of LoginOriginVerifySecret: the login UI secret whose loginUiOriginVerifySecret field CloudFormation reads itself, pinned by LoginOriginVerifySecretVersionId.',
+      '^$|^arn:(aws|aws-cn|aws-us-gov):secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9/_+=.@!-]+$'
+    ),
+    LoginOriginVerifySecretVersionId: optional(
+      'Pinned version of LoginOriginVerifySecretArn.',
+      '^$|^[A-Za-z0-9-]{32,64}$'
     ),
   };
 }
@@ -272,6 +312,7 @@ function conditions() {
     HasLoginCertificateArn: set('LoginCertificateArn'),
     HasAdminCertificateArn: set('AdminCertificateArn'),
     HasOriginVerifySecretReference: set('OriginVerifySecretArn'),
+    HasLoginOriginVerifySecretReference: set('LoginOriginVerifySecretArn'),
   };
 }
 
@@ -325,17 +366,64 @@ function rules(loginApiNeeded) {
         {
           Assert: {
             'Fn::Or': [
-              { 'Fn::And': [empty('LoginOriginDomainName'), empty('LoginStaticBucketDomainName')] },
+              {
+                'Fn::And': [
+                  empty('LoginOriginDomainName'),
+                  empty('LoginStaticBucketName'),
+                  empty('LoginStaticBucketDomainName'),
+                ],
+              },
               {
                 'Fn::And': [
                   not(empty('LoginOriginDomainName')),
+                  not(empty('LoginStaticBucketName')),
                   not(empty('LoginStaticBucketDomainName')),
                 ],
               },
             ],
           },
           AssertDescription:
-            'LoginOriginDomainName and LoginStaticBucketDomainName must be both empty or both set.',
+            'LoginOriginDomainName, LoginStaticBucketName and LoginStaticBucketDomainName must be all empty or all set.',
+        },
+      ],
+    },
+    LoginOriginVerifySecretOneSource: {
+      RuleCondition: not(empty('LoginOriginDomainName')),
+      Assertions: [
+        {
+          Assert: {
+            'Fn::Or': [
+              not(empty('LoginOriginVerifySecret')),
+              not(empty('LoginOriginVerifySecretArn')),
+            ],
+          },
+          AssertDescription:
+            'A login origin needs LoginOriginVerifySecret or LoginOriginVerifySecretArn.',
+        },
+        {
+          Assert: both('LoginOriginVerifySecret', 'LoginOriginVerifySecretArn'),
+          AssertDescription:
+            'Give LoginOriginVerifySecret or LoginOriginVerifySecretArn, not both.',
+        },
+        {
+          Assert: {
+            'Fn::Or': [
+              {
+                'Fn::And': [
+                  empty('LoginOriginVerifySecretArn'),
+                  empty('LoginOriginVerifySecretVersionId'),
+                ],
+              },
+              {
+                'Fn::And': [
+                  not(empty('LoginOriginVerifySecretArn')),
+                  not(empty('LoginOriginVerifySecretVersionId')),
+                ],
+              },
+            ],
+          },
+          AssertDescription:
+            'LoginOriginVerifySecretArn and LoginOriginVerifySecretVersionId must be both empty or both set.',
         },
       ],
     },
@@ -476,6 +564,57 @@ export function edgeTemplate({ issuer, issuerAdmin, issuerLogin, issuerBoth, adm
         },
       },
     },
+    LoginStaticBucketPolicy: {
+      Type: 'AWS::S3::BucketPolicy',
+      Condition: 'HasLoginOrigin',
+      Metadata: {
+        'com.aws.cloudformation.Context': {
+          why: 'Allows only the distribution that serves the login UI to read its static files, and requires TLS.',
+          must: ["The CloudFront condition uses that distribution's ARN, not a wildcard."],
+        },
+      },
+      Properties: {
+        Bucket: ref('LoginStaticBucketName'),
+        PolicyDocument: {
+          Version: '2012-10-17',
+          Statement: [
+            {
+              Sid: 'AllowLoginDistributionRead',
+              Effect: 'Allow',
+              Principal: { Service: 'cloudfront.amazonaws.com' },
+              Action: 's3:GetObject',
+              Resource: { 'Fn::Sub': 'arn:${AWS::Partition}:s3:::${LoginStaticBucketName}/*' },
+              Condition: {
+                StringEquals: {
+                  'AWS:SourceArn': ifThen(
+                    'IssuerHostIsLogin',
+                    {
+                      'Fn::Sub':
+                        'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${IssuerDistribution}',
+                    },
+                    {
+                      'Fn::Sub':
+                        'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${LoginDistribution}',
+                    }
+                  ),
+                },
+              },
+            },
+            {
+              Sid: 'DenyInsecureTransport',
+              Effect: 'Deny',
+              Principal: '*',
+              Action: 's3:*',
+              Resource: [
+                { 'Fn::Sub': 'arn:${AWS::Partition}:s3:::${LoginStaticBucketName}' },
+                { 'Fn::Sub': 'arn:${AWS::Partition}:s3:::${LoginStaticBucketName}/*' },
+              ],
+              Condition: { Bool: { 'aws:SecureTransport': 'false' } },
+            },
+          ],
+        },
+      },
+    },
     IssuerDistribution: distribution({
       host: 'IssuerHost',
       certificate: 'IssuerCertificateArn',
@@ -513,7 +652,7 @@ export function edgeTemplate({ issuer, issuerAdmin, issuerLogin, issuerBoth, adm
     Metadata: {
       'com.aws.cloudformation.Context': {
         must: [
-          'The origin-verify secret is a NoEcho parameter or a version-pinned dynamic reference; it is never an output.',
+          'The origin-verify secrets (of the API and of the login UI) are NoEcho parameters or version-pinned dynamic references; never an output.',
           'Every distribution keeps the TLS policy, HTTP versions and managed policies of the console distribution it replaces.',
           'Generated by scripts/edge-behaviours.mjs; do not edit by hand.',
         ],

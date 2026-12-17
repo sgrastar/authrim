@@ -16,6 +16,7 @@ import {
   loadVerifiedLookupBucketAssignmentProvider,
   LookupRouteResolver,
   resolveTenantDatabaseSourceFromRegistry,
+  resolveTenantMetadataContext,
   usesNakedDomainIssuer,
   validateTenantRequestBinding,
   type LookupAliasKind,
@@ -1226,9 +1227,29 @@ function buildNotFoundResponse(code: string): Extract<DiscoveryResponse, { resul
   return { result: 'not_found', code };
 }
 
+/**
+ * The single tenant's row on a runtime that serves its tenant through data ports (AWS) rather
+ * than the Cloudflare runtime registry, which such a runtime does not have. Only a non-Cloudflare
+ * runtime sets `RUNTIME_DATA_PORTS`: it is an object of functions, which no Cloudflare binding or
+ * variable can be. The same active-tenant read and destination check as `getTenantRowById`.
+ */
+async function getTenantRowThroughRuntimeDataPorts(
+  env: Env,
+  tenantId: string
+): Promise<TenantLookupRow | null> {
+  const { coreDb } = await resolveTenantMetadataContext(env, tenantId);
+  const tenant = await queryActiveTenantFromStore(tenantId, coreDb);
+  if (tenant && tenant.id !== tenantId) {
+    throw new Error('tenant_route_destination_revalidation_failed');
+  }
+  return tenant;
+}
+
 async function getSingleTenantCandidate(env: Env): Promise<DiscoveryCandidate | null> {
   const tenantId = getSingleTenantId(env);
-  const tenant = await getTenantRowById(env, tenantId);
+  const tenant = env.RUNTIME_DATA_PORTS
+    ? await getTenantRowThroughRuntimeDataPorts(env, tenantId)
+    : await getTenantRowById(env, tenantId);
   if (!tenant) {
     return null;
   }

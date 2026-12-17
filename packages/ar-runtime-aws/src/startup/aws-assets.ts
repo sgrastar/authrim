@@ -292,6 +292,7 @@ export async function loadAwsSamlDeployment(input: {
       // Nor the tenant runtime readers of a fresh environment.
       config.tenantCoreEndUserDatabaseUrl !== undefined ||
       config.adminSettingsReaderDatabaseUrl !== undefined ||
+      config.tenantPiiEndUserDatabaseUrl !== undefined ||
       (manifest.adminApi !== undefined && awsAdminApiComposesWrites(manifest.adminApi))
     )
       invalid();
@@ -544,16 +545,18 @@ export async function loadAwsFreshEnvironmentDeployment(input: {
       manifest.oidc !== undefined &&
       (config.tenantCoreEndUserDatabaseUrl === undefined ||
         config.adminSettingsReaderDatabaseUrl === undefined ||
+        config.tenantPiiEndUserDatabaseUrl === undefined ||
         config.loginUiProxySecret === undefined ||
         config.loginUiOriginVerifySecret === undefined)
     )
       invalid();
-    // The tenant runtime readers (both or neither, checked with the secret): each its own role,
-    // never an owner nor any other stored role, on the Core reader's and the Admin runtime role's
-    // database.
+    // The tenant runtime readers (all three or none, checked with the secret): each its own role,
+    // never an owner nor any other stored role, on the Core reader's, the Admin runtime role's and
+    // the PII reader's database.
     const tenantReaders = [
       { url: config.tenantCoreEndUserDatabaseUrl, database: adminCoreDatabaseUrl },
       { url: config.adminSettingsReaderDatabaseUrl, database: adminDatabaseUrl },
+      { url: config.tenantPiiEndUserDatabaseUrl, database: adminPiiDatabaseUrl },
     ].filter((entry): entry is { url: string; database: string } => entry.url !== undefined);
     const storedUsers = [
       ...owners,
@@ -572,10 +575,7 @@ export async function loadAwsFreshEnvironmentDeployment(input: {
       if (!user || storedUsers.includes(user) || databaseTarget(url) !== databaseTarget(database))
         invalid();
     }
-    if (
-      tenantReaders.length === 2 &&
-      databaseUser(tenantReaders[0].url) === databaseUser(tenantReaders[1].url)
-    )
+    if (new Set(tenantReaders.map(({ url }) => databaseUser(url))).size !== tenantReaders.length)
       invalid();
     const targets = [
       adminDatabaseUrl,
@@ -618,6 +618,7 @@ export async function loadAwsFreshEnvironmentDeployment(input: {
               manifest: manifest.oidc,
               coreEndUserDatabaseUrl: config.tenantCoreEndUserDatabaseUrl as string,
               settingsReaderDatabaseUrl: config.adminSettingsReaderDatabaseUrl as string,
+              piiEndUserDatabaseUrl: config.tenantPiiEndUserDatabaseUrl as string,
               flowHmacSecret: config.flowHmacSecret,
               loginUiProxySecret: config.loginUiProxySecret as string,
             },

@@ -23,7 +23,6 @@ import {
   GUIDED_RUN_STAGES,
   hostRecordRows,
   manualRecordRows,
-  pendingLoginHosts,
   readAdminState,
   readGuidedProgress,
   readIssuedLink,
@@ -98,12 +97,9 @@ describe('guided AWS setup: shared steps', () => {
         })
       )
     ).toEqual([]);
-    expect(
-      readGuidedProgress({ steps: { tenant: 'blocked', loginHost: 'pending' } })
-    ).toMatchObject({ tenant: 'blocked', loginHostPending: true });
-    expect(readGuidedProgress({ steps: { loginHost: 'ready' } })).not.toHaveProperty(
-      'loginHostPending'
-    );
+    expect(readGuidedProgress({ steps: { tenant: 'blocked' } })).toMatchObject({
+      tenant: 'blocked',
+    });
     expect(resolveFinalizeWrites(progress())).toBe('clients');
     expect(resolveFinalizeWrites(progress(), 'directory')).toBe('directory');
     expect(resolveFinalizeWrites(progress({ writes: 'none' }), 'settings')).toBe('none');
@@ -276,7 +272,6 @@ describe('guided AWS setup: shared steps', () => {
             { name: '_c.l.example.com', type: 'CNAME', value: 'z' },
             { name: '_b.i.example.com', type: 'CNAME', value: 'y' },
           ],
-          pending: 'login_host_pending',
         },
         { host: 'not a host', roles: [], certificates: {} },
       ],
@@ -291,8 +286,7 @@ describe('guided AWS setup: shared steps', () => {
     expect(hostRecordRows(domain, ['i.example.com', 'l.example.com'])).toEqual([
       { name: 'i.example.com', type: 'A', value: 'd2.cloudfront.net' },
     ]);
-    expect(pendingLoginHosts(domain)).toEqual(['l.example.com']);
-    // Every host's certificate counts, the later login host's included.
+    // Every host's certificate counts, the login host's included.
     expect(certificatesIssued(domain)).toBe(false);
     const issued = {
       ...domain,
@@ -611,6 +605,26 @@ describe('guided AWS setup: the engine contract', () => {
     }
     return [...codes].sort();
   }
+
+  it('words the login UI secret refusals and the packaging lock, in the terminal and the wizard', () => {
+    const cases: [string, string][] = [
+      ['aws_setup_guided_login_ui_secret_conflict', 'secretConflict'],
+      ['aws_setup_guided_login_ui_secret_response_invalid', 'unexpectedAws'],
+      ['aws_setup_guided_package_build_locked', 'packageBuildLocked'],
+      ['aws_setup_guided_package_build_lock_stale', 'packageBuildLockStale'],
+    ];
+    for (const [code, group] of cases) {
+      expect(guidedWebBlockedGroup(code), code).toBe(group);
+      for (const messages of [en, ja])
+        expect(messages[`awsWeb.blocked.${group}` as keyof typeof messages], code).toBeTruthy();
+    }
+    // The conflict is said in the terminal too, and names the secret; nothing is deleted blindly.
+    expect(guidedBlockedGroup('aws_setup_guided_login_ui_secret_conflict')).toBe('secretConflict');
+    expect(en['awsGuided.blocked.secretConflict']).toContain('<name>-login-ui-secret');
+    expect(en['awsGuided.blocked.secretConflict']).toContain('nothing uses it');
+    expect(ja['awsGuided.blocked.secretConflict']).toContain('<環境名>-login-ui-secret');
+    expect(en['awsGuided.blocked.packageBuildLockStale']).toContain('.authrim/package-build.lock');
+  });
 
   it('words every code the engine can return in the wizard', () => {
     const codes = engineCodes();

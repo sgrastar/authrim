@@ -106,15 +106,18 @@ import {
   guidedHostLayout,
   hostDistribution,
   normalizeSetupOidc,
-  pendingLoginHost,
 } from './setup-guided-hosts.mjs';
+import { loginUiBuildEnvironment } from './setup-login-ui-config.mjs';
 import {
   CONSOLE_READY_STAGE,
   CONSOLE_STAGES,
   consolePackagePins,
   GUIDED_STAGES,
+  LOGIN_UI_COPY,
   TENANT_STAGES,
   packageGuidedConsole,
+  packageGuidedLoginUi,
+  withPackageBuildLock,
   verifyConsolePackage,
   consoleStateSaver,
   readConsoleState,
@@ -411,7 +414,6 @@ async function describeDomain({ paths, config, record, dependencies, full }) {
   if (!domain || config.freshEnvironment?.console === undefined) fail('domain_not_prepared');
   const oidc = normalizeSetupOidc(config, normalizeSetupAdminApi(config).origin);
   const layout = oidc.layout;
-  const pending = pendingLoginHost(layout);
   const consoleState = await readGuidedFile(paths.console);
   const edge = consoleState?.stages?.[EDGE_STACK]?.outputs;
   const domains = guidedDomains(record);
@@ -432,8 +434,7 @@ async function describeDomain({ paths, config, record, dependencies, full }) {
     );
     const roles = layout.hosts.find((item) => item.host === host.host)?.roles;
     if (!roles) fail('domain_not_prepared');
-    const waiting = pending?.host === host.host;
-    const distribution = waiting ? undefined : hostDistribution(layout, edge, host.host);
+    const distribution = hostDistribution(layout, edge, host.host);
     const purpose =
       host === domain ? 'console-host' : host.host === layout.issuer ? 'issuer-host' : 'login-host';
     const zone = host.mode === 'route53' ? { hostedZoneId: host.hostedZoneId } : {};
@@ -452,9 +453,7 @@ async function describeDomain({ paths, config, record, dependencies, full }) {
                 ...validationRecords(certificates),
                 ...(distribution ? aliasRecords(host.host, distribution, purpose) : []),
               ],
-        ...(distribution
-          ? { distribution }
-          : { pending: waiting ? pending.pending : 'distribution' }),
+        ...(distribution ? { distribution } : { pending: 'distribution' }),
       });
       continue;
     }
@@ -469,9 +468,7 @@ async function describeDomain({ paths, config, record, dependencies, full }) {
       certificates: statuses,
       distribution: distribution ?? null,
       resolves,
-      // A login host without its distribution yet only needs its certificate.
-      ready: issued && (waiting || resolves),
-      ...(waiting ? { pending: pending.pending } : {}),
+      ready: issued && resolves,
     });
   }
   const own = hosts[0];
@@ -627,10 +624,36 @@ const commands = {
       // into the plan. A configure re-run keeps the pinned copy while it still matches.
       const assets = `${paths.console}.assets`;
       let consolePackage = existing?.freshEnvironment?.console?.package;
+      let loginUiPackage = existing?.freshEnvironment?.loginUi?.package;
       if (consolePackage) await verifyConsolePackage(assets, consolePackage);
-      else
-        consolePackage = consolePackagePins(
-          await (dependencies.packageConsole ?? packageGuidedConsole)({ root, directory: assets })
+      if (loginUiPackage) await verifyConsolePackage(assets, loginUiPackage, LOGIN_UI_COPY);
+      // What is not pinned yet is packaged under the checkout's packaging lock: the builds write
+      // to directories every environment of this checkout shares.
+      if (!consolePackage || !loginUiPackage)
+        await withPackageBuildLock(
+          {
+            root: dependencies.packageBuildLockRoot ?? root,
+            lock: dependencies.lockSetupState ?? lockSetupState,
+          },
+          async () => {
+            if (!consolePackage)
+              consolePackage = consolePackagePins(
+                await (dependencies.packageConsole ?? packageGuidedConsole)({
+                  root,
+                  directory: assets,
+                })
+              );
+            // The login UI the same way, built with this environment's values (the client
+            // bundle carries them), into the same private directory.
+            if (!loginUiPackage)
+              loginUiPackage = consolePackagePins(
+                await (dependencies.packageLoginUi ?? packageGuidedLoginUi)({
+                  root,
+                  directory: assets,
+                  buildEnvironment: loginUiBuildEnvironment(answers),
+                })
+              );
+          }
         );
       const bootstrap = (dependencies.createAws ?? createAwsSetupCli)({
         region: answers.region,
@@ -670,7 +693,8 @@ const commands = {
         certificates,
         paths.config,
         { originVerifySecret: secrets.originVerify, package: consolePackage },
-        { tokenFamilyId: record.oidc.tokenFamilyId, hosts: hostCertificates }
+        { tokenFamilyId: record.oidc.tokenFamilyId, hosts: hostCertificates },
+        { secret: secrets.loginUi, package: loginUiPackage }
       );
       if (olderThanAdminTask) delete config.stacks[ADMIN_TASK_ROLES_STACK];
       if (existing && !same(existing, config)) fail('config_changed');
@@ -693,7 +717,9 @@ const commands = {
           arn: secrets.originVerify.arn,
           versionId: secrets.originVerify.versionId,
         },
+        loginUiSecret: { arn: secrets.loginUi.arn, versionId: secrets.loginUi.versionId },
         console: { packageSha256: consolePackage.sha256 },
+        loginUi: { packageSha256: loginUiPackage.sha256 },
         domain: {
           host: record.domain.host,
           mode: record.domain.mode,
@@ -1007,11 +1033,6 @@ const commands = {
                   ? 'complete'
                   : (consoleState?.status ?? 'absent'),
               tenant: tenantStep(consoleState),
-              ...(pendingLoginHost(
-                normalizeSetupOidc(config, normalizeSetupAdminApi(config).origin).layout
-              )
-                ? { loginHost: 'pending' }
-                : {}),
             }
           : {}),
         signingKeys: record.signingKeys?.status === 'complete',

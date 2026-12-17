@@ -1,5 +1,6 @@
 import type { RequestEvent } from '@sveltejs/kit';
 import { behindEdgeEntry, EDGE_CONTEXT_HEADER } from '#lib/edge-context-header.js';
+import { isNodeTarget } from '#lib/build-target.js';
 
 export { EDGE_CONTEXT_HEADER };
 
@@ -17,8 +18,12 @@ export { EDGE_CONTEXT_HEADER };
  * A request without it reached the UI's own hostname: the UI checks the request itself.
  */
 export interface EdgeContext {
-	/** `router`: checked at the Router's edge; `direct`: the UI's own hostname. */
-	source: 'router' | 'direct';
+	/**
+	 * `router`: checked at the Router's edge; `entry`: checked by the Node start entry at its own
+	 * ingress (not the Router: nothing that trusts only the Router, such as the lite transaction
+	 * service, accepts it); `direct`: the UI's own hostname.
+	 */
+	source: 'router' | 'entry' | 'direct';
 	originVerified: boolean | null;
 	clientIp: string | null;
 	publicOrigin: string;
@@ -26,7 +31,7 @@ export interface EdgeContext {
 
 const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 
-function parseRouterContext(value: string): Omit<EdgeContext, 'source'> | null {
+function parseVerifiedContext(value: string): Omit<EdgeContext, 'source'> | null {
 	try {
 		const parsed = JSON.parse(value) as Record<string, unknown>;
 		if (parsed.v !== 1) return null;
@@ -68,11 +73,22 @@ export function requestEdgeContext(event: RequestEvent): EdgeContext {
 	// the header: it is not read.
 	const header = behindEdgeEntry() ? event.request.headers.get(EDGE_CONTEXT_HEADER) : null;
 	if (header !== null) {
-		const routed = parseRouterContext(header);
+		const source = isNodeTarget() ? 'entry' : 'router';
+		const verified = parseVerifiedContext(header);
 		// A malformed context from the trusted entry is treated as unverified, never as direct.
-		return routed
-			? { source: 'router', ...routed }
-			: { source: 'router', originVerified: false, clientIp: null, publicOrigin: event.url.origin };
+		return verified
+			? { source, ...verified }
+			: { source, originVerified: false, clientIp: null, publicOrigin: event.url.origin };
+	}
+	if (isNodeTarget()) {
+		// No entry vouched for this request, so nothing in it can be believed: no address (a
+		// visitor can send any `cf-connecting-ip`), and no origin check.
+		return {
+			source: 'direct',
+			originVerified: false,
+			clientIp: null,
+			publicOrigin: event.url.origin
+		};
 	}
 	return {
 		source: 'direct',

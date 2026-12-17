@@ -22,7 +22,7 @@ import { createConfigKv } from '../config-kv';
 import { createAwsRuntimeDataPorts, type LookupMembershipReader } from '../data-runtime';
 import { createAwsEventRuntimePorts } from '../event-runtime';
 import { createAwsAdminSettingsStore } from '../admin/admin-settings-store';
-import { AWS_ACCOUNT_CORE_STORE } from '../admin/admin-account-stores';
+import { AWS_ACCOUNT_CORE_STORE, AWS_ACCOUNT_PII_STORE } from '../admin/admin-account-stores';
 import { fetchAwsAdminReadiness } from '../admin/admin-http';
 import type { AwsFreshIngressOptions, AwsFreshReadiness, AwsTenantRuntime } from '../http-runtime';
 import type { AwsHostLayout } from '../ingress/host-map';
@@ -77,6 +77,16 @@ export interface CreateAwsFreshTenantRuntimeInput {
   coreEndUserDb: DatabaseAdapter;
   /** `<admin database>_settings_reader`: SELECT on settings documents and coordination rows. */
   settingsReaderDb: DatabaseAdapter;
+  /**
+   * `<pii database>_end_user`: SELECT on the account PII record and the two identifier tables.
+   * Serves the default PII binding for account reads.
+   */
+  piiEndUserDb: DatabaseAdapter;
+  /**
+   * Test seam; default: no membership reader (every lookup refuses by name). The tenant has no
+   * Lookup database role yet, so nothing else can name an account's stores.
+   */
+  lookupMembershipReader?: LookupMembershipReader;
   /** The tenant's own state stores (its own pool on the state database). */
   stateStores: AwsStateStores;
   audit: AuditRuntimePorts;
@@ -116,8 +126,11 @@ const UNAVAILABLE_LOOKUP: LookupMembershipReader = {
 };
 
 /**
- * The data ports over the Core end-user role. Tenant metadata and Core account reads are real;
- * anything that needs the PII database refuses (`account_pii_unavailable`), and the account
+ * The data ports over the Core and PII end-user roles. Tenant metadata, Core account reads and
+ * account PII reads are real; the PII audit port refuses (`account_pii_unavailable`), because it
+ * hands out the database an audit row is written through and this role can only read. Which
+ * account a request names comes from a Lookup membership, and the tenant has no Lookup role, so
+ * resolving an account refuses (`account_lookup_unavailable`) until it has one. The account
  * directory (an admin port) is not offered.
  */
 function tenantDataPorts(input: CreateAwsFreshTenantEnvInput) {
@@ -128,11 +141,11 @@ function tenantDataPorts(input: CreateAwsFreshTenantEnvInput) {
       allocationScope: 'tenant_exclusive',
       metadataCoreDb: input.coreEndUserDb,
       accountCoreByBindingRef: { [AWS_ACCOUNT_CORE_STORE.bindingRef]: input.coreEndUserDb },
-      accountPiiByBindingRef: {},
+      accountPiiByBindingRef: { [AWS_ACCOUNT_PII_STORE.bindingRef]: input.piiEndUserDb },
       lookupRows: [],
       coreAccountRouteGenerations: {},
       lookupReadKeys: input.lookupReadKeys,
-      lookupMembershipReader: UNAVAILABLE_LOOKUP,
+      lookupMembershipReader: input.lookupMembershipReader ?? UNAVAILABLE_LOOKUP,
     },
   ]);
   return {
@@ -142,7 +155,8 @@ function tenantDataPorts(input: CreateAwsFreshTenantEnvInput) {
     resolveAccountCoreForLifecycleGate: (
       request: Parameters<typeof ports.resolveAccountCoreForLifecycleGate>[0]
     ) => ports.resolveAccountCoreForLifecycleGate(request),
-    resolveAccount: () => Promise.reject(new Error(ACCOUNT_PII_UNAVAILABLE)),
+    resolveAccount: (request: Parameters<RuntimeDataPorts['resolveAccount']>[0]) =>
+      ports.resolveAccount(request),
     resolveAccountPiiForAudit: () => Promise.reject(new Error(ACCOUNT_PII_UNAVAILABLE)),
   } satisfies RuntimeDataPorts & Pick<typeof ports, 'resolveAccountCoreForLifecycleGate'>;
 }
@@ -185,7 +199,11 @@ function validEnvInput(input: CreateAwsFreshTenantEnvInput): boolean {
     input.lookupReadKeys.length >= 1 &&
     typeof input.audit?.append === 'function' &&
     typeof input.assertStateReady === 'function' &&
-    input.coreEndUserDb !== input.settingsReaderDb
+    // Three roles on three databases: one connection serving two of them would hide a role that
+    // holds more than the others.
+    input.coreEndUserDb !== input.settingsReaderDb &&
+    input.piiEndUserDb !== input.coreEndUserDb &&
+    input.piiEndUserDb !== input.settingsReaderDb
   );
 }
 
@@ -302,6 +320,7 @@ export function createAwsFreshTenantRuntime(
     env,
     coreEndUserDb: input.coreEndUserDb,
     settingsReaderDb: input.settingsReaderDb,
+    piiEndUserDb: input.piiEndUserDb,
     loginUiOrigin: manifest.loginUiOrigin,
     assertStateReady: input.assertStateReady,
     kmsProbe,

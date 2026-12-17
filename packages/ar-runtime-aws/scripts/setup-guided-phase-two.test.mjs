@@ -62,7 +62,19 @@ const config = guidedConfiguration(
       staticFileCount: 3,
     },
   },
-  { tokenFamilyId: 'TokenFamilyIdFixture00', hosts: {} }
+  { tokenFamilyId: 'TokenFamilyIdFixture00', hosts: {} },
+  {
+    secret: {
+      arn: `arn:aws:secretsmanager:${region}:${account}:secret:fresh-test-login-ui-secret-MnOpQr`,
+      versionId: '55555555-5555-4555-8555-555555555555',
+    },
+    package: {
+      sha256: 'c'.repeat(64),
+      size: 12,
+      staticFilesSha256: 'd'.repeat(64),
+      staticFileCount: 4,
+    },
+  }
 );
 
 test('phase two changes only the admin database profile and the Admin API', () => {

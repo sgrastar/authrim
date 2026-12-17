@@ -82,7 +82,7 @@ describe('host map', () => {
 
 describe('dispatch sweep', () => {
   const methods = ['GET', 'POST', 'OPTIONS'];
-  const stages: AwsRuntimeStage[] = ['A', 'D'];
+  const stages: AwsRuntimeStage[] = ['A', 'B1', 'D'];
 
   /** A concrete path under an inventory pattern. */
   function samplePath(pattern: string): string {

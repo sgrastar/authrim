@@ -44,7 +44,7 @@ export const DEFAULT_WEB_ADAPTER_LAYER_VERSION = 30;
 // suffixes of this environment's own stack names, so a name ending in one would collide with
 // another environment's stacks.
 export const GUIDED_ENVIRONMENT_NAME =
-  /^(?!.*(?:-bootstrap|-bootstrap-aurora|-bootstrap-kms|-bootstrap-task|-access|-db|-workload|-console|-console-roles|-edge)$)[a-z][a-z0-9-]{0,27}$/u;
+  /^(?!.*(?:-bootstrap|-bootstrap-aurora|-bootstrap-kms|-bootstrap-task|-access|-db|-workload|-console|-console-roles|-edge|-login|-login-roles)$)[a-z][a-z0-9-]{0,27}$/u;
 export const GUIDED_REGION = /^[a-z]{2}(?:-[a-z]+)+-\d$/u;
 export const GUIDED_HOST = /^(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/u;
 export const GUIDED_EMAIL = /^[^\s@]+@[^\s@]+$/u;
@@ -86,7 +86,24 @@ export const GUIDED_BLOCKED_GROUPS: Record<string, readonly string[]> = {
     'aws_setup_guided_config_changed',
   ],
   consoleBuild: [CONSOLE_BUILD_MISSING, 'aws_setup_guided_console_start_missing'],
+  // `configure` builds the login UI itself, with the environment's values.
+  loginUiBuild: [
+    'aws_setup_guided_login_ui_build_missing',
+    'aws_setup_guided_login_ui_build_failed',
+    'aws_setup_guided_login_ui_env_file_present',
+    'aws_setup_guided_login_ui_build_values_missing',
+    'aws_setup_guided_login_ui_start_missing',
+  ],
   dnsConflict: ['aws_setup_guided_domain_record_conflict'],
+  // A secret of the name the setup would create exists, and this setup did not write it.
+  secretConflict: [
+    'aws_setup_guided_input_secret_conflict',
+    'aws_setup_guided_origin_verify_secret_conflict',
+    'aws_setup_guided_login_ui_secret_conflict',
+  ],
+  // Another run of this checkout is packaging the console or the login UI.
+  packageBuildLocked: ['aws_setup_guided_package_build_locked'],
+  packageBuildLockStale: ['aws_setup_guided_package_build_lock_stale'],
   cli: ['aws_setup_cli_missing'],
   answers: ['aws_setup_guided_answers_changed'],
   accountChanged: ['aws_setup_guided_expected_account_mismatch'],
@@ -140,6 +157,7 @@ const TENANT_CODES = [
   'tenant_bootstrap_incomplete',
   'tenant_phase_unavailable',
   'aws_end_user_grants_invalid',
+  'aws_end_user_grants_pii_invalid',
   'aws_settings_reader_grants_invalid',
 ];
 
@@ -194,6 +212,8 @@ export const GUIDED_WEB_BLOCKED_GROUPS: Record<string, readonly string[]> = {
     'aws_setup_guided_console_static_mismatch',
     'aws_setup_guided_console_state_plan_mismatch',
     'aws_setup_guided_console_dependency_changed',
+    'aws_setup_guided_login_ui_package_changed',
+    'aws_setup_guided_login_ui_static_mismatch',
     'aws_setup_guided_region_mismatch',
   ],
   answers: ['aws_setup_guided_domain_changed'],
@@ -203,6 +223,12 @@ export const GUIDED_WEB_BLOCKED_GROUPS: Record<string, readonly string[]> = {
     'aws_setup_guided_console_start_build_failed',
     'aws_setup_guided_console_static_invalid',
   ],
+  loginUiBuild: [
+    'aws_setup_guided_login_ui_package_failed',
+    'aws_setup_guided_login_ui_package_invalid',
+    'aws_setup_guided_login_ui_start_build_failed',
+    'aws_setup_guided_login_ui_static_invalid',
+  ],
   unexpectedAws: [
     'aws_setup_guided_domain_response_invalid',
     'aws_setup_guided_console_output_invalid',
@@ -210,6 +236,10 @@ export const GUIDED_WEB_BLOCKED_GROUPS: Record<string, readonly string[]> = {
     'aws_setup_guided_prefix_list_invalid',
     'aws_setup_guided_finalize_state_invalid',
     'aws_setup_guided_origin_verify_secret_source_invalid',
+    'aws_setup_guided_login_ui_secret_source_invalid',
+    'aws_setup_guided_input_secret_response_invalid',
+    'aws_setup_guided_origin_verify_secret_response_invalid',
+    'aws_setup_guided_login_ui_secret_response_invalid',
     'aws_setup_guided_tenant_status_invalid',
     'aws_setup_guided_tenant_response_invalid',
   ],
@@ -277,6 +307,11 @@ export const GUIDED_RUN_STAGES: readonly string[] = [
   'console-upload',
   'console',
   'console-static',
+  'login-ui-bind',
+  'login-ui-package',
+  'login-ui-upload',
+  'login-ui',
+  'login-ui-static',
   'edge',
   'console-dns',
   'hosts-dns',
@@ -314,8 +349,6 @@ export interface GuidedProgress {
   adminEmail?: string;
   /** The sign-in side, prepared after the console: absent, inProgress, blocked or complete. */
   tenant?: string;
-  /** A separate login host exists and gets its distribution with a later version. */
-  loginHostPending?: boolean;
 }
 
 const PROGRESS_STAGE = /^[a-z0-9][a-z0-9-]{0,63}$/u;
@@ -340,7 +373,6 @@ export function readGuidedProgress(value: Record<string, unknown>): GuidedProgre
     closed: steps.closed === true,
     finalized: text(steps.finalized) ?? 'absent',
     ...(text(steps.tenant) ? { tenant: text(steps.tenant) } : {}),
-    ...(steps.loginHost === 'pending' ? { loginHostPending: true } : {}),
     ...(AWS_GUIDED_WRITES.includes(value.writes as AwsGuidedWrites)
       ? { writes: value.writes as AwsGuidedWrites }
       : {}),
@@ -630,12 +662,6 @@ export function manualRecordRows(value: Record<string, unknown>): GuidedRecord[]
     }
   return rows;
 }
-
-/** The hosts listed as waiting for a later version (a separate login host). */
-export const pendingLoginHosts = (value: Record<string, unknown>): string[] =>
-  guidedHostEntries(value)
-    .filter((entry) => entry.pending === 'login_host_pending')
-    .map((entry) => entry.host);
 
 /** Manual DNS: the certificate records are not listed yet, so `domain` is asked again. */
 export const shouldAskForRecordsAgain = (

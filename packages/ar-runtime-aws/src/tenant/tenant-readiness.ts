@@ -82,6 +82,7 @@ export interface AwsTenantReadinessInput {
   env: Env;
   coreEndUserDb: DatabaseAdapter;
   settingsReaderDb: DatabaseAdapter;
+  piiEndUserDb: DatabaseAdapter;
   loginUiOrigin: string;
   /** The state database's AWS runtime schema check (assertAwsRuntimeSchemaReady). */
   assertStateReady(this: void): Promise<void>;
@@ -95,6 +96,7 @@ export interface AwsTenantReadinessInput {
   assertGrantsReady?: (input: {
     coreEndUser: DatabaseAdapter;
     settingsReader: DatabaseAdapter;
+    piiEndUser: DatabaseAdapter;
   }) => Promise<void>;
 }
 
@@ -131,11 +133,16 @@ export async function assertAwsFreshTenantReady(input: AwsTenantReadinessInput):
   const settings = env.SETTINGS as unknown as SettingsKeyReader;
   await step(
     'aws_end_user_grants_invalid',
-    ['aws_end_user_grants_invalid', 'aws_settings_reader_grants_invalid'],
+    [
+      'aws_end_user_grants_invalid',
+      'aws_settings_reader_grants_invalid',
+      'aws_end_user_grants_pii_invalid',
+    ],
     () =>
       (input.assertGrantsReady ?? assertAwsFreshEndUserGrantsReady)({
         coreEndUser: input.coreEndUserDb,
         settingsReader: input.settingsReaderDb,
+        piiEndUser: input.piiEndUserDb,
       })
   );
   await step('aws_runtime_schema_incomplete', ['aws_runtime_schema_incomplete'], () =>

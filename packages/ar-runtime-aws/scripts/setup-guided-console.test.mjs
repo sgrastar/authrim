@@ -1,8 +1,8 @@
 // The guided path's console host against the in-memory AWS (setup-guided.test-fake.mjs): the
 // zone in the account (the tool creates the validation and alias records), no zone (a manual
 // list, `domain-status`, and `run` waiting for the owner), explicit certificate ARNs, resume at
-// every new stage boundary, a conflicting record refused, the edge stack that serves the host,
-// and the origin-verify secret nowhere.
+// every new stage boundary, a conflicting record refused, the login UI's stacks, the edge stack
+// that serves the hosts, and the origin-verify values nowhere.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { chmod, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
@@ -13,6 +13,7 @@ import test from 'node:test';
 import { createAwsSetupCli } from './setup-aws-cli.mjs';
 import { lockSetupState, readSetupJson } from './setup-execution-state.mjs';
 import { CONSOLE_RESOURCE_TYPES, consoleStaticBucketName } from './setup-console-config.mjs';
+import { LOGIN_UI_RESOURCE_TYPES, loginStaticBucketName } from './setup-login-ui-config.mjs';
 import { guidedRunStages, runGuidedCommand } from './setup-guided.mjs';
 import { GUIDED_STAGES } from './setup-guided-console.mjs';
 import { EDGE_RESOURCE_TYPES } from './setup-guided-hosts.mjs';
@@ -25,6 +26,7 @@ import {
   createFakeAws,
   DISTRIBUTION,
   HOST,
+  LOGIN_DISTRIBUTION,
   NAME,
   REGION,
   TOKEN_FAMILY_ID,
@@ -38,6 +40,11 @@ const BUCKET = consoleStaticBucketName({
   accountId: ACCOUNT,
   region: REGION,
   consoleStackName: `${NAME}-console`,
+});
+const LOGIN_BUCKET = loginStaticBucketName({
+  accountId: ACCOUNT,
+  region: REGION,
+  loginStackName: `${NAME}-login`,
 });
 
 async function environment(t, options = {}, extra = {}) {
@@ -160,9 +167,27 @@ test('zone in the account: certificates, records, the console stack and readines
   assert.match(config.freshEnvironment.console.certificateArn, /^arn:aws:acm:us-east-1:/u);
   assert.equal(config.stacks.console.name, `${NAME}-console`);
   assert.equal(config.stacks.consoleRoles.name, `${NAME}-console-roles`);
+  // The login UI: built once with this environment's values, its secret by ARN and version.
+  assert.deepEqual(fake.world.loginPackaged, [
+    {
+      PUBLIC_LOGIN_UI_CLIENT_ID: 'login-ui',
+      PUBLIC_AUTHRIM_ISSUER: CONSOLE,
+      PUBLIC_API_BASE_URL: CONSOLE,
+    },
+  ]);
+  const loginUiConfig = config.freshEnvironment.loginUi;
+  assert.deepEqual(loginUiConfig, {
+    secretArn: `arn:aws:secretsmanager:${REGION}:${ACCOUNT}:secret:${NAME}-login-ui-secret-AbCdEf`,
+    secretVersionId: loginUiConfig.secretVersionId,
+    package: loginUiConfig.package,
+  });
+  assert.equal(config.stacks.loginUi.name, `${NAME}-login`);
+  assert.equal(config.stacks.loginUiRoles.name, `${NAME}-login-roles`);
   // configure again: nothing new requested.
   await command(['configure', '--answers', answersPath]);
   assert.equal(calls('acm/request-certificate').length, 2);
+  // Nor rebuilt: the pinned private copy still matches.
+  assert.equal(fake.world.loginPackaged.length, 1);
   // `domain` lists what the tool will create; no distribution yet.
   const listed = await command(['domain', '--name', NAME]);
   assert.equal(listed.status, 'route53');
@@ -319,8 +344,81 @@ test('zone in the account: certificates, records, the console stack and readines
       ConsoleOriginDomainName: `consoleapi.execute-api.${REGION}.amazonaws.com`,
       ConsoleStaticBucketName: BUCKET,
       ConsoleStaticBucketDomainName: `${NAME}-console-static.s3.${REGION}.amazonaws.com`,
+      // One host: the login UI's API paths go to the issuer's domain, no login domain of its own.
+      LoginApiDomainName: '',
+      LoginOriginDomainName: `loginapi.execute-api.${REGION}.amazonaws.com`,
+      LoginStaticBucketName: LOGIN_BUCKET,
+      LoginStaticBucketDomainName: `${NAME}-login-static.s3.${REGION}.amazonaws.com`,
+      LoginOriginVerifySecretArn: loginUiConfig.secretArn,
+      LoginOriginVerifySecretVersionId: loginUiConfig.secretVersionId,
     }
   );
+  // The login UI: its roles stack by the bootstrap identity, the stack by the operator through
+  // the login UI service role with the template's exact resource types, its static files into
+  // its own bucket; before the edge.
+  const [loginRoles] = changeSet('login-roles');
+  assert.equal(loginRoles.RoleARN, undefined);
+  assert.deepEqual(loginRoles.Capabilities, ['CAPABILITY_NAMED_IAM']);
+  assert.deepEqual(
+    Object.fromEntries(loginRoles.Parameters.map((p) => [p.ParameterKey, p.ParameterValue])),
+    {
+      AssetPrefix: `${NAME}/`,
+      AssetsBucketName: 'fresh-assets',
+      LoginStackName: `${NAME}-login`,
+      OperatorRoleName: `${NAME}-bootstrap-operator`,
+      StaticBucketName: LOGIN_BUCKET,
+      WebAdapterLayerArn: LAYER,
+    }
+  );
+  const [login] = changeSet('login');
+  assert.deepEqual(login.ResourceTypes, [...LOGIN_UI_RESOURCE_TYPES]);
+  assert.equal(login.Capabilities, undefined);
+  assert.equal(
+    login.RoleARN,
+    `arn:aws:iam::${ACCOUNT}:role/authrim-dr/cfn/${NAME}-login-roles-cfn`
+  );
+  const loginUpload = consoleState.stages['login-ui-upload'].receipt;
+  assert.deepEqual(
+    Object.fromEntries(login.Parameters.map((p) => [p.ParameterKey, p.ParameterValue])),
+    {
+      AssetsBucketName: 'fresh-assets',
+      LoginUiArtifactKey: loginUpload.key,
+      LoginUiArtifactObjectVersion: loginUpload.versionId,
+      WebAdapterLayerArn: LAYER,
+      LoginHost: HOST,
+      IssuerOrigin: CONSOLE,
+      LoginUiSecretArn: loginUiConfig.secretArn,
+      LoginUiSecretVersionId: loginUiConfig.secretVersionId,
+      StaticBucketName: LOGIN_BUCKET,
+      LoginRoleArn: `arn:aws:iam::${ACCOUNT}:role/${NAME}-login-function`,
+    }
+  );
+  assert.equal(
+    loginUpload.key,
+    `${NAME}/${loginUiConfig.package.sha256}/login-ui-${loginUiConfig.package.sha256}.zip`
+  );
+  const loginStatics = calls('s3api/put-object').filter(
+    (call) => call.input.Bucket === LOGIN_BUCKET
+  );
+  assert.deepEqual(
+    loginStatics.map((call) => [call.input.Key, call.input.CacheControl, call.profile]),
+    [
+      ['_authrim_login/immutable/entry/app.js', 'public, max-age=31536000, immutable', undefined],
+      ['_authrim_login/immutable/entry/empty.js', 'public, max-age=31536000, immutable', undefined],
+    ]
+  );
+  const order = [...fake.world.changes.values()].map((change) => change.kind);
+  assert.ok(order.indexOf('login') > order.indexOf('console'));
+  assert.ok(order.indexOf('edge') > order.indexOf('login'));
+  // Neither login UI value is in any change set's parameters (only ARNs and versions).
+  const loginValues = fake.world.secretValues.find((value) => 'loginUiProxySecret' in value);
+  assert.deepEqual(Object.keys(loginValues).sort(), [
+    'loginUiOriginVerifySecret',
+    'loginUiProxySecret',
+  ]);
+  for (const change of fake.world.changes.values())
+    for (const value of Object.values(loginValues))
+      assert.ok(!JSON.stringify(change.Parameters).includes(value), change.StackName);
   // Readiness: the plan's own origin, nothing else (the issuer is the same host here).
   assert.deepEqual(
     [...new Set(fake.world.readyRequests)],
@@ -501,12 +599,17 @@ test('every new stage boundary is a resumable stopping point', async (t) => {
   const stages = guidedRunStages(await read('config.json'));
   assert.deepEqual(stages.slice(0, 1), ['domain']);
   assert.equal(stages[stages.indexOf('manifest') + 1], 'certificates');
-  assert.deepEqual(stages.slice(-12), [
+  assert.deepEqual(stages.slice(-17), [
     'console-bind',
     'console-package',
     'console-upload',
     'console',
     'console-static',
+    'login-ui-bind',
+    'login-ui-package',
+    'login-ui-upload',
+    'login-ui',
+    'login-ui-static',
     'edge',
     'console-dns',
     'hosts-dns',
@@ -524,6 +627,7 @@ test('every new stage boundary is a resumable stopping point', async (t) => {
   }
   assert.equal((await command(['run', '--name', NAME])).status, 'complete');
   assert.equal(fake.world.packaged, 1);
+  assert.equal(fake.world.loginPackaged.length, 1);
   // An interruption inside the console stack's execution resumes the same change set.
   assert.equal((await read('console-state.json')).status, 'complete');
 });
@@ -814,10 +918,19 @@ test('the origin-verify secret is its own secret; an interrupted configure reads
   await refused(['configure', '--answers', answersPath], 'aws_setup_request_failed');
   fake.world.loseCreate = undefined;
   const configured = await command(['configure', '--answers', answersPath]);
-  // The second secret got the value of the first, read back from its pinned version in memory.
+  // The second and third secrets got the values of the first, read back once from its pinned
+  // version in memory.
   assert.deepEqual(fake.world.secretReads, [configured.inputSecret.arn]);
-  const [seed, verify] = fake.world.secretValues;
+  const [seed, verify, loginUi] = fake.world.secretValues;
   assert.deepEqual(verify, { awsAdminIngressVerifySecret: seed.awsAdminIngressVerifySecret });
+  assert.deepEqual(loginUi, {
+    loginUiProxySecret: seed.awsLoginUiProxySecret,
+    loginUiOriginVerifySecret: seed.awsLoginUiOriginVerifySecret,
+  });
+  assert.equal(
+    configured.loginUiSecret.arn,
+    `arn:aws:secretsmanager:${REGION}:${ACCOUNT}:secret:${NAME}-login-ui-secret-AbCdEf`
+  );
   // The input secret holds the job's keys, the login UI's two generated values included.
   assert.deepEqual(Object.keys(seed).sort(), [
     'awsAdminIngressVerifySecret',
@@ -847,7 +960,12 @@ test('the origin-verify secret is its own secret; an interrupted configure reads
       assert.ok(!text.includes(seed[key]), `${path} ${key}`);
   }
   for (const call of fake.world.calls)
-    assert.ok(!call.args.join(' ').includes(seed.awsAdminIngressVerifySecret));
+    for (const key of [
+      'awsAdminIngressVerifySecret',
+      'awsLoginUiProxySecret',
+      'awsLoginUiOriginVerifySecret',
+    ])
+      assert.ok(!call.args.join(' ').includes(seed[key]), key);
   // The console and edge stacks only ever name the origin-verify secret.
   assert.equal((await command(['run', '--name', NAME])).status, 'complete');
   const consoleStack = [...fake.world.changes.values()].find((change) => change.kind === 'console');
@@ -865,6 +983,60 @@ test('the origin-verify secret is its own secret; an interrupted configure reads
   assert.ok(
     !JSON.stringify(consoleStack.Parameters).includes(config.freshEnvironment.inputSecretArn)
   );
+  // The login UI stacks and the edge name the login UI secret only, never the input secret.
+  for (const kind of ['login', 'login-roles', 'edge']) {
+    const change = [...fake.world.changes.values()].find((item) => item.kind === kind);
+    assert.ok(!JSON.stringify(change.Parameters).includes(config.freshEnvironment.inputSecretArn));
+  }
+  assert.equal(parameters.LoginOriginVerifySecretArn, configured.loginUiSecret.arn);
+});
+
+test('the login UI secret is created once; a foreign secret at its name is refused', async (t) => {
+  const { fake, refused, answersPath } = await environment(t);
+  fake.world.secrets.set(`${NAME}-login-ui-secret`, {
+    ARN: `arn:aws:secretsmanager:${REGION}:${ACCOUNT}:secret:${NAME}-login-ui-secret-ZzZzZz`,
+    Name: `${NAME}-login-ui-secret`,
+    version: '99999999-9999-4999-8999-999999999999',
+  });
+  await refused(
+    ['configure', '--answers', answersPath],
+    'aws_setup_guided_login_ui_secret_conflict'
+  );
+});
+
+test('the login UI package is pinned at configure; a changed copy cannot deploy', async (t) => {
+  const { fake, command, refused, answersPath, read, directory } = await environment(t);
+  await command(['configure', '--answers', answersPath]);
+  const pin = (await read('config.json')).freshEnvironment.loginUi.package;
+  fake.world.loginBuild = 'login rebuilt';
+  await command(['configure', '--answers', answersPath]);
+  assert.equal(fake.world.loginPackaged.length, 1);
+  assert.deepEqual((await read('config.json')).freshEnvironment.loginUi.package, pin);
+  await command(['run', '--name', NAME, '--through', 'login-ui-package']);
+  const zip = join(directory, 'console-state.json.assets', `login-ui-${pin.sha256}.zip`);
+  await chmod(zip, 0o600);
+  await writeFile(zip, 'tampered');
+  await refused(['run', '--name', NAME], 'aws_setup_guided_login_ui_package_changed');
+  assert.equal((await read('console-state.json')).currentStage, 'login-ui-upload');
+  await refused(
+    ['configure', '--answers', answersPath],
+    'aws_setup_guided_login_ui_package_changed'
+  );
+  await writeFile(zip, 'login');
+  await command(['run', '--name', NAME, '--through', 'login-ui']);
+  // A static file changed before the static stage is refused there.
+  const staticFile = join(
+    directory,
+    'console-state.json.assets',
+    `login-ui-static-${pin.staticFilesSha256}`,
+    '_authrim_login/immutable/entry/app.js'
+  );
+  await chmod(staticFile, 0o600);
+  await writeFile(staticFile, 'changed');
+  await refused(['run', '--name', NAME], 'aws_setup_guided_login_ui_package_changed');
+  assert.equal((await read('console-state.json')).currentStage, 'login-ui-static');
+  await writeFile(staticFile, 'app login');
+  assert.equal((await command(['run', '--name', NAME])).status, 'complete');
 });
 
 test('a foreign secret at the origin-verify name is refused', async (t) => {
@@ -1108,7 +1280,7 @@ test('create-secret: the value on the child stdin only, through the real process
     });
 });
 
-test('separate issuer and login hosts: certificates, the edge, aliases, a pending login host', async (t) => {
+test('separate issuer and login hosts: certificates, the edge, the login UI, every host pointed', async (t) => {
   const ISSUER = 'auth.example.test';
   const LOGIN = 'access.example.test';
   const { fake, command, answersPath, read, calls, changeSet } = await environment(
@@ -1122,7 +1294,7 @@ test('separate issuer and login hosts: certificates, the edge, aliases, a pendin
     { host: ISSUER, roles: ['issuer'], mode: 'route53', hostedZoneId: ZONE_ID },
     { host: LOGIN, roles: ['login'], mode: 'route53', hostedZoneId: ZONE_ID },
   ]);
-  // Two certificates for the console and the issuer host, one (CloudFront) for the login host.
+  // Two certificates per host: the login host's regional one is its domain on the serving API.
   const requested = calls('acm/request-certificate').map((call) => [
     call.input.DomainName,
     call.args[call.args.indexOf('--region') + 1],
@@ -1132,16 +1304,25 @@ test('separate issuer and login hosts: certificates, the edge, aliases, a pendin
     [HOST, 'us-east-1'],
     [ISSUER, REGION],
     [ISSUER, 'us-east-1'],
+    [LOGIN, REGION],
     [LOGIN, 'us-east-1'],
   ]);
   const config = await read('config.json');
   const { oidc } = config.freshEnvironment;
   assert.equal(config.freshEnvironment.certificateArn, oidc.certificates.issuer.regional);
   assert.equal(config.freshEnvironment.console.certificateArn, oidc.certificates.admin.global);
-  assert.deepEqual(Object.keys(oidc.certificates.login), ['global']);
+  assert.deepEqual(Object.keys(oidc.certificates.login).sort(), ['global', 'regional']);
+  // The login UI is built for this layout: the issuer elsewhere, the API on the login host.
+  assert.deepEqual(fake.world.loginPackaged, [
+    {
+      PUBLIC_LOGIN_UI_CLIENT_ID: 'login-ui',
+      PUBLIC_AUTHRIM_ISSUER: `https://${ISSUER}`,
+      PUBLIC_API_BASE_URL: `https://${LOGIN}`,
+    },
+  ]);
   // configure again: nothing new requested.
   await command(['configure', '--answers', answersPath]);
-  assert.equal(calls('acm/request-certificate').length, 5);
+  assert.equal(calls('acm/request-certificate').length, 6);
 
   assert.equal((await command(['run', '--name', NAME])).status, 'complete');
   // The workload serves the issuer host and the console host, and reads its keys through KMS.
@@ -1152,11 +1333,15 @@ test('separate issuer and login hosts: certificates, the edge, aliases, a pendin
   assert.equal(workload.CertificateArn, oidc.certificates.issuer.regional);
   assert.equal(workload.AdminHost, HOST);
   assert.equal(workload.AdminCertificateArn, oidc.certificates.admin.regional);
+  // ... and the login host, whose distribution forwards the login UI's API paths there.
+  assert.equal(workload.LoginHost, LOGIN);
+  assert.equal(workload.LoginCertificateArn, oidc.certificates.login.regional);
   assert.match(workload.SigningKeyKmsKeyArn, /^arn:aws:kms:/u);
   assert.equal(workload.KmsEndpointSecurityGroupId, 'sg-kms');
   // The workload service role's rights for them: the console host's domain through the admin
   // task roles stack, the KMS endpoint group's ingress through the bootstrap roles stack.
   assert.equal(fake.parameters(`${NAME}-bootstrap-task`).AdminHost, HOST);
+  assert.equal(fake.parameters(`${NAME}-bootstrap-task`).LoginHost, LOGIN);
   assert.equal(fake.parameters(`${NAME}-bootstrap`).KmsEndpointSecurityGroupId, 'sg-kms');
   assert.match(
     fake.parameters(`${NAME}-bootstrap`).DbBootstrapSigningKeyKmsKeyArn,
@@ -1174,6 +1359,8 @@ test('separate issuer and login hosts: certificates, the edge, aliases, a pendin
       AdminCertificateArn: edge.AdminCertificateArn,
       LoginCertificateArn: edge.LoginCertificateArn,
       AdminApiDomainName: edge.AdminApiDomainName,
+      LoginApiDomainName: edge.LoginApiDomainName,
+      LoginOriginDomainName: edge.LoginOriginDomainName,
     },
     {
       IssuerHost: ISSUER,
@@ -1183,31 +1370,35 @@ test('separate issuer and login hosts: certificates, the edge, aliases, a pendin
       AdminCertificateArn: oidc.certificates.admin.global,
       LoginCertificateArn: oidc.certificates.login.global,
       AdminApiDomainName: `d-admin1.execute-api.${REGION}.amazonaws.com`,
+      LoginApiDomainName: `d-login1.execute-api.${REGION}.amazonaws.com`,
+      LoginOriginDomainName: `loginapi.execute-api.${REGION}.amazonaws.com`,
     }
   );
-  // Each host's aliases go to its own distribution; the login host has none at this stage.
+  // The login UI is told its own host, the issuer's origin elsewhere.
+  const login = Object.fromEntries(
+    changeSet('login')[0].Parameters.map((p) => [p.ParameterKey, p.ParameterValue])
+  );
+  assert.equal(login.LoginHost, LOGIN);
+  assert.equal(login.IssuerOrigin, `https://${ISSUER}`);
+  // Each host's aliases go to its own distribution, the login host's included.
   const aliases = fake.world.zone.records
     .filter((record) => record.Type === 'A')
     .map((record) => [record.Name, record.AliasTarget.DNSName]);
   assert.deepEqual(aliases, [
     [`${HOST}.`, `${ADMIN_DISTRIBUTION}.`],
     [`${ISSUER}.`, `${DISTRIBUTION}.`],
+    [`${LOGIN}.`, `${LOGIN_DISTRIBUTION}.`],
   ]);
-  assert.ok(
-    !fake.world.zone.records.some(
-      (record) => record.Name === `${LOGIN}.` && record.Type !== 'CNAME'
-    )
-  );
   const state = await read('console-state.json');
-  assert.deepEqual(state.stages.edge.pending, [{ host: LOGIN, pending: 'login_host_pending' }]);
+  assert.equal(state.stages.edge.pending, undefined);
   assert.deepEqual(
-    state.stages['hosts-dns'].hosts.map((item) => [item.host, item.distribution ?? item.pending]),
+    state.stages['hosts-dns'].hosts.map((item) => [item.host, item.distribution]),
     [
       [ISSUER, DISTRIBUTION],
-      [LOGIN, 'login_host_pending'],
+      [LOGIN, LOGIN_DISTRIBUTION],
     ]
   );
-  // The tenant is checked on the issuer host only; the login host is not waited for.
+  // The tenant is checked on the issuer host only.
   assert.deepEqual(
     [...new Set(fake.world.readyRequests)],
     [
@@ -1218,14 +1409,14 @@ test('separate issuer and login hosts: certificates, the edge, aliases, a pendin
   );
   const status = await command(['status', '--name', NAME]);
   assert.equal(status.steps.tenant, 'complete');
-  assert.equal(status.steps.loginHost, 'pending');
+  assert.equal(status.steps.loginHost, undefined);
   const domainStatus = await command(['domain-status', '--name', NAME]);
   assert.deepEqual(
     domainStatus.hosts.map((item) => [item.host, item.distribution, item.pending]),
     [
       [HOST, ADMIN_DISTRIBUTION, undefined],
       [ISSUER, DISTRIBUTION, undefined],
-      [LOGIN, null, 'login_host_pending'],
+      [LOGIN, LOGIN_DISTRIBUTION, undefined],
     ]
   );
   // Every Route 53 and ACM call stayed inside its own host's scope.

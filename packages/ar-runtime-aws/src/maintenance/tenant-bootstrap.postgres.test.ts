@@ -107,6 +107,7 @@ postgresIt(
     const tenantReaders: MaintenanceTenantRuntimeReaders = {
       coreEndUser: role('core', '_end_user', 'e'),
       settingsReader: role('admin', '_settings_reader', 's'),
+      piiEndUser: role('pii', '_end_user', 'u'),
     };
     const auditStore = generateAwsAdminAuditLogStore();
     const kms = memoryKms();
@@ -119,6 +120,7 @@ postgresIt(
         tenantId: 'default',
         coreOwnerUrl: targets.core.connectionString,
         adminOwnerUrl: targets.admin.connectionString,
+        piiOwnerUrl: targets.pii.connectionString,
         readers: tenantReaders,
         runtime: {
           stateDatabaseUrl: targets.state.connectionString,
@@ -246,10 +248,12 @@ postgresIt(
       const settingsReaderDb = createAwsAdminDatabaseAdapter(
         tenantReaders.settingsReader.connectionString
       );
+      const piiEndUserDb = createAwsAdminDatabaseAdapter(tenantReaders.piiEndUser.connectionString);
       const stateDb = new Pool({ connectionString: targets.state.connectionString, max: 2 });
       toClose.push(
         () => coreEndUserDb.close(),
         () => settingsReaderDb.close(),
+        () => piiEndUserDb.close(),
         () => stateDb.end()
       );
       const tenant = createAwsFreshTenantRuntime({
@@ -257,6 +261,7 @@ postgresIt(
         environmentName: 'tenant-bootstrap-postgres-test',
         coreEndUserDb,
         settingsReaderDb,
+        piiEndUserDb,
         stateStores: createAwsStateStores({ backend: 'postgresql', db: stateDb }),
         audit: createPostgresAuditRuntimePorts(stateDb, ['default']),
         assertStateReady: () => assertAwsRuntimeSchemaReady(stateDb),

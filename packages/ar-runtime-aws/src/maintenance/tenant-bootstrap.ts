@@ -60,6 +60,7 @@ import {
   createMaintenanceSqlClient,
   tenantCoreEndUserGrantStatements,
   adminSettingsReaderGrantStatements,
+  tenantPiiEndUserGrantStatements,
   type MaintenanceTenantRuntimeReaders,
 } from './database';
 import { createMaintenanceCoreAdapter, initializeSigningKeys } from './signing-keys';
@@ -456,9 +457,10 @@ export function tenantAdminAuditLogEnv(
 
 export interface OpenTenantBootstrapInput {
   tenantId: string;
-  /** Owner connection strings (`<prefix>_core`, `<prefix>_admin`). */
+  /** Owner connection strings (`<prefix>_core`, `<prefix>_admin`, `<prefix>_pii`). */
   coreOwnerUrl: string;
   adminOwnerUrl: string;
+  piiOwnerUrl: string;
   readers: MaintenanceTenantRuntimeReaders;
   runtime: Pick<AwsSamlDeploymentSecrets, 'stateDatabaseUrl' | 'flowHmacSecret' | 'lookupReadKeys'>;
   adminAuditLogStore: AwsAdminAuditLogStore;
@@ -489,6 +491,7 @@ export function openTenantBootstrapContext(input: OpenTenantBootstrapInput): {
   const settingsReader = createTenantMaintenanceAdapter(
     input.readers.settingsReader.connectionString
   );
+  const piiEndUser = createTenantMaintenanceAdapter(input.readers.piiEndUser.connectionString);
   const dataKeys =
     input.dataKeys ??
     createKmsKeyStateDataKeys({
@@ -520,6 +523,10 @@ export function openTenantBootstrapContext(input: OpenTenantBootstrapInput): {
         input.adminOwnerUrl,
         adminSettingsReaderGrantStatements(input.readers.settingsReader.user)
       );
+      await inOwnerTransaction(
+        input.piiOwnerUrl,
+        tenantPiiEndUserGrantStatements(input.readers.piiEndUser.user)
+      );
     },
     assertTenantReady: async (deployment) => {
       const state = await openState();
@@ -528,6 +535,7 @@ export function openTenantBootstrapContext(input: OpenTenantBootstrapInput): {
         deployment,
         coreEndUserDb: coreEndUser,
         settingsReaderDb: settingsReader,
+        piiEndUserDb: piiEndUser,
         stateDb: state,
         dataKeys,
         kmsKeyArn: input.kmsKeyArn,
@@ -545,6 +553,7 @@ export function openTenantBootstrapContext(input: OpenTenantBootstrapInput): {
         coreOwner.close(),
         coreEndUser.close(),
         settingsReader.close(),
+        piiEndUser.close(),
         ...(stateDb ? [stateDb.end()] : []),
       ]);
     },
@@ -561,6 +570,7 @@ export async function assertOwnerSideTenantReady(input: {
   deployment: TenantRuntimeBootstrapDeployment;
   coreEndUserDb: DatabaseAdapter;
   settingsReaderDb: DatabaseAdapter;
+  piiEndUserDb: DatabaseAdapter;
   stateDb: Parameters<typeof assertAwsRuntimeSchemaReady>[0];
   dataKeys: Parameters<typeof createAwsFreshTenantEnv>[0]['dataKeys'];
   kmsKeyArn: string;
@@ -584,6 +594,7 @@ export async function assertOwnerSideTenantReady(input: {
     environmentName: 'maintenance',
     coreEndUserDb: input.coreEndUserDb,
     settingsReaderDb: input.settingsReaderDb,
+    piiEndUserDb: input.piiEndUserDb,
     stateStores: stores,
     audit: createPostgresAuditRuntimePorts(input.stateDb, [TENANT_ID]),
     assertStateReady,
@@ -598,6 +609,7 @@ export async function assertOwnerSideTenantReady(input: {
     env,
     coreEndUserDb: input.coreEndUserDb,
     settingsReaderDb: input.settingsReaderDb,
+    piiEndUserDb: input.piiEndUserDb,
     loginUiOrigin: input.deployment.loginUiOrigin,
     assertStateReady,
     kmsProbe,

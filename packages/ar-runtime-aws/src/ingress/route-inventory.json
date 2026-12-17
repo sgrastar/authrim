@@ -298,6 +298,42 @@
       "aws": "supported"
     },
     {
+      "pattern": "/api/auth/authentication-methods",
+      "match": "exact",
+      "role": "api",
+      "origin": "api",
+      "servedOnSeparateLoginHost": true,
+      "servedFrom": "B1",
+      "aws": "supported"
+    },
+    {
+      "pattern": "/api/auth/tenant-status",
+      "match": "exact",
+      "role": "api",
+      "origin": "api",
+      "servedOnSeparateLoginHost": true,
+      "servedFrom": "B1",
+      "aws": "supported"
+    },
+    {
+      "pattern": "/api/auth/discovery",
+      "match": "exact",
+      "role": "api",
+      "origin": "api",
+      "servedOnSeparateLoginHost": true,
+      "servedFrom": "B1",
+      "aws": "supported"
+    },
+    {
+      "pattern": "/api/v1/consent-statements/*",
+      "match": "prefix",
+      "role": "api",
+      "origin": "api",
+      "servedOnSeparateLoginHost": true,
+      "servedFrom": "B1",
+      "aws": "supported"
+    },
+    {
       "pattern": "/api/*",
       "match": "prefix",
       "role": "api",

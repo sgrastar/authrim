@@ -55,7 +55,6 @@ import {
   MFA_INVALID,
   MFA_REQUIRED,
   NOT_CONFIGURED,
-  pendingLoginHosts,
   plainText,
   PROCESS_FAILED,
   readAdminState,
@@ -212,8 +211,6 @@ export interface AwsGuidedSnapshot {
   host?: string;
   /** The hosts whose DNS records the user creates (manual mode). */
   manualHosts: string[];
-  /** A separate login host that gets only its certificate now (its address comes later). */
-  loginPendingHosts: string[];
   records: GuidedRecord[];
   hostRecords: GuidedRecord[];
   /** The sign-in side, as status reports it: absent, inProgress, blocked or complete. */
@@ -346,7 +343,6 @@ const emptySnapshot = (): AwsGuidedSnapshot => ({
   log: [],
   logTotal: 0,
   manualHosts: [],
-  loginPendingHosts: [],
   records: [],
   hostRecords: [],
   cancelRequests: 0,
@@ -805,7 +801,6 @@ export class AwsGuidedWebRunner {
       described = await this.call(activity, 'domain', ['--name', name]);
     }
     this.current.records = manualRecordRows(described);
-    this.current.loginPendingHosts = pendingLoginHosts(described);
     if (certificatesIssued(described)) return;
     this.phase('certificates');
     const deadline = this.io.now() + GUIDED_WAIT_LIMIT_MS;
@@ -1047,7 +1042,6 @@ export class AwsGuidedWebRunner {
             dnsMode: previous.dnsMode,
             host: previous.host,
             manualHosts: previous.manualHosts,
-            loginPendingHosts: previous.loginPendingHosts,
             records: previous.records,
             hostRecords: previous.hostRecords,
             profile: previous.profile,

@@ -6,6 +6,7 @@
 # SvelteKit build output
 .svelte-kit
 build
+build-node
 
 # Dependencies (managed by pnpm workspace)
 node_modules

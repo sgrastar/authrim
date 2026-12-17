@@ -20,6 +20,12 @@
  * goes into a second, one-key secret (`<console stack>-origin-verify`), created right after the
  * input secret, and only that one is readable by the console service role.
  *
+ * The login UI secret: the login UI's start entry needs the two login UI values the input secret
+ * gives the API (`awsLoginUiProxySecret`, `awsLoginUiOriginVerifySecret`), and the login UI
+ * function must not read the input secret. So they also go into a third secret (`<login
+ * stack>-ui-secret`, exactly `loginUiProxySecret` and `loginUiOriginVerifySecret`), the only one
+ * the login UI function's role can read; the edge stack resolves the origin-verify field from it.
+ *
  * No value ever touches disk: they are generated in memory and passed to `create-secret` on the
  * CLI's stdin. Should configure stop between the two creations (or lose the input secret's
  * response), the next run reads the value back from the input secret's pinned version (in memory,
@@ -35,6 +41,11 @@ import {
 } from './setup-execution-plan.mjs';
 import { ENVIRONMENT_NAME } from './setup-guided-layout.mjs';
 import { EDGE_STACK, GUIDED_TENANT_ID, guidedHostLayout } from './setup-guided-hosts.mjs';
+import {
+  LOGIN_UI_ROLES_STACK,
+  LOGIN_UI_STACK,
+  loginUiSecretName,
+} from './setup-login-ui-config.mjs';
 import {
   CONSOLE_ROLES_STACK,
   CONSOLE_STACK,
@@ -222,14 +233,16 @@ export function normalizeGuidedAnswers(answers) {
  * (prepareGuidedDomain); `consoleInputs` `{ originVerifySecret: { arn, versionId }, package }`
  * (ensureGuidedSecrets and the console package pins); `oidcInputs` `{ tokenFamilyId, hosts }`,
  * the family id kept in guided.json and the other hosts' ARNs (prepareGuidedHosts:
- * `{ issuer?: {regional, global}, login?: {global} }`).
+ * `{ issuer?: {regional, global}, login?: {regional, global} }`); `loginUiInputs`
+ * `{ secret: { arn, versionId }, package }` (ensureGuidedSecrets and the login UI package pins).
  *
  * The hosts go into `freshEnvironment.oidc` (setup-guided-hosts.mjs); the workload's custom domain
  * (`freshEnvironment.certificateArn`) is the issuer host's. The signing-key store is always on: the
  * serving function reads its keys through the foundation's private KMS endpoint, which the store
- * turns on (`aws_kms_endpoint_required` otherwise). The login UI stays `disabled` in the config:
- * nothing of this runtime stage serves it, and the runtime takes the login origin from the
- * manifest's `oidc` block.
+ * turns on (`aws_kms_endpoint_required` otherwise). The login UI stays `disabled` in the low-level
+ * `ui` block: that block describes the Cloudflare-style UI deployment, while here the login UI is
+ * the guided path's own stacks (`freshEnvironment.loginUi`), and the runtime takes the login
+ * origin from the manifest's `oidc` block.
  */
 export function guidedConfiguration(
   answers,
@@ -238,7 +251,8 @@ export function guidedConfiguration(
   certificates,
   outputPath,
   consoleInputs,
-  oidcInputs
+  oidcInputs,
+  loginUiInputs
 ) {
   if (derived.region !== answers.region) fail('region_mismatch');
   const layout = guidedHostLayout(answers);
@@ -298,6 +312,8 @@ export function guidedConfiguration(
       [CONSOLE_STACK]: { name: `${answers.name}-console`, disposition: 'create' },
       [CONSOLE_ROLES_STACK]: { name: `${answers.name}-console-roles`, disposition: 'create' },
       [EDGE_STACK]: { name: `${answers.name}-edge`, disposition: 'create' },
+      [LOGIN_UI_STACK]: { name: `${answers.name}-login`, disposition: 'create' },
+      [LOGIN_UI_ROLES_STACK]: { name: `${answers.name}-login-roles`, disposition: 'create' },
     },
     freshEnvironment: {
       ...config.freshEnvironment,
@@ -314,6 +330,11 @@ export function guidedConfiguration(
         adminUiOrigin: answers.consoleOrigin,
         tokenFamilyId: oidcInputs?.tokenFamilyId,
         certificates: oidcCertificates,
+      },
+      loginUi: {
+        secretArn: loginUiInputs?.secret?.arn,
+        secretVersionId: loginUiInputs?.secret?.versionId,
+        package: normalizeConsolePackage(loginUiInputs?.package),
       },
     },
   });
@@ -364,14 +385,14 @@ async function ensureGuidedSecret({
     await save();
   }
   const entry = record[key];
-  if (entry.name !== secretName) fail(`${SECRET_CODES[key]}_conflict`);
+  if (entry.name !== secretName) refuseSecret(key, 'conflict');
   const arnPattern = new RegExp(
     `^arn:aws:secretsmanager:${target.region}:${target.accountId}:secret:${secretName}-[A-Za-z0-9]{6}$`,
     'u'
   );
   const result = () => ({ name: entry.name, arn: entry.arn, versionId: entry.versionId });
   const created = async (arn) => {
-    if (!arnPattern.test(arn ?? '')) fail(`${SECRET_CODES[key]}_response_invalid`);
+    if (!arnPattern.test(arn ?? '')) refuseSecret(key, 'responseInvalid');
     entry.arn = arn;
     entry.status = 'created';
     await save();
@@ -391,7 +412,7 @@ async function ensureGuidedSecret({
       existing.DeletedDate ||
       !Object.hasOwn(existing.VersionIdsToStages ?? {}, entry.versionId)
     )
-      fail(`${SECRET_CODES[key]}_conflict`);
+      refuseSecret(key, 'conflict');
     return created(existing.ARN);
   }
   const response = await aws(
@@ -401,15 +422,33 @@ async function ensureGuidedSecret({
     { secretValue: await value() }
   );
   if (response.Name !== secretName || response.VersionId !== entry.versionId)
-    fail(`${SECRET_CODES[key]}_response_invalid`);
+    refuseSecret(key, 'responseInvalid');
   return created(response.ARN);
 }
-const SECRET_CODES = { inputSecret: 'input_secret', originVerifySecret: 'origin_verify_secret' };
+/** Written out whole so that the setup wizard's wording test finds every one of them. */
+const SECRET_CODES = {
+  inputSecret: {
+    conflict: 'aws_setup_guided_input_secret_conflict',
+    responseInvalid: 'aws_setup_guided_input_secret_response_invalid',
+  },
+  originVerifySecret: {
+    conflict: 'aws_setup_guided_origin_verify_secret_conflict',
+    responseInvalid: 'aws_setup_guided_origin_verify_secret_response_invalid',
+  },
+  loginUiSecret: {
+    conflict: 'aws_setup_guided_login_ui_secret_conflict',
+    responseInvalid: 'aws_setup_guided_login_ui_secret_response_invalid',
+  },
+};
+const refuseSecret = (key, kind) => {
+  throw new AwsSetupError(SECRET_CODES[key][kind]);
+};
 
 /**
  * The job input secret, then the console origin-verify secret holding the same
- * `awsAdminIngressVerifySecret`. Returns `{ input, originVerify }`, each `{ name, arn, versionId }`;
- * never a value. Values are generated in memory once per run and only sent on stdin.
+ * `awsAdminIngressVerifySecret`, then the login UI secret holding the same two login UI values.
+ * Returns `{ input, originVerify, loginUi }`, each `{ name, arn, versionId }`; never a value.
+ * Values are generated in memory once per run and only sent on stdin.
  */
 export async function ensureGuidedSecrets({ aws, record, save, target, name }) {
   let values;
@@ -423,6 +462,23 @@ export async function ensureGuidedSecrets({ aws, record, save, target, name }) {
     description: 'Authrim new environment: maintenance job input (generated values)',
     value: async () => JSON.stringify((values = generateInputSecretValues())),
   });
+  // Created by an earlier run: the values read back from the input secret's pinned version, in
+  // memory, once (never a second, different value).
+  const created = async () => {
+    if (values !== undefined) return values;
+    const response = await aws('secretsmanager', 'get-secret-value', {
+      SecretId: input.arn,
+      VersionId: input.versionId,
+    });
+    let parsed;
+    try {
+      parsed = JSON.parse(response.SecretString);
+    } catch {
+      parsed = undefined;
+    }
+    values = response.VersionId === input.versionId ? (parsed ?? {}) : {};
+    return values;
+  };
   const originVerify = await ensureGuidedSecret({
     aws,
     record,
@@ -432,23 +488,28 @@ export async function ensureGuidedSecrets({ aws, record, save, target, name }) {
     secretName: originVerifySecretName(`${name}-console`),
     description: 'Authrim new environment: console origin verify value (CloudFront to Admin API)',
     value: async () => {
-      let verify = values?.awsAdminIngressVerifySecret;
-      if (verify === undefined) {
-        // Created by an earlier run: read the value back from the pinned version, in memory.
-        const response = await aws('secretsmanager', 'get-secret-value', {
-          SecretId: input.arn,
-          VersionId: input.versionId,
-        });
-        try {
-          verify = JSON.parse(response.SecretString).awsAdminIngressVerifySecret;
-        } catch {
-          verify = undefined;
-        }
-        if (response.VersionId !== input.versionId) verify = undefined;
-      }
+      const verify = (await created()).awsAdminIngressVerifySecret;
       if (!ORIGIN_VERIFY.test(verify ?? '')) fail('origin_verify_secret_source_invalid');
       return JSON.stringify({ awsAdminIngressVerifySecret: verify });
     },
   });
-  return { input, originVerify };
+  const loginUi = await ensureGuidedSecret({
+    aws,
+    record,
+    key: 'loginUiSecret',
+    save,
+    target,
+    secretName: loginUiSecretName(`${name}-login`),
+    description: 'Authrim new environment: login UI proxy and origin verify values',
+    value: async () => {
+      const source = await created();
+      const proxy = source.awsLoginUiProxySecret;
+      const verify = source.awsLoginUiOriginVerifySecret;
+      // The start entry refuses equal values; so does the API.
+      if (!ORIGIN_VERIFY.test(proxy ?? '') || !ORIGIN_VERIFY.test(verify ?? '') || proxy === verify)
+        fail('login_ui_secret_source_invalid');
+      return JSON.stringify({ loginUiProxySecret: proxy, loginUiOriginVerifySecret: verify });
+    },
+  });
+  return { input, originVerify, loginUi };
 }

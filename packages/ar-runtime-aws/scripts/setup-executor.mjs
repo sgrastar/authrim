@@ -421,13 +421,26 @@ export async function executeAwsSetup(
       const admin = new URL(oidc.adminUiOrigin).hostname;
       return admin === publicHost() ? undefined : admin;
     };
+    // A login host of its own (neither the issuer nor the console host) gets a third custom domain:
+    // its distribution forwards the login UI's API paths there with the login host as Host.
+    const separateLoginHost = () => {
+      if (oidc === undefined) return undefined;
+      const login = new URL(oidc.loginUiOrigin).hostname;
+      return login === publicHost() || login === new URL(oidc.adminUiOrigin).hostname
+        ? undefined
+        : login;
+    };
     const hostParams = () => {
       if (oidc === undefined) return {};
       const admin = separateAdminHost();
+      const login = separateLoginHost();
       return {
         ...(admin === undefined
           ? {}
           : { AdminHost: admin, AdminCertificateArn: oidc.certificates.admin.regional }),
+        ...(login === undefined
+          ? {}
+          : { LoginHost: login, LoginCertificateArn: oidc.certificates.login.regional }),
         // The serving function opens the sealed signing-key state through the foundation's
         // private KMS endpoint (the store turns it on).
         SigningKeyKmsKeyArn: signingKeyArn(),
@@ -579,6 +592,8 @@ export async function executeAwsSetup(
               // A console host of its own: the workload service role's right to that one
               // API Gateway domain (the bootstrap roles template has no room for it).
               ...(separateAdminHost() === undefined ? {} : { AdminHost: separateAdminHost() }),
+              // The same for a login host of its own.
+              ...(separateLoginHost() === undefined ? {} : { LoginHost: separateLoginHost() }),
             },
             'bootstrap'
           );
