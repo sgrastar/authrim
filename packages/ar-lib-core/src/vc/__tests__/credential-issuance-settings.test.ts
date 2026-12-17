@@ -63,18 +63,18 @@ describe('loadPreAuthorizedIssuanceEnabled', () => {
 });
 
 describe('isEndUserHaipIssuanceAvailable', () => {
-  it('answers the constant, which is off', () => {
+  it('answers the constant, which is on', () => {
     expect(isEndUserHaipIssuanceAvailable()).toBe(END_USER_HAIP_ISSUANCE_AVAILABLE);
-    expect(isEndUserHaipIssuanceAvailable()).toBe(false);
+    expect(isEndUserHaipIssuanceAvailable()).toBe(true);
   });
 });
 
 describe('haipIssuanceAvailable', () => {
-  it('keeps the identity credential off HAIP until end-user HAIP issuance ships', () => {
+  it('offers the identity credential over HAIP now that end-user HAIP issuance shipped', () => {
     expect(haipIssuanceAvailable('AuthrimIdentityCredential')).toBe(
       END_USER_HAIP_ISSUANCE_AVAILABLE
     );
-    expect(END_USER_HAIP_ISSUANCE_AVAILABLE).toBe(false);
+    expect(END_USER_HAIP_ISSUANCE_AVAILABLE).toBe(true);
     expect(haipIssuanceAvailable('AuthrimAdminCredential')).toBe(true);
   });
 });
