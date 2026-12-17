@@ -1,0 +1,22 @@
+{
+  "tenantId": "default",
+  "clientId": "keyring-wallet",
+  "ttlSeconds": 120,
+  "maxCodesPerUser": 50,
+  "redirectUri": "https://wallet.example.com/cb",
+  "userId": "user-1",
+  "scope": "authrim_identity_credential",
+  "codeChallenge": "ccccccccccccccccccccccccccccccccccccccccccc",
+  "codeChallengeMethod": "S256",
+  "state": "wallet-state",
+  "dpopJkt": "KKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKK",
+  "resource": "https://op.example.com",
+  "authorizationServer": "default",
+  "subjectType": "end_user",
+  "purpose": "end_user_identity_credential",
+  "walletInstanceKeyThumbprint": "TTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTT",
+  "claimsDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "claimsDigestKeyGeneration": 2,
+  "policyRevision": 5,
+  "consentId": "consent-1"
+}

@@ -141,3 +141,58 @@ export const samlConsent: ConsentScreenData = {
 		presentation_key: 'saml-key-1'
 	}
 };
+
+/** An end user's identity credential consent: the wallet, the issuer and the claims that would be issued. */
+export const credentialConsent: ConsentScreenData = {
+	challenge_id: 'challenge-credential-1',
+	protocol: 'credential',
+	client: { client_id: 'keyring-wallet', client_name: 'Keyring', is_trusted: false },
+	scopes: [],
+	user: { id: 'u1', email: 'ada@example.com', name: 'Ada Lovelace' },
+	roles: [],
+	acting_as: null,
+	features: { acting_as_enabled: false, show_roles: false },
+	credential_consent: {
+		wallet_name: 'Keyring',
+		issuer: 'https://id.example.com',
+		validity_days: 365,
+		presentation_key: 'p'.repeat(64),
+		claims: [
+			{ name: 'given_name', value: 'Ada', included: true },
+			{ name: 'family_name', value: 'Lovelace', included: true },
+			{ name: 'email', value: 'ada@example.com', included: true },
+			{ name: 'birthdate', value: '1815-12-10', included: true }
+		]
+	}
+};
+
+/** The same screen where the email is not verified (so not included) and the birth date is unknown. */
+export const credentialConsentPartial: ConsentScreenData = {
+	...credentialConsent,
+	credential_consent: {
+		wallet_name: 'Keyring',
+		issuer: 'https://id.example.com',
+		validity_days: 365,
+		presentation_key: 'p'.repeat(64),
+		claims: [
+			{ name: 'given_name', value: 'Ada', included: true },
+			{ name: 'family_name', value: 'Lovelace', included: true },
+			{ name: 'email', included: false },
+			{ name: 'birthdate', included: false }
+		]
+	}
+};
+
+/** A refusal: nothing to approve, one way back to the wallet. */
+export const credentialRefusal = (
+	refusal: 'no_claims' | 'not_eligible' | 'claims_changed' | 'unavailable'
+): ConsentScreenData => ({
+	...credentialConsent,
+	credential_consent: {
+		wallet_name: 'Keyring',
+		issuer: 'https://id.example.com',
+		validity_days: 365,
+		claims: [],
+		refusal
+	}
+});

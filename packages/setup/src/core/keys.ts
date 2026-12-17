@@ -9,7 +9,13 @@ import { readPrivateFileSecurely, writePrivateFileAtomically } from './atomic-fi
  * and legacy (.keys/{env}/) key storage structures.
  */
 
-import { randomBytes, generateKeyPairSync, createPublicKey, createPrivateKey } from 'node:crypto';
+import {
+  createHash,
+  randomBytes,
+  generateKeyPairSync,
+  createPublicKey,
+  createPrivateKey,
+} from 'node:crypto';
 import { writeFile, mkdir, readFile, chmod, rm, rename, open, rmdir } from 'node:fs/promises';
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -1871,6 +1877,72 @@ export async function ensureLogArchiveContentHmacKey(
   return value === null;
 }
 
+/**
+ * The end-user credential claims-digest keyring is made once and never replaced: a deployed
+ * secret that a regenerated file would silently replace reads every issued end-user credential as
+ * "claims changed". A keyring that setup generated is therefore recorded as "not yet confirmed" in
+ * a sidecar marker beside the file, in that environment's keys directory, holding a fingerprint of
+ * the generated keyring. The marker survives the process (a `--skip-secrets` run, a run that failed
+ * later), so the next deploy still knows the file is new. The deploy (deploy.ts) refuses to
+ * distribute a marked keyring while an existing Worker of the environment holds the secret, and
+ * clears the marker once it has seen that none does. A marker whose fingerprint no longer matches
+ * the file (the operator restored the original, or rotated) is stale and is removed.
+ * Setup never deletes a keyring file.
+ */
+export const CLAIMS_DIGEST_KEYRING_PENDING_SUFFIX = '.unconfirmed';
+
+export function claimsDigestKeyringFingerprint(keyring: string): string {
+  return createHash('sha256').update(keyring, 'utf-8').digest('hex');
+}
+
+export function claimsDigestKeyringMarkerPath(keyringPath: string): string {
+  return `${keyringPath}${CLAIMS_DIGEST_KEYRING_PENDING_SUFFIX}`;
+}
+
+async function markClaimsDigestKeyringUnconfirmed(keyringPath: string): Promise<void> {
+  const keyring = await readFile(keyringPath, 'utf-8');
+  const markerPath = claimsDigestKeyringMarkerPath(keyringPath);
+  await writeFile(
+    markerPath,
+    JSON.stringify({ fingerprint: claimsDigestKeyringFingerprint(keyring) }),
+    { encoding: 'utf-8', mode: 0o600 }
+  );
+  await chmod(markerPath, 0o600);
+}
+
+/**
+ * The marker of a keyring file that is still unconfirmed, with the fingerprint of the file as it is
+ * now; null when there is none. A marker that no longer matches its file is removed (stale).
+ */
+export async function readUnconfirmedClaimsDigestKeyring(
+  keyringPath: string
+): Promise<{ markerPath: string; fingerprint: string } | null> {
+  const markerPath = claimsDigestKeyringMarkerPath(keyringPath);
+  let marked: string;
+  try {
+    marked = await readFile(markerPath, 'utf-8');
+  } catch {
+    return null;
+  }
+  let recorded: unknown;
+  try {
+    recorded = (JSON.parse(marked) as { fingerprint?: unknown }).fingerprint;
+  } catch {
+    recorded = undefined;
+  }
+  let current: string | null = null;
+  try {
+    current = claimsDigestKeyringFingerprint(await readFile(keyringPath, 'utf-8'));
+  } catch {
+    current = null;
+  }
+  if (current === null || recorded !== current) {
+    await rm(markerPath, { force: true });
+    return null;
+  }
+  return { markerPath, fingerprint: current };
+}
+
 export async function ensureSupplementalKeyFiles(
   keysDir: string,
   options: { includeSetupMachineKeyPair?: boolean } = {}
@@ -2009,6 +2081,9 @@ export async function ensureSupplementalKeyFiles(
     isValidVcClaimsDigestHmacKeyring,
     createdFiles
   );
+  if (createdFiles.includes(paths.vcClaimsDigestHmacKeyring)) {
+    await markClaimsDigestKeyringUnconfirmed(paths.vcClaimsDigestHmacKeyring);
+  }
   await ensureNotificationPayloadKeySet(
     {
       privateSlotA: paths.notificationPayloadDecryptJwkSlotA,

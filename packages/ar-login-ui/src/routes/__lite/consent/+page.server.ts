@@ -21,6 +21,7 @@ import {
 	type LiteConsentOutcome
 } from '#lib/server/lite/consent.js';
 import { releaseItemLabel } from '#lib/consent-release.js';
+import { issuerDisplayName } from '#lib/views/credential-consent.js';
 import { forwardSetCookies } from '#lib/server/lite/cookies.js';
 import { cspHashSource } from '#lib/server/lite/csp.js';
 import { readLiteForm } from '#lib/server/lite/form.js';
@@ -135,9 +136,60 @@ export const load: PageServerLoad = async (event) => {
 		address: LL.consent_scope_address(),
 		offline_access: LL.consent_scope_offline_access()
 	};
+	const credential = view.credential;
+	// An identity credential's page: the labels and the refusal in the user's language, the values
+	// as the issuer gave them (plain text).
+	const credentialPage = credential
+		? {
+				walletName: credential.walletName,
+				issuerName: issuerDisplayName(credential.issuer),
+				refused: credential.refusal !== null,
+				refusalText:
+					credential.refusal === 'no_claims'
+						? LL.credentialConsent_refusal_no_claims()
+						: credential.refusal === 'not_eligible'
+							? LL.credentialConsent_refusal_not_eligible()
+							: credential.refusal === 'claims_changed'
+								? LL.credentialConsent_refusal_claims_changed()
+								: credential.refusal === 'unavailable'
+									? LL.credentialConsent_refusal_unavailable()
+									: '',
+				claims: credential.claims.map((claim) => ({
+					name: claim.name,
+					included: claim.included,
+					label:
+						claim.name === 'given_name'
+							? LL.credentialConsent_claim_given_name()
+							: claim.name === 'family_name'
+								? LL.credentialConsent_claim_family_name()
+								: claim.name === 'email'
+									? LL.credentialConsent_claim_email()
+									: LL.credentialConsent_claim_birthdate(),
+					shown:
+						claim.included && claim.value !== null
+							? claim.value
+							: claim.name === 'email'
+								? LL.credentialConsent_emailNotIncluded()
+								: LL.credentialConsent_notIncluded()
+				})),
+				text: {
+					issuer: LL.credentialConsent_issuer(),
+					wallet: LL.credentialConsent_wallet(),
+					claimsTitle: LL.credentialConsent_claimsTitle(),
+					holds: LL.credentialConsent_walletHolds(),
+					validity: LL.credentialConsent_validity({ days: credential.validityDays }),
+					allow: LL.credentialConsent_allow(),
+					deny: LL.credentialConsent_deny(),
+					back: LL.credentialConsent_back()
+				}
+			}
+		: null;
 	return {
 		page: 'consent' as const,
-		title: LL.consent_title({ clientName: view.clientName }),
+		credential: credentialPage,
+		title: credential
+			? LL.credentialConsent_title({ walletName: credential.walletName })
+			: LL.consent_title({ clientName: view.clientName }),
 		txnId: kept.txn.id,
 		csrfToken: kept.txn.csrfToken,
 		op,
@@ -163,7 +215,11 @@ export const load: PageServerLoad = async (event) => {
 			optionalItems: view.itemsEnabled ? view.items.filter((item) => !item.isRequired) : []
 		},
 		text: {
-			subtitle: LL.consent_subtitle(),
+			subtitle: credential
+				? credentialPage?.refused
+					? ''
+					: LL.credentialConsent_subtitle({ issuer: issuerDisplayName(credential.issuer) })
+				: LL.consent_subtitle(),
 			trusted: LL.consent_trustedClient(),
 			scopesTitle: LL.consent_scopesTitle(),
 			userInfo: LL.consent_userInfo(),

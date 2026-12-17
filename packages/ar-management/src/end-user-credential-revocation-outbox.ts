@@ -2,7 +2,9 @@
  * End-user credential revocation worker (Phase 1A, A4b).
  *
  * Consumes the `credential_revocation` events the issuance setting writes (`policy.revoke`,
- * `policy.reevaluate`) from the tenant metadata database, and re-evaluates credentials whose
+ * `policy.reevaluate`), the wallet bulk revoke (`wallet.revoke`) and the user events of a
+ * lifecycle, role or claim-source change (`user.force_revoke`, `user.reevaluate`; see
+ * `end-user-user-events.ts`) from the tenant metadata database, and re-evaluates credentials whose
  * `reevaluate_at` has passed. Leased-outbox model of the account lifecycle events: a claim sets
  * `status = 'leased'` with an owner and expiry, an expired lease can be taken over, and every
  * later write (extension, completion, release) is guarded by `status = 'leased' AND lease_owner
@@ -36,6 +38,11 @@ import {
   type RevocationLogger,
 } from './end-user-credential-review';
 import { WALLET_REVOKE_EVENT_TYPE, processWalletRevokeEvent } from './end-user-wallet-revocation';
+import {
+  USER_FORCE_REVOKE_EVENT_TYPE,
+  USER_REEVALUATE_EVENT_TYPE,
+  processUserEvent,
+} from './end-user-user-events';
 
 export const END_USER_REVOCATION_LEASE_SECONDS = 120;
 export const END_USER_REVOCATION_RETENTION_SECONDS = 30 * 24 * 60 * 60;
@@ -101,6 +108,11 @@ const CLAIMABLE = `(
   OR (status = 'leased' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?)
 )`;
 
+/**
+ * Oldest first, except that `user.reevaluate` (a latency event, queued in bulk by imports and role
+ * changes) goes after every other type: a backlog of them never delays a force revoke, a policy
+ * event or a wallet revoke inside the per-run budget.
+ */
 async function claimEvent(
   adapter: DatabaseAdapter,
   tenantId: string,
@@ -110,7 +122,7 @@ async function claimEvent(
   const candidate = await adapter.queryOne<{ id: string }>(
     `SELECT id FROM core_event_outbox
       WHERE tenant_id = ? AND outbox_kind = '${OUTBOX_KIND}' AND ${CLAIMABLE}
-      ORDER BY created_at, id LIMIT 1`,
+      ORDER BY CASE WHEN event_type = 'user.reevaluate' THEN 1 ELSE 0 END, created_at, id LIMIT 1`,
     [tenantId, now, now]
   );
   if (!candidate) return null;
@@ -438,7 +450,9 @@ export async function processEndUserCredentialRevocation(
       if (
         claim.event_type !== 'policy.revoke' &&
         claim.event_type !== 'policy.reevaluate' &&
-        claim.event_type !== WALLET_REVOKE_EVENT_TYPE
+        claim.event_type !== WALLET_REVOKE_EVENT_TYPE &&
+        claim.event_type !== USER_FORCE_REVOKE_EVENT_TYPE &&
+        claim.event_type !== USER_REEVALUATE_EVENT_TYPE
       ) {
         log.error('End-user credential revocation: unknown event type', {
           tenantId,
@@ -459,6 +473,20 @@ export async function processEndUserCredentialRevocation(
           } finally {
             state.credentialsLeft = budget.credentialsLeft;
             state.result.revoked += budget.revoked;
+          }
+        } else if (
+          claim.event_type === USER_FORCE_REVOKE_EVENT_TYPE ||
+          claim.event_type === USER_REEVALUATE_EVENT_TYPE
+        ) {
+          const budget = { credentialsLeft: state.credentialsLeft, revoked: 0, kept: 0 };
+          try {
+            outcome = await processUserEvent(ctx, claim, budget, () =>
+              extendLease(adapter, tenantId, ownerId, claim, clock())
+            );
+          } finally {
+            state.credentialsLeft = budget.credentialsLeft;
+            state.result.revoked += budget.revoked;
+            state.result.kept += budget.kept;
           }
         } else {
           outcome = await processEvent(ctx, claim, ownerId, state, clock);

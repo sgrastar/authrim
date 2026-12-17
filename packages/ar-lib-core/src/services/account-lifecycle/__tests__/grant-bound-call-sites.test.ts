@@ -63,6 +63,8 @@ const CODE_SITES: Record<string, CodeEntry> = {
   'ar-auth/src/authorize.ts': { rpc: 1, classes: ['supplied'] },
   'ar-auth/src/direct-auth.ts': { rpc: 1, port: 1, classes: ['supplied', 'tier2'] },
   'ar-auth/src/flow-authentication.ts': { rpc: 1, port: 1, classes: ['supplied'] },
+  // End-user identity credential: the session's bound only (no Tier-2 path for this purpose).
+  'ar-auth/src/end-user-credential-authorize.ts': { rpc: 1, classes: ['supplied'] },
   'ar-bridge/src/utils/direct-auth-code.ts': { rpc: 1, port: 1, classes: ['tier2'] },
   'ar-auth/src/admin-agent-oauth.ts': { rpc: 1, classes: ['non_account'] },
   'ar-auth/src/admin-credential-authorize.ts': { rpc: 1, classes: ['non_account'] },

@@ -2427,6 +2427,8 @@ export interface ConsentSubmission {
 	release_selected?: string[];
 	/** `information_release.presentation_key` of the screen that was shown. */
 	release_presentation_key?: string;
+	/** `credential_consent.presentation_key` of the identity credential screen that was shown. */
+	credential_presentation_key?: string;
 }
 
 /**

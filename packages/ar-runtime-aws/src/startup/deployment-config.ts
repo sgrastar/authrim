@@ -89,6 +89,14 @@ export interface AwsSamlDeploymentSecrets {
   adminPiiWriterDatabaseUrl?: string;
   tombstoneHmacKeyring?: string;
   /**
+   * The end-user credential claims-digest keyring (VC_CLAIMS_DIGEST_HMAC_KEYRING's JSON, the same
+   * shape as the tombstone keyring). Contract only: the AWS runtime has no PAR, authorize, token
+   * or credential code, so nothing reads it and it is never passed on to a runtime Env; it is
+   * accepted and validated so a deployment secret carrying it is not refused as unknown, and the
+   * key is kept with the rest of the environment's secrets.
+   */
+  vcClaimsDigestHmacKeyring?: string;
+  /**
    * The Admin API's opaque cursor HMAC secret (Cloudflare: LOGGING_CURSOR_HMAC_SECRET from setup's
    * generated keys). Required when the manifest sets adminApi; never derived from another secret.
    */
@@ -322,6 +330,7 @@ export function parseAwsSamlDeploymentSecrets(
         : []),
       ...(Object.hasOwn(value, 'adminPiiWriterDatabaseUrl') ? ['adminPiiWriterDatabaseUrl'] : []),
       ...(Object.hasOwn(value, 'tombstoneHmacKeyring') ? ['tombstoneHmacKeyring'] : []),
+      ...(Object.hasOwn(value, 'vcClaimsDigestHmacKeyring') ? ['vcClaimsDigestHmacKeyring'] : []),
       ...(Object.hasOwn(value, 'loggingCursorHmacSecret') ? ['loggingCursorHmacSecret'] : []),
       ...(Object.hasOwn(value, 'adminIngressVerifySecret') ? ['adminIngressVerifySecret'] : []),
       ...(Object.hasOwn(value, 'controlDatabaseUrl') ? ['controlDatabaseUrl'] : []),
@@ -363,6 +372,14 @@ export function parseAwsSamlDeploymentSecrets(
       )
         invalid();
       parseTombstoneHmacKeyring(value.tombstoneHmacKeyring);
+    }
+    if (Object.hasOwn(value, 'vcClaimsDigestHmacKeyring')) {
+      if (
+        typeof value.vcClaimsDigestHmacKeyring !== 'string' ||
+        value.vcClaimsDigestHmacKeyring.length > 32_768
+      )
+        invalid();
+      parseTombstoneHmacKeyring(value.vcClaimsDigestHmacKeyring);
     }
     const isArray = (input: unknown): boolean => Array.isArray(input);
     if (

@@ -210,3 +210,80 @@ export async function listEnvironmentTenantDefaultStores(
     }
   }
 }
+
+/**
+ * One page of the directory by tenant id alone, in id order: no tenant database is resolved or
+ * read, so no tenant's store can make the page fail. Pair with
+ * `checkEnvironmentTenantDefaultStore` for a per-tenant check whose failure is the caller's to
+ * isolate. `result.length === limit` means "maybe more"; the last id is the next cursor.
+ */
+export async function listEnvironmentTenantAliasPage(
+  env: Env,
+  options: { limit: number; afterTenantId?: string }
+): Promise<ResolvedLookupAlias[]> {
+  if (
+    !Number.isSafeInteger(options.limit) ||
+    options.limit < 1 ||
+    options.limit > MAX_DIRECTORY_PAGE_SIZE
+  ) {
+    throw new Error('environment_tenant_directory_limit_invalid');
+  }
+  if (
+    !env.AUTHRIM_ENVIRONMENT_NAME ||
+    !env.TENANT_RUNTIME_REGISTRY ||
+    !env.TENANT_RUNTIME_REGISTRY_VERIFYING_PUBLIC_JWKS
+  ) {
+    throw new Error('environment_tenant_directory_unavailable');
+  }
+  const resolver = new LookupRouteResolver(
+    env as unknown as Record<string, unknown>,
+    await loadVerifiedLookupBucketAssignmentProvider({
+      store: env.TENANT_RUNTIME_REGISTRY,
+      environmentId: env.AUTHRIM_ENVIRONMENT_NAME,
+      publicJwks: env.TENANT_RUNTIME_REGISTRY_VERIFYING_PUBLIC_JWKS,
+    })
+  );
+  const index = await createLookupAliasIndex('environment_tenant', env.AUTHRIM_ENVIRONMENT_NAME);
+  return resolver.resolveAliases({
+    index,
+    maximumResults: options.limit,
+    afterTenantId: options.afterTenantId,
+    paginated: true,
+  });
+}
+
+/**
+ * The same per-tenant check `listEnvironmentTenantDefaultStores` makes, for one alias: resolves
+ * the tenant's `tenant_core/default` store and reads its row. Returns the tenant's lifecycle state,
+ * or null when the route is not servable. Throws on any other failure.
+ */
+export async function checkEnvironmentTenantDefaultStore(
+  env: Env,
+  alias: ResolvedLookupAlias
+): Promise<{ lifecycleState: string } | null> {
+  let store: ResolvedTenantStore;
+  try {
+    store = await resolveTenantDatabaseSourceFromRegistry(env, {
+      tenantId: alias.tenantId,
+      role: 'tenant_core',
+      dataRole: 'tenant_core/default',
+      shardGroup: 'default',
+      shardIndex: 0,
+    });
+  } catch (error) {
+    if (!isUnservableRouteError(error)) throw error;
+    return null;
+  }
+  assertAliasRouteNotAhead(alias, store);
+  const tenant = await ensureDatabaseAdapter(
+    store.source,
+    'environment-tenant-directory'
+  ).queryOne<{ id: string; lifecycle_state: string }>(
+    'SELECT id, lifecycle_state FROM tenants WHERE id = ? LIMIT 1',
+    [alias.tenantId]
+  );
+  if (tenant?.id !== alias.tenantId) {
+    throw new Error('environment_tenant_alias_destination_revalidation_failed');
+  }
+  return { lifecycleState: tenant.lifecycle_state };
+}

@@ -1,0 +1,21 @@
+{
+  "iss": "https://op.example.com",
+  "sub": "user-1",
+  "aud": "https://op.example.com",
+  "scope": "authrim_identity_credential",
+  "client_id": "keyring-wallet",
+  "token_use": "access",
+  "attestation_authenticated": true,
+  "authrim_grant_purpose": "end_user_identity_credential",
+  "authrim_grant_subject_type": "end_user",
+  "authrim_end_user_grant": {
+    "consent_id": "consent-1",
+    "claims_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "claims_digest_key_generation": 2,
+    "policy_revision": 5,
+    "wallet_instance_key_thumbprint": "TTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTT"
+  },
+  "cnf": {
+    "jkt": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+  }
+}

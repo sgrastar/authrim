@@ -83,6 +83,10 @@ export const ADMIN_STEP_UP_OPERATIONS = {
   'pre_authorized_issuance.update': 'L2',
   // Revoking every end-user credential issued to one wallet type.
   'end_user_credentials.revoke_by_wallet': 'L2',
+  // Running a dead-lettered credential revocation event again, and re-evaluating every end-user
+  // credential of the tenant (after a restore): both can revoke credentials in bulk.
+  'end_user_credentials.requeue_event': 'L2',
+  'end_user_credentials.reevaluate': 'L2',
   'machine.permission.grant': 'L2',
   'admin.email.update': 'L2',
   // Publishing a logging policy settles where logs go and, by replacing the routing rules for the
@@ -113,6 +117,8 @@ export const ADMIN_STEP_UP_ALWAYS_ENFORCED: ReadonlySet<AdminStepUpOperation> = 
   'end_user_issuance.update',
   'pre_authorized_issuance.update',
   'end_user_credentials.revoke_by_wallet',
+  'end_user_credentials.requeue_event',
+  'end_user_credentials.reevaluate',
   'admin.second_factor.add',
   'admin.second_factor.remove',
   // A machine can never switch the code handoff on, exemption or not.

@@ -55,6 +55,8 @@ import {
   walletScopeAllowed,
   includesWalletOnlyScope,
   IDENTITY_CREDENTIAL_SCOPE,
+  parseScopeList,
+  walletScopesAreExclusive,
   type FAPIProtocolSettings,
   type OIDCProtocolSettings,
   FAPI2_MESSAGE_SIGNING_ALGS,
@@ -65,6 +67,7 @@ import {
 import type { JWK } from '@authrim/ar-lib-core';
 import { getClientCached, getPARRequestStoreForNewRequest } from '@authrim/ar-lib-core';
 import { getRequestIssuer } from './issuer';
+import { readEndUserIssuanceGate } from './end-user-issuance-gate';
 
 const supplied = (value: unknown) => Boolean(value);
 const suppliedIfDefined = (value: unknown) => value !== undefined;
@@ -1155,6 +1158,49 @@ export async function parHandler(c: Context<{ Bindings: Env }>): Promise<Respons
       if (!walletScopeAllowed(params.scope)) {
         throw new RFCError('invalid_scope', 400, 'Scope not allowed for this client');
       }
+      // The identity credential is asked for alone, by a tenant that enabled it, and without the
+      // parameters that would let the request choose who signs in or what is released.
+      if (parseScopeList(params.scope).includes(IDENTITY_CREDENTIAL_SCOPE)) {
+        if (!walletScopesAreExclusive(params.scope)) {
+          throw new RFCError('invalid_scope', 400, 'Scope not allowed for this client');
+        }
+        const gate = await readEndUserIssuanceGate(c.env, getTenantIdFromContext(c));
+        if (gate === 'unreadable') {
+          throw new RFCError(
+            'temporarily_unavailable',
+            503,
+            'The credential issuance setting is temporarily unavailable'
+          );
+        }
+        // No hint about the tenant's choice: unset and disabled answer like a scope that is not offered.
+        if (gate !== 'enabled') {
+          throw new RFCError('invalid_scope', 400, 'Scope not allowed for this client');
+        }
+        // `login` is the only prompt that makes sense (and `max_age`, `acr_values`, `login_hint` stay).
+        const promptValues = (params.prompt ?? '').split(/\s+/u).filter(Boolean);
+        if (promptValues.some((value) => value !== 'login')) {
+          throw new RFCError('invalid_request', 400, 'prompt is not allowed for this scope');
+        }
+        if (params.id_token_hint) {
+          throw new RFCError('invalid_request', 400, 'id_token_hint is not allowed for this scope');
+        }
+        if (params.claims) {
+          throw new RFCError('invalid_request', 400, 'claims is not allowed for this scope');
+        }
+        // Every error and cancellation goes to the registered redirect_uri this request is bound
+        // to, never to a custom page of the same origin.
+        if (params.error_uri || params.cancel_uri) {
+          throw new RFCError(
+            'invalid_request',
+            400,
+            'error_uri and cancel_uri are not allowed for this scope'
+          );
+        }
+        // The attestation always yields the key; the record is useless without it.
+        if (!walletInstanceKeyThumbprint) {
+          throw new RFCError('invalid_request', 400, 'The wallet instance key is required');
+        }
+      }
       // A wallet asks for the credential scope alone: no rich authorization details ride along.
       if (params.authorization_details) {
         throw new RFCError('invalid_request', 400, 'authorization_details is not allowed');
@@ -1336,7 +1382,7 @@ export async function parHandler(c: Context<{ Bindings: Env }>): Promise<Respons
     // The administrator scope keeps its behaviour: a wrong resource fails at the token endpoint.
     // Reachable only while end-user issuance is available (the scope is refused above otherwise).
     let resourceFixedToIssuer = false;
-    if (walletAuthenticated && params.scope.split(' ').includes(IDENTITY_CREDENTIAL_SCOPE)) {
+    if (walletAuthenticated && parseScopeList(params.scope).includes(IDENTITY_CREDENTIAL_SCOPE)) {
       if (
         (params.resource !== undefined && params.resource !== issuer) ||
         params.audience !== undefined

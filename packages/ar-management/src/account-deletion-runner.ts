@@ -427,6 +427,9 @@ function endedSessionsNotifier(ports: AccountDeletionPorts, operationId: string)
   const inner = ports.authState;
   const authState: AccountAuthStateFollower = {
     ...(inner.none ? { none: true as const } : {}),
+    ...(inner.onLifecycleCommitted
+      ? { onLifecycleCommitted: (event) => inner.onLifecycleCommitted!(event) }
+      : {}),
     async adopt(request) {
       const result = await inner.adopt(request);
       if (result.endedSessionIds.length > 0) await report([...result.endedSessionIds]);

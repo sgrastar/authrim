@@ -469,6 +469,8 @@ export * from './vc/end-user-identity-claims';
 export * from './vc/claims-digest';
 export * from './vc/end-user-credential-eligibility';
 export * from './vc/end-user-credential-grant';
+export * from './vc/end-user-credential-events';
+export * from './vc/end-user-credential-event-admin';
 
 // Services
 export * from './services/rule-evaluator';

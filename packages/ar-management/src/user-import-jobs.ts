@@ -22,6 +22,7 @@ import {
   resolveCustomClaimRuntimeSourcesFromEnv,
   syncUserLifecycleState,
   createEnvAccountAuthStateFollower,
+  createEndUserClaimSourceHook,
   type AccountLifecycleAudit,
   transitionAccountLifecycleOnCore,
   validateCustomClaimWrite,
@@ -1201,6 +1202,7 @@ export async function processImportedRow(
           coreAdapter,
           piiAdapter,
           tenantId: runtime.tenantId,
+          onClaimSourceWritten: createEndUserClaimSourceHook(runtime.env),
         }),
         customClaimSources: {
           schemaDb: runtime.metadata,

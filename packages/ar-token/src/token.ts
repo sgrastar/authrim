@@ -3316,6 +3316,19 @@ async function handleAuthorizationCodeGrant(
       tokenType: dpopProof ? 'DPoP' : 'Bearer',
       purpose: acceptedWalletGrant.purpose,
       subjectType: acceptedWalletGrant.subjectType,
+      // The identity purpose carries what the user consented to (the code store checked at store
+      // time that every field is there); an incomplete code is refused by the writer.
+      ...(acceptedWalletGrant.purpose === 'end_user_identity_credential'
+        ? {
+            endUserGrant: {
+              consentId: authCodeData.consent_id as string,
+              claimsDigest: authCodeData.claims_digest as string,
+              claimsDigestKeyGeneration: authCodeData.claims_digest_key_generation as number,
+              policyRevision: authCodeData.policy_revision as number,
+              walletInstanceKeyThumbprint: authCodeData.wallet_instance_key_thumbprint as string,
+            },
+          }
+        : {}),
       mintBound: walletMintBound,
       recheck: walletRecheck,
       // Authority mode: V2, access only; legacy mode: the old RPC (`false` = replay).
