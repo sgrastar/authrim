@@ -109,7 +109,7 @@ async function authenticate() {
     json: (body: unknown, status?: number) => Response.json(body, { status: status ?? 200 }),
   };
   const response = await loginRuntimeAuthenticateHandler(c as never);
-  return { status: response.status, body: (await response.json()) as Record<string, unknown> };
+  return { status: response.status, body: await response.json<Record<string, unknown>>() };
 }
 
 const finalCode = () =>

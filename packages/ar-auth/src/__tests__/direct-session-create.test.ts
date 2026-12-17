@@ -174,11 +174,11 @@ describe('managed Direct Auth browser session finish', () => {
         channel: 'browser',
       }) as never
     );
-    const body = (await response.json()) as {
+    const body = await response.json<{
       error: string;
       error_description: string;
       error_details?: { code?: string; missing_fields?: string[] };
-    };
+    }>();
 
     expect(response.status).toBe(400);
     expect(body).toMatchObject({
@@ -353,7 +353,7 @@ describe('managed Direct Auth browser session finish', () => {
         channel: 'browser',
       }) as never
     );
-    const body = (await response.json()) as Record<string, unknown>;
+    const body = await response.json<Record<string, unknown>>();
 
     expect(response.status).toBe(200);
     expect(body.ok).toBe(true);
@@ -790,7 +790,7 @@ describe('managed Direct Auth browser session finish', () => {
         { SETTINGS: settings }
       ) as never
     );
-    const body = (await response.json()) as Record<string, unknown>;
+    const body = await response.json<Record<string, unknown>>();
 
     expect(response.status).toBe(200);
     expect(body.redirect_url).toBe('/mypage');
@@ -841,7 +841,7 @@ describe('managed Direct Auth browser session finish', () => {
         authorization_challenge_id: 'oauth_challenge_123',
       }) as never
     );
-    const body = (await response.json()) as Record<string, unknown>;
+    const body = await response.json<Record<string, unknown>>();
 
     expect(response.status).toBe(200);
     expect(body).not.toHaveProperty('access_token');
@@ -1104,7 +1104,7 @@ describe('managed Direct Auth browser session finish', () => {
         channel: 'browser',
       }) as never
     );
-    const body = (await response.json()) as Record<string, unknown>;
+    const body = await response.json<Record<string, unknown>>();
 
     expect(response.status).toBe(200);
     expect(body).toMatchObject({
@@ -1150,7 +1150,7 @@ describe('managed Direct Auth browser session finish', () => {
         defer_authorization_continuation: true,
       }) as never
     );
-    const body = (await response.json()) as Record<string, unknown>;
+    const body = await response.json<Record<string, unknown>>();
 
     expect(response.status).toBe(200);
     expect(body).not.toHaveProperty('authorization');
@@ -1223,7 +1223,7 @@ describe('managed Direct Auth browser session finish', () => {
         defer_authorization_continuation: true,
         authorization_challenge_id: 'saml_challenge_1',
       });
-      const body = (await response.json()) as Record<string, unknown>;
+      const body = await response.json<Record<string, unknown>>();
 
       expect(response.status).toBe(200);
       expect(body).not.toHaveProperty('authorization');
@@ -1249,7 +1249,7 @@ describe('managed Direct Auth browser session finish', () => {
       } as never);
 
       const response = await finish({ authorization_challenge_id: 'saml_challenge_1' });
-      const body = (await response.json()) as Record<string, unknown>;
+      const body = await response.json<Record<string, unknown>>();
 
       expect(response.status).toBe(200);
       expect(body.redirect_url).toEqual(expect.stringContaining('/saml/idp/sso?'));
@@ -1268,7 +1268,7 @@ describe('managed Direct Auth browser session finish', () => {
         channel: 'native',
       }) as never
     );
-    const body = (await response.json()) as { error: string };
+    const body = await response.json<{ error: string }>();
 
     expect(response.status).toBe(400);
     expect(body.error).toBe('invalid_request');
@@ -1326,7 +1326,7 @@ describe('managed Direct Auth browser session finish', () => {
     it('M24: an epoch at or past B (suspend → activate) refuses: no session, no cookie', async () => {
       sessionStore.createSessionRpc.mockRejectedValue(new Error('session_bound_refused'));
       const response = await redeem({ method: 'passkey', proof_bound_at_ms: B });
-      const body = (await response.json()) as { error: string; error_details?: { code: string } };
+      const body = await response.json<{ error: string; error_details?: { code: string } }>();
       expect(response.status).toBe(400);
       expect(body).toMatchObject({
         error: 'invalid_grant',
@@ -1356,7 +1356,7 @@ describe('managed Direct Auth browser session finish', () => {
       }));
       const response = await redeem({ method: 'passkey', proof_bound_at_ms: B });
       expect(response.status).toBe(503);
-      expect(((await response.json()) as { error: string }).error).toBe('temporarily_unavailable');
+      expect((await response.json<{ error: string }>()).error).toBe('temporarily_unavailable');
       expect(sessionStore.invalidateSessionRpc).toHaveBeenCalledWith('sess_managed_browser');
       expect(response.headers.get('set-cookie')).toBeNull();
     });

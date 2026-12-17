@@ -315,8 +315,10 @@ describe('Tier-1 producers and derived sessions (A0 step 9)', () => {
             return (...args: Parameters<typeof register>) =>
               register(...(args.slice(0, 7) as Parameters<typeof register>));
           }
-          const value = target[name as string];
-          return typeof value === 'function' ? value.bind(revocation) : value;
+          const value: unknown = target[name as string];
+          return typeof value === 'function'
+            ? ((value as (...args: unknown[]) => unknown).bind(revocation) as unknown)
+            : value;
         },
       });
       await expect(derive(sessions, '0_session_old_srs', B)).resolves.toEqual({

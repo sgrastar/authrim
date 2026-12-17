@@ -356,7 +356,7 @@ describe('Direct Auth passkey login finish (mutation hardening)', () => {
       expect(mocks.reserveGrantBound).toHaveBeenCalledWith(expect.anything(), {
         tenantId: 'tenant_test',
         userId: 'user_existing',
-        provenAtMs: expect.any(Number),
+        provenAtMs: expect.any(Number) as unknown,
       });
       expect(mocks.authCodeStore.storeCodeRpc).toHaveBeenCalledWith(
         expect.objectContaining({ bound: { kind: 'bound', ms: B } })

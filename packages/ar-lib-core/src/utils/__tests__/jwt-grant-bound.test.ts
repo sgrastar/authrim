@@ -142,7 +142,7 @@ describe('class-T signers in jwt.ts and sd-jwt.ts', () => {
 
   it('cannot be given a header through the claims', async () => {
     const { token } = await createAccessToken(
-      { ...claims, authrim_gb: 1, authrim_own: FAMILY_B, crit: ['authrim_gb'] } as never,
+      { ...claims, authrim_gb: 1, authrim_own: FAMILY_B, crit: ['authrim_gb'] },
       privateKey,
       'k1'
     );

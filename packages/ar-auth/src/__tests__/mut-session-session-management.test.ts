@@ -219,7 +219,7 @@ describe('verifySessionTokenHandler', () => {
       }));
       const res = await verify();
       expect(res.status).toBe(503);
-      const created = m.session.createSessionRpc.mock.calls[0][0];
+      const created = m.session.createSessionRpc.mock.calls[0][0] as unknown;
       expect(m.session.invalidateSessionRpc).toHaveBeenCalledWith(created);
       expect(created).not.toBe(SID);
     });

@@ -72,7 +72,8 @@ export type OpTokenResult =
       subjectType?: WalletGrantSubjectType;
       /**
        * An end-user grant only: its admission against the account's revocation epoch (A0). The
-       * credential endpoint enforces it once the configuration accepts the grant.
+       * credential endpoint enforces it right after this validation, before any other read or
+       * write (revocation, DPoP, configuration).
        */
       grantAdmission?: 'admitted' | 'refused' | 'unavailable';
       /**
