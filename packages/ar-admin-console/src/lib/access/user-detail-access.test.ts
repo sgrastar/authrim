@@ -8,6 +8,7 @@ describe('what an admin may do on a user page', () => {
 			read: true,
 			edit: true,
 			lifecycle: true,
+			passkeyLinks: true,
 			delete: true,
 			sessions: true,
 			revokeSessions: true
@@ -18,6 +19,7 @@ describe('what an admin may do on a user page', () => {
 		const access = userDetailAccess(persona('support').access);
 		expect(access.read).toBe(true);
 		expect(access.lifecycle).toBe(false);
+		expect(access.passkeyLinks).toBe(false);
 		expect(access.delete).toBe(false);
 	});
 
@@ -33,8 +35,14 @@ describe('what an admin may do on a user page', () => {
 			roles: ['custom'],
 			permissions: ['admin:users:read', 'admin:users:write']
 		};
-		expect(userDetailAccess(custom)).toMatchObject({ edit: true, lifecycle: false });
-		expect(userDetailAccess({ ...custom, roles: ['ar_tenant_admin'] }).lifecycle).toBe(true);
+		expect(userDetailAccess(custom)).toMatchObject({
+			edit: true,
+			lifecycle: false,
+			passkeyLinks: false
+		});
+		const admin = userDetailAccess({ ...custom, roles: ['ar_tenant_admin'] });
+		expect(admin.lifecycle).toBe(true);
+		expect(admin.passkeyLinks).toBe(true);
 	});
 
 	it('shows nothing without read permission', () => {

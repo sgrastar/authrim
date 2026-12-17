@@ -28,6 +28,11 @@ import {
   noRetryDatabaseAdapter,
 } from './account-store-resolver';
 import { createLookupHmacReindexProcessor } from './lookup-hmac-reindex';
+import {
+  DEFERRED_ACCOUNT_DIRECTORY,
+  recoverPreparedPasskeyRoutes,
+  type PasskeyRouteRecoveryResult,
+} from './passkey-route-publication';
 
 export const DIRECTORY_SCHEDULED_CRON = '*/2 * * * *';
 
@@ -1398,4 +1403,147 @@ export async function processScheduledDirectoryJobs(
     log.error('Directory scheduled processing failed', {}, error as Error);
     return { skipped: false, processedRows: 0, classes: [] };
   }
+}
+
+/** Passkey route rows looked at per scheduled run, over every account source shard. */
+export const PASSKEY_ROUTE_RECOVERY_LIMIT = 50;
+/** Account source shards examined per scheduled run, whether or not they hold a row. */
+export const PASSKEY_ROUTE_RECOVERY_MAX_SHARDS = 8;
+/** Wall-clock time a run may spend before the ordinary directory jobs (checked between rows). */
+export const PASSKEY_ROUTE_RECOVERY_TIME_BUDGET_MS = 5_000;
+const PASSKEY_ROUTE_RECOVERY_SHARD_PAGE = 16;
+/** Pages of the shard inventory read per run (the rotation covers at most this many pages). */
+const PASSKEY_ROUTE_RECOVERY_MAX_SHARD_PAGES = 64;
+/** The period of DIRECTORY_SCHEDULED_CRON, which runs the recovery. */
+const PASSKEY_ROUTE_RECOVERY_INTERVAL_MS = 2 * 60 * 1000;
+
+interface PasskeyRouteRecoveryShard {
+  shardId: string;
+  bindingRef: string;
+}
+
+/**
+ * Passkey route rows left `prepared` (the registration ended before publishing them), published
+ * (recoverPreparedPasskeyRoutes) with bounded work per run, since the ordinary directory jobs run
+ * after it: at most `maxShards` shards examined, at most `limit` rows, and no new shard or row
+ * once `timeBudgetMs` has passed (counted from the end of the shard listing, which is bounded
+ * by its page count instead, so a slow listing can neither leave no time for the rows nor hide the
+ * same shards on every run). The shards
+ * examined start at an offset that moves on by one every scheduled run (derived from the
+ * scheduled time, no stored state): each shard is the first one examined once per round, so a
+ * shard that uses up a whole run's budget cannot keep any other from being reached. A shard that
+ * fails is logged and passed over; a later run looks at it again.
+ */
+export async function processScheduledPasskeyRouteRecovery(
+  env: Env,
+  log: DirectoryScheduledLogger,
+  options: {
+    limit?: number;
+    /** Seconds, for the rows' age (recoverPreparedPasskeyRoutes). */
+    now?: () => number;
+    /** The run's scheduled time (ms); picks the shards examined. */
+    scheduledTimeMs?: number;
+    /** Milliseconds, for the time budget. */
+    clock?: () => number;
+    maxShards?: number;
+    timeBudgetMs?: number;
+  } = {}
+): Promise<PasskeyRouteRecoveryResult> {
+  const totals: PasskeyRouteRecoveryResult = {
+    published: 0,
+    pending: 0,
+    deleted: 0,
+    failed: 0,
+    more: false,
+  };
+  if (!env.CONTROL) {
+    log.warn('Passkey route recovery skipped because the shard listing is unavailable');
+    return totals;
+  }
+  const clock = options.clock ?? Date.now;
+  const started = clock();
+  const budgetMs = options.timeBudgetMs ?? PASSKEY_ROUTE_RECOVERY_TIME_BUDGET_MS;
+  let budgetStarted = started;
+  const outOfTime = () => clock() - budgetStarted >= budgetMs;
+  const maxShards = options.maxShards ?? PASSKEY_ROUTE_RECOVERY_MAX_SHARDS;
+
+  // The inventory, so the shards examined can start at a rotating position in it.
+  const inventory: PasskeyRouteRecoveryShard[] = [];
+  let afterShardId: string | null = null;
+  let listedAll = false;
+  // Read whole (bounded by pages, not by time): a listing cut short by time would cut the same
+  // tail off on every run, and the shards in it would never be reached.
+  for (let page = 0; page < PASSKEY_ROUTE_RECOVERY_MAX_SHARD_PAGES; page += 1) {
+    const shards = await env.CONTROL.listAccountDirectorySourceShards({
+      afterShardId,
+      limit: PASSKEY_ROUTE_RECOVERY_SHARD_PAGE,
+    });
+    for (const shard of shards) {
+      if (shard && typeof shard.shardId === 'string' && typeof shard.bindingRef === 'string')
+        inventory.push({ shardId: shard.shardId, bindingRef: shard.bindingRef });
+      else
+        log.warn('Passkey route recovery deferred for a shard', {
+          errorCode: 'directory_routing_source_page_invalid',
+        });
+    }
+    if (shards.length < PASSKEY_ROUTE_RECOVERY_SHARD_PAGE) {
+      listedAll = true;
+      break;
+    }
+    const last = shards[shards.length - 1];
+    if (!last || typeof last.shardId !== 'string') break;
+    afterShardId = last.shardId;
+  }
+  if (!listedAll)
+    log.warn('Passkey route recovery did not read every shard', {
+      errorCode: 'passkey_route_recovery_inventory_truncated',
+    });
+  if (inventory.length === 0) return totals;
+  budgetStarted = clock();
+
+  const run = Math.floor((options.scheduledTimeMs ?? started) / PASSKEY_ROUTE_RECOVERY_INTERVAL_MS);
+  const offset = ((run % inventory.length) + inventory.length) % inventory.length;
+  const examined = Math.min(maxShards, inventory.length);
+  const stores = accountStoreResolverFromEnv(env);
+  const directory = env.ACCOUNT_DIRECTORY ?? DEFERRED_ACCOUNT_DIRECTORY;
+  let remaining = options.limit ?? PASSKEY_ROUTE_RECOVERY_LIMIT;
+  totals.more = examined < inventory.length;
+  for (let index = 0; index < examined; index += 1) {
+    if (remaining <= 0 || outOfTime()) {
+      totals.more = true;
+      break;
+    }
+    const shard = inventory[(offset + index) % inventory.length];
+    try {
+      const tenantCore = accountStoreByBindingRef(
+        stores,
+        shard.bindingRef,
+        'directory_routing_source_binding_unavailable'
+      );
+      const result = await recoverPreparedPasskeyRoutes(
+        env,
+        {
+          tenantCoreUsers: ensureDatabaseAdapter(tenantCore, 'passkey-route-recovery'),
+          lookupForBucket: (bucket) => stores.lookupForBucket(bucket),
+          directory,
+          ...(options.now ? { now: options.now } : {}),
+        },
+        { limit: remaining, shouldStop: outOfTime }
+      );
+      totals.published += result.published;
+      totals.pending += result.pending;
+      totals.deleted += result.deleted;
+      totals.failed += result.failed;
+      totals.more ||= result.more;
+      remaining -= result.published + result.pending + result.deleted + result.failed;
+    } catch (error) {
+      log.warn('Passkey route recovery deferred for a shard', {
+        errorCode: safeDirectoryJobErrorCode(error),
+      });
+    }
+  }
+  if (totals.published + totals.pending + totals.deleted + totals.failed > 0) {
+    log.info('Passkey route recovery completed', { ...totals });
+  }
+  return totals;
 }

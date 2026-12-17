@@ -16,6 +16,7 @@ import {
   loadVerifiedLookupBucketAssignmentProvider,
   LookupRouteResolver,
   resolveTenantDatabaseSourceFromRegistry,
+  resolveTenantLoginUrl,
   resolveTenantMetadataContext,
   usesNakedDomainIssuer,
   validateTenantRequestBinding,
@@ -31,7 +32,6 @@ import {
 import { invitationHasUsesLeft } from '@authrim/ar-lib-core/services/invitation-auth-core';
 import { SignJWT, jwtVerify } from 'jose';
 import { getSingleTenantId, isSingleTenantMode } from './single-tenant-guard';
-import { getCanonicalTenantBaseUrlAsync } from './request-issuer';
 import { DiscoveryEmailOtpService, type DiscoveryEmailOtpTimingName } from './discovery-email-otp';
 
 const DISCOVERY_METHODS = [
@@ -668,36 +668,6 @@ async function resolveGrantTargetLoginUrl(
   );
 
   return appendLoginHint(bindingAllowed ? parsedReturnTo.toString() : fallback, options.loginHint);
-}
-
-async function resolveTenantLoginUrl(env: Env, tenantId: string): Promise<string> {
-  // The tenant's UI settings (its own values, else the platform's): its login path applies on
-  // whichever host is chosen, and a UI base URL the tenant set goes before the tenant's host.
-  const tenantUi = await getTenantUIConfig(env, tenantId).catch(() => null);
-  const configuredPath = tenantUi?.paths.login;
-  const loginPath = isValidUIPath(configuredPath) ? configuredPath : '/login';
-  if (tenantUi?.tenantBaseUrl && tenantUi.config) {
-    try {
-      return new URL(loginPath, tenantUi.config.baseUrl).toString();
-    } catch {
-      // Fall back to the tenant's host
-    }
-  }
-  const canonicalLoginUrl = `${await getCanonicalTenantBaseUrlAsync(env, tenantId)}${loginPath}`;
-  if (!isSingleTenantMode(env) || env.LOGIN_UI_EXECUTION_HOST_MODE !== 'dedicated') {
-    return canonicalLoginUrl;
-  }
-
-  const uiBaseUrl = tenantUi?.config?.baseUrl || env.UI_URL;
-  if (!uiBaseUrl) {
-    return canonicalLoginUrl;
-  }
-
-  try {
-    return new URL(loginPath, uiBaseUrl).toString();
-  } catch {
-    return canonicalLoginUrl;
-  }
 }
 
 function appendLoginHint(url: string, loginHint?: string): string {

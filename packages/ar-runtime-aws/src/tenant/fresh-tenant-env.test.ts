@@ -1,5 +1,5 @@
 // The Env of a new environment's tenant: exactly its keys, nothing of the console, the restored
-// environments or Cloudflare; real ports over the two reader roles and the state stores, which
+// environments or Cloudflare; real ports over the tenant's roles and the state stores, which
 // refuse by name what this stage does not offer; key state is only ever opened, never sealed.
 import { beforeEach, describe, expect, it } from 'vitest';
 import type { LookupMembershipReader } from '../data-runtime';
@@ -11,6 +11,7 @@ import {
   type LookupIdentifierRow,
 } from '@authrim/ar-lib-core/services/lookup-directory/index';
 import { protocolSurface } from '@authrim/ar-lib-core/utils/protocol-surface';
+import { resolveTenantLoginOrigin } from '@authrim/ar-lib-core/utils/tenant-login-origin';
 import { tokenFamilyIds } from '@authrim/ar-lib-core/utils/token-family';
 import {
   FAMILY_ID,
@@ -24,7 +25,6 @@ import {
   type FreshTenantDatabases,
 } from '../__tests__/fresh-tenant-fixture';
 import {
-  ACCOUNT_LOOKUP_UNAVAILABLE,
   ACCOUNT_PII_UNAVAILABLE,
   KEY_STATE_SEAL_UNAVAILABLE,
   TENANT_KV_UNAVAILABLE,
@@ -55,6 +55,7 @@ const KEYS = [
   'LOGIN_UI_ENABLED',
   'LOGIN_UI_EXECUTION_HOST_MODE',
   'OIDC_PROTOCOL_SURFACE',
+  'PASSKEY_ENROLMENT_PUBLICATION',
   'RUNTIME_DATA_PORTS',
   'SETTINGS',
   'STATE_STORE',
@@ -109,6 +110,15 @@ describe('the tenant Env', () => {
     expect(env.LOGIN_UI_EXECUTION_HOST_MODE).toBe('issuer');
   });
 
+  it("resolves the tenant's login origin to the manifest's login UI origin, on either host layout", async () => {
+    const own = freshTenantRuntime(databases).runtime.env;
+    await expect(resolveTenantLoginOrigin(own, TENANT)).resolves.toBe(LOGIN);
+    const shared = freshTenantRuntime(databases, {
+      manifest: oidcManifest({ loginUiOrigin: ISSUER }),
+    }).runtime.env;
+    await expect(resolveTenantLoginOrigin(shared, TENANT)).resolves.toBe(ISSUER);
+  });
+
   it('refuses inputs it cannot serve, by code only', () => {
     for (const overrides of [
       { manifest: oidcManifest({ tenantId: 'other' as 'default' }) },
@@ -119,14 +129,17 @@ describe('the tenant Env', () => {
       { settingsReaderDb: databases.coreEndUser },
       { piiEndUserDb: databases.coreEndUser },
       { piiEndUserDb: databases.settingsReader },
+      { coreEndUserPublicationDb: databases.coreEndUser },
+      { lookupEndUserPublicationDb: databases.coreEndUserPublication },
+      { lookupEndUserPublicationDb: databases.piiEndUser },
     ]) {
       expect(() => freshTenantRuntime(databases, overrides)).toThrow(
         /^aws_fresh_tenant_input_invalid$/u
       );
     }
-    expect(() =>
-      freshTenantRuntime(databases, { manifest: oidcManifest({ stage: 'B2' }) })
-    ).toThrow('oidc_protocol_surface_invalid');
+    expect(() => freshTenantRuntime(databases, { manifest: oidcManifest({ stage: 'C' }) })).toThrow(
+      'oidc_protocol_surface_invalid'
+    );
   });
 
   it('opens nothing until asked', () => {
@@ -155,18 +168,17 @@ describe('the tenant ports', () => {
     expect(tenant?.tenantId).toBe(TENANT);
   });
 
-  it('refuses the PII audit port and lookups by name, never with empty data', async () => {
+  it('refuses the PII audit port by name; an account no Lookup row names is not found', async () => {
     const { runtime } = freshTenantRuntime(databases);
     const data = runtime.env.RUNTIME_DATA_PORTS;
-    // No Lookup membership reader at this stage: resolving an account refuses by name, before
-    // any database is asked.
+    // The live membership reader over the Lookup publication role: no row, no account.
     await expect(
       data?.resolveAccount({
         tenantId: TENANT,
         indexKind: 'email_exact',
         identifier: 'a@example.test',
       })
-    ).rejects.toThrow(ACCOUNT_LOOKUP_UNAVAILABLE);
+    ).rejects.toThrow('account_data_route_not_found');
     // The audit port would hand out the PII database an audit row is written through; the PII
     // end-user role only reads, so it is never offered, whatever the account.
     await expect(
@@ -174,7 +186,7 @@ describe('the tenant ports', () => {
     ).rejects.toThrow(ACCOUNT_PII_UNAVAILABLE);
     await expect(
       data?.resolveAccountCore({ tenantId: TENANT, accountId: 'acct-1' })
-    ).rejects.toThrow(ACCOUNT_LOOKUP_UNAVAILABLE);
+    ).rejects.toThrow('account_data_route_not_found');
     expect(data?.accountDirectory).toBeUndefined();
   });
 

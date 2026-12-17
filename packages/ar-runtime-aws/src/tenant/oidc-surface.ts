@@ -45,6 +45,8 @@ export const AWS_OIDC_SURFACE_BY_STAGE: Readonly<
   // The login UI's public reads served from this stage are not protocol endpoints: the surface
   // stays metadata only until sign-in itself is served.
   B1: METADATA_ONLY,
+  // Passkey enrolment through an administrator's link is not a protocol endpoint either.
+  B2: METADATA_ONLY,
 });
 
 /** The surface of `stage` (default: the stage this build serves); throws when it has none. */

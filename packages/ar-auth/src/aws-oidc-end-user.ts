@@ -4,7 +4,7 @@ import app from './index';
 /**
  * The ar-auth routes of an end user's sign-in that an AWS ingress may expose, grown stage by
  * stage. For now: the public consent statement read the login UI's statement page makes (GET, and
- * the CORS preflight of the same path).
+ * the CORS preflight of the same path), and the passkey enrolment link's three calls (POST).
  *
  * The existing Hono app still owns request context, rate limits and the handler itself. This
  * entrypoint only narrows which of its routes reach it, and refuses to run without the runtime
@@ -28,6 +28,9 @@ function shape(method: RouteShape['method'], route: string): RouteShape {
 
 const ROUTES: readonly RouteShape[] = Object.freeze([
   shape('GET', '/api/v1/consent-statements/:slug'),
+  shape('POST', '/api/v1/auth/passkey-enrolment/options'),
+  shape('POST', '/api/v1/auth/passkey-enrolment/verify'),
+  shape('POST', '/api/v1/auth/passkey-enrolment/status'),
 ]);
 
 /** The routes of this entrypoint, as `METHOD /path` with the app's parameter names. */

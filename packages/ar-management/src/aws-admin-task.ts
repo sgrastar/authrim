@@ -4,6 +4,9 @@
  *
  * 1. prune: the expiry of webhook e-mail snapshots on the PII store (one page);
  * 2. recovery: account deletions that stopped part way (`processAccountDeletionRecovery`);
+ * 2b. credential-publication: passkey route rows a registration left `prepared`
+ *    (`recoverPreparedPasskeyRoutes`), each reserved and marked `pending` for the routing stage
+ *    right after it; it has no reserved time of its own (see AWS_ADMIN_TASK_BOUNDS_MS);
  * 3. routing: the directory routing outbox (publication and removal rows) and the account
  *    lifecycle events, with the shard cursor always at the start (one source shard: nothing to
  *    page, and the processor's own cursor would make every second run an empty pass);
@@ -39,7 +42,8 @@
  * `repeated: true` one tick later if the same unit is cut again.
  *
  * No ACCOUNT_DIRECTORY binding is used: a deletion's removal rows are left `pending` by recovery
- * and removed by the routing stage of the same tick. The result holds counts and flags only.
+ * and removed by the routing stage of the same tick, and the passkey route rows the
+ * credential-publication stage readies are published by it the same way. The result holds counts and flags only.
  */
 import {
   accountLifecycleAuditStore,
@@ -57,6 +61,10 @@ import {
 } from './account-deletion-recovery';
 import { accountStoreResolverFromEnv } from './account-store-resolver';
 import { createRoutingOutboxProcessor } from './directory-scheduled';
+import {
+  DEFERRED_ACCOUNT_DIRECTORY,
+  recoverPreparedPasskeyRoutes,
+} from './passkey-route-publication';
 import { accountStoreHolding } from './rbac-account-stores';
 
 /** The one event the task function accepts (the schedule's input). */
@@ -102,6 +110,16 @@ export const AWS_ADMIN_TASK_BOUNDS_MS = Object.freeze({
   pruneRows: 60_000,
   /** Recovery: no item starts after 840 − W_recovery − W_routing_first − W_settle_first. */
   recoveryItems: 116_000,
+  /**
+   * Credential publication runs only in the time before routing's start that recovery left: it
+   * starts only before 467 − 90 (its position read and unit record 14 s, its page read 7 s, one
+   * row 62 s, the clearing of the unit record 7 s), so it never delays routing's first chance.
+   * W_cred, one row, 9 statements: the passkey read, the stored row's read, the finished-row read,
+   * the reservation (≈ 4), the read-back and the mark ready: 9 × 6.875 = 61.9, rounded up to 62 s.
+   */
+  credentialPublicationStart: 377_000,
+  /** Credential publication: no row starts after 467 − W_cred − 7 s (the unit record's clearing). */
+  credentialPublicationRows: 398_000,
   /** Routing: the stage starts only before 840 − W_routing_first − W_settle_first. */
   routingStart: 467_000,
   /** Routing: no row starts after 840 − W_pub − W_settle_first. */
@@ -122,13 +140,20 @@ export const AWS_ADMIN_TASK_BOUNDS_MS = Object.freeze({
 
 /** The routing stage's rows per call (the Cloudflare routing job's row limit). */
 const ROUTING_ROW_LIMIT = 100;
+/** The credential-publication stage's rows per call (the Cloudflare recovery's limit). */
+const CREDENTIAL_PUBLICATION_ROW_LIMIT = 50;
 /** The key of the unit a stage started (cleared when the stage returns). */
 export const AWS_ADMIN_TASK_UNIT_KEY = 'admin_task_unit';
 
 /** The settlement stage's cursor (an intent ID; empty: from the start). */
 export const AWS_ADMIN_TASK_SETTLEMENT_CURSOR_KEY = 'account-lifecycle:intent-sweep-cursor';
 
-export type AwsAdminTaskStage = 'prune' | 'recovery' | 'routing' | 'settlement';
+export type AwsAdminTaskStage =
+  | 'prune'
+  | 'recovery'
+  | 'credential-publication'
+  | 'routing'
+  | 'settlement';
 
 /** Where the cursors and the unit record live (AWS: the state database's transient store). */
 export interface AwsAdminTaskStateStore {
@@ -152,10 +177,14 @@ export interface AwsAdminTaskStageRun {
   more: boolean;
 }
 
-/** The four stages; production uses the shared functions, tests may replace them. */
+/** The stages; production uses the shared functions, tests may replace them. */
 export interface AwsAdminTaskStages {
   prune(input: { deadlineMs: number; clock: () => number }): Promise<AwsAdminTaskStageRun>;
   recovery(input: { deadlineMs: number; clock: () => number }): Promise<AwsAdminTaskStageRun>;
+  'credential-publication'(input: {
+    deadlineMs: number;
+    clock: () => number;
+  }): Promise<AwsAdminTaskStageRun>;
   routing(input: { deadlineMs: number; clock: () => number }): Promise<AwsAdminTaskStageRun>;
   settlement(input: { deadlineMs: number; clock: () => number }): Promise<AwsAdminTaskStageRun>;
   /** The opaque position a stage starts from (its cursor), for the unit record. */
@@ -188,6 +217,7 @@ export interface AwsAdminTaskStageResult {
 export interface AwsAdminTaskTickResult {
   prune: AwsAdminTaskStageResult;
   recovery: AwsAdminTaskStageResult;
+  'credential-publication': AwsAdminTaskStageResult;
   routing: AwsAdminTaskStageResult;
   settlement: AwsAdminTaskStageResult;
   /** Units found again where the previous tick had left them unfinished. */
@@ -297,6 +327,38 @@ export function createAwsAdminTaskStages(input: {
         more: clock() >= deadlineMs,
       };
     },
+    async 'credential-publication'({ deadlineMs, clock }) {
+      // Each of the tenant's Core stores; a ready row is published by the routing stage next.
+      let units = 0;
+      let failed = 0;
+      let more = false;
+      for (const source of await stores.activeSources(tenantId, 'tenant_core/users')) {
+        if (clock() >= deadlineMs) {
+          more = true;
+          break;
+        }
+        const result = await recoverPreparedPasskeyRoutes(
+          taskEnv,
+          {
+            tenantCoreUsers: ensureDatabaseAdapter(
+              source.store,
+              `admin-task-credential-publication:${source.bindingRef}`
+            ),
+            lookupForBucket: (bucket) => stores.lookupForBucket(bucket),
+            directory: DEFERRED_ACCOUNT_DIRECTORY,
+            now: () => Math.floor(clock() / 1000),
+          },
+          {
+            limit: CREDENTIAL_PUBLICATION_ROW_LIMIT,
+            shouldStop: () => clock() >= deadlineMs,
+          }
+        );
+        units += result.published + result.pending + result.deleted + result.failed;
+        failed += result.failed;
+        more ||= result.more;
+      }
+      return { units, failed, more };
+    },
     async routing({ deadlineMs, clock }) {
       const result = await routing({
         adapter: ensureDatabaseAdapter(await stores.lookupForBucket(0), 'admin-task-routing'),
@@ -342,7 +404,8 @@ export function createAwsAdminTaskStages(input: {
           );
         return positions.join('\u0000');
       }
-      // The routing outbox has no cursor of its own here: the stage is the unit's position.
+      // The routing outbox and the prepared passkey routes have no cursor of their own here: the
+      // stage is the unit's position.
       return '';
     },
   };
@@ -366,6 +429,7 @@ export async function runAwsAdminTaskTick(
   const result: AwsAdminTaskTickResult = {
     prune: { units: 0, failed: 0, skipped_for_time: false },
     recovery: { units: 0, failed: 0, skipped_for_time: false },
+    'credential-publication': { units: 0, failed: 0, skipped_for_time: false },
     routing: { units: 0, failed: 0, skipped_for_time: false },
     settlement: { units: 0, failed: 0, skipped_for_time: false },
     unfinished_repeats: 0,
@@ -431,6 +495,12 @@ export async function runAwsAdminTaskTick(
   // First chance of each stage, in order.
   const pruned = await run('prune', at(bounds.pruneRows));
   const recovered = await run('recovery', at(bounds.recoveryItems));
+  // Only in the time recovery left before routing's start (no reserved time of its own).
+  await run(
+    'credential-publication',
+    at(bounds.credentialPublicationRows),
+    at(bounds.credentialPublicationStart)
+  );
   let routed = await run('routing', at(bounds.routingRows), at(bounds.routingStart));
   // Leftover time: routing (while its last call found work), within settlement's reservation.
   while (routed?.more && clock() < at(bounds.routingStart))

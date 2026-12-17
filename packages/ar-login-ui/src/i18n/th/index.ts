@@ -603,7 +603,42 @@ const th = createTranslation({
 	credentialConsent_refusal_claims_changed:
 		'Your details changed while this screen was open. Go back to the wallet and start again to see the current details.',
 	credentialConsent_refusal_unavailable:
-		'The credential cannot be prepared right now. Go back to the wallet and try again later.'
+		'The credential cannot be prepared right now. Go back to the wallet and try again later.',
+	enrol_register: 'ลงทะเบียนพาสคีย์',
+	enrol_checking: 'กำลังตรวจสอบลิงก์ของคุณ',
+	enrol_readyBody:
+		'พาสคีย์ช่วยให้คุณลงชื่อเข้าใช้ด้วยลายนิ้วมือ ใบหน้า หรือการล็อกหน้าจอ แทนรหัสผ่าน พาสคีย์จะอยู่ในอุปกรณ์เครื่องนี้',
+	enrol_registering: 'ทำตามคำแนะนำบนอุปกรณ์เพื่อสร้างพาสคีย์',
+	enrol_doneTitle: 'พาสคีย์ของคุณพร้อมแล้ว',
+	enrol_doneBody: 'ตอนนี้คุณลงชื่อเข้าใช้ด้วยพาสคีย์ได้แล้ว',
+	enrol_signIn: 'ไปที่หน้าลงชื่อเข้าใช้',
+	enrol_finishingTitle: 'เกือบเสร็จแล้ว',
+	enrol_finishingBody:
+		'ลงทะเบียนพาสคีย์แล้ว และกำลังเตรียมบัญชีของคุณสำหรับการลงชื่อเข้าใช้ อาจใช้เวลาสักครู่ คุณเปิดหน้านี้ค้างไว้ได้',
+	enrol_checkAgain: 'ตรวจสอบอีกครั้ง',
+	enrol_usedTitle: 'ลิงก์นี้ถูกใช้ไปแล้ว',
+	enrol_usedBody: 'ลงชื่อเข้าใช้ด้วยพาสคีย์ หรือขอลิงก์ใหม่จากผู้ดูแลระบบ',
+	enrol_expiredTitle: 'ลิงก์นี้หมดอายุแล้ว',
+	enrol_expiredBody: 'ขอลิงก์ใหม่จากผู้ดูแลระบบ',
+	enrol_revokedTitle: 'ลิงก์นี้ใช้ไม่ได้อีกต่อไป',
+	enrol_revokedBody: 'ผู้ดูแลระบบเพิกถอนลิงก์แล้ว หากยังต้องการ โปรดขอลิงก์ใหม่',
+	enrol_invalidTitle: 'ลิงก์นี้ใช้งานไม่ได้',
+	enrol_invalidBody: 'เปิดลิงก์ตามที่ได้รับมาโดยไม่แก้ไข หรือขอลิงก์ใหม่จากผู้ดูแลระบบ',
+	enrol_alreadyTitle: 'คุณมีพาสคีย์อยู่แล้ว',
+	enrol_alreadyBody:
+		'คุณลงชื่อเข้าใช้ด้วยพาสคีย์นั้นได้ หากต้องการเพิ่มอีกอัน ให้ใช้หน้าบัญชีของคุณ',
+	enrol_unavailableTitle: 'ขณะนี้บัญชีนี้ลงทะเบียนพาสคีย์ไม่ได้',
+	enrol_unavailableBody:
+		'บัญชีไม่ได้เปิดใช้งานหรือกำลังถูกเปลี่ยนแปลง โปรดลองใหม่ภายหลังหรือติดต่อผู้ดูแลระบบ',
+	enrol_unsupportedTitle: 'เบราว์เซอร์นี้สร้างพาสคีย์ไม่ได้',
+	enrol_unsupportedBody: 'เปิดลิงก์นี้ในเบราว์เซอร์เวอร์ชันล่าสุดบนอุปกรณ์ที่รองรับพาสคีย์',
+	enrol_cancelledTitle: 'ไม่ได้สร้างพาสคีย์',
+	enrol_cancelledBody: 'คำขอถูกยกเลิกหรือหมดเวลา คุณลองใหม่ได้',
+	enrol_rateLimitedTitle: 'ลองหลายครั้งเกินไป',
+	enrol_rateLimitedBody: 'รอสักครู่ แล้วลองใหม่',
+	enrol_errorTitle: 'เกิดข้อผิดพลาด',
+	enrol_errorBody: 'ลงทะเบียนพาสคีย์ไม่สำเร็จ โปรดลองอีกครั้ง',
+	enrol_tryAgain: 'ลองอีกครั้ง'
 });
 
 export default th;

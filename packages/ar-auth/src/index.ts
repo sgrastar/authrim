@@ -127,6 +127,7 @@ import {
 } from './invitation-handlers';
 import { registrationFieldsHandler } from './registration-fields';
 import { publicConsentStatementHandler } from './public-consent-statements';
+import { mountPasskeyEnrolmentRoutes, PASSKEY_ENROLMENT_PATH } from './passkey-enrolment';
 import {
   loginRuntimeEmailVerificationChallengeHandler,
   loginRuntimeInteractionStartHandler,
@@ -392,7 +393,10 @@ app.use('*', async (c, next) => {
     strictTransportSecurity: 'max-age=63072000; includeSubDomains; preload',
     xFrameOptions: 'DENY',
     xContentTypeOptions: 'nosniff',
-    referrerPolicy: 'strict-origin-when-cross-origin',
+    // An enrolment link's page must not pass its URL (which carries the token) on.
+    referrerPolicy: c.req.path.startsWith(`${PASSKEY_ENROLMENT_PATH}/`)
+      ? 'no-referrer'
+      : 'strict-origin-when-cross-origin',
     permissionsPolicy: {
       camera: [],
       microphone: [],
@@ -989,6 +993,12 @@ app.get('/api/v1/registration-fields', registrationFieldsHandler);
 // Consent statement text (public), for the Login UI's statement page
 // - GET /api/v1/consent-statements/:slug[?version=YYYYMMDD&lang=xx]
 app.get('/api/v1/consent-statements/:slug', publicConsentStatementHandler);
+
+// Passkey enrolment through an administrator's link (public; the link's token is the credential)
+// - POST /api/v1/auth/passkey-enrolment/options
+// - POST /api/v1/auth/passkey-enrolment/verify
+// - POST /api/v1/auth/passkey-enrolment/status
+mountPasskeyEnrolmentRoutes(app);
 
 // Flow Engine API
 // Track C: Flow-based authentication with UIContract

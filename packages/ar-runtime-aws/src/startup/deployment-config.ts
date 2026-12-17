@@ -126,21 +126,25 @@ export interface AwsSamlDeploymentSecrets {
    */
   adminAuditLogStore?: AwsAdminAuditLogStore;
   /**
-   * A fresh environment with the Admin database only, all three or none: the tenant runtime's
-   * SELECT-only login roles, `<core database>_end_user` (every Core manifest table),
-   * `<admin database>_settings_reader` (settings documents and coordination rows) and
-   * `<pii database>_end_user` (the account PII record and the two identifier tables). A secret
+   * A fresh environment with the Admin and Lookup databases only, all five or none: the tenant
+   * runtime's login roles, `<core database>_end_user` (every Core manifest table, and the writes
+   * of consuming a passkey enrolment link), `<admin database>_settings_reader` (settings documents
+   * and coordination rows), `<pii database>_end_user` (the account PII record and the two
+   * identifier tables), and the two roles that publish an enrolled passkey's Lookup route,
+   * `<core database>_end_user_route` and `<lookup database>_end_user_route`. A secret
    * written before they existed has none. Never an owner user, never another served role's
-   * user; a restored tenant's loader refuses either.
+   * user; a restored tenant's loader refuses any.
    */
   tenantCoreEndUserDatabaseUrl?: string;
   adminSettingsReaderDatabaseUrl?: string;
   tenantPiiEndUserDatabaseUrl?: string;
+  tenantCoreEndUserPublicationDatabaseUrl?: string;
+  tenantLookupEndUserPublicationDatabaseUrl?: string;
   /**
    * A fresh environment only, both or neither: the login UI server's shared secret (the API
    * verifies the statements it signs) and the CloudFront origin-verify secret of the login UI's
    * own origin (base64url, 43-128 characters each, different from each other and from
-   * adminIngressVerifySecret). Required, with the two tenant runtime readers, when the manifest
+   * adminIngressVerifySecret). Required, with the tenant runtime roles, when the manifest
    * has its `oidc` block. A restored tenant's loader refuses either.
    */
   loginUiProxySecret?: string;
@@ -396,6 +400,12 @@ export function parseAwsSamlDeploymentSecrets(
       ...(Object.hasOwn(value, 'tenantPiiEndUserDatabaseUrl')
         ? ['tenantPiiEndUserDatabaseUrl']
         : []),
+      ...(Object.hasOwn(value, 'tenantCoreEndUserPublicationDatabaseUrl')
+        ? ['tenantCoreEndUserPublicationDatabaseUrl']
+        : []),
+      ...(Object.hasOwn(value, 'tenantLookupEndUserPublicationDatabaseUrl')
+        ? ['tenantLookupEndUserPublicationDatabaseUrl']
+        : []),
       ...(Object.hasOwn(value, 'loginUiProxySecret') ? ['loginUiProxySecret'] : []),
       ...(Object.hasOwn(value, 'loginUiOriginVerifySecret') ? ['loginUiOriginVerifySecret'] : []),
     ]);
@@ -444,18 +454,24 @@ export function parseAwsSamlDeploymentSecrets(
         !Object.hasOwn(value, 'adminLookupWriterDatabaseUrl'))
     )
       invalid();
-    // All three or none, only beside the Admin database and its readers, and only in a fresh
-    // environment's secret (the one that has the console ingress secret).
+    // All five or none, only beside the Admin database and its readers and the Lookup database,
+    // and only in a fresh environment's secret (the one that has the console ingress secret).
     if (
-      Object.hasOwn(value, 'tenantCoreEndUserDatabaseUrl') !==
-        Object.hasOwn(value, 'adminSettingsReaderDatabaseUrl') ||
-      Object.hasOwn(value, 'tenantCoreEndUserDatabaseUrl') !==
-        Object.hasOwn(value, 'tenantPiiEndUserDatabaseUrl') ||
+      [
+        'adminSettingsReaderDatabaseUrl',
+        'tenantPiiEndUserDatabaseUrl',
+        'tenantCoreEndUserPublicationDatabaseUrl',
+        'tenantLookupEndUserPublicationDatabaseUrl',
+      ].some(
+        (key) => Object.hasOwn(value, key) !== Object.hasOwn(value, 'tenantCoreEndUserDatabaseUrl')
+      ) ||
       (Object.hasOwn(value, 'tenantCoreEndUserDatabaseUrl') &&
         (!Object.hasOwn(value, 'adminDatabaseUrl') ||
           !Object.hasOwn(value, 'adminDatabaseOwnerUrl') ||
           !Object.hasOwn(value, 'adminCoreDatabaseUrl') ||
-          !Object.hasOwn(value, 'adminIngressVerifySecret')))
+          !Object.hasOwn(value, 'adminIngressVerifySecret') ||
+          !Object.hasOwn(value, 'lookupDatabaseOwnerUrl') ||
+          !Object.hasOwn(value, 'adminLookupWriterDatabaseUrl')))
     )
       invalid();
     if (Object.hasOwn(value, 'tombstoneHmacKeyring')) {
@@ -516,6 +532,12 @@ export function parseAwsSamlDeploymentSecrets(
         : []),
       ...(Object.hasOwn(value, 'tenantPiiEndUserDatabaseUrl')
         ? [value.tenantPiiEndUserDatabaseUrl]
+        : []),
+      ...(Object.hasOwn(value, 'tenantCoreEndUserPublicationDatabaseUrl')
+        ? [value.tenantCoreEndUserPublicationDatabaseUrl]
+        : []),
+      ...(Object.hasOwn(value, 'tenantLookupEndUserPublicationDatabaseUrl')
+        ? [value.tenantLookupEndUserPublicationDatabaseUrl]
         : []),
     ])
       assertAwsDatabaseTlsUrl(url);

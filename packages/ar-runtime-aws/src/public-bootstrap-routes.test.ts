@@ -1,9 +1,22 @@
-// The login UI's public reads on a new environment's tenant (stage B1): the mounts that answer
-// them against the route inventory in both directions, and the real handlers behind the real
-// ingress on the fresh tenant fixture, on a separate login host and on a login host that is the
-// issuer's.
+// The login UI's public reads (stage B1) and the passkey enrolment link's three calls (stage B2)
+// on a new environment's tenant: the mounts that answer them against the route inventory in both
+// directions, and the real handlers behind the real ingress on the fresh tenant fixture, on a
+// separate login host and on a login host that is the issuer's.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { signLoginUiAssertion, type Env, type LoginUiAssertionV1 } from '@authrim/ar-lib-core';
+import {
+  generateEnrolmentToken,
+  hashEnrolmentToken,
+  issueEnrolmentLink,
+  readAccountGateSnapshot,
+  readEnrolmentLink,
+  signLoginUiAssertion,
+  type Env,
+  type LoginUiAssertionV1,
+} from '@authrim/ar-lib-core';
+import {
+  createLookupBlindIndex,
+  type LookupIdentifierRow,
+} from '@authrim/ar-lib-core/services/lookup-directory/index';
 import {
   commitTenantRuntimeBootstrapWrites,
   readTenantRuntimeBootstrapPhase,
@@ -32,7 +45,9 @@ import {
   TENANT,
   type FreshTenantDatabases,
 } from './__tests__/fresh-tenant-fixture';
+import { AWS_ACCOUNT_CORE_STORE, AWS_ACCOUNT_PII_STORE } from './admin/admin-account-stores';
 import type { AwsAdminRuntime } from './admin/admin-env';
+import type { LookupMembershipReader } from './data-runtime';
 import { createAwsSamlRuntime } from './http-runtime';
 import { AWS_ROUTE_INVENTORY, inventoryForStage, servedApiEntry } from './ingress/route-inventory';
 import { AWS_RUNTIME_STAGE } from './stage';
@@ -43,6 +58,11 @@ const HOP = {
   'x-authrim-origin-verify': VERIFY,
   'cloudfront-viewer-address': `${VIEWER_IP}:4433`,
 };
+const ENROLMENT_CALLS = [
+  '/api/v1/auth/passkey-enrolment/options',
+  '/api/v1/auth/passkey-enrolment/verify',
+  '/api/v1/auth/passkey-enrolment/status',
+];
 const READS = [
   '/api/auth/authentication-methods',
   '/api/auth/tenant-status',
@@ -95,8 +115,10 @@ describe('the stage B1 mounts against the route inventory', () => {
     }
   });
 
-  it('serves every mounted route at B1 under a B1 entry, and nothing but GET and OPTIONS', () => {
-    const routes = [...AWS_PUBLIC_BOOTSTRAP_ROUTES, ...AWS_OIDC_END_USER_ROUTES];
+  it('serves every mounted read at B1 under a B1 entry, and nothing but GET and OPTIONS', () => {
+    const routes = [...AWS_PUBLIC_BOOTSTRAP_ROUTES, ...AWS_OIDC_END_USER_ROUTES].filter((route) =>
+      route.startsWith('GET ')
+    );
     expect(routes).toHaveLength(4);
     for (const route of routes) {
       const [method, pattern] = route.split(' ');
@@ -111,6 +133,39 @@ describe('the stage B1 mounts against the route inventory', () => {
       if (entry.role !== 'api' || entry.pattern === '/health/ready') continue;
       expect(mountedAt('GET', concrete(entry.pattern)), entry.pattern).toHaveLength(1);
     }
+  });
+
+  it('mounts the three enrolment calls at B2, POST only, under the one B2 entry', () => {
+    const b2 = AWS_ROUTE_INVENTORY.filter(
+      (entry) => entry.role === 'api' && entry.servedFrom === 'B2'
+    );
+    expect(b2.map((entry) => [entry.pattern, entry.match])).toEqual([
+      ['/api/v1/auth/passkey-enrolment/*', 'prefix'],
+    ]);
+    const [entry] = b2;
+    expect(entry.servedOnSeparateLoginHost).toBe(true);
+    expect(AWS_ROUTE_INVENTORY.indexOf(entry)).toBeLessThan(
+      AWS_ROUTE_INVENTORY.findIndex((item) => item.pattern === '/api/*')
+    );
+    const posts = [...AWS_PUBLIC_BOOTSTRAP_ROUTES, ...AWS_OIDC_END_USER_ROUTES].filter(
+      (route) => !route.startsWith('GET ')
+    );
+    expect(posts).toEqual(ENROLMENT_CALLS.map((path) => `POST ${path}`));
+    for (const path of ENROLMENT_CALLS) {
+      expect(mountedAt('POST', path), path).toEqual(['oidc-end-user']);
+      expect(mountedAt('OPTIONS', path), path).toEqual(['oidc-end-user']);
+      for (const other of ['GET', 'PUT', 'PATCH', 'DELETE', 'HEAD'])
+        expect(mountedAt(other, path), `${other} ${path}`).toEqual([]);
+      expect(servedApiEntry(path, 'B2')).toBe(entry);
+      expect(servedApiEntry(path, 'B1')).toBeUndefined();
+    }
+    for (const path of [
+      '/api/v1/auth/passkey-enrolment',
+      '/api/v1/auth/passkey-enrolment/',
+      '/api/v1/auth/passkey-enrolment/register',
+      '/api/v1/auth/passkey-enrolment/options/x',
+    ])
+      expect(mountedAt('POST', path), path).toEqual([]);
   });
 
   it('refuses the neighbours of the mounted routes', () => {
@@ -452,6 +507,195 @@ describe('the login UI statement on a separate login host', () => {
       const response = await app.request(`${LOGIN}${path}`, { headers });
       expect(response.status).toBe(200);
       expect(countedIps(stateStores.rateLimit.check)).toEqual([VIEWER_IP]);
+    }
+  });
+});
+
+describe('the passkey enrolment calls on the fresh tenant', () => {
+  const USER_ID = 'user-1';
+  const ACCOUNT_ID = `account:${USER_ID}`;
+  const KEY = { generation: 1, secret: 'synthetic-lookup-key-with-at-least-32-bytes' };
+  const ROUTE = {
+    schemaVersion: 1,
+    accountRouteGeneration: 1,
+    residencyPolicyId: 'default',
+    targets: [AWS_ACCOUNT_CORE_STORE, AWS_ACCOUNT_PII_STORE].map((store) => ({
+      dataRole: store.dataRole,
+      residencyPartition: store.residencyPartition,
+      shardId: store.shardId,
+      bindingRef: store.bindingRef,
+      requiredBindingRouteGeneration: store.routeGeneration,
+    })),
+  };
+
+  /** The account's one live Lookup row, as the Lookup database would hold it. */
+  async function membership(): Promise<LookupMembershipReader> {
+    const index = await createLookupBlindIndex('account_id', ACCOUNT_ID, KEY);
+    const row: LookupIdentifierRow = {
+      virtual_bucket: index.virtualBucket,
+      index_kind: index.indexKind,
+      normalization_version: index.normalizationVersion,
+      hmac_key_generation: index.hmacKeyGeneration,
+      identifier_blind_digest: index.digest,
+      tenant_id: TENANT,
+      account_id: ACCOUNT_ID,
+      route_schema_version: ROUTE.schemaVersion,
+      account_route_generation: ROUTE.accountRouteGeneration,
+      required_binding_route_generation: 1,
+      residency_policy_id: ROUTE.residencyPolicyId,
+      route_projection_json: JSON.stringify(ROUTE),
+      tenant_lifecycle_state: 'active',
+      runtime_route_status: 'active',
+      lifecycle_state: 'active',
+    };
+    return {
+      activeRows: async (_tenantId, wanted) =>
+        wanted.digest === index.digest && wanted.indexKind === index.indexKind ? [row] : [],
+      coreRouteGeneration: async () => ROUTE.accountRouteGeneration,
+    };
+  }
+
+  /** The tenant with one end user, behind the real ingress. */
+  async function serveWithUser(loginOnIssuer = false) {
+    const loginUiOrigin = loginOnIssuer ? ISSUER : LOGIN;
+    databases.coreDb
+      .prepare(
+        `INSERT INTO identity_accounts
+           (id, tenant_id, user_id, account_type, lifecycle_state, metadata_json,
+            directory_publication_state, account_route_generation, created_at, updated_at)
+         VALUES (?, ?, ?, 'user', 'active', '{"status":"active","lifecycle_version":1}',
+                 'active', 1, 1, 1)`
+      )
+      .run(ACCOUNT_ID, TENANT, USER_ID);
+    databases.piiDb
+      .prepare(
+        `INSERT INTO account_pii_records
+           (tenant_id, account_id, user_id, subject_id, email, created_at, updated_at)
+         VALUES (?, ?, ?, 'subject-1', 'a@example.test', 1, 1)`
+      )
+      .run(TENANT, ACCOUNT_ID, USER_ID);
+    const tenant = freshTenantRuntime(databases, {
+      manifest: oidcManifest({ loginUiOrigin }),
+      lookupMembershipReader: await membership(),
+    });
+    const runtime = createAwsSamlRuntime({
+      tenants: [tenant.runtime],
+      platformAdmin: platform(),
+      freshIngress: tenant.runtime.freshIngress,
+    });
+    return { ...tenant, app: runtime.app, loginUiOrigin };
+  }
+
+  /** An issued link for the user, as the Admin API leaves it (Core written directly here). */
+  async function issueLink(loginOrigin: string): Promise<string> {
+    const account = await readAccountGateSnapshot(databases.coreEndUser, TENANT, USER_ID);
+    if (!account) throw new Error('test account missing');
+    const token = generateEnrolmentToken();
+    const issued = await issueEnrolmentLink(databases.coreEndUser, {
+      tenantId: TENANT,
+      userId: USER_ID,
+      operationId: crypto.randomUUID(),
+      now: Date.now(),
+      ttlSeconds: 3600,
+      tokenSha256: await hashEnrolmentToken(token),
+      issuedBy: 'admin-1',
+      issuerEnvironmentId: 'env-1',
+      allowAdditional: false,
+      loginOrigin,
+      rpId: new URL(loginOrigin).hostname,
+      observed: {
+        account,
+        link: await readEnrolmentLink(databases.coreEndUser, TENANT, USER_ID),
+      },
+    });
+    if (!issued.ok) throw new Error(`issue refused: ${issued.reason}`);
+    return token;
+  }
+
+  const post = (app: Served, url: string, body: unknown, headers: Record<string, string>) =>
+    app.request(url, {
+      method: 'POST',
+      headers: { ...HOP, 'content-type': 'application/json', ...headers },
+      body: JSON.stringify(body),
+    });
+
+  it.each([
+    ['a separate login host', false],
+    ['a login UI on the issuer host', true],
+  ])(
+    'answers options from the login origin on %s, with the PII audit port refused',
+    async (_name, loginOnIssuer) => {
+      await databases.prepare();
+      if (loginOnIssuer) await enableWithLoginOnIssuer();
+      const { app, runtime, stateStores, loginUiOrigin } = await serveWithUser(loginOnIssuer);
+      const storeChallenge = vi.mocked(stateStores.state.storeChallenge);
+      storeChallenge.mockResolvedValue(true);
+      // The fresh tenant never offers the PII audit port; options needs none.
+      await expect(
+        runtime.env.RUNTIME_DATA_PORTS?.resolveAccountPiiForAudit({
+          tenantId: TENANT,
+          accountId: ACCOUNT_ID,
+        })
+      ).rejects.toThrow('account_pii_unavailable');
+      const token = await issueLink(loginUiOrigin);
+      const response = await post(
+        app,
+        `${loginUiOrigin}/api/v1/auth/passkey-enrolment/options`,
+        { userId: USER_ID, token },
+        { origin: loginUiOrigin }
+      );
+      expect(response.status).toBe(200);
+      expect(response.headers.get('cache-control')).toBe('no-store');
+      const body = await response.json<{
+        challengeId: string;
+        options: { rp: { id: string } };
+      }>();
+      expect(body.challengeId).toMatch(/^[0-9a-f-]{36}$/u);
+      expect(body.options.rp.id).toBe(new URL(loginUiOrigin).hostname);
+      // The challenge is kept for the ceremony, bound to the link and the login origin.
+      expect(storeChallenge).toHaveBeenCalledTimes(1);
+      expect(storeChallenge.mock.calls[0][0]).toMatchObject({
+        tenantId: TENANT,
+        userId: USER_ID,
+        metadata: { accountId: ACCOUNT_ID, origin: loginUiOrigin, linkVersion: 1 },
+      });
+    }
+  );
+
+  it.each([
+    ['a separate login host', false],
+    ['a login UI on the issuer host', true],
+  ])(
+    'refuses each call from a foreign or absent Origin on %s with 403, before any limit',
+    async (_name, loginOnIssuer) => {
+      await databases.prepare();
+      if (loginOnIssuer) await enableWithLoginOnIssuer();
+      const { app, stateStores, loginUiOrigin } = await serveWithUser(loginOnIssuer);
+      for (const path of ENROLMENT_CALLS)
+        for (const headers of [
+          { origin: 'https://evil.example.test' },
+          { origin: ADMIN },
+          ...(loginOnIssuer ? [] : [{ origin: ISSUER }]),
+          {},
+        ] as Record<string, string>[]) {
+          const response = await post(
+            app,
+            `${loginUiOrigin}${path}`,
+            { userId: USER_ID, token: 'x' },
+            headers
+          );
+          expect(response.status, `${path} ${JSON.stringify(headers)}`).toBe(403);
+        }
+      expect(stateStores.rateLimit.check).not.toHaveBeenCalled();
+    }
+  );
+
+  it('serves none of the calls on the console host', async () => {
+    await databases.prepare();
+    const { app } = await serveWithUser();
+    for (const path of ENROLMENT_CALLS) {
+      const response = await post(app, `${ADMIN}${path}`, {}, { origin: ADMIN });
+      expect(response.status, path).toBe(404);
     }
   });
 });

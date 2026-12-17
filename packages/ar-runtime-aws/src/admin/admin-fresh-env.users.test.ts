@@ -3,6 +3,7 @@
 // the in-process account directory's Env, and the PII writer's grant check at readiness. Every
 // other profile is composed and connected as before.
 import { describe, expect, it, vi } from 'vitest';
+import { resolveTenantLoginOrigin } from '@authrim/ar-lib-core/utils/tenant-login-origin';
 import type { DatabaseAdapter } from '@authrim/ar-lib-core/db/adapter';
 import { AWS_ADMIN_USERS_STATEMENT_TIMEOUT_MS } from './admin-database';
 import type { AwsAdminDatabases } from './admin-env';
@@ -115,6 +116,46 @@ describe('the m5_users admin Env', () => {
       ...overrides,
     });
     expect(() => createAwsFreshAdminEnv(input)).toThrow(AWS_FRESH_ADMIN_USERS_COMPOSITION_INVALID);
+  });
+
+  it('names the login UI origin as UI_URL where the environment has one, and nothing otherwise', () => {
+    const LOGIN = 'https://login.example.test';
+    const env = createAwsFreshAdminEnv(envInput({ loginUiOrigin: LOGIN })) as unknown as Record<
+      string,
+      unknown
+    >;
+    expect(env.UI_URL).toBe(LOGIN);
+    expect(env.LOGIN_UI_EXECUTION_HOST_MODE).toBe('dedicated');
+    // The administrator WebAuthn origins stay the console's.
+    expect(env).not.toHaveProperty('ISSUER_URL');
+    expect(env).not.toHaveProperty('BASE_DOMAIN');
+    const without = createAwsFreshAdminEnv(envInput());
+    expect(without).not.toHaveProperty('UI_URL');
+    expect(without).not.toHaveProperty('LOGIN_UI_EXECUTION_HOST_MODE');
+    for (const loginUiOrigin of [
+      'http://login.example.test',
+      'https://login.example.test/',
+      'https://login.example.test/enroll',
+      'https://user@login.example.test',
+      'login.example.test',
+      '',
+    ])
+      expect(() => createAwsFreshAdminEnv(envInput({ loginUiOrigin })), loginUiOrigin).toThrow(
+        'aws_fresh_admin_env_invalid'
+      );
+  });
+
+  it("resolves the tenant's login origin to the login UI origin, as the tenant Env does", async () => {
+    // The login UI on its own host, and on the issuer's host (the manifest then names the
+    // issuer origin as the login UI origin).
+    for (const origin of ['https://login.example.test', 'https://issuer.example.test']) {
+      const env = createAwsFreshAdminEnv(envInput({ loginUiOrigin: origin }));
+      await expect(resolveTenantLoginOrigin(env, 'default')).resolves.toBe(origin);
+    }
+    // Without a login UI origin there is no login page to send a link to.
+    await expect(
+      resolveTenantLoginOrigin(createAwsFreshAdminEnv(envInput()), 'default')
+    ).rejects.toThrow('tenant_login_origin_unavailable');
   });
 
   it('refuses a second Lookup key at composition too', () => {

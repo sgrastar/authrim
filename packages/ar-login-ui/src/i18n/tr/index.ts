@@ -625,7 +625,43 @@ const translation = {
 	credentialConsent_refusal_claims_changed:
 		'Your details changed while this screen was open. Go back to the wallet and start again to see the current details.',
 	credentialConsent_refusal_unavailable:
-		'The credential cannot be prepared right now. Go back to the wallet and try again later.'
+		'The credential cannot be prepared right now. Go back to the wallet and try again later.',
+	enrol_register: 'Geçiş anahtarı kaydet',
+	enrol_checking: 'Bağlantınız kontrol ediliyor.',
+	enrol_readyBody:
+		'Geçiş anahtarı, parola yerine parmak iziniz, yüzünüz veya ekran kilidinizle oturum açmanızı sağlar. Bu cihazda kalır.',
+	enrol_registering: 'Geçiş anahtarınızı oluşturmak için cihazınızdaki yönergeleri izleyin.',
+	enrol_doneTitle: 'Geçiş anahtarınız hazır',
+	enrol_doneBody: 'Artık geçiş anahtarınızla oturum açabilirsiniz.',
+	enrol_signIn: 'Oturum açmaya git',
+	enrol_finishingTitle: 'Neredeyse bitti',
+	enrol_finishingBody:
+		'Geçiş anahtarınız kaydedildi ve hesabınız oturum açmaya hazırlanıyor. Bu biraz sürebilir. Bu sayfayı açık bırakabilirsiniz.',
+	enrol_checkAgain: 'Tekrar kontrol et',
+	enrol_usedTitle: 'Bu bağlantı daha önce kullanılmış',
+	enrol_usedBody: 'Geçiş anahtarınızla oturum açın veya yöneticinizden yeni bir bağlantı isteyin.',
+	enrol_expiredTitle: 'Bu bağlantının süresi dolmuş',
+	enrol_expiredBody: 'Yöneticinizden yeni bir bağlantı isteyin.',
+	enrol_revokedTitle: 'Bu bağlantı artık geçerli değil',
+	enrol_revokedBody: 'Yöneticiniz iptal etti. Hâlâ gerekiyorsa ondan yeni bir bağlantı isteyin.',
+	enrol_invalidTitle: 'Bu bağlantı çalışmıyor',
+	enrol_invalidBody: 'Bağlantıyı size ulaştığı haliyle açın veya yöneticinizden yenisini isteyin.',
+	enrol_alreadyTitle: 'Zaten bir geçiş anahtarınız var',
+	enrol_alreadyBody:
+		'Onunla oturum açabilirsiniz. Başka bir tane eklemek için hesap sayfanızı kullanın.',
+	enrol_unavailableTitle: 'Bu hesap şu anda geçiş anahtarı kaydedemiyor',
+	enrol_unavailableBody:
+		'Hesap etkin değil veya değiştiriliyor. Daha sonra tekrar deneyin ya da yöneticinizle iletişime geçin.',
+	enrol_unsupportedTitle: 'Bu tarayıcı geçiş anahtarı oluşturamıyor',
+	enrol_unsupportedBody:
+		'Bu bağlantıyı, geçiş anahtarını destekleyen bir cihazda güncel bir tarayıcıyla açın.',
+	enrol_cancelledTitle: 'Geçiş anahtarı oluşturulmadı',
+	enrol_cancelledBody: 'İstek iptal edildi veya zaman aşımına uğradı. Tekrar deneyebilirsiniz.',
+	enrol_rateLimitedTitle: 'Çok fazla deneme',
+	enrol_rateLimitedBody: 'Biraz bekleyin, sonra tekrar deneyin.',
+	enrol_errorTitle: 'Bir sorun oluştu',
+	enrol_errorBody: 'Geçiş anahtarı kaydedilemedi. Lütfen tekrar deneyin.',
+	enrol_tryAgain: 'Tekrar dene'
 } satisfies Translation;
 
 export default translation;

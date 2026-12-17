@@ -443,7 +443,45 @@ const id = createTranslation({
 	credentialConsent_refusal_claims_changed:
 		'Your details changed while this screen was open. Go back to the wallet and start again to see the current details.',
 	credentialConsent_refusal_unavailable:
-		'The credential cannot be prepared right now. Go back to the wallet and try again later.'
+		'The credential cannot be prepared right now. Go back to the wallet and try again later.',
+	enrol_register: 'Daftarkan passkey',
+	enrol_checking: 'Memeriksa tautan Anda.',
+	enrol_readyBody:
+		'Passkey memungkinkan Anda masuk dengan sidik jari, wajah, atau kunci layar sebagai ganti kata sandi. Passkey tetap berada di perangkat ini.',
+	enrol_registering: 'Ikuti petunjuk di perangkat Anda untuk membuat passkey.',
+	enrol_doneTitle: 'Passkey Anda siap',
+	enrol_doneBody: 'Sekarang Anda dapat masuk dengan passkey.',
+	enrol_signIn: 'Ke halaman masuk',
+	enrol_finishingTitle: 'Hampir selesai',
+	enrol_finishingBody:
+		'Passkey Anda sudah terdaftar dan akun Anda sedang disiapkan untuk masuk. Ini bisa memakan waktu sebentar. Anda boleh membiarkan halaman ini terbuka.',
+	enrol_checkAgain: 'Periksa lagi',
+	enrol_usedTitle: 'Tautan ini sudah dipakai',
+	enrol_usedBody: 'Masuk dengan passkey Anda, atau minta tautan baru kepada administrator.',
+	enrol_expiredTitle: 'Tautan ini sudah kedaluwarsa',
+	enrol_expiredBody: 'Minta tautan baru kepada administrator.',
+	enrol_revokedTitle: 'Tautan ini tidak berlaku lagi',
+	enrol_revokedBody:
+		'Administrator telah mencabutnya. Minta tautan baru jika Anda masih membutuhkannya.',
+	enrol_invalidTitle: 'Tautan ini tidak berfungsi',
+	enrol_invalidBody:
+		'Buka tautan persis seperti yang Anda terima, atau minta yang baru kepada administrator.',
+	enrol_alreadyTitle: 'Anda sudah punya passkey',
+	enrol_alreadyBody:
+		'Anda dapat masuk dengannya. Untuk menambah yang lain, gunakan halaman akun Anda.',
+	enrol_unavailableTitle: 'Akun ini tidak dapat mendaftarkan passkey saat ini',
+	enrol_unavailableBody:
+		'Akun tidak aktif atau sedang diubah. Coba lagi nanti atau hubungi administrator.',
+	enrol_unsupportedTitle: 'Peramban ini tidak dapat membuat passkey',
+	enrol_unsupportedBody:
+		'Buka tautan ini di peramban terbaru pada perangkat yang mendukung passkey.',
+	enrol_cancelledTitle: 'Passkey tidak dibuat',
+	enrol_cancelledBody: 'Permintaan dibatalkan atau waktunya habis. Anda dapat mencoba lagi.',
+	enrol_rateLimitedTitle: 'Terlalu banyak percobaan',
+	enrol_rateLimitedBody: 'Tunggu sebentar, lalu coba lagi.',
+	enrol_errorTitle: 'Terjadi kesalahan',
+	enrol_errorBody: 'Passkey tidak dapat didaftarkan. Silakan coba lagi.',
+	enrol_tryAgain: 'Coba lagi'
 });
 
 export default id;

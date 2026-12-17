@@ -1,5 +1,5 @@
-// A new environment's tenant runtime over SQLite stand-ins (the Admin and Core databases migrated
-// from their current streams), an in-memory KMS data key port and stub state stores. Used by the
+// A new environment's tenant runtime over SQLite stand-ins (the Admin, Core, PII and Lookup
+// databases migrated from their current streams, one adapter per role), an in-memory KMS data key port and stub state stores. Used by the
 // tenant runtime tests; not a test file itself.
 import { resolve } from 'node:path';
 import { vi } from 'vitest';
@@ -199,9 +199,15 @@ export async function freshTenantDatabases() {
     coreDb.exec(sql);
   const piiDb = openSqlite();
   for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/pii/d1/'))) piiDb.exec(sql);
+  const lookupDb = openSqlite();
+  for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/lookup/d1/')))
+    lookupDb.exec(sql);
   const settingsReader = sqliteAdapter(adminDb);
   const coreEndUser = sqliteAdapter(coreDb);
   const piiEndUser = sqliteAdapter(piiDb);
+  // The publication roles' own connections (the same stand-in databases, separate adapters).
+  const coreEndUserPublication = sqliteAdapter(coreDb);
+  const lookupEndUserPublication = sqliteAdapter(lookupDb);
   const kms = memoryKms();
   const settings = createSettingsManager({
     env: {},
@@ -217,9 +223,12 @@ export async function freshTenantDatabases() {
     adminDb,
     coreDb,
     piiDb,
+    lookupDb,
     settingsReader,
     coreEndUser,
     piiEndUser,
+    coreEndUserPublication,
+    lookupEndUserPublication,
     kms,
     /** Seal the tenant's signing-key state into Core, as maintenance does. */
     async sealKeys() {
@@ -334,6 +343,8 @@ export function freshTenantRuntime(
     coreEndUserDb: databases.coreEndUser,
     settingsReaderDb: databases.settingsReader,
     piiEndUserDb: databases.piiEndUser,
+    coreEndUserPublicationDb: databases.coreEndUserPublication,
+    lookupEndUserPublicationDb: databases.lookupEndUserPublication,
     stateStores,
     audit,
     assertStateReady,

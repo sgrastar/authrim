@@ -794,6 +794,20 @@ export const ADMIN_ROUTE_ACCESS_RULES: AdminRouteAccessRule[] = [
     permissions: [ADMIN_PERMISSIONS.USERS_READ, ADMIN_PERMISSIONS.USERS_WRITE],
     description: 'end user profile editing schema',
   }),
+  // A passkey enrolment link is issued and revoked with the users write permission: revoking one
+  // is not deleting the user, so the users delete permission does not open it.
+  ...[
+    '/api/admin/users/:id/passkey-enrolment-links',
+    '/api/admin/users/:id/passkey-enrolment-links/current',
+  ].flatMap((pattern) =>
+    byMethod(
+      pattern,
+      ADMIN_PERMISSIONS.USERS_READ,
+      ADMIN_PERMISSIONS.USERS_WRITE,
+      ADMIN_PERMISSIONS.USERS_WRITE,
+      'end user passkey enrolment link'
+    )
+  ),
   ...byMethod(
     '/api/admin/users/*',
     ADMIN_PERMISSIONS.USERS_READ,

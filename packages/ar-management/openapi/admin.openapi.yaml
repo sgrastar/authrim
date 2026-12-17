@@ -2022,7 +2022,138 @@ paths:
         Revoke all persisted and sharded sessions for a user and update the per-user session
         revocation epoch. Suspended and locked accounts remain addressable. This operation does not
         require reading the user's personal profile. Downstream logout and audit retain the sessions
-        ended by the revocation epoch update.
+        ended by the revocation epoch update. A pending passkey enrolment link is not affected;
+        revoke it with `DELETE /api/admin/users/{id}/passkey-enrolment-links/current`.
+      security:
+        - adminBearer: []
+        - adminSessionCookie: []
+  '/api/admin/users/{id}/passkey-enrolment-links':
+    post:
+      tags:
+        - Users
+      summary: Issue a passkey enrolment link for an end user.
+      parameters:
+        - $ref: '#/components/parameters/TenantIdHeader'
+        - $ref: '#/components/parameters/Id'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AdminUserPasskeyEnrolmentLinkIssueRequest'
+            example:
+              allowAdditional: false
+      responses:
+        '201':
+          $ref: '#/components/responses/AdminUserPasskeyEnrolmentLinkIssued'
+        '400':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/AdminStepUpRequired'
+        '404':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+        '500':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+      description: >-
+        Issue a single-use link that lets an existing end user register a passkey on the login
+        page. Hand the link to the user; the server keeps only a hash of its token, so the link
+        cannot be shown again. Issuing again replaces the earlier link. The response carries
+        `Cache-Control: no-store`, and the link is never logged or audited (the audit record keeps
+        the first 8 hex characters of the token's hash). This route is not covered by
+        `Idempotency-Key`: a retried request issues a new link.
+
+        Requires `admin:users:write` and the `ar_tenant_admin` (or `ar_super_admin`) role; other
+        callers are refused with 403. Admin step-up: `user.passkey_enrolment.issue` (L1), or
+        `user.passkey_enrolment.issue_additional` (L2) when `allowAdditional` is true; a machine
+        token is always refused (`step_up_human_required`). The link is usable for the tenant's
+        `credential-enrolment.link_ttl_seconds` and `expiresAt` says when it ends.
+
+        A user who already has a passkey is refused (409 `user_already_has_passkey`) unless
+        `allowAdditional` is true, which needs a `reason` (400 `reason_required` without one). The
+        `reason` is normalised (NFC, trimmed), 1 to 500 characters, and goes to the audit record
+        only. Other refusals: 404 `not_found` (no such user); 409 `account_not_active`; 409
+        `account_busy` (the account or the link changed meanwhile: read it and try again); 409
+        `enrolment_publication_pending` (the previous link was just used and its passkey is still
+        being published); 503 `login_ui_unavailable` (the login page address is not configured);
+        503 `account_lifecycle_audit_unavailable` (the change could not be audited, so it was not
+        made). The audit record commits with the change.
+
+        The link is on the tenant's own login page origin: a UI base URL the tenant set, else the
+        tenant's host, else (a single-tenant deployment with the login UI on its own host) the
+        login UI address (`UI_URL`). A lifecycle change of the account after the issue ends the
+        link.
+
+        On AWS (`m5_users`) this is available with the user management writes. It needs the login
+        page address (`UI_URL`) in the Admin API's environment; without it the route answers 503
+        `login_ui_unavailable`.
+      security:
+        - adminBearer: []
+        - adminSessionCookie: []
+  '/api/admin/users/{id}/passkey-enrolment-links/current':
+    get:
+      tags:
+        - Users
+      summary: Read the state of an end user's passkey enrolment link.
+      parameters:
+        - $ref: '#/components/parameters/TenantIdHeader'
+        - $ref: '#/components/parameters/Id'
+      responses:
+        '200':
+          $ref: '#/components/responses/AdminUserPasskeyEnrolmentLink'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '500':
+          $ref: '#/components/responses/Error'
+      description: >-
+        The state of the user's current link: `issued`, `consumed` (used), `revoked` (also an
+        issued link whose account went through a lifecycle change since), or `expired` (issued,
+        and its time has passed; told before a lifecycle change). Never the token, its hash or the link. 404 `not_found`:
+        no such user, or no link was ever issued. Requires `admin:users:read` and the
+        `ar_tenant_admin` (or `ar_super_admin`) role. The response carries
+        `Cache-Control: no-store`.
+
+        On AWS (`m5_users`) this is available with the user management writes.
+      security:
+        - adminBearer: []
+        - adminSessionCookie: []
+    delete:
+      tags:
+        - Users
+      summary: Revoke an end user's passkey enrolment link.
+      parameters:
+        - $ref: '#/components/parameters/TenantIdHeader'
+        - $ref: '#/components/parameters/Id'
+      responses:
+        '200':
+          $ref: '#/components/responses/AdminUserPasskeyEnrolmentLinkRevoked'
+        '403':
+          $ref: '#/components/responses/AdminStepUpRequired'
+        '404':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+        '500':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+      description: >-
+        Revoke the user's link so it can no longer be used. A link that is already revoked answers
+        200 as well. Requires `admin:users:write` (the users delete permission does not open it) and
+        the `ar_tenant_admin` (or `ar_super_admin`) role. Admin step-up:
+        `user.passkey_enrolment.revoke` (L1); a machine token is always refused. 404 `not_found`:
+        no such user or no link. 409 `enrolment_link_used`: the link was already used (the passkey
+        it registered is a passkey like any other). 409 `account_busy`: the link changed
+        meanwhile; read it and try again. 503 `account_lifecycle_audit_unavailable`: the change
+        could not be audited, so it was not made. Revoking all of a user's sessions does not revoke
+        the link.
+
+        On AWS (`m5_users`) this is available with the user management writes.
       security:
         - adminBearer: []
         - adminSessionCookie: []
@@ -48700,6 +48831,33 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/AdminUserSessionsRevokedResponse'
+    AdminUserPasskeyEnrolmentLinkIssued:
+      description: The link was issued. It is shown once.
+      headers:
+        Cache-Control:
+          schema: { type: string, enum: [no-store] }
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/AdminUserPasskeyEnrolmentLinkIssuedResponse'
+    AdminUserPasskeyEnrolmentLink:
+      description: The state of the user's link.
+      headers:
+        Cache-Control:
+          schema: { type: string, enum: [no-store] }
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/AdminUserPasskeyEnrolmentLinkState'
+    AdminUserPasskeyEnrolmentLinkRevoked:
+      description: The link is revoked.
+      headers:
+        Cache-Control:
+          schema: { type: string, enum: [no-store] }
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/AdminUserPasskeyEnrolmentLinkRevokedResponse'
     AdminAvatarUpload:
       description: User avatar upload response.
       content:
@@ -60091,6 +60249,71 @@ components:
           type: boolean
         revoke_sessions:
           type: boolean
+    AdminUserPasskeyEnrolmentLinkIssueRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        allowAdditional:
+          type: boolean
+          default: false
+          description: >-
+            Let the link add a passkey to a user who already has one. Needs `reason`, and raises
+            the step-up to L2.
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 500
+          description: >-
+            Why the link is issued. Normalised (NFC, trimmed). Kept in the audit record only.
+    AdminUserPasskeyEnrolmentLinkIssuedResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - url
+        - expiresAt
+      properties:
+        url:
+          type: string
+          format: uri
+          description: >-
+            The link for the user. The token is in the URL fragment, which browsers do not send to
+            a server. Not shown again.
+        expiresAt:
+          type: string
+          format: date-time
+    AdminUserPasskeyEnrolmentLinkState:
+      type: object
+      additionalProperties: false
+      required:
+        - status
+        - issuedAt
+        - expiresAt
+        - issuedBy
+        - allowAdditional
+      properties:
+        status:
+          type: string
+          enum: [issued, consumed, revoked, expired]
+        issuedAt:
+          type: string
+          format: date-time
+        expiresAt:
+          type: string
+          format: date-time
+        issuedBy:
+          type: string
+          description: The administrator who issued the link.
+        allowAdditional:
+          type: boolean
+    AdminUserPasskeyEnrolmentLinkRevokedResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - status
+      properties:
+        status:
+          type: string
+          enum: [revoked]
     AdminUserActivateRequest:
       type: object
       additionalProperties: false

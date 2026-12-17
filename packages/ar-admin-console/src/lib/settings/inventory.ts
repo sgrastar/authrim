@@ -528,6 +528,10 @@ place('users/lifecycle', 'Deleted accounts', {
 		'account-lifecycle.deletion.block_reregistration'
 	]
 });
+place('users/support', 'Passkey enrolment links', {
+	primary: ['credential-enrolment.link_ttl_seconds'],
+	advanced: ['credential-enrolment.min_issued_at_ms']
+});
 place('users/support', 'Approvals', {
 	primary: ['support_ops.allow_self_approval', 'support_ops.duty_separation']
 });

@@ -274,6 +274,8 @@ export interface UserDetailAccess {
 	edit: boolean;
 	/** Suspend, lock and reactivate: `admin:users:write` and a tenant administrator's role. */
 	lifecycle: boolean;
+	/** Issue and revoke a passkey registration link: the same two requirements as `lifecycle`. */
+	passkeyLinks: boolean;
 	/** Delete the user (`admin:users:delete`). */
 	delete: boolean;
 	/** List the user's active sessions (`admin:sessions:read`). */
@@ -286,14 +288,16 @@ export function userDetailAccess(access: AdminAccess): UserDetailAccess {
 	const read = hasPermission(access, 'admin:users:read');
 	const write = read && hasPermission(access, 'admin:users:write');
 	const sessions = read && hasPermission(access, 'admin:sessions:read');
+	const tenantAdmin =
+		write &&
+		access.roles.some((role) =>
+			(ADMIN_ROLE_GROUPS.tenantAdmin as readonly string[]).includes(role)
+		);
 	return {
 		read,
 		edit: write,
-		lifecycle:
-			write &&
-			access.roles.some((role) =>
-				(ADMIN_ROLE_GROUPS.tenantAdmin as readonly string[]).includes(role)
-			),
+		lifecycle: tenantAdmin,
+		passkeyLinks: tenantAdmin,
 		delete: read && hasPermission(access, 'admin:users:delete'),
 		sessions,
 		revokeSessions: sessions && hasPermission(access, 'admin:sessions:revoke')

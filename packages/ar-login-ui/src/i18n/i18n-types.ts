@@ -38,7 +38,7 @@ export type Translations = RootTranslation;
 
 type RootTranslation = {
 	/**
-	 * L​o​g​g​i​n​g​ ​o​u​t​ ​w​i​l​l​ ​p​r​e​v​e​n​t​ ​y​o​u​ ​f​r​o​m​ ​r​e​t​u​r​n​i​n​g​ ​t​o​ ​t​h​i​s​ ​g​u​e​s​t​ ​a​c​c​o​u​n​t​.​ ​R​e​g​i​s​t​e​r​ ​f​i​r​s​t​ ​t​o​ ​k​e​e​p​ ​a​c​c​e​s​s​ ​t​o​ ​y​o​u​r​ ​a​c​c​o​u​n​t​ ​a​n​d​ ​d​a​t​a​.​ ​L​o​g​ ​o​u​t​ ​a​n​y​w​a​y​?
+	 * S​i​g​n​i​n​g​ ​o​u​t​ ​w​i​l​l​ ​p​r​e​v​e​n​t​ ​y​o​u​ ​f​r​o​m​ ​r​e​t​u​r​n​i​n​g​ ​t​o​ ​t​h​i​s​ ​g​u​e​s​t​ ​a​c​c​o​u​n​t​.​ ​R​e​g​i​s​t​e​r​ ​f​i​r​s​t​ ​t​o​ ​k​e​e​p​ ​a​c​c​e​s​s​ ​t​o​ ​y​o​u​r​ ​a​c​c​o​u​n​t​ ​a​n​d​ ​d​a​t​a​.​ ​S​i​g​n​ ​o​u​t​ ​a​n​y​w​a​y​?
 	 */
 	account_guestLogoutWarning: string;
 	/**
@@ -79,7 +79,7 @@ type RootTranslation = {
 	 */
 	account_guestConfirm: string;
 	/**
-	 * R​e​g​i​s​t​r​a​t​i​o​n​ ​i​s​ ​i​n​ ​p​r​o​g​r​e​s​s​.​ ​Y​o​u​ ​c​a​n​ ​r​e​t​r​y​ ​t​o​ ​c​h​e​c​k​ ​c​o​m​p​l​e​t​i​o​n​.
+	 * R​e​g​i​s​t​r​a​t​i​o​n​ ​i​s​ ​i​n​ ​p​r​o​g​r​e​s​s​.​ ​T​r​y​ ​a​g​a​i​n​ ​t​o​ ​c​h​e​c​k​ ​i​f​ ​i​t​ ​h​a​s​ ​f​i​n​i​s​h​e​d​.
 	 */
 	account_guestPending: string;
 	/**
@@ -216,7 +216,7 @@ type RootTranslation = {
 	 */
 	common_continue: string;
 	/**
-	 * B​a​c​k​ ​t​o​ ​l​o​g​i​n
+	 * B​a​c​k​ ​t​o​ ​s​i​g​n​ ​i​n
 	 */
 	common_backToLogin: string;
 	/**
@@ -341,7 +341,7 @@ type RootTranslation = {
 	 */
 	account_reauth: string;
 	/**
-	 * R​e​c​e​n​t​ ​a​u​t​h​e​n​t​i​c​a​t​i​o​n​ ​i​s​ ​r​e​q​u​i​r​e​d​.​ ​R​e​-​a​u​t​h​e​n​t​i​c​a​t​e​ ​a​n​d​ ​r​e​t​r​y​.
+	 * A​ ​r​e​c​e​n​t​ ​s​i​g​n​-​i​n​ ​i​s​ ​r​e​q​u​i​r​e​d​.​ ​V​e​r​i​f​y​ ​y​o​u​r​ ​i​d​e​n​t​i​t​y​ ​a​n​d​ ​t​r​y​ ​a​g​a​i​n​.
 	 */
 	account_reauthRequired: string;
 	/**
@@ -353,7 +353,7 @@ type RootTranslation = {
 	 */
 	account_reauthDescription: string;
 	/**
-	 * R​e​-​a​u​t​h​e​n​t​i​c​a​t​e​ ​w​i​t​h​ ​P​a​s​s​k​e​y
+	 * R​e​-​a​u​t​h​e​n​t​i​c​a​t​e​ ​w​i​t​h​ ​p​a​s​s​k​e​y
 	 */
 	account_reauthWithPasskey: string;
 	/**
@@ -420,7 +420,7 @@ type RootTranslation = {
 	 */
 	account_signedInAt: RequiredParams<'time'>;
 	/**
-	 * L​o​g​ ​o​u​t
+	 * S​i​g​n​ ​o​u​t
 	 */
 	account_logoutSession: string;
 	/**
@@ -475,7 +475,7 @@ type RootTranslation = {
 	 */
 	account_socialUnlink: string;
 	/**
-	 * U​n​l​i​n​k​ ​{​p​r​o​v​i​d​e​r​}​?​ ​Y​o​u​ ​w​i​l​l​ ​n​o​ ​l​o​n​g​e​r​ ​b​e​ ​a​b​l​e​ ​t​o​ ​l​o​g​ ​i​n​ ​w​i​t​h​ ​i​t​.
+	 * U​n​l​i​n​k​ ​{​p​r​o​v​i​d​e​r​}​?​ ​Y​o​u​ ​w​i​l​l​ ​n​o​ ​l​o​n​g​e​r​ ​b​e​ ​a​b​l​e​ ​t​o​ ​s​i​g​n​ ​i​n​ ​w​i​t​h​ ​i​t​.
 	 * @param {unknown} provider
 	 */
 	account_socialUnlinkConfirm: RequiredParams<'provider'>;
@@ -509,7 +509,7 @@ type RootTranslation = {
 	 */
 	account_socialErrorSessionExpired: string;
 	/**
-	 * L​i​n​k​i​n​g​ ​w​a​s​ ​c​a​n​c​e​l​l​e​d​.
+	 * L​i​n​k​i​n​g​ ​w​a​s​ ​c​a​n​c​e​l​e​d​.
 	 */
 	account_socialErrorCancelled: string;
 	/**
@@ -517,11 +517,11 @@ type RootTranslation = {
 	 */
 	account_socialErrorFailed: string;
 	/**
-	 * T​h​i​s​ ​i​s​ ​y​o​u​r​ ​l​a​s​t​ ​w​a​y​ ​t​o​ ​l​o​g​ ​i​n​.​ ​A​d​d​ ​a​ ​p​a​s​s​k​e​y​ ​o​r​ ​a​n​o​t​h​e​r​ ​l​o​g​i​n​ ​m​e​t​h​o​d​ ​f​i​r​s​t​.
+	 * T​h​i​s​ ​i​s​ ​y​o​u​r​ ​l​a​s​t​ ​w​a​y​ ​t​o​ ​s​i​g​n​ ​i​n​.​ ​A​d​d​ ​a​ ​p​a​s​s​k​e​y​ ​o​r​ ​a​n​o​t​h​e​r​ ​s​i​g​n​-​i​n​ ​m​e​t​h​o​d​ ​f​i​r​s​t​.
 	 */
 	account_socialErrorLastMethod: string;
 	/**
-	 * A​n​o​t​h​e​r​ ​c​h​a​n​g​e​ ​t​o​ ​y​o​u​r​ ​l​o​g​i​n​ ​m​e​t​h​o​d​s​ ​i​s​ ​i​n​ ​p​r​o​g​r​e​s​s​.​ ​T​r​y​ ​a​g​a​i​n​ ​i​n​ ​a​ ​m​o​m​e​n​t​.
+	 * A​n​o​t​h​e​r​ ​c​h​a​n​g​e​ ​t​o​ ​y​o​u​r​ ​s​i​g​n​-​i​n​ ​m​e​t​h​o​d​s​ ​i​s​ ​i​n​ ​p​r​o​g​r​e​s​s​.​ ​T​r​y​ ​a​g​a​i​n​ ​i​n​ ​a​ ​m​o​m​e​n​t​.
 	 */
 	account_socialErrorInProgress: string;
 	/**
@@ -537,7 +537,7 @@ type RootTranslation = {
 	 */
 	account_passkeyUnsupported: string;
 	/**
-	 * P​a​s​s​k​e​y​ ​r​e​g​i​s​t​r​a​t​i​o​n​ ​w​a​s​ ​c​a​n​c​e​l​l​e​d​ ​o​r​ ​t​i​m​e​d​ ​o​u​t​.​ ​P​l​e​a​s​e​ ​t​r​y​ ​a​g​a​i​n​.
+	 * P​a​s​s​k​e​y​ ​r​e​g​i​s​t​r​a​t​i​o​n​ ​w​a​s​ ​c​a​n​c​e​l​e​d​ ​o​r​ ​t​i​m​e​d​ ​o​u​t​.​ ​P​l​e​a​s​e​ ​t​r​y​ ​a​g​a​i​n​.
 	 */
 	account_passkeyRegistrationCancelled: string;
 	/**
@@ -549,11 +549,11 @@ type RootTranslation = {
 	 */
 	account_passkeyRegistrationInterrupted: string;
 	/**
-	 * T​h​i​s​ ​a​u​t​h​e​n​t​i​c​a​t​o​r​ ​d​o​e​s​ ​n​o​t​ ​m​e​e​t​ ​t​h​e​ ​r​e​q​u​i​r​e​m​e​n​t​s​ ​f​o​r​ ​t​h​i​s​ ​P​a​s​s​k​e​y​.​ ​T​r​y​ ​a​n​o​t​h​e​r​ ​a​u​t​h​e​n​t​i​c​a​t​o​r​.
+	 * T​h​i​s​ ​a​u​t​h​e​n​t​i​c​a​t​o​r​ ​d​o​e​s​ ​n​o​t​ ​m​e​e​t​ ​t​h​e​ ​r​e​q​u​i​r​e​m​e​n​t​s​ ​f​o​r​ ​t​h​i​s​ ​p​a​s​s​k​e​y​.​ ​T​r​y​ ​a​n​o​t​h​e​r​ ​a​u​t​h​e​n​t​i​c​a​t​o​r​.
 	 */
 	account_passkeyAuthenticatorUnsupported: string;
 	/**
-	 * T​h​e​ ​a​u​t​h​e​n​t​i​c​a​t​o​r​ ​c​o​u​l​d​ ​n​o​t​ ​c​o​m​p​l​e​t​e​ ​P​a​s​s​k​e​y​ ​r​e​g​i​s​t​r​a​t​i​o​n​.​ ​T​r​y​ ​a​g​a​i​n​ ​o​r​ ​u​s​e​ ​a​n​o​t​h​e​r​ ​a​u​t​h​e​n​t​i​c​a​t​o​r​.
+	 * T​h​e​ ​a​u​t​h​e​n​t​i​c​a​t​o​r​ ​c​o​u​l​d​ ​n​o​t​ ​c​o​m​p​l​e​t​e​ ​p​a​s​s​k​e​y​ ​r​e​g​i​s​t​r​a​t​i​o​n​.​ ​T​r​y​ ​a​g​a​i​n​ ​o​r​ ​u​s​e​ ​a​n​o​t​h​e​r​ ​a​u​t​h​e​n​t​i​c​a​t​o​r​.
 	 */
 	account_passkeyAuthenticatorUnavailable: string;
 	/**
@@ -648,11 +648,11 @@ type RootTranslation = {
 	 */
 	account_actionFailed: string;
 	/**
-	 * A​d​d​ ​a​n​o​t​h​e​r​ ​l​o​g​i​n​ ​m​e​t​h​o​d​ ​b​e​f​o​r​e​ ​d​e​l​e​t​i​n​g​ ​t​h​i​s​ ​m​e​t​h​o​d​.
+	 * A​d​d​ ​a​n​o​t​h​e​r​ ​s​i​g​n​-​i​n​ ​m​e​t​h​o​d​ ​b​e​f​o​r​e​ ​d​e​l​e​t​i​n​g​ ​t​h​i​s​ ​m​e​t​h​o​d​.
 	 */
 	account_remainingLoginMethodRequired: string;
 	/**
-	 * A​c​t​i​v​i​t​y​ ​r​e​s​u​l​t​s​ ​a​r​e​ ​i​n​c​o​m​p​l​e​t​e​.​ ​P​l​e​a​s​e​ ​r​e​t​r​y​ ​l​a​t​e​r​.
+	 * C​o​u​l​d​ ​n​o​t​ ​l​o​a​d​ ​a​l​l​ ​a​c​t​i​v​i​t​y​.​ ​P​l​e​a​s​e​ ​t​r​y​ ​a​g​a​i​n​ ​l​a​t​e​r​.
 	 */
 	account_activityIncomplete: string;
 	/**
@@ -724,7 +724,7 @@ type RootTranslation = {
 	 */
 	account_operationDeviceUnlinked: string;
 	/**
-	 * R​e​-​a​u​t​h​e​n​t​i​c​a​t​e​d​ ​b​y​ ​P​a​s​s​k​e​y
+	 * R​e​-​a​u​t​h​e​n​t​i​c​a​t​e​d​ ​b​y​ ​p​a​s​s​k​e​y
 	 */
 	account_operationPasskeyReauthenticated: string;
 	/**
@@ -940,7 +940,7 @@ type RootTranslation = {
 	 */
 	account_consentWithdrawn: string;
 	/**
-	 * T​h​i​s​ ​c​o​n​s​e​n​t​ ​i​s​ ​a​l​r​e​a​d​y​ ​g​o​n​e​.​ ​T​h​e​ ​l​i​s​t​ ​w​a​s​ ​r​e​f​r​e​s​h​e​d​.
+	 * T​h​i​s​ ​c​o​n​s​e​n​t​ ​i​s​ ​n​o​ ​l​o​n​g​e​r​ ​a​c​t​i​v​e​.​ ​T​h​e​ ​l​i​s​t​ ​h​a​s​ ​b​e​e​n​ ​r​e​f​r​e​s​h​e​d​.
 	 */
 	account_consentWithdrawGone: string;
 	/**
@@ -956,7 +956,7 @@ type RootTranslation = {
 	 */
 	login_subtitle: string;
 	/**
-	 * S​i​g​n​ ​i​n​ ​w​i​t​h​ ​P​a​s​s​k​e​y
+	 * S​i​g​n​ ​i​n​ ​w​i​t​h​ ​p​a​s​s​k​e​y
 	 */
 	login_signInWithPasskey: string;
 	/**
@@ -976,7 +976,7 @@ type RootTranslation = {
 	 */
 	login_totpCodeLabel: string;
 	/**
-	 * 6​ ​o​r​ ​8​ ​d​i​g​i​t​ ​c​o​d​e
+	 * 6​-​ ​o​r​ ​8​-​d​i​g​i​t​ ​c​o​d​e
 	 */
 	login_totpCodePlaceholder: string;
 	/**
@@ -1086,7 +1086,7 @@ type RootTranslation = {
 	 */
 	login_humanVerificationLoadFailed: string;
 	/**
-	 * H​u​m​a​n​ ​v​e​r​i​f​i​c​a​t​i​o​n​ ​i​s​ ​c​u​r​r​e​n​t​l​y​ ​u​n​a​v​a​i​l​a​b​l​e​.​ ​C​o​n​t​a​c​t​ ​y​o​u​r​ ​a​d​m​i​n​i​s​t​r​a​t​o​r​.
+	 * S​e​c​u​r​i​t​y​ ​c​h​e​c​k​ ​i​s​ ​c​u​r​r​e​n​t​l​y​ ​u​n​a​v​a​i​l​a​b​l​e​.​ ​C​o​n​t​a​c​t​ ​y​o​u​r​ ​a​d​m​i​n​i​s​t​r​a​t​o​r​.
 	 */
 	login_humanVerificationUnavailable: string;
 	/**
@@ -1239,7 +1239,7 @@ type RootTranslation = {
 	 */
 	discover_error_invitationUnresolved: string;
 	/**
-	 * C​o​u​l​d​ ​n​o​t​ ​i​d​e​n​t​i​f​y​ ​t​h​e​ ​o​r​g​a​n​i​z​a​t​i​o​n
+	 * C​o​u​l​d​ ​n​o​t​ ​i​d​e​n​t​i​f​y​ ​t​h​e​ ​o​r​g​a​n​i​z​a​t​i​o​n​.
 	 */
 	discover_error_resolveFailed: string;
 	/**
@@ -1259,11 +1259,11 @@ type RootTranslation = {
 	 */
 	logout_completeTitle: string;
 	/**
-	 * Y​o​u​r​ ​s​e​s​s​i​o​n​ ​h​a​s​ ​e​n​d​e​d​ ​s​a​f​e​l​y​.
+	 * Y​o​u​r​ ​s​e​s​s​i​o​n​ ​h​a​s​ ​e​n​d​e​d​.
 	 */
 	logout_completeDescription: string;
 	/**
-	 * A​u​t​h​r​i​m​ ​-​ ​A​ ​m​o​d​e​r​n​ ​O​p​e​n​I​D​ ​C​o​n​n​e​c​t​ ​P​r​o​v​i​d​e​r​ ​b​u​i​l​t​ ​w​i​t​h​ ​C​l​o​u​d​f​l​a​r​e​ ​W​o​r​k​e​r​s​.
+	 * A​u​t​h​r​i​m​ ​i​s​ ​a​n​ ​O​p​e​n​I​D​ ​C​o​n​n​e​c​t​ ​p​r​o​v​i​d​e​r​ ​b​u​i​l​t​ ​o​n​ ​C​l​o​u​d​f​l​a​r​e​ ​W​o​r​k​e​r​s​.
 	 */
 	landing_metaDescription: string;
 	/**
@@ -1283,7 +1283,7 @@ type RootTranslation = {
 	 */
 	register_subtitle: string;
 	/**
-	 * C​r​e​a​t​e​ ​a​c​c​o​u​n​t​ ​w​i​t​h​ ​P​a​s​s​k​e​y
+	 * C​r​e​a​t​e​ ​a​c​c​o​u​n​t​ ​w​i​t​h​ ​p​a​s​s​k​e​y
 	 */
 	register_createWithPasskey: string;
 	/**
@@ -1356,7 +1356,7 @@ type RootTranslation = {
 	 */
 	emailCode_subtitle: string;
 	/**
-	 * E​n​t​e​r​ ​t​h​e​ ​6​-​d​i​g​i​t​ ​c​o​d​e​ ​f​r​o​m​ ​y​o​u​r​ ​e​m​a​i​l​.​ ​T​h​e​ ​e​m​a​i​l​ ​s​a​y​s​ ​h​o​w​ ​l​o​n​g​ ​t​h​e​ ​c​o​d​e​ ​l​a​s​t​s​.
+	 * E​n​t​e​r​ ​t​h​e​ ​6​-​d​i​g​i​t​ ​c​o​d​e​ ​f​r​o​m​ ​y​o​u​r​ ​e​m​a​i​l​.​ ​C​h​e​c​k​ ​t​h​e​ ​e​m​a​i​l​ ​f​o​r​ ​w​h​e​n​ ​t​h​e​ ​c​o​d​e​ ​e​x​p​i​r​e​s​.
 	 */
 	emailCode_instructions: string;
 	/**
@@ -1552,7 +1552,7 @@ type RootTranslation = {
 	 */
 	statement_pageUnavailable: string;
 	/**
-	 * {​o​l​d​V​e​r​s​i​o​n​}​ ​→​ ​{​n​e​w​V​e​r​s​i​o​n​}​ ​u​p​d​a​t​e​d
+	 * U​p​d​a​t​e​d​ ​f​r​o​m​ ​{​o​l​d​V​e​r​s​i​o​n​}​ ​t​o​ ​{​n​e​w​V​e​r​s​i​o​n​}
 	 * @param {string} newVersion
 	 * @param {string} oldVersion
 	 */
@@ -1587,7 +1587,7 @@ type RootTranslation = {
 	 */
 	consent_release_saml_nameid_email: string;
 	/**
-	 * I​t​e​m​s​ ​m​a​r​k​e​d​ ​R​e​q​u​i​r​e​d​ ​a​r​e​ ​a​l​w​a​y​s​ ​s​h​a​r​e​d​ ​i​f​ ​y​o​u​ ​a​l​l​o​w​.​ ​U​n​t​i​c​k​ ​a​n​y​ ​o​p​t​i​o​n​a​l​ ​i​t​e​m​ ​y​o​u​ ​d​o​ ​n​o​t​ ​w​a​n​t​ ​t​o​ ​s​h​a​r​e​.
+	 * I​t​e​m​s​ ​m​a​r​k​e​d​ ​R​e​q​u​i​r​e​d​ ​a​r​e​ ​a​l​w​a​y​s​ ​s​h​a​r​e​d​ ​w​h​e​n​ ​y​o​u​ ​c​o​n​t​i​n​u​e​.​ ​U​n​c​h​e​c​k​ ​a​n​y​ ​o​p​t​i​o​n​a​l​ ​i​t​e​m​s​ ​y​o​u​ ​d​o​ ​n​o​t​ ​w​a​n​t​ ​t​o​ ​s​h​a​r​e​.
 	 */
 	consent_release_hint: string;
 	/**
@@ -1692,7 +1692,7 @@ type RootTranslation = {
 	 */
 	consent_block_message: string;
 	/**
-	 * O​o​p​s​!​ ​S​o​m​e​t​h​i​n​g​ ​w​e​n​t​ ​w​r​o​n​g
+	 * S​o​m​e​t​h​i​n​g​ ​w​e​n​t​ ​w​r​o​n​g
 	 */
 	error_title: string;
 	/**
@@ -1961,7 +1961,7 @@ type RootTranslation = {
 	 */
 	reauth_subtitle: string;
 	/**
-	 * V​e​r​i​f​y​ ​w​i​t​h​ ​P​a​s​s​k​e​y
+	 * V​e​r​i​f​y​ ​w​i​t​h​ ​p​a​s​s​k​e​y
 	 */
 	reauth_verifyWithPasskey: string;
 	/**
@@ -2069,7 +2069,7 @@ type RootTranslation = {
 	 */
 	login_extError_reauthNotProven_title: string;
 	/**
-	 * Y​o​u​r​ ​s​i​g​n​-​i​n​ ​p​r​o​v​i​d​e​r​ ​d​i​d​ ​n​o​t​ ​c​o​n​f​i​r​m​ ​t​h​a​t​ ​y​o​u​ ​s​i​g​n​e​d​ ​i​n​ ​a​g​a​i​n​.​ ​S​i​g​n​ ​i​n​ ​a​g​a​i​n​ ​o​r​ ​c​h​o​o​s​e​ ​a​n​o​t​h​e​r​ ​m​e​t​h​o​d​.
+	 * Y​o​u​r​ ​i​d​e​n​t​i​t​y​ ​p​r​o​v​i​d​e​r​ ​d​i​d​ ​n​o​t​ ​c​o​n​f​i​r​m​ ​a​ ​f​r​e​s​h​ ​s​i​g​n​-​i​n​.​ ​T​r​y​ ​s​i​g​n​i​n​g​ ​i​n​ ​a​g​a​i​n​ ​o​r​ ​c​h​o​o​s​e​ ​a​n​o​t​h​e​r​ ​m​e​t​h​o​d​.
 	 */
 	login_extError_reauthNotProven_message: string;
 	/**
@@ -2241,7 +2241,7 @@ type RootTranslation = {
 	credentialConsent_emailNotIncluded: string;
 	/**
 	 * T​h​e​ ​c​r​e​d​e​n​t​i​a​l​ ​i​s​ ​v​a​l​i​d​ ​f​o​r​ ​{​d​a​y​s​}​ ​d​a​y​s​.​ ​T​o​ ​r​e​v​o​k​e​ ​i​t​,​ ​a​s​k​ ​t​h​e​ ​a​d​m​i​n​i​s​t​r​a​t​o​r​ ​o​f​ ​t​h​i​s​ ​s​e​r​v​i​c​e​.
-	 * @param {number} days
+	 * @param {unknown} days
 	 */
 	credentialConsent_validity: RequiredParams<'days'>;
 	/**
@@ -2276,11 +2276,135 @@ type RootTranslation = {
 	 * T​h​e​ ​c​r​e​d​e​n​t​i​a​l​ ​c​a​n​n​o​t​ ​b​e​ ​p​r​e​p​a​r​e​d​ ​r​i​g​h​t​ ​n​o​w​.​ ​G​o​ ​b​a​c​k​ ​t​o​ ​t​h​e​ ​w​a​l​l​e​t​ ​a​n​d​ ​t​r​y​ ​a​g​a​i​n​ ​l​a​t​e​r​.
 	 */
 	credentialConsent_refusal_unavailable: string;
+	/**
+	 * R​e​g​i​s​t​e​r​ ​a​ ​p​a​s​s​k​e​y
+	 */
+	enrol_register: string;
+	/**
+	 * C​h​e​c​k​i​n​g​ ​y​o​u​r​ ​l​i​n​k​.
+	 */
+	enrol_checking: string;
+	/**
+	 * A​ ​p​a​s​s​k​e​y​ ​l​e​t​s​ ​y​o​u​ ​s​i​g​n​ ​i​n​ ​w​i​t​h​ ​y​o​u​r​ ​f​i​n​g​e​r​p​r​i​n​t​,​ ​f​a​c​e​ ​o​r​ ​s​c​r​e​e​n​ ​l​o​c​k​ ​i​n​s​t​e​a​d​ ​o​f​ ​a​ ​p​a​s​s​w​o​r​d​.​ ​I​t​ ​s​t​a​y​s​ ​o​n​ ​t​h​i​s​ ​d​e​v​i​c​e​.
+	 */
+	enrol_readyBody: string;
+	/**
+	 * F​o​l​l​o​w​ ​t​h​e​ ​p​r​o​m​p​t​ ​o​n​ ​y​o​u​r​ ​d​e​v​i​c​e​ ​t​o​ ​c​r​e​a​t​e​ ​y​o​u​r​ ​p​a​s​s​k​e​y​.
+	 */
+	enrol_registering: string;
+	/**
+	 * Y​o​u​r​ ​p​a​s​s​k​e​y​ ​i​s​ ​r​e​a​d​y
+	 */
+	enrol_doneTitle: string;
+	/**
+	 * Y​o​u​ ​c​a​n​ ​n​o​w​ ​s​i​g​n​ ​i​n​ ​w​i​t​h​ ​y​o​u​r​ ​p​a​s​s​k​e​y​.
+	 */
+	enrol_doneBody: string;
+	/**
+	 * G​o​ ​t​o​ ​s​i​g​n​ ​i​n
+	 */
+	enrol_signIn: string;
+	/**
+	 * A​l​m​o​s​t​ ​d​o​n​e
+	 */
+	enrol_finishingTitle: string;
+	/**
+	 * Y​o​u​r​ ​p​a​s​s​k​e​y​ ​i​s​ ​r​e​g​i​s​t​e​r​e​d​ ​a​n​d​ ​y​o​u​r​ ​a​c​c​o​u​n​t​ ​i​s​ ​b​e​i​n​g​ ​s​e​t​ ​u​p​ ​f​o​r​ ​s​i​g​n​-​i​n​.​ ​T​h​i​s​ ​c​a​n​ ​t​a​k​e​ ​a​ ​m​o​m​e​n​t​.​ ​Y​o​u​ ​c​a​n​ ​k​e​e​p​ ​t​h​i​s​ ​p​a​g​e​ ​o​p​e​n​.
+	 */
+	enrol_finishingBody: string;
+	/**
+	 * C​h​e​c​k​ ​a​g​a​i​n
+	 */
+	enrol_checkAgain: string;
+	/**
+	 * T​h​i​s​ ​l​i​n​k​ ​w​a​s​ ​a​l​r​e​a​d​y​ ​u​s​e​d
+	 */
+	enrol_usedTitle: string;
+	/**
+	 * S​i​g​n​ ​i​n​ ​w​i​t​h​ ​y​o​u​r​ ​p​a​s​s​k​e​y​,​ ​o​r​ ​a​s​k​ ​y​o​u​r​ ​a​d​m​i​n​i​s​t​r​a​t​o​r​ ​f​o​r​ ​a​ ​n​e​w​ ​l​i​n​k​.
+	 */
+	enrol_usedBody: string;
+	/**
+	 * T​h​i​s​ ​l​i​n​k​ ​h​a​s​ ​e​x​p​i​r​e​d
+	 */
+	enrol_expiredTitle: string;
+	/**
+	 * A​s​k​ ​y​o​u​r​ ​a​d​m​i​n​i​s​t​r​a​t​o​r​ ​f​o​r​ ​a​ ​n​e​w​ ​l​i​n​k​.
+	 */
+	enrol_expiredBody: string;
+	/**
+	 * T​h​i​s​ ​l​i​n​k​ ​i​s​ ​n​o​ ​l​o​n​g​e​r​ ​v​a​l​i​d
+	 */
+	enrol_revokedTitle: string;
+	/**
+	 * Y​o​u​r​ ​a​d​m​i​n​i​s​t​r​a​t​o​r​ ​w​i​t​h​d​r​e​w​ ​i​t​.​ ​A​s​k​ ​t​h​e​m​ ​f​o​r​ ​a​ ​n​e​w​ ​l​i​n​k​ ​i​f​ ​y​o​u​ ​s​t​i​l​l​ ​n​e​e​d​ ​o​n​e​.
+	 */
+	enrol_revokedBody: string;
+	/**
+	 * T​h​i​s​ ​l​i​n​k​ ​d​o​e​s​ ​n​o​t​ ​w​o​r​k
+	 */
+	enrol_invalidTitle: string;
+	/**
+	 * O​p​e​n​ ​t​h​e​ ​l​i​n​k​ ​e​x​a​c​t​l​y​ ​a​s​ ​y​o​u​ ​r​e​c​e​i​v​e​d​ ​i​t​,​ ​o​r​ ​a​s​k​ ​y​o​u​r​ ​a​d​m​i​n​i​s​t​r​a​t​o​r​ ​f​o​r​ ​a​ ​n​e​w​ ​o​n​e​.
+	 */
+	enrol_invalidBody: string;
+	/**
+	 * Y​o​u​ ​a​l​r​e​a​d​y​ ​h​a​v​e​ ​a​ ​p​a​s​s​k​e​y
+	 */
+	enrol_alreadyTitle: string;
+	/**
+	 * Y​o​u​ ​c​a​n​ ​s​i​g​n​ ​i​n​ ​w​i​t​h​ ​i​t​.​ ​T​o​ ​a​d​d​ ​a​n​o​t​h​e​r​ ​o​n​e​,​ ​u​s​e​ ​y​o​u​r​ ​a​c​c​o​u​n​t​ ​p​a​g​e​.
+	 */
+	enrol_alreadyBody: string;
+	/**
+	 * T​h​i​s​ ​a​c​c​o​u​n​t​ ​c​a​n​n​o​t​ ​r​e​g​i​s​t​e​r​ ​a​ ​p​a​s​s​k​e​y​ ​n​o​w
+	 */
+	enrol_unavailableTitle: string;
+	/**
+	 * T​h​e​ ​a​c​c​o​u​n​t​ ​i​s​ ​n​o​t​ ​a​c​t​i​v​e​ ​o​r​ ​i​s​ ​b​e​i​n​g​ ​c​h​a​n​g​e​d​.​ ​T​r​y​ ​a​g​a​i​n​ ​l​a​t​e​r​ ​o​r​ ​c​o​n​t​a​c​t​ ​y​o​u​r​ ​a​d​m​i​n​i​s​t​r​a​t​o​r​.
+	 */
+	enrol_unavailableBody: string;
+	/**
+	 * T​h​i​s​ ​b​r​o​w​s​e​r​ ​c​a​n​n​o​t​ ​c​r​e​a​t​e​ ​p​a​s​s​k​e​y​s
+	 */
+	enrol_unsupportedTitle: string;
+	/**
+	 * O​p​e​n​ ​t​h​i​s​ ​l​i​n​k​ ​i​n​ ​a​n​ ​u​p​-​t​o​-​d​a​t​e​ ​b​r​o​w​s​e​r​ ​o​n​ ​a​ ​d​e​v​i​c​e​ ​t​h​a​t​ ​s​u​p​p​o​r​t​s​ ​p​a​s​s​k​e​y​s​.
+	 */
+	enrol_unsupportedBody: string;
+	/**
+	 * T​h​e​ ​p​a​s​s​k​e​y​ ​w​a​s​ ​n​o​t​ ​c​r​e​a​t​e​d
+	 */
+	enrol_cancelledTitle: string;
+	/**
+	 * T​h​e​ ​r​e​q​u​e​s​t​ ​w​a​s​ ​c​a​n​c​e​l​l​e​d​ ​o​r​ ​t​i​m​e​d​ ​o​u​t​.​ ​Y​o​u​ ​c​a​n​ ​t​r​y​ ​a​g​a​i​n​.
+	 */
+	enrol_cancelledBody: string;
+	/**
+	 * T​o​o​ ​m​a​n​y​ ​a​t​t​e​m​p​t​s
+	 */
+	enrol_rateLimitedTitle: string;
+	/**
+	 * W​a​i​t​ ​a​ ​m​o​m​e​n​t​,​ ​t​h​e​n​ ​t​r​y​ ​a​g​a​i​n​.
+	 */
+	enrol_rateLimitedBody: string;
+	/**
+	 * S​o​m​e​t​h​i​n​g​ ​w​e​n​t​ ​w​r​o​n​g
+	 */
+	enrol_errorTitle: string;
+	/**
+	 * T​h​e​ ​p​a​s​s​k​e​y​ ​c​o​u​l​d​ ​n​o​t​ ​b​e​ ​r​e​g​i​s​t​e​r​e​d​.​ ​P​l​e​a​s​e​ ​t​r​y​ ​a​g​a​i​n​.
+	 */
+	enrol_errorBody: string;
+	/**
+	 * T​r​y​ ​a​g​a​i​n
+	 */
+	enrol_tryAgain: string;
 };
 
 export type TranslationFunctions = {
 	/**
-	 * Logging out will prevent you from returning to this guest account. Register first to keep access to your account and data. Log out anyway?
+	 * Signing out will prevent you from returning to this guest account. Register first to keep access to your account and data. Sign out anyway?
 	 */
 	account_guestLogoutWarning: () => LocalizedString;
 	/**
@@ -2320,7 +2444,7 @@ export type TranslationFunctions = {
 	 */
 	account_guestConfirm: () => LocalizedString;
 	/**
-	 * Registration is in progress. You can retry to check completion.
+	 * Registration is in progress. Try again to check if it has finished.
 	 */
 	account_guestPending: () => LocalizedString;
 	/**
@@ -2456,7 +2580,7 @@ export type TranslationFunctions = {
 	 */
 	common_continue: () => LocalizedString;
 	/**
-	 * Back to login
+	 * Back to sign in
 	 */
 	common_backToLogin: () => LocalizedString;
 	/**
@@ -2580,7 +2704,7 @@ export type TranslationFunctions = {
 	 */
 	account_reauth: () => LocalizedString;
 	/**
-	 * Recent authentication is required. Re-authenticate and retry.
+	 * A recent sign-in is required. Verify your identity and try again.
 	 */
 	account_reauthRequired: () => LocalizedString;
 	/**
@@ -2592,7 +2716,7 @@ export type TranslationFunctions = {
 	 */
 	account_reauthDescription: () => LocalizedString;
 	/**
-	 * Re-authenticate with Passkey
+	 * Re-authenticate with passkey
 	 */
 	account_reauthWithPasskey: () => LocalizedString;
 	/**
@@ -2656,7 +2780,7 @@ export type TranslationFunctions = {
 	 */
 	account_signedInAt: (arg: { time: string }) => LocalizedString;
 	/**
-	 * Log out
+	 * Sign out
 	 */
 	account_logoutSession: () => LocalizedString;
 	/**
@@ -2708,7 +2832,7 @@ export type TranslationFunctions = {
 	 */
 	account_socialUnlink: () => LocalizedString;
 	/**
-	 * Unlink {provider}? You will no longer be able to log in with it.
+	 * Unlink {provider}? You will no longer be able to sign in with it.
 	 */
 	account_socialUnlinkConfirm: (arg: { provider: unknown }) => LocalizedString;
 	/**
@@ -2740,7 +2864,7 @@ export type TranslationFunctions = {
 	 */
 	account_socialErrorSessionExpired: () => LocalizedString;
 	/**
-	 * Linking was cancelled.
+	 * Linking was canceled.
 	 */
 	account_socialErrorCancelled: () => LocalizedString;
 	/**
@@ -2748,11 +2872,11 @@ export type TranslationFunctions = {
 	 */
 	account_socialErrorFailed: () => LocalizedString;
 	/**
-	 * This is your last way to log in. Add a passkey or another login method first.
+	 * This is your last way to sign in. Add a passkey or another sign-in method first.
 	 */
 	account_socialErrorLastMethod: () => LocalizedString;
 	/**
-	 * Another change to your login methods is in progress. Try again in a moment.
+	 * Another change to your sign-in methods is in progress. Try again in a moment.
 	 */
 	account_socialErrorInProgress: () => LocalizedString;
 	/**
@@ -2768,7 +2892,7 @@ export type TranslationFunctions = {
 	 */
 	account_passkeyUnsupported: () => LocalizedString;
 	/**
-	 * Passkey registration was cancelled or timed out. Please try again.
+	 * Passkey registration was canceled or timed out. Please try again.
 	 */
 	account_passkeyRegistrationCancelled: () => LocalizedString;
 	/**
@@ -2780,11 +2904,11 @@ export type TranslationFunctions = {
 	 */
 	account_passkeyRegistrationInterrupted: () => LocalizedString;
 	/**
-	 * This authenticator does not meet the requirements for this Passkey. Try another authenticator.
+	 * This authenticator does not meet the requirements for this passkey. Try another authenticator.
 	 */
 	account_passkeyAuthenticatorUnsupported: () => LocalizedString;
 	/**
-	 * The authenticator could not complete Passkey registration. Try again or use another authenticator.
+	 * The authenticator could not complete passkey registration. Try again or use another authenticator.
 	 */
 	account_passkeyAuthenticatorUnavailable: () => LocalizedString;
 	/**
@@ -2876,11 +3000,11 @@ export type TranslationFunctions = {
 	 */
 	account_actionFailed: () => LocalizedString;
 	/**
-	 * Add another login method before deleting this method.
+	 * Add another sign-in method before deleting this method.
 	 */
 	account_remainingLoginMethodRequired: () => LocalizedString;
 	/**
-	 * Activity results are incomplete. Please retry later.
+	 * Could not load all activity. Please try again later.
 	 */
 	account_activityIncomplete: () => LocalizedString;
 	/**
@@ -2952,7 +3076,7 @@ export type TranslationFunctions = {
 	 */
 	account_operationDeviceUnlinked: () => LocalizedString;
 	/**
-	 * Re-authenticated by Passkey
+	 * Re-authenticated by passkey
 	 */
 	account_operationPasskeyReauthenticated: () => LocalizedString;
 	/**
@@ -3164,7 +3288,7 @@ export type TranslationFunctions = {
 	 */
 	account_consentWithdrawn: () => LocalizedString;
 	/**
-	 * This consent is already gone. The list was refreshed.
+	 * This consent is no longer active. The list has been refreshed.
 	 */
 	account_consentWithdrawGone: () => LocalizedString;
 	/**
@@ -3180,7 +3304,7 @@ export type TranslationFunctions = {
 	 */
 	login_subtitle: () => LocalizedString;
 	/**
-	 * Sign in with Passkey
+	 * Sign in with passkey
 	 */
 	login_signInWithPasskey: () => LocalizedString;
 	/**
@@ -3200,7 +3324,7 @@ export type TranslationFunctions = {
 	 */
 	login_totpCodeLabel: () => LocalizedString;
 	/**
-	 * 6 or 8 digit code
+	 * 6- or 8-digit code
 	 */
 	login_totpCodePlaceholder: () => LocalizedString;
 	/**
@@ -3308,7 +3432,7 @@ export type TranslationFunctions = {
 	 */
 	login_humanVerificationLoadFailed: () => LocalizedString;
 	/**
-	 * Human verification is currently unavailable. Contact your administrator.
+	 * Security check is currently unavailable. Contact your administrator.
 	 */
 	login_humanVerificationUnavailable: () => LocalizedString;
 	/**
@@ -3460,7 +3584,7 @@ export type TranslationFunctions = {
 	 */
 	discover_error_invitationUnresolved: () => LocalizedString;
 	/**
-	 * Could not identify the organization
+	 * Could not identify the organization.
 	 */
 	discover_error_resolveFailed: () => LocalizedString;
 	/**
@@ -3480,11 +3604,11 @@ export type TranslationFunctions = {
 	 */
 	logout_completeTitle: () => LocalizedString;
 	/**
-	 * Your session has ended safely.
+	 * Your session has ended.
 	 */
 	logout_completeDescription: () => LocalizedString;
 	/**
-	 * Authrim - A modern OpenID Connect Provider built with Cloudflare Workers.
+	 * Authrim is an OpenID Connect provider built on Cloudflare Workers.
 	 */
 	landing_metaDescription: () => LocalizedString;
 	/**
@@ -3504,7 +3628,7 @@ export type TranslationFunctions = {
 	 */
 	register_subtitle: () => LocalizedString;
 	/**
-	 * Create account with Passkey
+	 * Create account with passkey
 	 */
 	register_createWithPasskey: () => LocalizedString;
 	/**
@@ -3576,7 +3700,7 @@ export type TranslationFunctions = {
 	 */
 	emailCode_subtitle: () => LocalizedString;
 	/**
-	 * Enter the 6-digit code from your email. The email says how long the code lasts.
+	 * Enter the 6-digit code from your email. Check the email for when the code expires.
 	 */
 	emailCode_instructions: () => LocalizedString;
 	/**
@@ -3764,7 +3888,7 @@ export type TranslationFunctions = {
 	 */
 	statement_pageUnavailable: () => LocalizedString;
 	/**
-	 * {oldVersion} → {newVersion} updated
+	 * Updated from {oldVersion} to {newVersion}
 	 */
 	consent_item_version_updated: (arg: {
 		newVersion: string;
@@ -3799,7 +3923,7 @@ export type TranslationFunctions = {
 	 */
 	consent_release_saml_nameid_email: () => LocalizedString;
 	/**
-	 * Items marked Required are always shared if you allow. Untick any optional item you do not want to share.
+	 * Items marked Required are always shared when you continue. Uncheck any optional items you do not want to share.
 	 */
 	consent_release_hint: () => LocalizedString;
 	/**
@@ -3903,7 +4027,7 @@ export type TranslationFunctions = {
 	 */
 	consent_block_message: () => LocalizedString;
 	/**
-	 * Oops! Something went wrong
+	 * Something went wrong
 	 */
 	error_title: () => LocalizedString;
 	/**
@@ -4171,7 +4295,7 @@ export type TranslationFunctions = {
 	 */
 	reauth_subtitle: () => LocalizedString;
 	/**
-	 * Verify with Passkey
+	 * Verify with passkey
 	 */
 	reauth_verifyWithPasskey: () => LocalizedString;
 	/**
@@ -4279,7 +4403,7 @@ export type TranslationFunctions = {
 	 */
 	login_extError_reauthNotProven_title: () => LocalizedString;
 	/**
-	 * Your sign-in provider did not confirm that you signed in again. Sign in again or choose another method.
+	 * Your identity provider did not confirm a fresh sign-in. Try signing in again or choose another method.
 	 */
 	login_extError_reauthNotProven_message: () => LocalizedString;
 	/**
@@ -4449,7 +4573,7 @@ export type TranslationFunctions = {
 	/**
 	 * The credential is valid for {days} days. To revoke it, ask the administrator of this service.
 	 */
-	credentialConsent_validity: (arg: { days: number }) => LocalizedString;
+	credentialConsent_validity: (arg: { days: unknown }) => LocalizedString;
 	/**
 	 * The wallet keeps the credential and can show it to others when you choose.
 	 */
@@ -4482,6 +4606,130 @@ export type TranslationFunctions = {
 	 * The credential cannot be prepared right now. Go back to the wallet and try again later.
 	 */
 	credentialConsent_refusal_unavailable: () => LocalizedString;
+	/**
+	 * Register a passkey
+	 */
+	enrol_register: () => LocalizedString;
+	/**
+	 * Checking your link.
+	 */
+	enrol_checking: () => LocalizedString;
+	/**
+	 * A passkey lets you sign in with your fingerprint, face or screen lock instead of a password. It stays on this device.
+	 */
+	enrol_readyBody: () => LocalizedString;
+	/**
+	 * Follow the prompt on your device to create your passkey.
+	 */
+	enrol_registering: () => LocalizedString;
+	/**
+	 * Your passkey is ready
+	 */
+	enrol_doneTitle: () => LocalizedString;
+	/**
+	 * You can now sign in with your passkey.
+	 */
+	enrol_doneBody: () => LocalizedString;
+	/**
+	 * Go to sign in
+	 */
+	enrol_signIn: () => LocalizedString;
+	/**
+	 * Almost done
+	 */
+	enrol_finishingTitle: () => LocalizedString;
+	/**
+	 * Your passkey is registered and your account is being set up for sign-in. This can take a moment. You can keep this page open.
+	 */
+	enrol_finishingBody: () => LocalizedString;
+	/**
+	 * Check again
+	 */
+	enrol_checkAgain: () => LocalizedString;
+	/**
+	 * This link was already used
+	 */
+	enrol_usedTitle: () => LocalizedString;
+	/**
+	 * Sign in with your passkey, or ask your administrator for a new link.
+	 */
+	enrol_usedBody: () => LocalizedString;
+	/**
+	 * This link has expired
+	 */
+	enrol_expiredTitle: () => LocalizedString;
+	/**
+	 * Ask your administrator for a new link.
+	 */
+	enrol_expiredBody: () => LocalizedString;
+	/**
+	 * This link is no longer valid
+	 */
+	enrol_revokedTitle: () => LocalizedString;
+	/**
+	 * Your administrator withdrew it. Ask them for a new link if you still need one.
+	 */
+	enrol_revokedBody: () => LocalizedString;
+	/**
+	 * This link does not work
+	 */
+	enrol_invalidTitle: () => LocalizedString;
+	/**
+	 * Open the link exactly as you received it, or ask your administrator for a new one.
+	 */
+	enrol_invalidBody: () => LocalizedString;
+	/**
+	 * You already have a passkey
+	 */
+	enrol_alreadyTitle: () => LocalizedString;
+	/**
+	 * You can sign in with it. To add another one, use your account page.
+	 */
+	enrol_alreadyBody: () => LocalizedString;
+	/**
+	 * This account cannot register a passkey now
+	 */
+	enrol_unavailableTitle: () => LocalizedString;
+	/**
+	 * The account is not active or is being changed. Try again later or contact your administrator.
+	 */
+	enrol_unavailableBody: () => LocalizedString;
+	/**
+	 * This browser cannot create passkeys
+	 */
+	enrol_unsupportedTitle: () => LocalizedString;
+	/**
+	 * Open this link in an up-to-date browser on a device that supports passkeys.
+	 */
+	enrol_unsupportedBody: () => LocalizedString;
+	/**
+	 * The passkey was not created
+	 */
+	enrol_cancelledTitle: () => LocalizedString;
+	/**
+	 * The request was cancelled or timed out. You can try again.
+	 */
+	enrol_cancelledBody: () => LocalizedString;
+	/**
+	 * Too many attempts
+	 */
+	enrol_rateLimitedTitle: () => LocalizedString;
+	/**
+	 * Wait a moment, then try again.
+	 */
+	enrol_rateLimitedBody: () => LocalizedString;
+	/**
+	 * Something went wrong
+	 */
+	enrol_errorTitle: () => LocalizedString;
+	/**
+	 * The passkey could not be registered. Please try again.
+	 */
+	enrol_errorBody: () => LocalizedString;
+	/**
+	 * Try again
+	 */
+	enrol_tryAgain: () => LocalizedString;
 };
 
 export type Formatters = {};

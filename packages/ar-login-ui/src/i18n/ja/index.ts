@@ -647,7 +647,44 @@ const ja = {
 	credentialConsent_refusal_claims_changed:
 		'画面を開いている間に登録情報が変わりました。ウォレットに戻り、最初からやり直して最新の内容を確認してください。',
 	credentialConsent_refusal_unavailable:
-		'現在クレデンシャルを準備できません。ウォレットに戻り、しばらくしてからもう一度お試しください。'
+		'現在クレデンシャルを準備できません。ウォレットに戻り、しばらくしてからもう一度お試しください。',
+	enrol_register: 'パスキーを登録する',
+	enrol_checking: 'リンクを確認しています。',
+	enrol_readyBody:
+		'パスキーを使うと、パスワードの代わりに指紋・顔認証・画面ロックでサインインできます。パスキーはこの端末に保存されます。',
+	enrol_registering: 'お使いの端末の案内に従って、パスキーを作成してください。',
+	enrol_doneTitle: 'パスキーを登録しました',
+	enrol_doneBody: 'パスキーでサインインできます。',
+	enrol_signIn: 'サインインへ進む',
+	enrol_finishingTitle: 'もう少しで完了です',
+	enrol_finishingBody:
+		'パスキーを登録しました。アカウントをサインインできる状態に準備しています。少し時間がかかることがあります。このページは開いたままにしてください。',
+	enrol_checkAgain: 'もう一度確認する',
+	enrol_usedTitle: 'このリンクは使用済みです',
+	enrol_usedBody: 'パスキーでサインインするか、管理者に新しいリンクを依頼してください。',
+	enrol_expiredTitle: 'このリンクは有効期限が切れています',
+	enrol_expiredBody: '管理者に新しいリンクを依頼してください。',
+	enrol_revokedTitle: 'このリンクは無効になりました',
+	enrol_revokedBody:
+		'管理者が取り消しました。まだ必要な場合は、管理者に新しいリンクを依頼してください。',
+	enrol_invalidTitle: 'このリンクは使用できません',
+	enrol_invalidBody: '受け取ったリンクをそのまま開くか、管理者に新しいリンクを依頼してください。',
+	enrol_alreadyTitle: 'すでにパスキーがあります',
+	enrol_alreadyBody:
+		'そのパスキーでサインインできます。別のパスキーを追加するには、アカウントページを使ってください。',
+	enrol_unavailableTitle: '現在このアカウントにパスキーを登録できません',
+	enrol_unavailableBody:
+		'アカウントが有効でないか、変更中です。しばらくしてからもう一度お試しいただくか、管理者に連絡してください。',
+	enrol_unsupportedTitle: 'このブラウザーではパスキーを作成できません',
+	enrol_unsupportedBody:
+		'パスキーに対応した端末で、最新のブラウザーからこのリンクを開いてください。',
+	enrol_cancelledTitle: 'パスキーは作成されませんでした',
+	enrol_cancelledBody: '操作が取り消されたか、時間切れになりました。もう一度お試しください。',
+	enrol_rateLimitedTitle: '試行回数が多すぎます',
+	enrol_rateLimitedBody: 'しばらく待ってから、もう一度お試しください。',
+	enrol_errorTitle: '問題が発生しました',
+	enrol_errorBody: 'パスキーを登録できませんでした。もう一度お試しください。',
+	enrol_tryAgain: 'もう一度試す'
 } satisfies Translation;
 
 export default ja;

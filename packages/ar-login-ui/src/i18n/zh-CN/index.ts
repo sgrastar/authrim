@@ -399,7 +399,39 @@ const zhCN = createTranslation({
 	credentialConsent_refusal_claims_changed:
 		'Your details changed while this screen was open. Go back to the wallet and start again to see the current details.',
 	credentialConsent_refusal_unavailable:
-		'The credential cannot be prepared right now. Go back to the wallet and try again later.'
+		'The credential cannot be prepared right now. Go back to the wallet and try again later.',
+	enrol_register: '注册通行密钥',
+	enrol_checking: '正在检查您的链接。',
+	enrol_readyBody: '通行密钥让您无需密码，用指纹、面容或屏幕锁即可登录。它保存在这台设备上。',
+	enrol_registering: '请按设备上的提示创建通行密钥。',
+	enrol_doneTitle: '您的通行密钥已就绪',
+	enrol_doneBody: '现在可以使用通行密钥登录了。',
+	enrol_signIn: '前往登录',
+	enrol_finishingTitle: '即将完成',
+	enrol_finishingBody:
+		'您的通行密钥已注册，账户正在为登录做准备。这可能需要一点时间，您可以保持此页面打开。',
+	enrol_checkAgain: '重新检查',
+	enrol_usedTitle: '此链接已被使用',
+	enrol_usedBody: '请使用通行密钥登录，或向管理员索取新链接。',
+	enrol_expiredTitle: '此链接已过期',
+	enrol_expiredBody: '请向管理员索取新链接。',
+	enrol_revokedTitle: '此链接已失效',
+	enrol_revokedBody: '管理员已撤销该链接。如仍需要，请向管理员索取新链接。',
+	enrol_invalidTitle: '此链接无法使用',
+	enrol_invalidBody: '请按收到时的原样打开链接，或向管理员索取新链接。',
+	enrol_alreadyTitle: '您已经有通行密钥',
+	enrol_alreadyBody: '您可以用它登录。如需添加其他通行密钥，请前往账户页面。',
+	enrol_unavailableTitle: '此账户目前无法注册通行密钥',
+	enrol_unavailableBody: '账户未启用或正在变更。请稍后再试，或联系管理员。',
+	enrol_unsupportedTitle: '此浏览器无法创建通行密钥',
+	enrol_unsupportedBody: '请在支持通行密钥的设备上，用最新版浏览器打开此链接。',
+	enrol_cancelledTitle: '未创建通行密钥',
+	enrol_cancelledBody: '请求已取消或已超时。您可以重试。',
+	enrol_rateLimitedTitle: '尝试次数过多',
+	enrol_rateLimitedBody: '请稍候再试。',
+	enrol_errorTitle: '出了点问题',
+	enrol_errorBody: '无法注册通行密钥。请重试。',
+	enrol_tryAgain: '重试'
 });
 
 export default zhCN;

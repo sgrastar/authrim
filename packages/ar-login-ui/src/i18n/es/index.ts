@@ -447,7 +447,43 @@ const es = createTranslation({
 	credentialConsent_refusal_claims_changed:
 		'Your details changed while this screen was open. Go back to the wallet and start again to see the current details.',
 	credentialConsent_refusal_unavailable:
-		'The credential cannot be prepared right now. Go back to the wallet and try again later.'
+		'The credential cannot be prepared right now. Go back to the wallet and try again later.',
+	enrol_register: 'Registrar una llave de acceso',
+	enrol_checking: 'Comprobando tu enlace.',
+	enrol_readyBody:
+		'Una llave de acceso te permite iniciar sesión con tu huella, tu rostro o el bloqueo de pantalla en lugar de una contraseña. Se queda en este dispositivo.',
+	enrol_registering: 'Sigue las indicaciones de tu dispositivo para crear tu llave de acceso.',
+	enrol_doneTitle: 'Tu llave de acceso está lista',
+	enrol_doneBody: 'Ya puedes iniciar sesión con tu llave de acceso.',
+	enrol_signIn: 'Ir a iniciar sesión',
+	enrol_finishingTitle: 'Casi listo',
+	enrol_finishingBody:
+		'Tu llave de acceso está registrada y tu cuenta se está preparando para iniciar sesión. Puede tardar un momento. Puedes dejar esta página abierta.',
+	enrol_checkAgain: 'Comprobar de nuevo',
+	enrol_usedTitle: 'Este enlace ya se usó',
+	enrol_usedBody: 'Inicia sesión con tu llave de acceso o pide un enlace nuevo a tu administrador.',
+	enrol_expiredTitle: 'Este enlace ha caducado',
+	enrol_expiredBody: 'Pide un enlace nuevo a tu administrador.',
+	enrol_revokedTitle: 'Este enlace ya no es válido',
+	enrol_revokedBody: 'Tu administrador lo retiró. Pídele un enlace nuevo si aún lo necesitas.',
+	enrol_invalidTitle: 'Este enlace no funciona',
+	enrol_invalidBody: 'Abre el enlace tal como lo recibiste o pide uno nuevo a tu administrador.',
+	enrol_alreadyTitle: 'Ya tienes una llave de acceso',
+	enrol_alreadyBody:
+		'Puedes iniciar sesión con ella. Para añadir otra, usa la página de tu cuenta.',
+	enrol_unavailableTitle: 'Esta cuenta no puede registrar una llave de acceso ahora',
+	enrol_unavailableBody:
+		'La cuenta no está activa o se está modificando. Inténtalo más tarde o contacta con tu administrador.',
+	enrol_unsupportedTitle: 'Este navegador no puede crear llaves de acceso',
+	enrol_unsupportedBody:
+		'Abre este enlace en un navegador actualizado, en un dispositivo compatible con llaves de acceso.',
+	enrol_cancelledTitle: 'No se creó la llave de acceso',
+	enrol_cancelledBody: 'La solicitud se canceló o caducó. Puedes intentarlo de nuevo.',
+	enrol_rateLimitedTitle: 'Demasiados intentos',
+	enrol_rateLimitedBody: 'Espera un momento y vuelve a intentarlo.',
+	enrol_errorTitle: 'Algo salió mal',
+	enrol_errorBody: 'No se pudo registrar la llave de acceso. Inténtalo de nuevo.',
+	enrol_tryAgain: 'Intentar de nuevo'
 });
 
 export default es;

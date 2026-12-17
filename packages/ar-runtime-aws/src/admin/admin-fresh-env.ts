@@ -6,8 +6,15 @@
  * restored tenant's Env would have contributed is supplied as follows; nothing else is present:
  *
  * - `DEFAULT_TENANT_ID`: the platform tenant `default` (the row the Core baseline seeds).
- * - `ISSUER_URL`, `UI_URL`: absent. There is no tenant issuer or login UI: the WebAuthn origin
- *   check then allows the console's origin (`ADMIN_UI_URL`) alone.
+ * - `ISSUER_URL`: absent. The administrator WebAuthn origin check then allows the console's origin
+ *   (`ADMIN_UI_URL`) alone.
+ * - `UI_URL`: the login UI's origin (the manifest's `oidc` block `loginUiOrigin`) where the
+ *   environment has one, absent otherwise, with `LOGIN_UI_EXECUTION_HOST_MODE` `dedicated`. A
+ *   passkey enrolment link is issued for the tenant's login origin (resolveTenantLoginOrigin):
+ *   with no BASE_DOMAIN and no ISSUER_URL, that mode is what makes it UI_URL, which is
+ *   `loginUiOrigin` whether the login UI has its own host or shares the issuer's, the same origin
+ *   the tenant Env resolves. Without them issuing a link answers 503 `login_ui_unavailable`. The
+ *   administrator WebAuthn origin check reads neither.
  * - `SETTINGS`: the Admin database's canonical settings documents (`settings_documents`), read
  *   through the restricted Admin runtime connection on every call (admin-settings-store.ts). A
  *   setting with no saved document takes its code default, the secure option; nothing can be
@@ -140,6 +147,21 @@ export interface CreateAwsFreshAdminEnvInput {
    * given by no other.
    */
   tombstoneHmacKeyring?: string;
+  /** The login UI's origin (`UI_URL`), where the environment has a sign-in side. */
+  loginUiOrigin?: string;
+}
+
+/** An `https` origin and nothing else (no path, query, fragment or credentials). */
+function loginUiOriginOf(value: string): string {
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    throw new Error('aws_fresh_admin_env_invalid');
+  }
+  if (url.protocol !== 'https:' || url.origin !== value)
+    throw new Error('aws_fresh_admin_env_invalid');
+  return url.origin;
 }
 
 /**
@@ -225,30 +247,40 @@ export function createAwsFreshAdminEnv(input: CreateAwsFreshAdminEnvInput): Env 
     AUTH_RUNTIME_PORTS: input.auth,
     AUDIT_RUNTIME_PORTS: input.audit,
   } satisfies Record<(typeof AWS_FRESH_ADMIN_BASE_KEYS)[number], unknown>;
-  return composeAwsAdminEnv(base, {
-    tenantId: PLATFORM_TENANT_ID,
-    config: input.config,
-    databases: input.databases,
-    dataPorts: createAwsRuntimeDataPorts([
-      platformInventory(input, input.databases.core, writesUsers),
-    ]),
-    state: input.state,
-    loggingCursorHmacSecret: input.loggingCursorHmacSecret,
-    audit: input.audit,
-    // Under `m5_users` Control also allocates account routes (stateless: the creation operation's
-    // saved publication is the durable record).
-    ...(control
-      ? {
-          control: writesUsers
-            ? {
-                ...control,
-                ...createAwsSingleStoreAccountAllocation({ tenantId: PLATFORM_TENANT_ID }),
-              }
-            : control,
-        }
-      : {}),
-    ...(input.auditStore ? { auditStore: input.auditStore } : {}),
-  });
+  const login =
+    input.loginUiOrigin === undefined
+      ? {}
+      : {
+          UI_URL: loginUiOriginOf(input.loginUiOrigin),
+          LOGIN_UI_EXECUTION_HOST_MODE: 'dedicated' as const,
+        };
+  return composeAwsAdminEnv(
+    { ...base, ...login },
+    {
+      tenantId: PLATFORM_TENANT_ID,
+      config: input.config,
+      databases: input.databases,
+      dataPorts: createAwsRuntimeDataPorts([
+        platformInventory(input, input.databases.core, writesUsers),
+      ]),
+      state: input.state,
+      loggingCursorHmacSecret: input.loggingCursorHmacSecret,
+      audit: input.audit,
+      // Under `m5_users` Control also allocates account routes (stateless: the creation operation's
+      // saved publication is the durable record).
+      ...(control
+        ? {
+            control: writesUsers
+              ? {
+                  ...control,
+                  ...createAwsSingleStoreAccountAllocation({ tenantId: PLATFORM_TENANT_ID }),
+                }
+              : control,
+          }
+        : {}),
+      ...(input.auditStore ? { auditStore: input.auditStore } : {}),
+    }
+  );
 }
 
 /**
@@ -698,6 +730,8 @@ export interface CreateAwsFreshAdminRuntimeInput {
   loggingCursorHmacSecret: string;
   /** The deployment secret's admin audit log store, where the environment has one. */
   adminAuditLogStore?: AwsAdminAuditLogStore;
+  /** The login UI's origin (the manifest's `oidc` block), where the environment has one. */
+  loginUiOrigin?: string;
   /** The state database's AWS runtime schema check (assertAwsRuntimeSchemaReady). */
   assertStateReady(this: void): Promise<void>;
   /** Test seam; production uses the bounded int8-as-number adapter. */
@@ -817,6 +851,7 @@ export function createAwsFreshAdminRuntime(
       lookupReadKeys: input.lookupReadKeys,
       loggingCursorHmacSecret: input.loggingCursorHmacSecret,
       ...(input.adminAuditLogStore ? { auditStore: input.adminAuditLogStore } : {}),
+      ...(input.loginUiOrigin !== undefined ? { loginUiOrigin: input.loginUiOrigin } : {}),
       // Given to the profile that writes users only (its composition refuses it otherwise).
       ...(AWS_ADMIN_API_PROFILE_WRITES_PII[config.profile] && input.tombstoneHmacKeyring
         ? { tombstoneHmacKeyring: input.tombstoneHmacKeyring }

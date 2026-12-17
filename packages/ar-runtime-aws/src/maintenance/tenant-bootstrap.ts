@@ -7,7 +7,7 @@
  *   other value later), creates its signing keys, writes its settings, its login client with the
  *   approved origin and its region shard document (tenant-bootstrap-writes.ts), assigns the
  *   passkey-only login Flow while the baseline's is still assigned (tenant-bootstrap-login-flow.ts),
- *   re-applies the rights of its two SELECT-only roles, then checks its readiness exactly as the
+ *   re-applies the rights of its own roles, then checks its readiness exactly as the
  *   serving runtime does, through those roles and the job's own KMS client. Only then is the phase
  *   moved to `prepared`. A failure leaves the phase as it was and is reported by its code.
  * - `tenant-enable`: from `prepared` only (`aws_tenant_bootstrap_incomplete` otherwise), after a
@@ -61,6 +61,8 @@ import {
   tenantCoreEndUserGrantStatements,
   adminSettingsReaderGrantStatements,
   tenantPiiEndUserGrantStatements,
+  tenantCorePublicationGrantStatements,
+  tenantLookupPublicationGrantStatements,
   type MaintenanceTenantRuntimeReaders,
 } from './database';
 import { createMaintenanceCoreAdapter, initializeSigningKeys } from './signing-keys';
@@ -174,7 +176,7 @@ export function parseTenantBootstrapActionInput(
 export interface TenantBootstrapContext extends TenantBootstrapWriteContext {
   /** The job's KMS data key port (sealing new signing-key state). */
   signingKeyDataKeys: KeyStateDataKeyPort;
-  /** Re-apply the SELECT-only rights of the tenant runtime's two roles. */
+  /** Re-apply the rights of the tenant runtime's roles. */
   reapplyReaderGrants(this: void): Promise<void>;
   /** The tenant runtime's readiness for `deployment`; throws a TenantReadinessError. */
   assertTenantReady(this: void, deployment: TenantRuntimeBootstrapDeployment): Promise<void>;
@@ -457,10 +459,11 @@ export function tenantAdminAuditLogEnv(
 
 export interface OpenTenantBootstrapInput {
   tenantId: string;
-  /** Owner connection strings (`<prefix>_core`, `<prefix>_admin`, `<prefix>_pii`). */
+  /** Owner connection strings (`<prefix>_core`, `<prefix>_admin`, `<prefix>_pii`, `<prefix>_lookup`). */
   coreOwnerUrl: string;
   adminOwnerUrl: string;
   piiOwnerUrl: string;
+  lookupOwnerUrl: string;
   readers: MaintenanceTenantRuntimeReaders;
   runtime: Pick<AwsSamlDeploymentSecrets, 'stateDatabaseUrl' | 'flowHmacSecret' | 'lookupReadKeys'>;
   adminAuditLogStore: AwsAdminAuditLogStore;
@@ -475,7 +478,7 @@ export interface OpenTenantBootstrapInput {
 
 /**
  * The context of a tenant action over the job's own connections: the two owners for writes, the
- * tenant runtime's two SELECT-only roles and the state database for its readiness, and the job's
+ * tenant runtime's roles and the state database for its readiness, and the job's
  * KMS client (data keys for sealing; the readiness opens key state through the same key, unwrap
  * only). `close` ends every connection opened.
  */
@@ -492,6 +495,12 @@ export function openTenantBootstrapContext(input: OpenTenantBootstrapInput): {
     input.readers.settingsReader.connectionString
   );
   const piiEndUser = createTenantMaintenanceAdapter(input.readers.piiEndUser.connectionString);
+  const coreEndUserPublication = createTenantMaintenanceAdapter(
+    input.readers.coreEndUserPublication.connectionString
+  );
+  const lookupEndUserPublication = createTenantMaintenanceAdapter(
+    input.readers.lookupEndUserPublication.connectionString
+  );
   const dataKeys =
     input.dataKeys ??
     createKmsKeyStateDataKeys({
@@ -527,6 +536,14 @@ export function openTenantBootstrapContext(input: OpenTenantBootstrapInput): {
         input.piiOwnerUrl,
         tenantPiiEndUserGrantStatements(input.readers.piiEndUser.user)
       );
+      await inOwnerTransaction(
+        input.coreOwnerUrl,
+        tenantCorePublicationGrantStatements(input.readers.coreEndUserPublication.user)
+      );
+      await inOwnerTransaction(
+        input.lookupOwnerUrl,
+        tenantLookupPublicationGrantStatements(input.readers.lookupEndUserPublication.user)
+      );
     },
     assertTenantReady: async (deployment) => {
       const state = await openState();
@@ -536,6 +553,8 @@ export function openTenantBootstrapContext(input: OpenTenantBootstrapInput): {
         coreEndUserDb: coreEndUser,
         settingsReaderDb: settingsReader,
         piiEndUserDb: piiEndUser,
+        coreEndUserPublicationDb: coreEndUserPublication,
+        lookupEndUserPublicationDb: lookupEndUserPublication,
         stateDb: state,
         dataKeys,
         kmsKeyArn: input.kmsKeyArn,
@@ -554,6 +573,8 @@ export function openTenantBootstrapContext(input: OpenTenantBootstrapInput): {
         coreEndUser.close(),
         settingsReader.close(),
         piiEndUser.close(),
+        coreEndUserPublication.close(),
+        lookupEndUserPublication.close(),
         ...(stateDb ? [stateDb.end()] : []),
       ]);
     },
@@ -562,8 +583,8 @@ export function openTenantBootstrapContext(input: OpenTenantBootstrapInput): {
 
 /**
  * The serving runtime's readiness check (tenant/tenant-readiness.ts) on the tenant Env built as
- * the serving runtime builds it (tenant/fresh-tenant-env.ts), over the given connections: the two
- * SELECT-only roles, the state database and the KMS data key port (used to unwrap only).
+ * the serving runtime builds it (tenant/fresh-tenant-env.ts), over the given connections: the
+ * tenant runtime's roles, the state database and the KMS data key port (used to unwrap only).
  */
 export async function assertOwnerSideTenantReady(input: {
   tenantId: string;
@@ -571,6 +592,8 @@ export async function assertOwnerSideTenantReady(input: {
   coreEndUserDb: DatabaseAdapter;
   settingsReaderDb: DatabaseAdapter;
   piiEndUserDb: DatabaseAdapter;
+  coreEndUserPublicationDb: DatabaseAdapter;
+  lookupEndUserPublicationDb: DatabaseAdapter;
   stateDb: Parameters<typeof assertAwsRuntimeSchemaReady>[0];
   dataKeys: Parameters<typeof createAwsFreshTenantEnv>[0]['dataKeys'];
   kmsKeyArn: string;
@@ -595,6 +618,8 @@ export async function assertOwnerSideTenantReady(input: {
     coreEndUserDb: input.coreEndUserDb,
     settingsReaderDb: input.settingsReaderDb,
     piiEndUserDb: input.piiEndUserDb,
+    coreEndUserPublicationDb: input.coreEndUserPublicationDb,
+    lookupEndUserPublicationDb: input.lookupEndUserPublicationDb,
     stateStores: stores,
     audit: createPostgresAuditRuntimePorts(input.stateDb, [TENANT_ID]),
     assertStateReady,
@@ -610,6 +635,8 @@ export async function assertOwnerSideTenantReady(input: {
     coreEndUserDb: input.coreEndUserDb,
     settingsReaderDb: input.settingsReaderDb,
     piiEndUserDb: input.piiEndUserDb,
+    coreEndUserPublicationDb: input.coreEndUserPublicationDb,
+    lookupEndUserPublicationDb: input.lookupEndUserPublicationDb,
     loginUiOrigin: input.deployment.loginUiOrigin,
     assertStateReady,
     kmsProbe,

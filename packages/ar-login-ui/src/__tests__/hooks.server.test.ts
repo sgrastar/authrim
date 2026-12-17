@@ -1689,6 +1689,29 @@ describe('environment banner noindex header', () => {
 	});
 });
 
+describe('referrer policy', () => {
+	async function referrerPolicyOf(path: string) {
+		const { securityHeadersHandle } = await import('../hooks.server');
+		const url = new URL(path, 'https://login.example.com');
+		const event = { request: new Request(url), url, locals: {} as never, platform: { env: {} } };
+		const response = await securityHeadersHandle({
+			event: event as never,
+			resolve: async () => new Response('x', { headers: { 'Content-Type': 'text/html' } })
+		});
+		return response.headers.get('Referrer-Policy');
+	}
+
+	it('sends no referrer from the passkey enrolment page', async () => {
+		expect(await referrerPolicyOf('/enroll/passkey')).toBe('no-referrer');
+		expect(await referrerPolicyOf('/enroll')).toBe('no-referrer');
+	});
+
+	it('keeps the usual policy elsewhere, including paths that only start with the same letters', async () => {
+		expect(await referrerPolicyOf('/login')).toBe('strict-origin-when-cross-origin');
+		expect(await referrerPolicyOf('/enrollment')).toBe('strict-origin-when-cross-origin');
+	});
+});
+
 describe('statement text framed on the consent step', () => {
 	async function headersOf(path: string) {
 		const { securityHeadersHandle } = await import('../hooks.server');

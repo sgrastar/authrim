@@ -4,6 +4,7 @@
 import { createHash } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
 import type { DatabaseAdapter } from '@authrim/ar-lib-core/db/adapter';
+import { generateAwsAdminAuditLogStore } from '../admin/admin-audit-store';
 import { canonicalRestoreJson } from '../import/restore-evidence';
 import { AWS_RUNTIME_STAGE, AWS_RUNTIME_STAGES } from '../stage';
 import type { PostgresQueryClient } from '../storage/postgres-transient-state';
@@ -67,10 +68,19 @@ const oidcFreshManifest = (overrides: Record<string, unknown> = {}) => ({
   ...freshManifest(),
   oidc: oidcBlock(overrides),
 });
+/** The Lookup database (with the audit store it comes with) the publication roles connect to. */
+const lookupSecrets = {
+  adminAuditLogStore: generateAwsAdminAuditLogStore(),
+  lookupDatabaseOwnerUrl: url('authrim_lookup', 'authrim_lookup'),
+  adminLookupWriterDatabaseUrl: url('authrim_lookup_admin_writer', 'authrim_lookup'),
+};
 const tenantSecrets = {
+  ...lookupSecrets,
   tenantCoreEndUserDatabaseUrl: url('authrim_core_end_user', 'authrim_core'),
   adminSettingsReaderDatabaseUrl: url('authrim_admin_settings_reader', 'authrim_admin'),
   tenantPiiEndUserDatabaseUrl: url('authrim_pii_end_user', 'authrim_pii'),
+  tenantCoreEndUserPublicationDatabaseUrl: url('authrim_core_end_user_route', 'authrim_core'),
+  tenantLookupEndUserPublicationDatabaseUrl: url('authrim_lookup_end_user_route', 'authrim_lookup'),
   loginUiProxySecret: 'P'.repeat(43),
   loginUiOriginVerifySecret: 'L'.repeat(43),
 };
@@ -380,9 +390,15 @@ describe('loadAwsFreshEnvironmentDeployment', () => {
 
   describe('the tenant runtime readers', () => {
     const readers = {
+      ...lookupSecrets,
       tenantCoreEndUserDatabaseUrl: url('authrim_core_end_user', 'authrim_core'),
       adminSettingsReaderDatabaseUrl: url('authrim_admin_settings_reader', 'authrim_admin'),
       tenantPiiEndUserDatabaseUrl: url('authrim_pii_end_user', 'authrim_pii'),
+      tenantCoreEndUserPublicationDatabaseUrl: url('authrim_core_end_user_route', 'authrim_core'),
+      tenantLookupEndUserPublicationDatabaseUrl: url(
+        'authrim_lookup_end_user_route',
+        'authrim_lookup'
+      ),
     };
     const load = (secretValue: unknown) => {
       const value = assets(freshManifest(), secretValue);
@@ -395,7 +411,7 @@ describe('loadAwsFreshEnvironmentDeployment', () => {
     };
 
     it('are optional, and when stored are checked but not handed on yet', async () => {
-      const without = load(secret);
+      const without = load({ ...secret, ...lookupSecrets });
       await without.result;
       const { value, result } = load({ ...secret, ...readers });
       await result;
@@ -403,13 +419,72 @@ describe('loadAwsFreshEnvironmentDeployment', () => {
         without.value.loadEnvironment.mock.calls[0][0]
       );
       const serialized = JSON.stringify(value.loadEnvironment.mock.calls[0][0]);
-      for (const stored of Object.values(readers)) expect(serialized).not.toContain(stored);
+      for (const [key, stored] of Object.entries(readers))
+        if (key.startsWith('tenant') || key.startsWith('adminSettings'))
+          expect(serialized).not.toContain(stored);
     });
 
     it.each([
       [
         'only the end-user role',
-        { tenantCoreEndUserDatabaseUrl: readers.tenantCoreEndUserDatabaseUrl },
+        { ...lookupSecrets, tenantCoreEndUserDatabaseUrl: readers.tenantCoreEndUserDatabaseUrl },
+      ],
+      [
+        'the five without the Lookup database',
+        {
+          ...readers,
+          lookupDatabaseOwnerUrl: undefined,
+          adminLookupWriterDatabaseUrl: undefined,
+        },
+      ],
+      [
+        'the three readers without the publication roles',
+        {
+          ...readers,
+          tenantCoreEndUserPublicationDatabaseUrl: undefined,
+          tenantLookupEndUserPublicationDatabaseUrl: undefined,
+        },
+      ],
+      [
+        'a Core publication role that is the Core end-user role',
+        {
+          ...readers,
+          tenantCoreEndUserPublicationDatabaseUrl: readers.tenantCoreEndUserDatabaseUrl,
+        },
+      ],
+      [
+        'a Core publication role on the Lookup database',
+        {
+          ...readers,
+          tenantCoreEndUserPublicationDatabaseUrl: url(
+            'authrim_core_end_user_route',
+            'authrim_lookup'
+          ),
+        },
+      ],
+      [
+        'a Lookup publication role that is the Lookup writer',
+        {
+          ...readers,
+          tenantLookupEndUserPublicationDatabaseUrl: lookupSecrets.adminLookupWriterDatabaseUrl,
+        },
+      ],
+      [
+        'a Lookup publication role that is the Lookup owner',
+        {
+          ...readers,
+          tenantLookupEndUserPublicationDatabaseUrl: lookupSecrets.lookupDatabaseOwnerUrl,
+        },
+      ],
+      [
+        'a Lookup publication role on the Core database',
+        {
+          ...readers,
+          tenantLookupEndUserPublicationDatabaseUrl: url(
+            'authrim_lookup_end_user_route',
+            'authrim_core'
+          ),
+        },
       ],
       [
         'only the settings reader',
@@ -497,7 +572,7 @@ describe('loadAwsFreshEnvironmentDeployment', () => {
         },
       ],
     ])('refuses %s', async (_name, extra) => {
-      const { value, result } = load({ ...secret, ...extra });
+      const { value, result } = load(JSON.parse(JSON.stringify({ ...secret, ...extra })));
       await expect(result).rejects.toThrow('aws_deployment_load_failed');
       expect(value.loadEnvironment).not.toHaveBeenCalled();
     });
@@ -514,7 +589,7 @@ describe('loadAwsFreshEnvironmentDeployment', () => {
       };
     };
 
-    it('hands on the oidc block with the three readers, the flow key and the login UI secret', async () => {
+    it('hands on the oidc block with the five roles, the flow key and the login UI secret', async () => {
       const { value, result } = load(oidcFreshManifest(), { ...secret, ...tenantSecrets });
       await result;
       const input = value.loadEnvironment.mock.calls[0][0];
@@ -523,6 +598,9 @@ describe('loadAwsFreshEnvironmentDeployment', () => {
         coreEndUserDatabaseUrl: tenantSecrets.tenantCoreEndUserDatabaseUrl,
         settingsReaderDatabaseUrl: tenantSecrets.adminSettingsReaderDatabaseUrl,
         piiEndUserDatabaseUrl: tenantSecrets.tenantPiiEndUserDatabaseUrl,
+        coreEndUserPublicationDatabaseUrl: tenantSecrets.tenantCoreEndUserPublicationDatabaseUrl,
+        lookupEndUserPublicationDatabaseUrl:
+          tenantSecrets.tenantLookupEndUserPublicationDatabaseUrl,
         flowHmacSecret: secret.flowHmacSecret,
         loginUiProxySecret: tenantSecrets.loginUiProxySecret,
       });
@@ -544,6 +622,8 @@ describe('loadAwsFreshEnvironmentDeployment', () => {
       ['no end-user role', { tenantCoreEndUserDatabaseUrl: undefined }],
       ['no settings reader', { adminSettingsReaderDatabaseUrl: undefined }],
       ['no PII end-user role', { tenantPiiEndUserDatabaseUrl: undefined }],
+      ['no Core publication role', { tenantCoreEndUserPublicationDatabaseUrl: undefined }],
+      ['no Lookup publication role', { tenantLookupEndUserPublicationDatabaseUrl: undefined }],
       ['no login UI secret', { loginUiProxySecret: undefined }],
       ['no login UI origin secret', { loginUiOriginVerifySecret: undefined }],
     ])('refuses the oidc block with %s', async (_name, change) => {
@@ -703,6 +783,8 @@ describe('loadAwsFreshEnvironment', () => {
     const env = loaded.platformAdmin.admin.env() as unknown as Record<string, unknown>;
     expect(env.DEFAULT_TENANT_ID).toBe('default');
     expect(env.ISSUER_URL).toBeUndefined();
+    // No `oidc` block, no login UI: issuing an enrolment link then answers 503.
+    expect(env.UI_URL).toBeUndefined();
     expect(env.DB_ADMIN).toBe(harness.opened[0]);
     expect(env.DB).toBe(harness.opened[1]);
     expect(env.ADMIN_API_READ_ONLY_SETUP_ENROLMENT).toBe('enabled');
@@ -762,6 +844,9 @@ describe('loadAwsFreshEnvironment', () => {
           coreEndUserDatabaseUrl: tenantSecrets.tenantCoreEndUserDatabaseUrl,
           settingsReaderDatabaseUrl: tenantSecrets.adminSettingsReaderDatabaseUrl,
           piiEndUserDatabaseUrl: tenantSecrets.tenantPiiEndUserDatabaseUrl,
+          coreEndUserPublicationDatabaseUrl: tenantSecrets.tenantCoreEndUserPublicationDatabaseUrl,
+          lookupEndUserPublicationDatabaseUrl:
+            tenantSecrets.tenantLookupEndUserPublicationDatabaseUrl,
           flowHmacSecret: secret.flowHmacSecret,
           loginUiProxySecret: tenantSecrets.loginUiProxySecret,
         },
@@ -783,13 +868,19 @@ describe('loadAwsFreshEnvironment', () => {
       };
     }
 
-    it('opens the three tenant readers and its own state pool, and never waits for the tenant', async () => {
+    it('opens the five tenant roles and its own state pool, and never waits for the tenant', async () => {
       const harness = tenantHarness();
       const loaded = await loadAwsFreshEnvironment(harness.input, harness.dependencies);
+      // The console's Env names the login UI's origin (the origin an enrolment link is for).
+      expect((loaded.platformAdmin.admin.env() as unknown as Record<string, unknown>).UI_URL).toBe(
+        LOGIN
+      );
       expect(harness.dependencies.createTenantDatabase.mock.calls.map(([value]) => value)).toEqual([
         tenantSecrets.tenantCoreEndUserDatabaseUrl,
         tenantSecrets.adminSettingsReaderDatabaseUrl,
         tenantSecrets.tenantPiiEndUserDatabaseUrl,
+        tenantSecrets.tenantCoreEndUserPublicationDatabaseUrl,
+        tenantSecrets.tenantLookupEndUserPublicationDatabaseUrl,
       ]);
       expect(harness.dependencies.createTenantStateDb).toHaveBeenCalledWith(
         secret.stateDatabaseUrl,
@@ -829,6 +920,10 @@ describe('loadAwsFreshEnvironment', () => {
       });
       expect(loaded.tenant).toBeUndefined();
       expect(loaded.freshIngress).toBeUndefined();
+      // The console still knows the login UI's origin, from the manifest's `oidc` block.
+      expect((loaded.platformAdmin.admin.env() as unknown as Record<string, unknown>).UI_URL).toBe(
+        LOGIN
+      );
       expect(task.dependencies.createTenantDatabase).not.toHaveBeenCalled();
       expect(task.dependencies.createKmsClient).not.toHaveBeenCalled();
       await loaded.close();

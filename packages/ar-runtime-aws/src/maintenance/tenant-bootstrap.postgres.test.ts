@@ -1,10 +1,10 @@
 // A new environment's tenant runtime prepared and enabled on a real PostgreSQL 17 over TLS (gated
 // like the maintenance tests): the maintenance initialise code path migrates empty Admin, Core, PII
-// and state databases with the tenant runtime's two SELECT-only roles (nothing else is seeded), the
+// state and Lookup databases with the tenant runtime's five roles (nothing else is seeded), the
 // tenant actions run over the owners' connections and those roles exactly as the job runs them (an
 // in-memory data key port stands in for KMS), two connections racing `tenant-enable` leave one
-// phase change with one audit record, and the tenant runtime then built over the two reader roles
-// is ready, serves its JWKS without encryption keys and resolves its region shard document.
+// phase change with one audit record, and the tenant runtime then built over the five roles is
+// ready, serves its JWKS without encryption keys and resolves its region shard document.
 import { randomUUID } from 'node:crypto';
 import { Client, Pool } from 'pg';
 import { expect, it, vi } from 'vitest';
@@ -78,7 +78,7 @@ postgresIt(
     const adminUrl = new URL(source);
     adminUrl.username = administrator;
     adminUrl.password = password;
-    const families = [...DATABASE_FAMILIES, 'admin'] as const;
+    const families = [...DATABASE_FAMILIES, 'admin', 'lookup'] as const;
     const targets = Object.fromEntries(
       families.map((family) => {
         const name = `tboot_${suffix}_${family}`;
@@ -93,7 +93,11 @@ postgresIt(
     const runtimeUrl = new URL(targets.admin.connectionString);
     runtimeUrl.username = runtimeUser;
     runtimeUrl.password = 'r'.repeat(43);
-    const role = (family: 'core' | 'pii' | 'admin', suffixName: string, fill: string) => {
+    const role = (
+      family: 'core' | 'pii' | 'admin' | 'lookup',
+      suffixName: string,
+      fill: string
+    ) => {
       const url = new URL(targets[family].connectionString);
       url.username = `${targets[family].name}${suffixName}`;
       url.password = fill.repeat(43);
@@ -108,7 +112,12 @@ postgresIt(
       coreEndUser: role('core', '_end_user', 'e'),
       settingsReader: role('admin', '_settings_reader', 's'),
       piiEndUser: role('pii', '_end_user', 'u'),
+      coreEndUserPublication: role('core', '_end_user_route', 'o'),
+      lookupEndUserPublication: role('lookup', '_end_user_route', 'l'),
     };
+    // The Lookup database takes part only beside the Admin API's Core and Lookup writers.
+    const adminCoreWriter = role('core', '_admin_writer', 'w');
+    const adminLookupWriter = role('lookup', '_admin_writer', 'k');
     const auditStore = generateAwsAdminAuditLogStore();
     const kms = memoryKms();
     const superuser = new Client({ connectionString: source.toString() });
@@ -121,6 +130,7 @@ postgresIt(
         coreOwnerUrl: targets.core.connectionString,
         adminOwnerUrl: targets.admin.connectionString,
         piiOwnerUrl: targets.pii.connectionString,
+        lookupOwnerUrl: targets.lookup.connectionString,
         readers: tenantReaders,
         runtime: {
           stateDatabaseUrl: targets.state.connectionString,
@@ -191,6 +201,8 @@ postgresIt(
             profile: 'setup',
           },
           adminReaders: readers,
+          adminCoreWriter,
+          adminLookupWriter,
           tenantRuntimeReaders: tenantReaders,
         })
       );
@@ -241,7 +253,7 @@ postgresIt(
         runTenantBootstrapAction(open(), { action: 'tenant-status', tenantId: 'default' })
       ).resolves.toEqual({ tenantId: 'default', phase: 'enabled', readiness: 'ready' });
 
-      // The serving runtime over the two reader roles (the production adapters and state pool).
+      // The serving runtime over the five roles (the production adapters and state pool).
       const coreEndUserDb = createAwsAdminDatabaseAdapter(
         tenantReaders.coreEndUser.connectionString
       );
@@ -249,11 +261,19 @@ postgresIt(
         tenantReaders.settingsReader.connectionString
       );
       const piiEndUserDb = createAwsAdminDatabaseAdapter(tenantReaders.piiEndUser.connectionString);
+      const coreEndUserPublicationDb = createAwsAdminDatabaseAdapter(
+        tenantReaders.coreEndUserPublication.connectionString
+      );
+      const lookupEndUserPublicationDb = createAwsAdminDatabaseAdapter(
+        tenantReaders.lookupEndUserPublication.connectionString
+      );
       const stateDb = new Pool({ connectionString: targets.state.connectionString, max: 2 });
       toClose.push(
         () => coreEndUserDb.close(),
         () => settingsReaderDb.close(),
         () => piiEndUserDb.close(),
+        () => coreEndUserPublicationDb.close(),
+        () => lookupEndUserPublicationDb.close(),
         () => stateDb.end()
       );
       const tenant = createAwsFreshTenantRuntime({
@@ -262,6 +282,8 @@ postgresIt(
         coreEndUserDb,
         settingsReaderDb,
         piiEndUserDb,
+        coreEndUserPublicationDb,
+        lookupEndUserPublicationDb,
         stateStores: createAwsStateStores({ backend: 'postgresql', db: stateDb }),
         audit: createPostgresAuditRuntimePorts(stateDb, ['default']),
         assertStateReady: () => assertAwsRuntimeSchemaReady(stateDb),

@@ -1,8 +1,16 @@
 import type { DatabaseAdapter } from '@authrim/ar-lib-core/db/adapter';
-import { CORE_RUNTIME_PERMISSION_MANIFEST } from '@authrim/ar-lib-core/db/runtime-role-permissions';
+import {
+  CORE_RUNTIME_PERMISSION_MANIFEST,
+  LOOKUP_RUNTIME_PERMISSION_MANIFEST,
+  tenantRuntimeRolePrivileges,
+  type RuntimeRolePrivilege,
+} from '@authrim/ar-lib-core/db/runtime-role-permissions';
 import { ADMIN_SETTINGS_READER_TABLES, PII_END_USER_TABLES } from './tenant-reader-tables';
 
-/** The connected Core end-user role holds other rights than SELECT on the Core manifest tables. */
+/**
+ * The connected Core end-user role holds other rights than SELECT on the Core manifest tables and
+ * the writes of consuming a passkey enrolment link.
+ */
 export const AWS_END_USER_GRANTS_INVALID = 'aws_end_user_grants_invalid';
 /** The connected settings reader holds other rights than SELECT on its two Admin tables. */
 export const AWS_SETTINGS_READER_GRANTS_INVALID = 'aws_settings_reader_grants_invalid';
@@ -12,11 +20,28 @@ export const AWS_SETTINGS_READER_GRANTS_INVALID = 'aws_settings_reader_grants_in
  * recognises it.
  */
 export const AWS_PII_END_USER_GRANTS_INVALID = 'aws_end_user_grants_pii_invalid';
+/**
+ * The connected Core role that publishes an enrolled passkey's Lookup route holds other rights
+ * than its listed reads and route row writes.
+ */
+export const AWS_CORE_PUBLICATION_GRANTS_INVALID = 'aws_end_user_grants_core_publication_invalid';
+/**
+ * The connected Lookup role that publishes an enrolled passkey's route holds other rights than its
+ * listed reads and identifier writes.
+ */
+export const AWS_LOOKUP_PUBLICATION_GRANTS_INVALID =
+  'aws_end_user_grants_lookup_publication_invalid';
+
+/** SELECT on each table, nothing else. */
+const selectOnly = (tables: readonly string[]): RuntimeRolePrivilege[] =>
+  tables.map((table) => ({ table, privilege: 'SELECT' }));
 
 /**
- * The connected role reads exactly `tables` and can do nothing else: SELECT on each of them; no
- * INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER or (PostgreSQL 17 on) MAINTAIN on them
- * (not by column either); no right of any kind on any other table, view or materialised view of
+ * The connected role holds exactly `privileges` and can do nothing else: SELECT on each table it
+ * names; the whole-table INSERT or DELETE it lists; UPDATE of exactly the columns it lists (never
+ * of the whole table, never of another column); otherwise no INSERT, UPDATE, DELETE, TRUNCATE,
+ * REFERENCES, TRIGGER or (PostgreSQL 17 on) MAINTAIN on them (not by column either), and none of
+ * its listed rights WITH GRANT OPTION; no right of any kind on any other table, view or materialised view of
  * `public`, nor on `migration_metadata` in whatever schema; no right on any sequence of `public`.
  * The rights are the role's effective ones (has_table_privilege on `current_user`), so a right
  * granted to PUBLIC counts as the role's own. No right is held WITH GRANT OPTION, and no default
@@ -28,11 +53,25 @@ export const AWS_PII_END_USER_GRANTS_INVALID = 'aws_end_user_grants_pii_invalid'
  * server version (MAINTAIN is unknown before 17). PostgreSQL only: any other engine cannot show
  * the rights and is refused.
  */
-async function assertSelectOnlyGrants(
+async function assertExactGrants(
   database: DatabaseAdapter,
-  tables: readonly string[],
+  privileges: readonly RuntimeRolePrivilege[],
   notReady: string
 ): Promise<void> {
+  const tables = [
+    ...new Set(privileges.filter((item) => item.privilege === 'SELECT').map((item) => item.table)),
+  ];
+  // Every write names a table the role reads (the manifest refuses any other list).
+  if (tables.length === 0 || privileges.some((item) => !tables.includes(item.table)))
+    throw new Error(notReady);
+  const whole = (name: string, privilege: string) =>
+    privileges.some(
+      (item) => item.table === name && item.privilege === privilege && item.column === undefined
+    );
+  const updatable = (name: string) =>
+    privileges
+      .filter((item) => item.table === name && item.privilege === 'UPDATE' && item.column)
+      .map((item) => item.column as string);
   if (database.getType() !== 'postgres') throw new Error(notReady);
   let maintain: boolean;
   try {
@@ -77,16 +116,52 @@ async function assertSelectOnlyGrants(
       [`public.${name}`, privilege],
       expected
     );
+  const anyColumn = (name: string, privilege: string, expected: boolean) =>
+    add(
+      'has_any_column_privilege(current_user, CAST(? AS TEXT), CAST(? AS TEXT))',
+      [`public.${name}`, privilege],
+      expected
+    );
   for (const name of tables) {
     table(name, 'SELECT', true);
     table(name, 'SELECT WITH GRANT OPTION', false);
-    for (const privilege of forbidden) table(name, privilege, false);
-    for (const privilege of ['INSERT', 'UPDATE', 'REFERENCES', 'SELECT WITH GRANT OPTION'])
-      add(
-        'has_any_column_privilege(current_user, CAST(? AS TEXT), CAST(? AS TEXT))',
-        [`public.${name}`, privilege],
-        false
-      );
+    // A whole-table INSERT or DELETE only where listed, and never passed on; UPDATE never of the
+    // whole table.
+    for (const privilege of forbidden) {
+      const listed = whole(name, privilege);
+      table(name, privilege, listed);
+      if (listed) table(name, `${privilege} WITH GRANT OPTION`, false);
+    }
+    // A table-level INSERT is an INSERT of every column: held by column exactly when listed.
+    anyColumn(name, 'INSERT', whole(name, 'INSERT'));
+    for (const privilege of ['INSERT WITH GRANT OPTION', 'REFERENCES', 'SELECT WITH GRANT OPTION'])
+      anyColumn(name, privilege, false);
+    const columnsOf = updatable(name);
+    if (columnsOf.length === 0) {
+      anyColumn(name, 'UPDATE', false);
+      continue;
+    }
+    for (const column of columnsOf) {
+      for (const [privilege, expected] of [
+        ['UPDATE', true],
+        ['UPDATE WITH GRANT OPTION', false],
+      ] as const)
+        add(
+          'has_column_privilege(current_user, CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT))',
+          [`public.${name}`, column, privilege],
+          expected
+        );
+    }
+    // No UPDATE of a column the list does not name.
+    add(
+      `EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = CAST(? AS TEXT) AND column_name NOT IN (${columnsOf
+        .map(() => 'CAST(? AS TEXT)')
+        .join(
+          ', '
+        )}) AND has_column_privilege(current_user, CAST(? AS TEXT), CAST(column_name AS TEXT), 'UPDATE'))`,
+      [name, ...columnsOf, `public.${name}`],
+      false
+    );
   }
   const listed = tables.map(() => 'CAST(? AS TEXT)').join(', ');
   // Any right at all on a relation of `public` the list does not name.
@@ -167,32 +242,51 @@ async function assertSelectOnlyGrants(
     throw new Error(notReady);
 }
 
-/**
- * The tenant runtime's three SELECT-only roles hold exactly their grants: the Core end-user role
- * SELECT on every Core manifest table and nothing else (AWS_END_USER_GRANTS_INVALID), the
- * settings reader SELECT on the settings documents and the coordination rows and nothing else
- * (AWS_SETTINGS_READER_GRANTS_INVALID), the PII end-user role SELECT on the account PII record
- * and the two identifier tables and nothing else (AWS_PII_END_USER_GRANTS_INVALID). Checked in
- * that order; the first failure is thrown.
- */
-export async function assertAwsFreshEndUserGrantsReady(input: {
+/** The tenant runtime's five login roles, each over its own connection. */
+export interface AwsFreshEndUserGrantRoles {
   coreEndUser: DatabaseAdapter;
   settingsReader: DatabaseAdapter;
   piiEndUser: DatabaseAdapter;
-}): Promise<void> {
-  await assertSelectOnlyGrants(
+  coreEndUserPublication: DatabaseAdapter;
+  lookupEndUserPublication: DatabaseAdapter;
+}
+
+/**
+ * The tenant runtime's five roles hold exactly their grants, read from the same manifest lists
+ * the maintenance job grants from: the Core end-user role SELECT on every Core manifest table and
+ * the writes of consuming a passkey enrolment link (AWS_END_USER_GRANTS_INVALID), the settings
+ * reader SELECT on the settings documents and the coordination rows (AWS_SETTINGS_READER_GRANTS_INVALID),
+ * the PII end-user role SELECT on the account PII record and the two identifier tables
+ * (AWS_PII_END_USER_GRANTS_INVALID), and the two roles that publish an enrolled passkey's Lookup
+ * route their listed reads and writes (AWS_CORE_PUBLICATION_GRANTS_INVALID,
+ * AWS_LOOKUP_PUBLICATION_GRANTS_INVALID). Checked in that order; the first failure is thrown.
+ */
+export async function assertAwsFreshEndUserGrantsReady(
+  input: AwsFreshEndUserGrantRoles
+): Promise<void> {
+  await assertExactGrants(
     input.coreEndUser,
-    CORE_RUNTIME_PERMISSION_MANIFEST.tables,
+    tenantRuntimeRolePrivileges(CORE_RUNTIME_PERMISSION_MANIFEST, 'end_user'),
     AWS_END_USER_GRANTS_INVALID
   );
-  await assertSelectOnlyGrants(
+  await assertExactGrants(
     input.settingsReader,
-    ADMIN_SETTINGS_READER_TABLES,
+    selectOnly(ADMIN_SETTINGS_READER_TABLES),
     AWS_SETTINGS_READER_GRANTS_INVALID
   );
-  await assertSelectOnlyGrants(
+  await assertExactGrants(
     input.piiEndUser,
-    PII_END_USER_TABLES,
+    selectOnly(PII_END_USER_TABLES),
     AWS_PII_END_USER_GRANTS_INVALID
+  );
+  await assertExactGrants(
+    input.coreEndUserPublication,
+    tenantRuntimeRolePrivileges(CORE_RUNTIME_PERMISSION_MANIFEST, 'end_user_publication'),
+    AWS_CORE_PUBLICATION_GRANTS_INVALID
+  );
+  await assertExactGrants(
+    input.lookupEndUserPublication,
+    tenantRuntimeRolePrivileges(LOOKUP_RUNTIME_PERMISSION_MANIFEST, 'end_user_publication'),
+    AWS_LOOKUP_PUBLICATION_GRANTS_INVALID
   );
 }

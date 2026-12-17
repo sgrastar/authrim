@@ -20,6 +20,7 @@ const mocks = vi.hoisted(() => ({
   tenantBatch: vi.fn(),
   publishIdentifier: vi.fn(),
   removeIdentifier: vi.fn(),
+  buildPasskeyRouteOutbox: vi.fn(),
 }));
 
 vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
@@ -59,6 +60,11 @@ vi.mock('../account-authoritative-write', () => ({
 vi.mock('../account-identifier-addition', () => ({
   publishAccountExternalSubjectAddition: mocks.publishIdentifier,
   publishAccountExternalSubjectRemoval: mocks.removeIdentifier,
+}));
+
+vi.mock('../passkey-route-publication', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../passkey-route-publication')>()),
+  buildPasskeyRouteOutboxInput: mocks.buildPasskeyRouteOutbox,
 }));
 
 import { AuthAccountProvisioningEntrypoint } from '../auth-account-provisioning-entrypoint';
@@ -239,6 +245,21 @@ describe('AuthAccountProvisioningEntrypoint DR writer coverage', () => {
     await expect(worker({ env: { ENABLE_SAML_DR_EXPORT: 'true' } })[method]({})).rejects.toThrow(
       'saml_dr_writer_unavailable'
     );
+  });
+  it('runs the read-only passkey route preparation without writer admission', async () => {
+    mocks.resolveAccountDataContext.mockResolvedValueOnce({
+      accountId: 'account:user-a',
+      legacyUserId: 'user-a',
+      accountRouteGeneration: 1,
+      coreDb: {},
+      membership: { routeProjection: { accountRouteGeneration: 1 } },
+    });
+    mocks.buildPasskeyRouteOutbox.mockResolvedValueOnce({ id: 'outbox' });
+    await expect(
+      worker({ env: { ENABLE_SAML_DR_EXPORT: 'true' } }).prepareAuthPasskeyRoute(
+        passkeyRouteInput()
+      )
+    ).resolves.toEqual({ id: 'outbox' });
   });
   it('does not expose unguarded implementation methods as RPCs', () => {
     expect(
@@ -1248,6 +1269,72 @@ describe('AuthAccountProvisioningEntrypoint', () => {
     await expect(worker().publishAuthPasskeyRoute(passkeyRouteInput())).rejects.toThrow(
       'auth_passkey_route_authority_not_found'
     );
+  });
+
+  describe('prepareAuthPasskeyRoute', () => {
+    it('builds the route row from the account route, with the input publishAuthPasskeyRoute takes', async () => {
+      mocks.resolveAccountDataContext.mockResolvedValueOnce({
+        accountId: 'account:user-a',
+        legacyUserId: 'user-a',
+        accountRouteGeneration: 4,
+        coreDb: {},
+        membership: { routeProjection: { schemaVersion: 1, accountRouteGeneration: 4 } },
+      });
+      const row = { id: 'account-routing:passkey-route-passkey-a' };
+      mocks.buildPasskeyRouteOutbox.mockResolvedValueOnce(row);
+      await expect(worker().prepareAuthPasskeyRoute(passkeyRouteInput())).resolves.toBe(row);
+      expect(mocks.buildPasskeyRouteOutbox).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({
+          tenantId: 'tenant-a',
+          accountId: 'account:user-a',
+          userId: 'user-a',
+          passkeyId: 'passkey-a',
+          credentialId: 'credential_A-1',
+          rpId: 'login.example.com',
+          idempotencyKey: `auth-passkey-route:${'c'.repeat(64)}`,
+          routeProjection: { schemaVersion: 1, accountRouteGeneration: 4 },
+          accountRouteGeneration: 4,
+          now: expect.any(Number) as unknown,
+        }),
+        expect.anything()
+      );
+      // Nothing is written: no passkey read, no publication.
+      expect(mocks.tenantQuery).not.toHaveBeenCalled();
+      expect(mocks.publishIdentifier).not.toHaveBeenCalled();
+    });
+
+    it('refuses another caller, an invalid input, another operation id and another account', async () => {
+      await expect(
+        worker({
+          props: { caller: 'ar-saml', environmentId: 'test', audience: 'other' },
+        }).prepareAuthPasskeyRoute(passkeyRouteInput())
+      ).rejects.toThrow('auth_account_provisioning_rpc_caller_unauthorized');
+      await expect(
+        worker().prepareAuthPasskeyRoute({ ...passkeyRouteInput(), accountId: 'account:other' })
+      ).rejects.toThrow('auth_passkey_route_input_invalid');
+      await expect(
+        worker().prepareAuthPasskeyRoute(
+          passkeyRouteInput({ operationId: 'passkey-route-another-passkey' })
+        )
+      ).rejects.toThrow('auth_passkey_route_input_invalid');
+      expect(mocks.resolveAccountDataContext).not.toHaveBeenCalled();
+      mocks.resolveAccountDataContext.mockResolvedValueOnce({
+        accountId: 'account:user-b',
+        legacyUserId: 'user-b',
+      });
+      await expect(worker().prepareAuthPasskeyRoute(passkeyRouteInput())).rejects.toThrow(
+        'auth_passkey_route_account_mismatch'
+      );
+      expect(mocks.buildPasskeyRouteOutbox).not.toHaveBeenCalled();
+    });
+
+    it('answers an unexpected failure with a fixed code', async () => {
+      mocks.resolveAccountDataContext.mockRejectedValueOnce(new Error('something with secrets'));
+      await expect(worker().prepareAuthPasskeyRoute(passkeyRouteInput())).rejects.toThrow(
+        'auth_passkey_route_internal_error'
+      );
+    });
   });
 
   describe('publishAuthDidRoute', () => {

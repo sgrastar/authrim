@@ -2,6 +2,7 @@
 	import { untrack } from 'svelte';
 	import { authzAccess, userDetailAccess, type AdminAccess } from '#lib/access/access.js';
 	import { adminAccess } from '#lib/access/admin-access.svelte.js';
+	import type { PasskeyEnrolmentLinkClient } from '#lib/api/admin-user-passkey-links.js';
 	import type { AdminUserDetail, AdminUsersClient } from '#lib/api/admin-users.js';
 	import { ApiError } from '#lib/api/api-error.js';
 	import type { EndUserGroupsClient } from '#lib/api/end-user-groups.js';
@@ -25,6 +26,7 @@
 	import UserAttributesCard from './UserAttributesCard.svelte';
 	import UserBasicCard from './UserBasicCard.svelte';
 	import UserLifecycleDialog from './UserLifecycleDialog.svelte';
+	import UserPasskeyLinkCard from './UserPasskeyLinkCard.svelte';
 	import UserSessionsCard from './UserSessionsCard.svelte';
 	import UserSignInMethods from './UserSignInMethods.svelte';
 	import {
@@ -53,6 +55,8 @@
 		onopenaudit?: (userId: string) => void;
 		/** Override the zone the unlock time is typed in (tests; normally the admin's choice). */
 		zone?: TimeZoneMode;
+		/** Passkey registration links (the card is left out without it). */
+		passkeyLinks?: PasskeyEnrolmentLinkClient;
 		/** The user's groups and roles (the card is left out without it). */
 		authz?: {
 			groups: EndUserGroupsClient;
@@ -61,7 +65,17 @@
 		};
 	}
 
-	let { client, userId, listHref, access, ondeleted, onopenaudit, zone, authz }: Props = $props();
+	let {
+		client,
+		userId,
+		listHref,
+		access,
+		ondeleted,
+		onopenaudit,
+		zone,
+		authz,
+		passkeyLinks
+	}: Props = $props();
 
 	const can = $derived(userDetailAccess(access ?? adminAccess.current));
 	const authzCan = $derived(authzAccess(access ?? adminAccess.current));
@@ -241,6 +255,13 @@
 				{:else if id === 'signin'}
 					{#if !d.restricted}
 						<UserSignInMethods passkeys={d.passkeys} totp={d.totp} />
+						{#if passkeyLinks && can.passkeyLinks && !deleted}
+							<UserPasskeyLinkCard
+								client={passkeyLinks}
+								{userId}
+								hasPasskey={d.passkeys.length > 0}
+							/>
+						{/if}
 					{/if}
 					{#if can.sessions}
 						<UserSessionsCard

@@ -81,7 +81,8 @@ export type ChallengeType =
   | 'login_method_removal_lock' // Serialises an account's removals of sign-in methods
   | 'lite_pow_used' // A lite Login UI proof of work already spent (kept until it expires)
   | 'invitation_email_code' // Code sent to the email an invitation names
-  | 'invitation_email_proof'; // Proof that a sign-up controls the email its invitation names
+  | 'invitation_email_proof' // Proof that a sign-up controls the email its invitation names
+  | 'end_user_passkey_enrolment'; // WebAuthn registration opened by an administrator's enrolment link
 
 /**
  * Challenge metadata

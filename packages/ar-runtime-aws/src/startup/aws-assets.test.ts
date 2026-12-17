@@ -880,7 +880,17 @@ describe('the tenant runtime readers in the deployment secret', () => {
     adminDatabaseOwnerUrl: 'postgres://admin:test@admin.example.test/admin?sslmode=verify-full',
     adminIngressVerifySecret: 'V'.repeat(43),
   };
+  // The Lookup database the two publication roles connect to.
+  const lookup = {
+    lookupDatabaseOwnerUrl: 'postgres://lookup:test@lookup.example.test/lookup?sslmode=verify-full',
+    adminLookupWriterDatabaseUrl:
+      'postgres://lookup_admin_writer:test@lookup.example.test/lookup?sslmode=verify-full',
+  };
   const readers = {
+    tenantCoreEndUserPublicationDatabaseUrl:
+      'postgres://core_end_user_route:test@core.example.test/core?sslmode=verify-full',
+    tenantLookupEndUserPublicationDatabaseUrl:
+      'postgres://lookup_end_user_route:test@lookup.example.test/lookup?sslmode=verify-full',
     tenantCoreEndUserDatabaseUrl:
       'postgres://core_end_user:test@core.example.test/core?sslmode=verify-full',
     adminSettingsReaderDatabaseUrl:
@@ -891,7 +901,7 @@ describe('the tenant runtime readers in the deployment secret', () => {
 
   it('are optional, and accepted by the shared parser together in a fresh secret only', () => {
     expect(parseAwsSamlDeploymentSecrets(JSON.stringify(fresh), TENANT)).toEqual(fresh);
-    const value = { ...fresh, ...readers };
+    const value = { ...fresh, ...lookup, ...readers };
     expect(parseAwsSamlDeploymentSecrets(JSON.stringify(value), TENANT)).toEqual(value);
     const {
       adminIngressVerifySecret: _ingress,
@@ -907,9 +917,21 @@ describe('the tenant runtime readers in the deployment secret', () => {
         tenantCoreEndUserDatabaseUrl: readers.tenantCoreEndUserDatabaseUrl,
         adminSettingsReaderDatabaseUrl: readers.adminSettingsReaderDatabaseUrl,
       },
-      // Only beside the Admin database and the console ingress secret of a fresh environment.
+      // The three readers without the two publication roles, and either one missing.
+      {
+        ...fresh,
+        ...lookup,
+        tenantCoreEndUserDatabaseUrl: readers.tenantCoreEndUserDatabaseUrl,
+        adminSettingsReaderDatabaseUrl: readers.adminSettingsReaderDatabaseUrl,
+        tenantPiiEndUserDatabaseUrl: readers.tenantPiiEndUserDatabaseUrl,
+      },
+      { ...value, tenantCoreEndUserPublicationDatabaseUrl: undefined },
+      { ...value, tenantLookupEndUserPublicationDatabaseUrl: undefined },
+      // Only beside the Admin database and the console ingress secret of a fresh environment,
+      // and the Lookup database.
       restoredShape,
       { ...secret, ...readers },
+      { ...fresh, ...readers },
       // TLS verification is required of both.
       {
         ...value,
@@ -923,6 +945,11 @@ describe('the tenant runtime readers in the deployment secret', () => {
       {
         ...value,
         tenantPiiEndUserDatabaseUrl: 'postgres://pii_end_user:test@pii.example.test/pii',
+      },
+      {
+        ...value,
+        tenantLookupEndUserPublicationDatabaseUrl:
+          'postgres://lookup_end_user_route:test@lookup.example.test/lookup',
       },
       { ...value, adminSettingsReaderDatabaseUrl: 42 },
     ])

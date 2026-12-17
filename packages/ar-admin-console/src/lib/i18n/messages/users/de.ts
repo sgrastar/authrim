@@ -105,13 +105,63 @@ export const deUsers: Record<keyof typeof jaUsers, string> = {
 	'usr.d.signOut': 'Überall abmelden',
 	'usr.d.signOut.title': '{name} überall abmelden?',
 	'usr.d.signOut.body':
-		'Alle Sitzungen dieses Benutzers werden beendet. Zum Fortfahren muss er sich erneut anmelden.',
+		'Alle Sitzungen dieses Benutzers werden beendet. Zum Fortfahren muss er sich erneut anmelden. Ein noch nicht verwendeter Link zur Passkey-Registrierung bleibt davon unberührt und kann separat widerrufen werden.',
 	'usr.d.signOut.cancelled':
 		'Die Sitzungen wurden nicht beendet, da die Bestätigung nicht abgeschlossen wurde.',
 	'usr.d.signOut.stepUp':
 		'Eine zusätzliche Bestätigung ist erforderlich. Schließen Sie sie ab und versuchen Sie es erneut.',
 	'usr.d.signOut.error':
 		'Die Sitzungen konnten nicht beendet werden. Bitte versuchen Sie es erneut.',
+	'usr.pl.title': 'Link zur Passkey-Registrierung',
+	'usr.pl.desc':
+		'Ein Link, mit dem der Benutzer einmalig einen Passkey registrieren kann. Er wird nirgends versendet: Sie übergeben ihn selbst an den Benutzer.',
+	'usr.pl.status': 'Status',
+	'usr.pl.s.none': 'Nicht ausgestellt',
+	'usr.pl.s.issued': 'Wartet auf Verwendung',
+	'usr.pl.s.consumed': 'Verwendet',
+	'usr.pl.s.revoked': 'Widerrufen',
+	'usr.pl.s.expired': 'Abgelaufen',
+	'usr.pl.validUntil': 'Gültig bis',
+	'usr.pl.expiredAt': 'Abgelaufen am',
+	'usr.pl.loadFailed': 'Der Status des Links konnte nicht geladen werden.',
+	'usr.pl.issue': 'Link zur Passkey-Registrierung ausstellen',
+	'usr.pl.revoke': 'Link widerrufen',
+	'usr.pl.issue.title': 'Link zur Passkey-Registrierung ausstellen',
+	'usr.pl.issue.body':
+		'Der Link funktioniert nur einmal und ist bis zu der Zeit gültig, die nach dem Ausstellen angezeigt wird. Er wird nicht versendet: Kopieren Sie ihn und übergeben Sie ihn selbst an den Benutzer. Ein neuer Link ersetzt den vorherigen.',
+	'usr.pl.issue.submit': 'Link ausstellen',
+	'usr.pl.has':
+		'Dieser Benutzer hat bereits einen Passkey. Ein Link kann nur ausgestellt werden, wenn Sie die Registrierung eines weiteren Passkeys erlauben.',
+	'usr.pl.additional': 'Registrierung eines weiteren Passkeys erlauben',
+	'usr.pl.reason': 'Grund',
+	'usr.pl.reason.hint': 'Wird im Auditprotokoll festgehalten. Höchstens 500 Zeichen.',
+	'usr.pl.reason.required': 'Geben Sie einen Grund ein.',
+	'usr.pl.reason.tooLong': 'Der Grund ist zu lang. Verwenden Sie höchstens 500 Zeichen.',
+	'usr.pl.done.body':
+		'Geben Sie diesen Link an den Benutzer weiter. Er kann einmal verwendet werden.',
+	'usr.pl.link': 'Registrierungslink',
+	'usr.pl.link.hint':
+		'Dieser Link wird nicht erneut angezeigt. Beim Schließen dieses Fensters wird er verworfen.',
+	'usr.pl.done.close': 'Schließen',
+	'usr.pl.revoke.title': 'Link zur Passkey-Registrierung widerrufen?',
+	'usr.pl.revoke.body':
+		'Der Link funktioniert nicht mehr. Der Benutzer kann damit keinen Passkey mehr registrieren.',
+	'usr.pl.toast.revoked': 'Der Link wurde widerrufen.',
+	'usr.pl.err.cancelled':
+		'Es wurde nichts ausgeführt, weil die Verifizierung nicht abgeschlossen wurde.',
+	'usr.pl.err.stepUp':
+		'Eine zusätzliche Verifizierung ist erforderlich. Schließen Sie sie ab und versuchen Sie es erneut.',
+	'usr.pl.err.noLink': 'Es gibt keinen Link, der widerrufen werden könnte.',
+	'usr.pl.err.notActive': 'Es kann kein Link ausgestellt werden, weil das Konto nicht aktiv ist.',
+	'usr.pl.err.hasPasskey':
+		'Dieser Benutzer hat bereits einen Passkey. Erlauben Sie die Registrierung eines weiteren und versuchen Sie es erneut.',
+	'usr.pl.err.busy':
+		'Das Konto oder der Link wurde gleichzeitig geändert. Prüfen Sie den Status und versuchen Sie es erneut.',
+	'usr.pl.err.pending':
+		'Der mit dem vorherigen Link registrierte Passkey wird noch übernommen. Versuchen Sie es gleich noch einmal.',
+	'usr.pl.err.used': 'Dieser Link wurde bereits verwendet und kann nicht widerrufen werden.',
+	'usr.pl.err.issue': 'Der Link konnte nicht ausgestellt werden. Bitte versuchen Sie es erneut.',
+	'usr.pl.err.revoke': 'Der Link konnte nicht widerrufen werden. Bitte versuchen Sie es erneut.',
 	'usr.d.activity': 'Letzte Aktivitäten',
 	'usr.d.activity.period': 'Ereignisse der letzten 7 Tage.',
 	'usr.d.activity.empty': 'In den letzten 7 Tagen gab es keine Aktivitäten.',

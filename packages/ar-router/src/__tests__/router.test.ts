@@ -453,6 +453,29 @@ describe('Router Worker', () => {
         expect(await forwarded.json()).toEqual({ provisioning_token: 'opaque-token' });
       });
 
+      it('should route the passkey enrolment link calls (POST only) to OP_AUTH unchanged', async () => {
+        const env = { ...mockEnv, ALLOWED_ORIGINS: 'https://example.com' };
+        for (const step of ['options', 'verify', 'status']) {
+          await app.fetch(
+            new Request(`https://example.com/api/v1/auth/passkey-enrolment/${step}`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', Origin: 'https://example.com' },
+              body: JSON.stringify({ userId: 'user-a', token: 'opaque' }),
+            }),
+            env
+          );
+        }
+        expect(mockEnv.OP_AUTH.fetch).toHaveBeenCalledTimes(3);
+        const forwarded = mockEnv.OP_AUTH.fetch.mock.calls[1][0];
+        expect(new URL(forwarded.url).pathname).toBe('/api/v1/auth/passkey-enrolment/verify');
+        expect(await forwarded.json()).toEqual({ userId: 'user-a', token: 'opaque' });
+        await app.fetch(
+          new Request('https://example.com/api/v1/auth/passkey-enrolment/status'),
+          env
+        );
+        expect(mockEnv.OP_AUTH.fetch).toHaveBeenCalledTimes(3);
+      });
+
       it('should route public invitation validation, and not invitation use, to OP_AUTH', async () => {
         const env = { ...mockEnv, ALLOWED_ORIGINS: 'https://example.com' };
         await app.fetch(

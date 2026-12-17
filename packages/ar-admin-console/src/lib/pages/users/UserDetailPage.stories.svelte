@@ -3,6 +3,7 @@
 	import { expect, fn, userEvent, waitFor, within } from 'storybook/test';
 	import type { AdminAccess } from '#lib/access/access.js';
 	import { persona } from '#lib/access/personas.js';
+	import { createFakePasskeyLinks } from '#lib/api/fake/passkey-links-fake.js';
 	import { USERS_NOW, createFakeAdminUsers, sampleUsers } from '#lib/api/fake/admin-users-fake.js';
 	import {
 		createFakeAuthz,
@@ -133,6 +134,28 @@
 </Story>
 
 <Story
+	name="Passkey registration link"
+	play={async ({ canvasElement }) => {
+		const canvas = within(canvasElement);
+		await openTab(canvas, 'signin');
+		await canvas.findByText(t('usr.pl.title'));
+		await canvas.findByText(t('usr.pl.s.none'));
+		await expect(canvas.getByRole('button', { name: t('usr.pl.issue') })).toBeEnabled();
+	}}
+>
+	{#snippet template()}
+		<UserDetailPage
+			client={createFakeAdminUsers({ now: USERS_NOW })}
+			passkeyLinks={createFakePasskeyLinks({ hasPasskey: true })}
+			userId={NORMAL}
+			access={tenant}
+			listHref="#users"
+			{ondeleted}
+		/>
+	{/snippet}
+</Story>
+
+<Story
 	name="Groups and effective roles"
 	play={async ({ canvasElement }) => {
 		const canvas = within(canvasElement);
@@ -257,11 +280,13 @@
 			canvas.queryByRole('button', { name: t('usr.d.actions', { name: nameOf(NORMAL) }) })
 		).toBeNull();
 		expect(canvas.queryByRole('button', { name: t('usr.d.signOut') })).toBeNull();
+		expect(canvas.queryByRole('button', { name: t('usr.pl.issue') })).toBeNull();
 	}}
 >
 	{#snippet template()}
 		<UserDetailPage
 			client={createFakeAdminUsers()}
+			passkeyLinks={createFakePasskeyLinks()}
 			userId={NORMAL}
 			access={viewer}
 			listHref="#users"

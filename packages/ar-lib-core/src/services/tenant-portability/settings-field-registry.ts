@@ -1037,6 +1037,15 @@ const REVIEWED_FIELDS: readonly [string, TenantSettingValueType, TenantSettingHa
   `,
     ],
     [
+      'credential-enrolment',
+      'number',
+      'value',
+      `
+    credential-enrolment.link_ttl_seconds
+    credential-enrolment.min_issued_at_ms
+  `,
+    ],
+    [
       'service-site',
       'boolean',
       'value',

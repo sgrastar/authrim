@@ -79,6 +79,7 @@ describe('security headers', () => {
     '/api/set-language/x',
     '/callback/x',
     '/statements/x',
+    '/enroll/passkey',
     '/_authrim_login/x',
     '/_authrim_admin/x',
     '/',

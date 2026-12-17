@@ -52,6 +52,18 @@ describe('admin step-up catalog coverage', () => {
     expect(ADMIN_STEP_UP_ALWAYS_ENFORCED.has('end_user_credentials.reevaluate')).toBe(true);
   });
 
+  it('asks L1 to issue or revoke an enrolment link and L2 to add a passkey, never switched off', () => {
+    expect(ADMIN_STEP_UP_OPERATIONS['user.passkey_enrolment.issue']).toBe('L1');
+    expect(ADMIN_STEP_UP_OPERATIONS['user.passkey_enrolment.issue_additional']).toBe('L2');
+    expect(ADMIN_STEP_UP_OPERATIONS['user.passkey_enrolment.revoke']).toBe('L1');
+    for (const operation of [
+      'user.passkey_enrolment.issue',
+      'user.passkey_enrolment.issue_additional',
+      'user.passkey_enrolment.revoke',
+    ] as const)
+      expect(ADMIN_STEP_UP_ALWAYS_ENFORCED.has(operation)).toBe(true);
+  });
+
   const text = SOURCES.flatMap(sources)
     .map((path) => readFileSync(path, 'utf8'))
     .join('\n');

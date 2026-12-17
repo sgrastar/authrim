@@ -8,15 +8,25 @@
 // a table the user writes touch. The Core and PII steps of the admin user create are run as the
 // two writer roles through the functions the create handler calls, with no custom claim field
 // (the AWS ingress refuses them): a first run, then a resumed run after the publication became
-// active but before the operation was marked complete. Skipped without
-// AUTHRIM_AWS_TEST_DATABASE_URL.
+// active but before the operation was marked complete. A passkey enrolment link is issued,
+// replaced and revoked as the Core writer, each with its co-committed lifecycle marker. Skipped
+// without AUTHRIM_AWS_TEST_DATABASE_URL.
 import { randomUUID } from 'node:crypto';
 import { readFile, readdir } from 'node:fs/promises';
 import { Client, Pool } from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
+  beginAccountLifecycleAudit,
   createLookupBlindIndexes,
+  generateEnrolmentToken,
+  hashEnrolmentToken,
+  issueEnrolmentLink,
   markAccountDirectoryPublicationReady,
+  readAccountGateSnapshot,
+  readEnrolmentLink,
+  revokeEnrolmentLink,
+  systemLifecycleAuditActor,
+  type AccountLifecycleAuditAction,
   persistCustomClaimWrite,
   syncUserLifecycleState,
   validateAccountDirectoryPublication,
@@ -542,5 +552,98 @@ async function migrate(url: string, family: Family) {
     );
     expect(evidence.rows).toHaveLength(1);
     expect(commits).toEqual([]);
+  });
+
+  it('issues, replaces and revokes a passkey enrolment link as the Core writer, with its marker', async () => {
+    const id = randomUUID().replaceAll('-', '').slice(0, 12);
+    const tenantId = `enrol-${id}`;
+    const userId = `user-${id}`;
+    await owners.core.query(
+      `INSERT INTO identity_accounts (id, tenant_id, account_type, lifecycle_state, user_id,
+         metadata_json, created_at, updated_at, directory_publication_state, account_route_generation)
+       VALUES ($1, $2, 'user', 'active', $3, '{"status":"active","lifecycle_version":1}', 1, 1, 'active', 3)`,
+      [`account-${id}`, tenantId, userId]
+    );
+    // The Admin audit store stands in memory; the marker goes to Core with the link.
+    const audit = (action: AccountLifecycleAuditAction) => ({
+      store: {
+        commit: async () => undefined,
+        exists: async () => false,
+        pendingIntents: async () => [],
+      },
+      action,
+      actor: systemLifecycleAuditActor('test'),
+    });
+    const observe = async () => {
+      const account = await readAccountGateSnapshot(adapters.core, tenantId, userId);
+      if (!account) throw new Error('test account missing');
+      return { account, link: await readEnrolmentLink(adapters.core, tenantId, userId) };
+    };
+    const issue = async (now: number) => {
+      const operationId = randomUUID();
+      const run = await beginAccountLifecycleAudit({
+        audit: audit('user.passkey_enrolment.issued'),
+        core: adapters.core,
+        tenantId,
+        userId,
+        operationId,
+      });
+      const result = await issueEnrolmentLink(adapters.core, {
+        tenantId,
+        userId,
+        operationId,
+        now,
+        ttlSeconds: 3600,
+        tokenSha256: await hashEnrolmentToken(generateEnrolmentToken()),
+        issuedBy: 'admin-1',
+        issuerEnvironmentId: 'env-1',
+        allowAdditional: false,
+        loginOrigin: 'https://login.example.test',
+        rpId: 'example.test',
+        observed: await observe(),
+        coCommit: [(gate) => run.coCommit(gate)],
+      });
+      await run.finish({ taken: result.ok });
+      return result;
+    };
+    const now = Date.now();
+    await expect(issue(now)).resolves.toMatchObject({ ok: true, version: 1 });
+    await expect(issue(now + 1000)).resolves.toMatchObject({ ok: true, version: 2 });
+    const operationId = randomUUID();
+    const run = await beginAccountLifecycleAudit({
+      audit: audit('user.passkey_enrolment.revoked'),
+      core: adapters.core,
+      tenantId,
+      userId,
+      operationId,
+    });
+    const revoked = await revokeEnrolmentLink(adapters.core, {
+      tenantId,
+      userId,
+      operationId,
+      now: now + 2000,
+      expectedVersion: 2,
+      coCommit: [(gate) => run.coCommit(gate)],
+    });
+    expect(revoked).toMatchObject({ ok: true });
+    await run.finish({ taken: revoked.ok });
+    expect(await readEnrolmentLink(adapters.core, tenantId, userId)).toMatchObject({
+      status: 'revoked',
+      version: 3,
+    });
+    // One marker per operation, co-committed with the link.
+    const markers = await owners.core.query<{ n: string }>(
+      "SELECT CAST(COUNT(*) AS TEXT) AS n FROM idempotency_records WHERE scope = 'custom' AND tenant_id = $1",
+      [tenantId]
+    );
+    expect(markers.rows[0]?.n).toBe('3');
+    // Never a removal of a link row, nor of a passkey.
+    await as('core', async (client) => {
+      for (const sql of [
+        `DELETE FROM core_coordination_state WHERE scope_id = '${tenantId}'`,
+        "DELETE FROM passkeys WHERE id = 'none'",
+      ])
+        await expect(client.query(sql), sql).rejects.toThrow(REFUSED);
+    });
   });
 });

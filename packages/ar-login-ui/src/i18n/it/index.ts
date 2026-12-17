@@ -628,7 +628,45 @@ const it = createTranslation({
 	credentialConsent_refusal_claims_changed:
 		'Your details changed while this screen was open. Go back to the wallet and start again to see the current details.',
 	credentialConsent_refusal_unavailable:
-		'The credential cannot be prepared right now. Go back to the wallet and try again later.'
+		'The credential cannot be prepared right now. Go back to the wallet and try again later.',
+	enrol_register: 'Registra una passkey',
+	enrol_checking: 'Verifica del link in corso.',
+	enrol_readyBody:
+		'Una passkey ti permette di accedere con impronta, volto o blocco schermo invece di una password. Resta su questo dispositivo.',
+	enrol_registering: 'Segui le indicazioni sul dispositivo per creare la passkey.',
+	enrol_doneTitle: 'La tua passkey è pronta',
+	enrol_doneBody: 'Ora puoi accedere con la tua passkey.',
+	enrol_signIn: 'Vai all’accesso',
+	enrol_finishingTitle: 'Quasi fatto',
+	enrol_finishingBody:
+		'La passkey è registrata e il tuo account è in preparazione per l’accesso. Potrebbe volerci un momento. Puoi lasciare aperta questa pagina.',
+	enrol_checkAgain: 'Controlla di nuovo',
+	enrol_usedTitle: 'Questo link è già stato usato',
+	enrol_usedBody: 'Accedi con la tua passkey oppure chiedi un nuovo link all’amministratore.',
+	enrol_expiredTitle: 'Questo link è scaduto',
+	enrol_expiredBody: 'Chiedi un nuovo link all’amministratore.',
+	enrol_revokedTitle: 'Questo link non è più valido',
+	enrol_revokedBody:
+		'L’amministratore lo ha revocato. Chiedigli un nuovo link se ne hai ancora bisogno.',
+	enrol_invalidTitle: 'Questo link non funziona',
+	enrol_invalidBody:
+		'Apri il link esattamente come l’hai ricevuto, oppure chiedine uno nuovo all’amministratore.',
+	enrol_alreadyTitle: 'Hai già una passkey',
+	enrol_alreadyBody:
+		'Puoi accedere con quella. Per aggiungerne un’altra, usa la pagina del tuo account.',
+	enrol_unavailableTitle: 'Questo account non può registrare una passkey ora',
+	enrol_unavailableBody:
+		'L’account non è attivo oppure è in corso di modifica. Riprova più tardi o contatta l’amministratore.',
+	enrol_unsupportedTitle: 'Questo browser non può creare passkey',
+	enrol_unsupportedBody:
+		'Apri questo link in un browser aggiornato, su un dispositivo che supporta le passkey.',
+	enrol_cancelledTitle: 'La passkey non è stata creata',
+	enrol_cancelledBody: 'La richiesta è stata annullata o è scaduta. Puoi riprovare.',
+	enrol_rateLimitedTitle: 'Troppi tentativi',
+	enrol_rateLimitedBody: 'Attendi un momento, poi riprova.',
+	enrol_errorTitle: 'Qualcosa è andato storto',
+	enrol_errorBody: 'Non è stato possibile registrare la passkey. Riprova.',
+	enrol_tryAgain: 'Riprova'
 });
 
 export default it;

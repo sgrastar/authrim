@@ -20,6 +20,8 @@ import {
   loadMaintenanceMigrations,
   maintenanceDatabaseUrl,
   tenantCoreEndUserGrantStatements,
+  tenantCorePublicationGrantStatements,
+  tenantLookupPublicationGrantStatements,
   tenantPiiEndUserGrantStatements,
   withMaintenanceLock,
   type MaintenanceSqlClient,
@@ -1447,7 +1449,7 @@ describe('optional admin database family', () => {
     });
   });
 
-  describe('tenant runtime reader roles', () => {
+  describe('tenant runtime roles', () => {
     const tenantRuntimeReaders = {
       coreEndUser: {
         user: 'test_core_end_user',
@@ -1467,21 +1469,71 @@ describe('optional admin database family', () => {
         connectionString:
           'postgresql://test_pii_end_user:password@db.example/pii?sslmode=verify-full',
       },
+      coreEndUserPublication: {
+        user: 'test_core_end_user_route',
+        password: 'h'.repeat(43),
+        connectionString:
+          'postgresql://test_core_end_user_route:password@db.example/core?sslmode=verify-full',
+      },
+      lookupEndUserPublication: {
+        user: 'test_lookup_end_user_route',
+        password: 'i'.repeat(43),
+        connectionString:
+          'postgresql://test_lookup_end_user_route:password@db.example/lookup?sslmode=verify-full',
+      },
     };
+    // The publication roles need the Lookup database, which comes with the two writers.
+    const lookupDb = {
+      name: 'test_lookup',
+      user: 'test_lookup',
+      password: 'a'.repeat(43),
+      connectionString: 'postgresql://test_lookup:password@db.example/lookup?sslmode=verify-full',
+    };
+    const lookupMigration = {
+      files: ['001_lookup_directory.sql'],
+      digest: 'lookup-digest',
+      sql: 'CREATE TABLE lookup_tenant_aliases(id text)',
+    };
+    const adminCoreWriter = {
+      user: 'test_core_admin_writer',
+      password: 'j'.repeat(43),
+      connectionString:
+        'postgresql://test_core_admin_writer:password@db.example/core?sslmode=verify-full',
+    };
+    const adminLookupWriter = {
+      user: 'test_lookup_admin_writer',
+      password: 'k'.repeat(43),
+      connectionString:
+        'postgresql://test_lookup_admin_writer:password@db.example/lookup?sslmode=verify-full',
+    };
+    const FIVE = [...FOUR, 'lookup'] as const;
+    const withLookup = {
+      databases: { ...withAdmin, lookup: lookupDb },
+      migrations: { ...migrationsWithAdmin, lookup: lookupMigration },
+      adminCoreWriter,
+      adminLookupWriter,
+    };
+    const ROLES = [
+      ['test_core_end_user', 'test_core', 'e'],
+      ['test_admin_settings_reader', 'test_admin', 'f'],
+      ['test_pii_end_user', 'test_pii', 'g'],
+      ['test_core_end_user_route', 'test_core', 'h'],
+      ['test_lookup_end_user_route', 'test_lookup', 'i'],
+    ] as const;
     const run = async (
       readers: typeof tenantRuntimeReaders = tenantRuntimeReaders,
-      master = masterOf()
+      master = masterOf(),
+      clients = FIVE.map((family) => targetFor(family))
     ) => {
-      const clients = FOUR.map((family) => targetFor(family));
       await initializeMaintenanceDatabases({
         master,
         initializationId,
-        databases: withAdmin,
-        migrations: migrationsWithAdmin,
+        ...withLookup,
         adminRuntime,
         adminReaders,
         tenantRuntimeReaders: readers,
-        clientFactory: pick(clients),
+        clientFactory: (url: string) =>
+          clients[FIVE.findIndex((family) => url.includes(`/${family}?`))],
       });
       const sqlOf = (client: MaintenanceSqlClient) =>
         vi.mocked(client.query).mock.calls.map(([sql]) => sql);
@@ -1490,17 +1542,30 @@ describe('optional admin database family', () => {
         core: sqlOf(clients[0]),
         pii: sqlOf(clients[1]),
         admin: sqlOf(clients[3]),
+        lookup: sqlOf(clients[4]),
       };
     };
-    const lastGrants = (sql: string[]) => sql.slice(sql.lastIndexOf('BEGIN') + 1, -1);
+    /** The last transaction of grants that names `role` (each role's rights are one transaction). */
+    const grantsTo = (sql: string[], role: string) => {
+      const transactions: string[][] = [];
+      let current: string[] | null = null;
+      for (const statement of sql) {
+        if (statement === 'BEGIN') current = [];
+        else if (statement === 'COMMIT' && current) {
+          transactions.push(current);
+          current = null;
+        } else current?.push(statement);
+      }
+      return (
+        transactions
+          .filter((statements) => statements.some((item) => item.includes(`"${role}"`)))
+          .at(-1) ?? []
+      );
+    };
 
-    it('creates the three roles once, with CONNECT on their own database, and SELECT-only grants', async () => {
-      const { master, core, pii, admin } = await run();
-      for (const [role, database, password] of [
-        ['test_core_end_user', 'test_core', 'e'],
-        ['test_admin_settings_reader', 'test_admin', 'f'],
-        ['test_pii_end_user', 'test_pii', 'g'],
-      ] as const) {
+    it('creates the five roles once, with CONNECT on their own database, and their exact grants', async () => {
+      const { master, core, pii, admin, lookup } = await run();
+      for (const [role, database, password] of ROLES) {
         expect(master).toContain(
           `CREATE ROLE "${role}" LOGIN PASSWORD '${password.repeat(43)}' NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS`
         );
@@ -1510,11 +1575,21 @@ describe('optional admin database family', () => {
         ]);
         expect(master.some((sql) => sql.startsWith(`GRANT "${role}"`))).toBe(false);
       }
-      expect(lastGrants(core)).toEqual(tenantCoreEndUserGrantStatements('test_core_end_user'));
-      expect(lastGrants(admin)).toEqual(
+      expect(grantsTo(core, 'test_core_end_user')).toEqual(
+        tenantCoreEndUserGrantStatements('test_core_end_user')
+      );
+      expect(grantsTo(admin, 'test_admin_settings_reader')).toEqual(
         adminSettingsReaderGrantStatements('test_admin_settings_reader')
       );
-      expect(lastGrants(pii)).toEqual(tenantPiiEndUserGrantStatements('test_pii_end_user'));
+      expect(grantsTo(pii, 'test_pii_end_user')).toEqual(
+        tenantPiiEndUserGrantStatements('test_pii_end_user')
+      );
+      expect(grantsTo(core, 'test_core_end_user_route')).toEqual(
+        tenantCorePublicationGrantStatements('test_core_end_user_route')
+      );
+      expect(grantsTo(lookup, 'test_lookup_end_user_route')).toEqual(
+        tenantLookupPublicationGrantStatements('test_lookup_end_user_route')
+      );
     });
 
     it('gives the PII end-user role SELECT on exactly its three tables', () => {
@@ -1530,43 +1605,58 @@ describe('optional admin database family', () => {
       expect(() => tenantPiiEndUserGrantStatements('bad"role')).toThrow();
     });
 
-    it('re-applies the grants on a re-run without creating either role again', async () => {
+    it('gives the Core end-user role exactly the enrolment link consumption writes', () => {
+      const writes = tenantCoreEndUserGrantStatements('test_core_end_user').filter(
+        (sql) => !/^(GRANT USAGE|REVOKE|GRANT SELECT)/u.test(sql)
+      );
+      expect(writes).toEqual([
+        'GRANT UPDATE ("updated_at") ON TABLE "identity_accounts" TO "test_core_end_user"',
+        'GRANT UPDATE ("status", "epoch_or_version", "correlation_id", "updated_at") ON TABLE "core_coordination_state" TO "test_core_end_user"',
+        'GRANT INSERT ON TABLE "passkeys" TO "test_core_end_user"',
+        'GRANT INSERT ON TABLE "core_event_outbox" TO "test_core_end_user"',
+        'GRANT INSERT ON TABLE "core_audit_events" TO "test_core_end_user"',
+      ]);
+      expect(() => tenantCorePublicationGrantStatements('bad"role')).toThrow();
+      expect(() => tenantLookupPublicationGrantStatements('bad"role')).toThrow();
+    });
+
+    it('re-applies the grants on a re-run without creating any role again', async () => {
       const existing = masterOf({ existing: true });
       const roles = vi.mocked(existing.query).getMockImplementation();
       if (!roles) throw new Error('master_without_implementation');
       vi.mocked(existing.query).mockImplementation(async (sql: string, values?: unknown[]) => {
         const result = await roles(sql, values);
+        if (sql.includes('FROM pg_database')) {
+          const rows = [...result.rows, { name: 'test_lookup', owner: 'test_lookup', marker }];
+          return { rows, rowCount: rows.length };
+        }
         if (!sql.includes('FROM pg_roles')) return result;
         const rows = [
           ...result.rows,
-          { name: 'test_core_end_user', marker, safe: true },
-          { name: 'test_admin_settings_reader', marker, safe: true },
-          { name: 'test_pii_end_user', marker, safe: true },
+          { name: 'test_lookup', marker, safe: true },
+          { name: 'test_core_admin_writer', marker, safe: true },
+          { name: 'test_lookup_admin_writer', marker, safe: true },
+          ...ROLES.map(([name]) => ({ name, marker, safe: true })),
         ];
         return { rows, rowCount: rows.length };
       });
-      const clients = FOUR.map((family) => targetFor(family, { initialized: true }));
-      await initializeMaintenanceDatabases({
-        master: existing,
-        initializationId,
-        databases: withAdmin,
-        migrations: migrationsWithAdmin,
-        adminRuntime,
-        adminReaders,
-        tenantRuntimeReaders,
-        clientFactory: pick(clients),
-      });
-      const master = vi.mocked(existing.query).mock.calls.map(([sql]) => sql);
+      const clients = FIVE.map((family) => targetFor(family, { initialized: true }));
+      const { master, core, pii, lookup } = await run(tenantRuntimeReaders, existing, clients);
       expect(master.some((sql) => sql.startsWith('CREATE'))).toBe(false);
-      expect(master).toContain('GRANT CONNECT ON DATABASE "test_core" TO "test_core_end_user"');
-      expect(master).toContain(
-        'GRANT CONNECT ON DATABASE "test_admin" TO "test_admin_settings_reader"'
+      for (const [role, database] of ROLES)
+        expect(master).toContain(`GRANT CONNECT ON DATABASE "${database}" TO "${role}"`);
+      expect(grantsTo(core, 'test_core_end_user')).toEqual(
+        tenantCoreEndUserGrantStatements('test_core_end_user')
       );
-      expect(master).toContain('GRANT CONNECT ON DATABASE "test_pii" TO "test_pii_end_user"');
-      const core = vi.mocked(clients[0].query).mock.calls.map(([sql]) => sql);
-      expect(lastGrants(core)).toEqual(tenantCoreEndUserGrantStatements('test_core_end_user'));
-      const pii = vi.mocked(clients[1].query).mock.calls.map(([sql]) => sql);
-      expect(lastGrants(pii)).toEqual(tenantPiiEndUserGrantStatements('test_pii_end_user'));
+      expect(grantsTo(pii, 'test_pii_end_user')).toEqual(
+        tenantPiiEndUserGrantStatements('test_pii_end_user')
+      );
+      expect(grantsTo(core, 'test_core_end_user_route')).toEqual(
+        tenantCorePublicationGrantStatements('test_core_end_user_route')
+      );
+      expect(grantsTo(lookup, 'test_lookup_end_user_route')).toEqual(
+        tenantLookupPublicationGrantStatements('test_lookup_end_user_route')
+      );
     });
 
     it.each([
@@ -1596,47 +1686,78 @@ describe('optional admin database family', () => {
         { piiEndUser: { user: 'test_core_end_user' } },
       ],
       ['a short PII end-user password', { piiEndUser: { password: 'g'.repeat(42) } }],
+      [
+        'a Core publication role not named <database>_end_user_route',
+        { coreEndUserPublication: { user: 'test_core_publication' } },
+      ],
+      [
+        'a Core publication role equal to the Core end-user role',
+        { coreEndUserPublication: { user: 'test_core_end_user' } },
+      ],
+      [
+        'a Core publication role equal to the Core writer',
+        { coreEndUserPublication: { user: 'test_core_admin_writer' } },
+      ],
+      [
+        'a Lookup publication role on the Core database',
+        { lookupEndUserPublication: { user: 'test_core_end_user_route' } },
+      ],
+      [
+        'a Lookup publication role equal to the Lookup writer',
+        { lookupEndUserPublication: { user: 'test_lookup_admin_writer' } },
+      ],
+      [
+        'a short Lookup publication password',
+        { lookupEndUserPublication: { password: 'i'.repeat(42) } },
+      ],
     ])('refuses %s before any query', async (_label, change) => {
       const master = masterOf();
-      const readers = {
-        coreEndUser: {
-          ...tenantRuntimeReaders.coreEndUser,
-          ...('coreEndUser' in change ? change.coreEndUser : {}),
-        },
-        settingsReader: {
-          ...tenantRuntimeReaders.settingsReader,
-          ...('settingsReader' in change ? change.settingsReader : {}),
-        },
-        piiEndUser: {
-          ...tenantRuntimeReaders.piiEndUser,
-          ...('piiEndUser' in change ? change.piiEndUser : {}),
-        },
-      };
+      const readers = Object.fromEntries(
+        Object.entries(tenantRuntimeReaders).map(([key, role]) => [
+          key,
+          { ...role, ...((change as Record<string, object>)[key] ?? {}) },
+        ])
+      ) as typeof tenantRuntimeReaders;
       await expect(run(readers, master)).rejects.toThrow('aws_database_initialization_invalid');
       expect(master.query).not.toHaveBeenCalled();
     });
 
-    it('refuses the three readers when one is missing', async () => {
-      const master = masterOf();
-      const { piiEndUser: _omitted, ...pair } = tenantRuntimeReaders;
-      await expect(run(pair as unknown as typeof tenantRuntimeReaders, master)).rejects.toThrow(
-        'aws_database_initialization_invalid'
-      );
-      expect(master.query).not.toHaveBeenCalled();
-    });
+    it.each(Object.keys(tenantRuntimeReaders))(
+      'refuses the five roles when %s is missing',
+      async (missing) => {
+        const master = masterOf();
+        const rest = Object.fromEntries(
+          Object.entries(tenantRuntimeReaders).filter(([key]) => key !== missing)
+        );
+        await expect(run(rest as typeof tenantRuntimeReaders, master)).rejects.toThrow(
+          'aws_database_initialization_invalid'
+        );
+        expect(master.query).not.toHaveBeenCalled();
+      }
+    );
 
-    it('refuses the readers without the Admin family, and a name already used by a foreign role', async () => {
-      const master = masterOf();
-      await expect(
-        initializeMaintenanceDatabases({
-          master,
-          initializationId,
-          databases: dbs,
-          migrations,
-          tenantRuntimeReaders,
-        })
-      ).rejects.toThrow('aws_database_initialization_invalid');
-      expect(master.query).not.toHaveBeenCalled();
+    it('refuses the roles without the Admin or the Lookup family, and a name already used by a foreign role', async () => {
+      for (const input of [
+        { databases: dbs, migrations },
+        {
+          databases: withAdmin,
+          migrations: migrationsWithAdmin,
+          adminRuntime,
+          adminReaders,
+          adminCoreWriter,
+        },
+      ]) {
+        const master = masterOf();
+        await expect(
+          initializeMaintenanceDatabases({
+            master,
+            initializationId,
+            ...input,
+            tenantRuntimeReaders,
+          })
+        ).rejects.toThrow('aws_database_initialization_invalid');
+        expect(master.query).not.toHaveBeenCalled();
+      }
       const foreign = masterOf({
         readerRole: { name: 'test_admin_settings_reader', marker: 'somebody-else', safe: true },
       });
@@ -1661,7 +1782,11 @@ describe('admin reader role names', () => {
   it('keep the tenant runtime readers within 63 characters for every prefix setup generates', () => {
     // setup-execution-plan.mjs: `authrim_dr_` and at most 30 more characters.
     const prefix = `authrim_dr_${'x'.repeat(30)}`;
-    for (const name of [`${prefix}_core_end_user`, `${prefix}_admin_settings_reader`])
+    for (const name of [
+      `${prefix}_core_end_user`,
+      `${prefix}_admin_settings_reader`,
+      `${prefix}_lookup_end_user_route`,
+    ])
       expect(name.length).toBeLessThanOrEqual(63);
   });
 });

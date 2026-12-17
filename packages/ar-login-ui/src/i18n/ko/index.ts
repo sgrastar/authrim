@@ -423,7 +423,43 @@ const ko = createTranslation({
 	credentialConsent_refusal_claims_changed:
 		'Your details changed while this screen was open. Go back to the wallet and start again to see the current details.',
 	credentialConsent_refusal_unavailable:
-		'The credential cannot be prepared right now. Go back to the wallet and try again later.'
+		'The credential cannot be prepared right now. Go back to the wallet and try again later.',
+	enrol_register: '패스키 등록',
+	enrol_checking: '링크를 확인하는 중입니다.',
+	enrol_readyBody:
+		'패스키를 사용하면 비밀번호 대신 지문, 얼굴 또는 화면 잠금으로 로그인할 수 있습니다. 패스키는 이 기기에 저장됩니다.',
+	enrol_registering: '기기의 안내에 따라 패스키를 만드세요.',
+	enrol_doneTitle: '패스키가 준비되었습니다',
+	enrol_doneBody: '이제 패스키로 로그인할 수 있습니다.',
+	enrol_signIn: '로그인으로 이동',
+	enrol_finishingTitle: '거의 끝났습니다',
+	enrol_finishingBody:
+		'패스키가 등록되었고 계정을 로그인할 수 있도록 준비하고 있습니다. 잠시 걸릴 수 있습니다. 이 페이지를 열어 두세요.',
+	enrol_checkAgain: '다시 확인',
+	enrol_usedTitle: '이미 사용한 링크입니다',
+	enrol_usedBody: '패스키로 로그인하거나 관리자에게 새 링크를 요청하세요.',
+	enrol_expiredTitle: '링크가 만료되었습니다',
+	enrol_expiredBody: '관리자에게 새 링크를 요청하세요.',
+	enrol_revokedTitle: '더 이상 유효하지 않은 링크입니다',
+	enrol_revokedBody:
+		'관리자가 링크를 취소했습니다. 아직 필요하다면 관리자에게 새 링크를 요청하세요.',
+	enrol_invalidTitle: '사용할 수 없는 링크입니다',
+	enrol_invalidBody: '받은 링크를 그대로 열거나 관리자에게 새 링크를 요청하세요.',
+	enrol_alreadyTitle: '이미 패스키가 있습니다',
+	enrol_alreadyBody:
+		'패스키로 로그인할 수 있습니다. 다른 패스키를 추가하려면 계정 페이지를 이용하세요.',
+	enrol_unavailableTitle: '지금은 이 계정에 패스키를 등록할 수 없습니다',
+	enrol_unavailableBody:
+		'계정이 활성 상태가 아니거나 변경 중입니다. 나중에 다시 시도하거나 관리자에게 문의하세요.',
+	enrol_unsupportedTitle: '이 브라우저에서는 패스키를 만들 수 없습니다',
+	enrol_unsupportedBody: '패스키를 지원하는 기기에서 최신 브라우저로 이 링크를 여세요.',
+	enrol_cancelledTitle: '패스키가 만들어지지 않았습니다',
+	enrol_cancelledBody: '요청이 취소되었거나 시간이 초과되었습니다. 다시 시도할 수 있습니다.',
+	enrol_rateLimitedTitle: '시도 횟수가 너무 많습니다',
+	enrol_rateLimitedBody: '잠시 기다린 후 다시 시도하세요.',
+	enrol_errorTitle: '문제가 발생했습니다',
+	enrol_errorBody: '패스키를 등록하지 못했습니다. 다시 시도하세요.',
+	enrol_tryAgain: '다시 시도'
 });
 
 export default ko;

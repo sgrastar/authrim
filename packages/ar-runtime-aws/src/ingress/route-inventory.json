@@ -173,6 +173,7 @@
       "origin": "login-lambda",
       "servedOnSeparateLoginHost": true,
       "servedFrom": "B2",
+      "cloudflareRouterList": "LOGIN_UI_PATHS",
       "aws": "supported"
     },
     {
@@ -331,6 +332,15 @@
       "origin": "api",
       "servedOnSeparateLoginHost": true,
       "servedFrom": "B1",
+      "aws": "supported"
+    },
+    {
+      "pattern": "/api/v1/auth/passkey-enrolment/*",
+      "match": "prefix",
+      "role": "api",
+      "origin": "api",
+      "servedOnSeparateLoginHost": true,
+      "servedFrom": "B2",
       "aws": "supported"
     },
     {

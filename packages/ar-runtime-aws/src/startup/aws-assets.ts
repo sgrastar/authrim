@@ -293,6 +293,8 @@ export async function loadAwsSamlDeployment(input: {
       config.tenantCoreEndUserDatabaseUrl !== undefined ||
       config.adminSettingsReaderDatabaseUrl !== undefined ||
       config.tenantPiiEndUserDatabaseUrl !== undefined ||
+      config.tenantCoreEndUserPublicationDatabaseUrl !== undefined ||
+      config.tenantLookupEndUserPublicationDatabaseUrl !== undefined ||
       (manifest.adminApi !== undefined && awsAdminApiComposesWrites(manifest.adminApi))
     )
       invalid();
@@ -539,25 +541,47 @@ export async function loadAwsFreshEnvironmentDeployment(input: {
       invalid();
     if (controlDatabaseUrl && databaseUser(controlDatabaseUrl) === databaseUser(adminDatabaseUrl))
       invalid();
-    // The tenant runtime of the manifest's `oidc` block needs its two readers and the login UI
+    // The tenant runtime of the manifest's `oidc` block needs its five roles and the login UI
     // secrets; without the block they may be stored but nothing connects with them.
     if (
       manifest.oidc !== undefined &&
       (config.tenantCoreEndUserDatabaseUrl === undefined ||
         config.adminSettingsReaderDatabaseUrl === undefined ||
         config.tenantPiiEndUserDatabaseUrl === undefined ||
+        config.tenantCoreEndUserPublicationDatabaseUrl === undefined ||
+        config.tenantLookupEndUserPublicationDatabaseUrl === undefined ||
+        adminLookupWriterDatabaseUrl === undefined ||
         config.loginUiProxySecret === undefined ||
         config.loginUiOriginVerifySecret === undefined)
     )
       invalid();
-    // The tenant runtime readers (all three or none, checked with the secret): each its own role,
-    // never an owner nor any other stored role, on the Core reader's, the Admin runtime role's and
-    // the PII reader's database.
+    // The tenant runtime roles (all five or none, checked with the secret): each its own role,
+    // never an owner nor any other stored role, on the Core reader's, the Admin runtime role's,
+    // the PII reader's, the Core reader's and the Lookup writer's database.
     const tenantReaders = [
       { url: config.tenantCoreEndUserDatabaseUrl, database: adminCoreDatabaseUrl },
       { url: config.adminSettingsReaderDatabaseUrl, database: adminDatabaseUrl },
       { url: config.tenantPiiEndUserDatabaseUrl, database: adminPiiDatabaseUrl },
-    ].filter((entry): entry is { url: string; database: string } => entry.url !== undefined);
+      { url: config.tenantCoreEndUserPublicationDatabaseUrl, database: adminCoreDatabaseUrl },
+      {
+        url: config.tenantLookupEndUserPublicationDatabaseUrl,
+        database: adminLookupWriterDatabaseUrl,
+      },
+    ].filter(
+      (entry): entry is { url: string; database: string } =>
+        entry.url !== undefined && entry.database !== undefined
+    );
+    if (
+      tenantReaders.length !==
+      [
+        config.tenantCoreEndUserDatabaseUrl,
+        config.adminSettingsReaderDatabaseUrl,
+        config.tenantPiiEndUserDatabaseUrl,
+        config.tenantCoreEndUserPublicationDatabaseUrl,
+        config.tenantLookupEndUserPublicationDatabaseUrl,
+      ].filter((url) => url !== undefined).length
+    )
+      invalid();
     const storedUsers = [
       ...owners,
       ...[
@@ -619,6 +643,10 @@ export async function loadAwsFreshEnvironmentDeployment(input: {
               coreEndUserDatabaseUrl: config.tenantCoreEndUserDatabaseUrl as string,
               settingsReaderDatabaseUrl: config.adminSettingsReaderDatabaseUrl as string,
               piiEndUserDatabaseUrl: config.tenantPiiEndUserDatabaseUrl as string,
+              coreEndUserPublicationDatabaseUrl:
+                config.tenantCoreEndUserPublicationDatabaseUrl as string,
+              lookupEndUserPublicationDatabaseUrl:
+                config.tenantLookupEndUserPublicationDatabaseUrl as string,
               flowHmacSecret: config.flowHmacSecret,
               loginUiProxySecret: config.loginUiProxySecret as string,
             },

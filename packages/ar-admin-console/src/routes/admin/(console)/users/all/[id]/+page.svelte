@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
+	import { httpPasskeyEnrolmentLinks } from '#lib/api/admin-user-passkey-links.js';
 	import { httpAdminUsers } from '#lib/api/admin-users.js';
 	import { httpEndUserGroups } from '#lib/api/end-user-groups.js';
 	import { httpEndUserRoles } from '#lib/api/end-user-roles.js';
@@ -20,6 +21,7 @@
 	{#key `${tenantScope.tenantId}:${id}`}
 		<UserDetailPage
 			client={httpAdminUsers}
+			passkeyLinks={httpPasskeyEnrolmentLinks}
 			userId={id}
 			listHref={LIST}
 			ondeleted={() => void goto(LIST)}

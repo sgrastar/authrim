@@ -161,7 +161,7 @@ test('the whole guided sequence, phase two on the same stacks, and nothing secre
     adminUiOrigin: CONSOLE,
     tokenFamilyId: TOKEN_FAMILY_ID,
     keyState: { kmsKeyArn: phaseOneManifest.oidc.keyState.kmsKeyArn },
-    stage: 'B1',
+    stage: 'B2',
   });
   assert.match(phaseOneManifest.oidc.keyState.kmsKeyArn, /^arn:aws:kms:/u);
   // Running again is a no-op that still re-derives the plan.

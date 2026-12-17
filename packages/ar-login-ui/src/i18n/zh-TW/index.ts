@@ -400,7 +400,39 @@ const zhTW = createTranslation({
 	credentialConsent_refusal_claims_changed:
 		'Your details changed while this screen was open. Go back to the wallet and start again to see the current details.',
 	credentialConsent_refusal_unavailable:
-		'The credential cannot be prepared right now. Go back to the wallet and try again later.'
+		'The credential cannot be prepared right now. Go back to the wallet and try again later.',
+	enrol_register: '註冊通行密鑰',
+	enrol_checking: '正在檢查您的連結。',
+	enrol_readyBody: '通行密鑰讓您不用密碼，改用指紋、臉部或螢幕鎖定即可登入。它會保存在這台裝置上。',
+	enrol_registering: '請依照裝置上的提示建立通行密鑰。',
+	enrol_doneTitle: '您的通行密鑰已就緒',
+	enrol_doneBody: '現在可以使用通行密鑰登入了。',
+	enrol_signIn: '前往登入',
+	enrol_finishingTitle: '即將完成',
+	enrol_finishingBody:
+		'您的通行密鑰已註冊，帳號正在為登入做準備。這可能需要一點時間，您可以保持此頁面開啟。',
+	enrol_checkAgain: '重新檢查',
+	enrol_usedTitle: '此連結已使用過',
+	enrol_usedBody: '請使用通行密鑰登入，或向管理員索取新連結。',
+	enrol_expiredTitle: '此連結已過期',
+	enrol_expiredBody: '請向管理員索取新連結。',
+	enrol_revokedTitle: '此連結已失效',
+	enrol_revokedBody: '管理員已撤銷該連結。如仍需要，請向管理員索取新連結。',
+	enrol_invalidTitle: '此連結無法使用',
+	enrol_invalidBody: '請依收到時的原樣開啟連結，或向管理員索取新連結。',
+	enrol_alreadyTitle: '您已經有通行密鑰',
+	enrol_alreadyBody: '您可以用它登入。如需新增其他通行密鑰，請前往帳號頁面。',
+	enrol_unavailableTitle: '此帳號目前無法註冊通行密鑰',
+	enrol_unavailableBody: '帳號未啟用或正在變更。請稍後再試，或聯絡管理員。',
+	enrol_unsupportedTitle: '此瀏覽器無法建立通行密鑰',
+	enrol_unsupportedBody: '請在支援通行密鑰的裝置上，使用最新版瀏覽器開啟此連結。',
+	enrol_cancelledTitle: '未建立通行密鑰',
+	enrol_cancelledBody: '要求已取消或已逾時。您可以再試一次。',
+	enrol_rateLimitedTitle: '嘗試次數過多',
+	enrol_rateLimitedBody: '請稍候再試。',
+	enrol_errorTitle: '發生錯誤',
+	enrol_errorBody: '無法註冊通行密鑰。請再試一次。',
+	enrol_tryAgain: '再試一次'
 });
 
 export default zhTW;

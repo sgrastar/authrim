@@ -645,7 +645,44 @@ const en = {
 	credentialConsent_refusal_claims_changed:
 		'Your details changed while this screen was open. Go back to the wallet and start again to see the current details.',
 	credentialConsent_refusal_unavailable:
-		'The credential cannot be prepared right now. Go back to the wallet and try again later.'
+		'The credential cannot be prepared right now. Go back to the wallet and try again later.',
+	enrol_register: 'Register a passkey',
+	enrol_checking: 'Checking your link.',
+	enrol_readyBody:
+		'A passkey lets you sign in with your fingerprint, face or screen lock instead of a password. It stays on this device.',
+	enrol_registering: 'Follow the prompt on your device to create your passkey.',
+	enrol_doneTitle: 'Your passkey is ready',
+	enrol_doneBody: 'You can now sign in with your passkey.',
+	enrol_signIn: 'Go to sign in',
+	enrol_finishingTitle: 'Almost done',
+	enrol_finishingBody:
+		'Your passkey is registered and your account is being set up for sign-in. This can take a moment. You can keep this page open.',
+	enrol_checkAgain: 'Check again',
+	enrol_usedTitle: 'This link was already used',
+	enrol_usedBody: 'Sign in with your passkey, or ask your administrator for a new link.',
+	enrol_expiredTitle: 'This link has expired',
+	enrol_expiredBody: 'Ask your administrator for a new link.',
+	enrol_revokedTitle: 'This link is no longer valid',
+	enrol_revokedBody:
+		'Your administrator withdrew it. Ask them for a new link if you still need one.',
+	enrol_invalidTitle: 'This link does not work',
+	enrol_invalidBody:
+		'Open the link exactly as you received it, or ask your administrator for a new one.',
+	enrol_alreadyTitle: 'You already have a passkey',
+	enrol_alreadyBody: 'You can sign in with it. To add another one, use your account page.',
+	enrol_unavailableTitle: 'This account cannot register a passkey now',
+	enrol_unavailableBody:
+		'The account is not active or is being changed. Try again later or contact your administrator.',
+	enrol_unsupportedTitle: 'This browser cannot create passkeys',
+	enrol_unsupportedBody:
+		'Open this link in an up-to-date browser on a device that supports passkeys.',
+	enrol_cancelledTitle: 'The passkey was not created',
+	enrol_cancelledBody: 'The request was cancelled or timed out. You can try again.',
+	enrol_rateLimitedTitle: 'Too many attempts',
+	enrol_rateLimitedBody: 'Wait a moment, then try again.',
+	enrol_errorTitle: 'Something went wrong',
+	enrol_errorBody: 'The passkey could not be registered. Please try again.',
+	enrol_tryAgain: 'Try again'
 } satisfies BaseTranslation;
 
 export default en;

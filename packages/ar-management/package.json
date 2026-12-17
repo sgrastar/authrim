@@ -12,6 +12,10 @@
     "./aws-public-bootstrap": {
       "types": "./src/aws-public-bootstrap.public.d.ts",
       "default": "./src/aws-public-bootstrap.ts"
+    },
+    "./aws-passkey-enrolment-publication": {
+      "types": "./src/aws-passkey-enrolment-publication.public.d.ts",
+      "default": "./src/aws-passkey-enrolment-publication.ts"
     }
   },
   "scripts": {

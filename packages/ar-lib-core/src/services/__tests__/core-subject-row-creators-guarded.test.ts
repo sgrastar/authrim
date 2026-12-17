@@ -30,6 +30,7 @@ const GUARDED: Record<string, Record<string, number>> = {
   'ar-lib-core/src/services/group-membership.ts': { group_memberships: 2 },
   'ar-lib-core/src/services/invitation-auth-core.ts': { role_assignments: 1 },
   'ar-lib-core/src/services/jit-role-assignment.ts': { role_assignments: 1 },
+  'ar-lib-core/src/services/passkey-enrolment-link/consume.ts': { passkeys: 1 },
   'ar-lib-core/src/storage/adapters/cloudflare-adapter.ts': { passkeys: 1 },
   'ar-lib-core/src/storage/repositories/role-assignment-store.ts': { role_assignments: 1 },
   'ar-management/src/admin-rbac.ts': { role_assignments: 1 },
@@ -123,7 +124,9 @@ describe('account-database subject rows are created only for a live subject (K3)
   });
 
   it('takes the subject lock (S0) in every file that creates a gated row', () => {
-    const lock = /liveSubjectGuards?\(|batchForLiveSubjects\(|lockStatement/;
+    // accountHoldStatement is the lifecycle store's lock of the same row, with stricter conditions
+    // (the exact state observed), taken first in a passkey enrolment link's batch.
+    const lock = /liveSubjectGuards?\(|batchForLiveSubjects\(|lockStatement|accountHoldStatement\(/;
     const missing = Object.keys(GUARDED).filter((file) => {
       const source = files.find((entry) => entry.file === file)?.source ?? '';
       return !lock.test(source);

@@ -20,6 +20,7 @@ export const LOGIN_UI_PATHS: readonly string[] = [
   '/api/set-language',
   '/callback',
   '/statements',
+  '/enroll',
 ];
 
 /** Login UI SvelteKit static assets use a dedicated namespace to avoid /_app collisions. */

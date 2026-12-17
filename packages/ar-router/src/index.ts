@@ -1215,6 +1215,8 @@ app.use('*', async (c: Context<{ Bindings: Env }>, next: Next) => {
     path.startsWith('/api/set-language') ||
     path.startsWith('/callback') ||
     path.startsWith('/statements/') ||
+    path === '/enroll' ||
+    path.startsWith('/enroll/') ||
     path.startsWith(`${LOGIN_UI_ASSET_PREFIX}/`) || // Login UI SvelteKit static assets
     path.startsWith(`${ADMIN_UI_ASSET_PREFIX}/`) || // Admin UI SvelteKit static assets
     path === '/' // Root path for Login UI (external auth callbacks)
@@ -1775,6 +1777,17 @@ app.post('/api/check/resources/batch', (c) => forwardToPolicyService(c));
  * - /api/v1/auth/direct/token - Exchange auth_code for session/tokens
  */
 app.all('/api/v1/auth/direct/*', async (c) => {
+  const request = createServiceBindingRequest(c.req.raw);
+  return c.env.OP_AUTH.fetch(request);
+});
+
+/**
+ * Passkey enrolment through an administrator's link - Route to OP_AUTH worker
+ * - POST /api/v1/auth/passkey-enrolment/options - Registration options for the link holder
+ * - POST /api/v1/auth/passkey-enrolment/verify - Register the passkey and consume the link
+ * - POST /api/v1/auth/passkey-enrolment/status - The link's state
+ */
+app.post('/api/v1/auth/passkey-enrolment/*', async (c) => {
   const request = createServiceBindingRequest(c.req.raw);
   return c.env.OP_AUTH.fetch(request);
 });

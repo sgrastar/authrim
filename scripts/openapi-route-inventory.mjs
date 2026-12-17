@@ -33,6 +33,12 @@ const packageSpecs = [
           adminSignInMethodsApp: '',
         },
       },
+      {
+        file: 'packages/ar-auth/src/passkey-enrolment.ts',
+        receiverPrefixes: {
+          app: '',
+        },
+      },
     ],
     openapiFiles: ['packages/ar-auth/openapi/auth.openapi.yaml'],
   },
