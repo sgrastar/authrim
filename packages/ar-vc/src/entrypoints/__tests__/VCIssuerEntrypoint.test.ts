@@ -221,11 +221,14 @@ describe('VC issuer RPC source guard', () => {
 describe('VCIssuerEntrypoint.prepareEndUserCredentialConsent (1C C5)', () => {
   const entrypoint = () => new VCIssuerEntrypoint({} as ExecutionContext, {} as Env);
 
-  it('says "not available" while end-user issuance is off, reading nothing', async () => {
-    // No database, keyring or Durable Object is configured: any read would throw.
+  it('answers a retryable refusal, not an error, when the setting cannot be read', async () => {
+    // No database, keyring or Durable Object is configured: every read fails.
     await expect(
       entrypoint().prepareEndUserCredentialConsent({ tenantId: 'tenant-a', userId: 'user-1' })
-    ).resolves.toEqual({ available: false });
+    ).resolves.toEqual({
+      available: true,
+      result: { eligible: false, reason: 'setting_unavailable', retryable: true },
+    });
   });
 
   it('refuses a malformed tenant or user before anything else', async () => {

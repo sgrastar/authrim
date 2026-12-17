@@ -246,12 +246,16 @@ describe('administrator wallet chain (goldens)', () => {
       clientId: 'keyring-wallet',
       codeVerifier: VERIFIER,
       expectedAuthorizationServer: 'default',
-      expectedSubjectType: 'admin_user',
       expectedGrants: [
         {
           scope: 'authrim_admin_credential',
           subjectType: 'admin_user',
           purpose: 'admin_credential',
+        },
+        {
+          scope: 'authrim_identity_credential',
+          subjectType: 'end_user',
+          purpose: 'end_user_identity_credential',
         },
       ],
       presentedWalletInstanceKeyThumbprint: PAR_INSTANCE_KEY,

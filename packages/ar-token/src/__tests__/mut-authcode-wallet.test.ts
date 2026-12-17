@@ -158,9 +158,15 @@ describe('wallet client at the token endpoint', () => {
     const store = useCodeStore(env, code({ userId: 'admin-7' }));
     const { response } = await postToken(env, request(), attestation);
     expect(response.status).toBe(200);
-    expect(store.consumeCodeRpc).toHaveBeenCalledWith(
-      expect.objectContaining({ expectedSubjectType: 'admin_user' })
-    );
+    // With both wallet grants enabled the store is given the grants (scope, subject type and
+    // purpose together) instead of one subject type.
+    const consumed = store.consumeCodeRpc.mock.calls[0]?.[0] as Record<string, unknown>;
+    expect(consumed).not.toHaveProperty('expectedSubjectType');
+    expect(consumed.expectedGrants).toContainEqual({
+      scope: 'authrim_admin_credential',
+      subjectType: 'admin_user',
+      purpose: 'admin_credential',
+    });
     expect(accessTokenClaims().sub).toBe('admin-7');
     expect(accessTokenClaims().scope).toBe('authrim_admin_credential');
   });
