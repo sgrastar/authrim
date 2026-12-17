@@ -897,6 +897,10 @@ describe('the tenant runtime readers in the deployment secret', () => {
       'postgres://admin_settings_reader:test@admin.example.test/admin?sslmode=verify-full',
     tenantPiiEndUserDatabaseUrl:
       'postgres://pii_end_user:test@pii.example.test/pii?sslmode=verify-full',
+    adminIdentityMappingReaderDatabaseUrl:
+      'postgres://admin_mapping_reader:test@admin.example.test/admin?sslmode=verify-full',
+    adminIdentityMappingReviewWriterDatabaseUrl:
+      'postgres://admin_mapping_review:test@admin.example.test/admin?sslmode=verify-full',
   };
 
   it('are optional, and accepted by the shared parser together in a fresh secret only', () => {
@@ -927,6 +931,9 @@ describe('the tenant runtime readers in the deployment secret', () => {
       },
       { ...value, tenantCoreEndUserPublicationDatabaseUrl: undefined },
       { ...value, tenantLookupEndUserPublicationDatabaseUrl: undefined },
+      // The five without either identity mapping role.
+      { ...value, adminIdentityMappingReaderDatabaseUrl: undefined },
+      { ...value, adminIdentityMappingReviewWriterDatabaseUrl: undefined },
       // Only beside the Admin database and the console ingress secret of a fresh environment,
       // and the Lookup database.
       restoredShape,
@@ -951,7 +958,13 @@ describe('the tenant runtime readers in the deployment secret', () => {
         tenantLookupEndUserPublicationDatabaseUrl:
           'postgres://lookup_end_user_route:test@lookup.example.test/lookup',
       },
+      {
+        ...value,
+        adminIdentityMappingReviewWriterDatabaseUrl:
+          'postgres://admin_mapping_review:test@admin.example.test/admin',
+      },
       { ...value, adminSettingsReaderDatabaseUrl: 42 },
+      { ...value, adminIdentityMappingReaderDatabaseUrl: 42 },
     ])
       expect(() => parseAwsSamlDeploymentSecrets(JSON.stringify(bad), TENANT)).toThrow(
         'aws_deployment_config_invalid'

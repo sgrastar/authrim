@@ -8,8 +8,11 @@
  * The same code is deployed as the API function; the environment variable
  * `AUTHRIM_AWS_TASK_FUNCTION` decides the role (createAwsLambdaEntry): `admin-task` takes the task
  * event and refuses every other event, unset takes API Gateway events and refuses a task event.
- * The tick runs only for a fresh environment whose Admin API writes users (`m5_users`); otherwise
- * the task logs `admin_recovery_disabled` and returns.
+ * The full tick runs only for a fresh environment whose Admin API writes users (`m5_users`). Its
+ * state-sweep stage removes the sign-in state that has expired from the state database
+ * (createAwsAdminTaskStateSweep), over the same statement-bounded state connection as the tick's
+ * cursors. End users sign in whatever the Admin API writes, so under any other profile the tick
+ * runs that stage alone; with no state sweep it logs `admin_recovery_disabled` and returns.
  */
 import { Pool } from 'pg';
 import { withReplicationSqlQueries } from '@authrim/ar-lib-core/services/deployment-replication/write-effects';
@@ -20,6 +23,13 @@ import {
   createAwsAdminDatabaseAdapter,
 } from './admin-database';
 import { AWS_ADMIN_API_PROFILE_WRITES_PII } from './admin-api-config';
+import { sweepAuthorizationCodes } from '../storage/postgres-authorization-code-settlement';
+import {
+  PostgresTokenRevocationStore,
+  createTokenRevocationObligationSettler,
+} from '../storage/postgres-token-revocation';
+import { PostgresSessionClientStore } from '../storage/postgres-session-clients';
+import type { PostgresQueryClient } from '../storage/postgres-transient-state';
 
 /** The value of `AUTHRIM_AWS_TASK_FUNCTION` on the task function. */
 export const AWS_ADMIN_TASK_FUNCTION = 'admin-task';
@@ -64,13 +74,54 @@ export function createAwsAdminTaskStateDb(connectionString: string) {
   );
 }
 
+/** The expired sign-in state of the state database, one bounded page per call. */
+export interface AwsAdminTaskStateSweep {
+  expiredCodes(input: { limit: number; budgetMs: number }): Promise<{
+    attempted: number;
+    pending: number;
+    failed: number;
+    deletedCodes: number;
+    deletedAdmissions: number;
+  }>;
+  revokedTokens(limit: number): Promise<number>;
+  sessionClients(limit: number): Promise<number>;
+}
+
+/**
+ * The state database's sweep over the PostgreSQL stores the tenant runtime writes: a replayed
+ * code's revocations are settled into the same revocation store the token endpoints read, and
+ * every removal re-checks the row's expiry, so it is safe beside requests and beside itself.
+ */
+export function createAwsAdminTaskStateSweep(db: PostgresQueryClient): AwsAdminTaskStateSweep {
+  const revocations = new PostgresTokenRevocationStore(db);
+  const sessions = new PostgresSessionClientStore(db);
+  const settler = createTokenRevocationObligationSettler(revocations);
+  return {
+    expiredCodes: ({ limit, budgetMs }) =>
+      sweepAuthorizationCodes(db, { settler, limit, budgetMs }),
+    revokedTokens: (limit) => revocations.pruneExpired(limit),
+    sessionClients: (limit) => sessions.pruneExpired(limit),
+  };
+}
+
 /** One tick's loaded deployment: its admin runtime and transient store, closed after the tick. */
 export interface AwsAdminTaskDeployment {
   tenantId: string;
   admin: AwsAdminRuntime;
   state: AwsAdminChallengeKeyStore;
+  /** The state database's sweep; without it the tick skips its state-sweep stage. */
+  stateSweep?: AwsAdminTaskStateSweep;
   close(): Promise<void>;
 }
+
+/** The tick of the state sweep alone (ar-management's runAwsAdminTaskStateSweepTick, lazily). */
+export type AwsAdminTaskStateSweepTick = (input: {
+  tenantId: string;
+  state: ReturnType<typeof createAwsAdminTaskStateStore>;
+  startedAtMs: number;
+  log: AwsAdminTaskLog;
+  stateSweep: AwsAdminTaskStateSweep;
+}) => Promise<Record<string, unknown>>;
 
 /** The tick itself (ar-management's runAwsAdminTaskTick, loaded lazily). */
 export type AwsAdminTaskTick = (input: {
@@ -79,6 +130,7 @@ export type AwsAdminTaskTick = (input: {
   state: ReturnType<typeof createAwsAdminTaskStateStore>;
   startedAtMs: number;
   log: AwsAdminTaskLog;
+  stateSweep?: AwsAdminTaskStateSweep;
 }) => Promise<Record<string, unknown>>;
 
 export interface AwsAdminTaskLog {
@@ -152,6 +204,8 @@ export interface CreateAwsAdminTaskHandlerInput {
   load(this: void): Promise<AwsAdminTaskDeployment>;
   /** Runs the tick; ar-management's runAwsAdminTaskTick otherwise. */
   tick?: AwsAdminTaskTick;
+  /** Runs the sweep-only tick; ar-management's runAwsAdminTaskStateSweepTick otherwise. */
+  sweepTick?: AwsAdminTaskStateSweepTick;
   log?: AwsAdminTaskLog;
   /** Test seam; `Date.now` otherwise. */
   nowMs?: () => number;
@@ -165,7 +219,13 @@ const defaultTick: AwsAdminTaskTick = async (input) => {
     state: input.state,
     startedAtMs: input.startedAtMs,
     log: input.log,
+    ...(input.stateSweep ? { stateSweep: input.stateSweep } : {}),
   })) as unknown as Record<string, unknown>;
+};
+
+const defaultSweepTick: AwsAdminTaskStateSweepTick = async (input) => {
+  const { runAwsAdminTaskStateSweepTick } = await import('@authrim/ar-management/aws-admin-api');
+  return (await runAwsAdminTaskStateSweepTick(input)) as unknown as Record<string, unknown>;
 };
 
 /**
@@ -177,6 +237,7 @@ export function createAwsAdminTaskHandler(input: CreateAwsAdminTaskHandlerInput)
   const log = input.log ?? createAwsAdminTaskLog();
   const clock = input.nowMs ?? Date.now;
   const tick = input.tick ?? defaultTick;
+  const sweepTick = input.sweepTick ?? defaultSweepTick;
   return async (event: unknown): Promise<AwsAdminTaskOutcome> => {
     const startedAtMs = clock();
     const { isAwsAdminTaskEvent } = await import('@authrim/ar-management/aws-admin-api');
@@ -201,8 +262,18 @@ export function createAwsAdminTaskHandler(input: CreateAwsAdminTaskHandlerInput)
         config.mode !== 'read_write' ||
         !(AWS_ADMIN_API_PROFILE_WRITES_PII as Record<string, boolean>)[config.profile]
       ) {
-        log.info('admin_recovery_disabled', { reason: 'profile', profile: config.profile });
-        return { status: 'disabled' };
+        if (!deployment.stateSweep) {
+          log.info('admin_recovery_disabled', { reason: 'profile', profile: config.profile });
+          return { status: 'disabled' };
+        }
+        const result = await sweepTick({
+          tenantId: deployment.tenantId,
+          state: createAwsAdminTaskStateStore(deployment.state, deployment.tenantId),
+          startedAtMs,
+          log,
+          stateSweep: deployment.stateSweep,
+        });
+        return { status: 'completed', result };
       }
       const result = await tick({
         admin: deployment.admin,
@@ -210,6 +281,7 @@ export function createAwsAdminTaskHandler(input: CreateAwsAdminTaskHandlerInput)
         state: createAwsAdminTaskStateStore(deployment.state, deployment.tenantId),
         startedAtMs,
         log,
+        ...(deployment.stateSweep ? { stateSweep: deployment.stateSweep } : {}),
       });
       return { status: 'completed', result };
     } catch (error) {

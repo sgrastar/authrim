@@ -17,6 +17,13 @@ function eventData(value: unknown): Record<string, unknown> {
 /** The event types a tenant runtime records: three or more dotted segments. */
 const TENANT_EVENT_TYPE = /^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*){2,}$/u;
 
+/**
+ * Two or more dotted segments: the event types of a tenant that serves OIDC sign-in, whose consent
+ * and sign-out publish two-segment types (`consent.granted`, `user.logout`). A refused type fails
+ * the request after its write has committed (the publish is drained before the answer).
+ */
+export const OIDC_TENANT_EVENT_TYPE = /^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)+$/u;
+
 /** One durable local audit event; external fanout and dispatcher options are unsupported. */
 export function createAwsEventRuntimePorts(input: {
   tenantId: string;

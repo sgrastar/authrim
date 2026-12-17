@@ -16,9 +16,10 @@
  *   those profiles.
  * - The manifest's adminApi becomes closed (m0, m1_settings, m2_admin, m3_directory, m4_clients
  *   or m5_users) and the workload is updated with the new manifest pin (environment and the
- *   manifest read policy; no replacement); at m5_users it also gains the admin task function and
- *   its schedule (additions, with the schedule role phase one's bootstrap stage created). Every
- *   change set is still refused if CloudFormation reports a replacement or removal.
+ *   manifest read policy; no replacement). The admin task function and its schedule are already
+ *   there from phase one (its public hosts sign end users in, whose expired state the task sweeps);
+ *   at m5_users the task also runs its user stages. Every change set is still refused if
+ *   CloudFormation reports a replacement or removal.
  *
  * How: plan-2 must equal plan one except its config (same source, build, templates and CA),
  * so phase one's prepared and uploaded packages are reused unchanged. state-2 is a successor of

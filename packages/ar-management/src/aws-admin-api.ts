@@ -556,9 +556,11 @@ export {
   AWS_ADMIN_TASK_EVENT,
   AWS_ADMIN_TASK_UNIT_KEY,
   isAwsAdminTaskEvent,
+  runAwsAdminTaskStateSweepTick,
   runAwsAdminTaskTick,
   type AwsAdminTaskLogger,
   type AwsAdminTaskStateStore,
+  type AwsAdminTaskStateSweep,
   type AwsAdminTaskTickInput,
   type AwsAdminTaskTickResult,
 } from './aws-admin-task';

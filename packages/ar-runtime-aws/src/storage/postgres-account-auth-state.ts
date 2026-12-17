@@ -210,6 +210,48 @@ export class PostgresAccountAuthStateStore {
   }
 
   /**
+   * Reserves the grant bound of a fresh proof of authentication: `max(provenAtMs,
+   * revokedAfterMs + 1)`, and raises the watermark `last_login_at_ms` to it so the next revoking
+   * transition (adoptCoreLifecycleRpc) moves the epoch past it. Refused unless the account is
+   * active.
+   *
+   * One conditional UPDATE is the compare-and-swap: under READ COMMITTED a concurrent writer of
+   * the same row makes PostgreSQL re-check the WHERE clause and recompute the SET against the
+   * committed row, so the bound always reflects the epoch it was written against and a
+   * transition committed first (a revocation or a lifecycle that is not active) wins.
+   */
+  async reserveGrantBoundRpc(
+    tenantId: string,
+    userId: string,
+    accountId: string,
+    provenAtMs: number
+  ): Promise<{ v: 1; boundAtMs: number }> {
+    assertIdentity(tenantId, userId, accountId);
+    assertPositiveTimestamp(provenAtMs, 'grant_bound_reservation');
+    const result = await this.db.query<{ bound_at_ms: string | number | null }>(
+      `/* aws-account-auth:reserve-grant-bound */
+       UPDATE ${STATE_TABLE} AS current
+          SET last_login_at_ms = GREATEST(
+                COALESCE(current.last_login_at_ms, 0),
+                GREATEST($4::bigint, COALESCE(current.revoked_after_ms, 0) + 1))
+        WHERE current.tenant_id = $1 AND current.user_id = $2 AND current.account_id = $3
+          AND current.lifecycle = 'active'
+        RETURNING GREATEST($4::bigint, COALESCE(current.revoked_after_ms, 0) + 1) AS bound_at_ms`,
+      [tenantId, userId, accountId, provenAtMs]
+    );
+    const row = result.rows[0];
+    if (row) {
+      const boundAtMs = nullableMs(row.bound_at_ms);
+      if (boundAtMs === null || boundAtMs < 1) throw new Error('grant_bound_reservation_invalid');
+      return { v: 1, boundAtMs };
+    }
+    // Nothing written: tell an account never initialized from one that may not sign in.
+    const state = await this.getAccountStateRpc(tenantId, userId, accountId);
+    if (state.lifecycle === null) throw new Error('account_auth_state_uninitialized');
+    throw new Error('account_authentication_not_allowed');
+  }
+
+  /**
    * A single SQL statement locks the account row and conditionally upserts the
    * credential counter. A missing/inactive account never creates a counter.
    * The source credential counter is a floor if replication lagged behind it.

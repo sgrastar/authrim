@@ -448,8 +448,9 @@ interface IdentifierRowReader {
 }
 
 /**
- * Looks identifiers up in the tenant's admin database (mapped_identifier_values), by the account
- * they were imported for.
+ * Looks identifiers up in the tenant's admin database, by the account they were imported for:
+ * the `stored_value` rows of `mapped_identifiers` (the store's name is the row's scope), where the
+ * Admin API's identifier store import writes them.
  */
 export function createStoredIdentifierLookup(
   adapter: IdentifierRowReader,
@@ -457,8 +458,9 @@ export function createStoredIdentifierLookup(
 ): (store: string, audience: string, accountId: string) => Promise<string | null> {
   return async (store, audience, accountId) => {
     const row = await adapter.queryOne<{ identifier: string }>(
-      `SELECT identifier FROM mapped_identifier_values
-        WHERE tenant_id = ? AND store_name = ? AND audience = ? AND account_id = ?`,
+      `SELECT identifier_value AS identifier FROM mapped_identifiers
+        WHERE tenant_id = ? AND record_kind = 'stored_value' AND scope_name = ?
+          AND audience = ? AND account_id = ?`,
       [tenantId, store, audience, accountId]
     );
     return row?.identifier ?? null;
@@ -466,8 +468,9 @@ export function createStoredIdentifierLookup(
 }
 
 /**
- * Reads the value an administrator imported for an account into an identifier source
- * (identifier_source_values): the one reader the runtime uses, by tenant, source and account.
+ * Reads the value an administrator imported for an account into an identifier source (the
+ * `source_value` rows of `mapped_identifiers`, the source's name being the row's scope): the one
+ * reader the runtime uses, by tenant, source and account.
  */
 export function createIdentifierSourceReader(
   adapter: IdentifierRowReader,
@@ -475,8 +478,9 @@ export function createIdentifierSourceReader(
 ): (source: string, accountId: string) => Promise<string | null> {
   return async (source, accountId) => {
     const row = await adapter.queryOne<{ value: string }>(
-      `SELECT value FROM identifier_source_values
-        WHERE tenant_id = ? AND source_name = ? AND account_id = ?`,
+      `SELECT identifier_value AS value FROM mapped_identifiers
+        WHERE tenant_id = ? AND record_kind = 'source_value' AND scope_name = ?
+          AND account_id = ?`,
       [tenantId, source, accountId]
     );
     return row?.value ?? null;

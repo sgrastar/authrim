@@ -7,7 +7,7 @@ export const AWS_RUNTIME_STAGES = ['A', 'B1', 'B2', 'C', 'D'] as const;
 export type AwsRuntimeStage = (typeof AWS_RUNTIME_STAGES)[number];
 
 /** The stage this build serves. */
-export const AWS_RUNTIME_STAGE = 'B2' as const;
+export const AWS_RUNTIME_STAGE = 'C' as const;
 
 /** When a route is first served: before any stage (`existing`) or from a stage on. */
 export type AwsRouteServedFrom = 'existing' | AwsRuntimeStage;

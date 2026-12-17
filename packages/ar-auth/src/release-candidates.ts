@@ -26,6 +26,7 @@ import {
   resolveEffectiveSettings,
   loadSubjectServerClaims,
   resolveDisclosedServerClaims,
+  DisclosedServerClaimsUnavailableError,
   type ParsedClaimsRequest,
   type ClientMetadata,
   type Env,
@@ -49,6 +50,18 @@ export interface ReleaseCandidates {
   candidates: ReleaseCandidate[];
   /** The value of each candidate, for a screen that shows them. */
   values: Record<string, unknown>;
+}
+
+/**
+ * Whether a failure is the app's disclosure settings being unreadable (a runtime reading them
+ * through its ports): a temporary outage, answered as such, not a server error.
+ */
+export function isDisclosureUnavailable(error: unknown): boolean {
+  return (
+    error instanceof DisclosedServerClaimsUnavailableError ||
+    (error instanceof ReleaseCandidatesUnavailableError &&
+      error.cause instanceof DisclosedServerClaimsUnavailableError)
+  );
 }
 
 /** Thrown when the app's identity mapping cannot be applied: nothing can be released or asked. */
@@ -134,26 +147,35 @@ export async function computeReleaseCandidates(
       }
     }
     // Only what the app's profile lists on this surface is handed to the SAO rules.
-    const disclosed = await resolveDisclosedServerClaims({
-      env: c.env,
-      tenantId,
-      clientId,
-      selector: clientMetadata.identity_mapping,
-      surface: target,
-      grantedScopes: input.scopes,
-      ...(target === 'id_token' && input.idTokenOnly
-        ? { alsoSurfaces: ['userinfo' as const] }
-        : {}),
-      // UserInfo carries only roles and groups; the ID token the full computed set.
-      claims:
-        target === 'id_token'
-          ? computed
-          : Object.fromEntries(
-              Object.entries(computed).filter(
-                ([name]) => name === 'authrim_roles' || name === 'authrim_groups'
-              )
-            ),
-    });
+    let disclosed: Awaited<ReturnType<typeof resolveDisclosedServerClaims>>;
+    try {
+      disclosed = await resolveDisclosedServerClaims({
+        env: c.env,
+        tenantId,
+        clientId,
+        selector: clientMetadata.identity_mapping,
+        surface: target,
+        grantedScopes: input.scopes,
+        ...(target === 'id_token' && input.idTokenOnly
+          ? { alsoSurfaces: ['userinfo' as const] }
+          : {}),
+        // UserInfo carries only roles and groups; the ID token the full computed set.
+        claims:
+          target === 'id_token'
+            ? computed
+            : Object.fromEntries(
+                Object.entries(computed).filter(
+                  ([name]) => name === 'authrim_roles' || name === 'authrim_groups'
+                )
+              ),
+      });
+    } catch (error) {
+      // The app's Destination Profile could not be read: nothing can be released or asked.
+      if (error instanceof DisclosedServerClaimsUnavailableError) {
+        throw new ReleaseCandidatesUnavailableError(error);
+      }
+      throw error;
+    }
     const evaluated = evaluateClaimsForTarget({
       target,
       ...(subjectValue !== undefined ? { subjectValue } : {}),

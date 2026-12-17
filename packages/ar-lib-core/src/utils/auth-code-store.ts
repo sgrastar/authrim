@@ -1,11 +1,16 @@
 /**
  * Selection of the authorization code store (shard and stub) for issuing and for redeeming a
  * code. Only the selection lives here; storing and consuming the code stay with the endpoints.
+ *
+ * A runtime whose ports offer the code authority (`AUTH_RUNTIME_PORTS.authorizationCodes` with
+ * every authority operation) is answered with that port instead of a Durable Object stub; it is
+ * one store for the tenant, so codes stay unprefixed and there is no shard to remap.
  */
 
 import type { DurableObjectStub } from '@cloudflare/workers-types';
 import type { Env } from '../types/env';
 import type { AuthorizationCodeStore } from '../durable-objects/AuthorizationCodeStore';
+import type { AuthorizationCodeAuthorityRpc } from '../types/auth-runtime-ports';
 import {
   buildAuthCodeShardInstanceName,
   buildDOInstanceName,
@@ -17,11 +22,47 @@ import {
 import { parseShardedSessionId } from './session-helper';
 import { requirePort } from './runtime-ports';
 
+/** A Durable Object stub of the code store, or the runtime's code authority port. */
+export type AuthCodeStoreTarget =
+  | DurableObjectStub<AuthorizationCodeStore>
+  | AuthorizationCodeAuthorityRpc;
+
 export interface IssueCodeStoreTarget {
   code: string;
   instanceName: string;
   shardIndex: number | null;
-  stub: DurableObjectStub<AuthorizationCodeStore>;
+  stub: AuthCodeStoreTarget;
+}
+
+/** The authority operations, all of which a port must offer to be used as the code store. */
+export const AUTHORIZATION_CODE_AUTHORITY_METHODS = [
+  'storeCodeRpc',
+  'consumeCodeRpc',
+  'registerIssuedTokensV2Rpc',
+  'abandonIssuedTokensRpc',
+  'attachReplayedIssueRpc',
+  'settleRpc',
+  'authorityInfoRpc',
+] as const satisfies readonly (keyof AuthorizationCodeAuthorityRpc)[];
+
+/**
+ * The runtime's code authority port, or null when the runtime has none (Cloudflare) or offers only
+ * `store`. A port with some but not all of the operations is a composition error, refused rather
+ * than mixed with a Durable Object binding.
+ */
+export function authorizationCodeAuthorityPort(
+  env: Pick<Env, 'AUTH_RUNTIME_PORTS'>
+): AuthorizationCodeAuthorityRpc | null {
+  const port = env.AUTH_RUNTIME_PORTS?.authorizationCodes;
+  if (!port) return null;
+  const offered = AUTHORIZATION_CODE_AUTHORITY_METHODS.filter(
+    (name) => typeof port[name] === 'function'
+  );
+  if (offered.length === 0) return null;
+  if (offered.length !== AUTHORIZATION_CODE_AUTHORITY_METHODS.length) {
+    throw new TypeError('auth_code_authority_port_incomplete');
+  }
+  return port as AuthorizationCodeAuthorityRpc;
 }
 
 /**
@@ -40,6 +81,15 @@ export function selectAuthCodeStoreForIssue(
     shardCount: number;
   }
 ): IssueCodeStoreTarget {
+  const authority = authorizationCodeAuthorityPort(env);
+  if (authority) {
+    return {
+      code: input.randomCode,
+      instanceName: buildDOInstanceName('auth-code', input.tenantId),
+      shardIndex: null,
+      stub: authority,
+    };
+  }
   const namespace = requirePort(env.AUTH_CODE_STORE, 'auth_code_store');
   if (input.shardCount > 0) {
     // Prefer session-based shard routing for locality.
@@ -75,8 +125,12 @@ export function resolveAuthCodeStoreForCode(
 ): {
   instanceName: string;
   actualShardIndex?: number;
-  stub: DurableObjectStub<AuthorizationCodeStore>;
+  stub: AuthCodeStoreTarget;
 } {
+  const authority = authorizationCodeAuthorityPort(env);
+  if (authority) {
+    return { instanceName: buildDOInstanceName('auth-code', input.tenantId), stub: authority };
+  }
   const namespace = requirePort(env.AUTH_CODE_STORE, 'auth_code_store');
   const shardInfo = parseShardedAuthCode(input.code);
   if (shardInfo) {

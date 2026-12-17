@@ -131,8 +131,18 @@ describe('the phase gate', () => {
     expect(core.count()).toBe(0);
     expect(databases.kms.port.unwrapDataKey).not.toHaveBeenCalled();
     expect(loginFlow).not.toHaveBeenCalled();
-    // A path the stage does not serve stays a 404, whatever the phase.
-    expect((await app.request(`${ISSUER}/authorize`, { headers: HOP })).status).toBe(404);
+    // The sign-in endpoints are tenant routes too, refused the same way.
+    for (const path of ['/authorize', '/userinfo']) {
+      const response = await app.request(`${ISSUER}${path}`, { headers: HOP });
+      expect(response.status).toBe(503);
+      expect(await response.json()).toMatchObject({
+        error_description: 'tenant_bootstrap_incomplete',
+      });
+    }
+    expect(stateStores.rateLimit.check).not.toHaveBeenCalled();
+    // A path the runtime does not serve stays a 404, whatever the phase.
+    for (const path of ['/introspect', '/saml/idp/metadata'])
+      expect((await app.request(`${ISSUER}${path}`, { headers: HOP })).status).toBe(404);
     const ready = await app.request(`${ISSUER}/health/ready`, { headers: HOP });
     expect(ready.status).toBe(200);
     expect(await ready.json()).toEqual({

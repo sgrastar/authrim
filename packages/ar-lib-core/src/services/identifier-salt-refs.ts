@@ -3,6 +3,8 @@
  * use; salts brought from other identity providers are imported under their own prefix (and only
  * there), base64 of their bytes, and are never made up when missing.
  */
+import type { KeyRuntimePorts } from '../types/key-runtime-ports';
+
 export const DEFAULT_IDENTIFIER_SALT_REF = 'identifier-salt:default';
 export const IMPORTED_IDENTIFIER_SALT_PREFIX = 'identifier-salt:import:';
 
@@ -40,4 +42,27 @@ export async function readImportedIdentifierSalt(
   if (typeof stub.getExistingSecretRpc !== 'function') return null;
   const secret = await stub.getExistingSecretRpc(importedIdentifierSaltRef(name));
   return typeof secret?.active?.value === 'string' ? secret.active.value : null;
+}
+
+/**
+ * An imported salt by name for the tenant: from its key state where tenant secrets are read
+ * through `KEY_RUNTIME_PORTS` (a failed read throws, it is not a missing salt), else from its
+ * key manager (`readImportedIdentifierSalt`). Null when there is none.
+ */
+export async function readTenantImportedIdentifierSalt(
+  env: {
+    KEY_MANAGER?: KeyManagerSecretReader;
+    KEY_RUNTIME_PORTS?: Pick<KeyRuntimePorts, 'getSecret'>;
+  },
+  tenantId: string,
+  name: string
+): Promise<string | null> {
+  if (env.KEY_RUNTIME_PORTS) {
+    const secret = await env.KEY_RUNTIME_PORTS.getSecret({
+      tenantId,
+      secretRef: importedIdentifierSaltRef(name),
+    });
+    return typeof secret?.active?.value === 'string' ? secret.active.value : null;
+  }
+  return readImportedIdentifierSalt(env.KEY_MANAGER, tenantId, name);
 }

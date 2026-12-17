@@ -8,12 +8,31 @@ import type { CreateSessionClientInput, SessionClient } from '../repositories/co
 import type { SessionClientRecord } from '../durable-objects/SessionClientStore';
 import { deriveOidcSid } from '../utils/session-helper';
 import { createLogger } from '../utils/logger';
+import { RuntimePortUnavailableError } from '../utils/runtime-ports';
 
 const log = createLogger().module('SESSION-CLIENT-STORE');
 const LEGACY_DISCOVERY_CONCURRENCY = 20;
 
 export interface SessionClientStoreEnv {
   SESSION_CLIENT_STORE?: Env['SESSION_CLIENT_STORE'];
+  AUTH_RUNTIME_PORTS?: Env['AUTH_RUNTIME_PORTS'];
+}
+
+type SessionClientsPort = NonNullable<NonNullable<Env['AUTH_RUNTIME_PORTS']>['sessionClients']>;
+
+/** The refusal name when a runtime with ports has no session-client store. */
+const SESSION_CLIENTS_PORT = 'session_client_store';
+
+/**
+ * The session-client store of a runtime with ports, null on a runtime without ports (the Durable
+ * Object binding is used there). A runtime with ports but without this store is refused by name:
+ * it has no binding to fall back to, and skipping would leave relying parties without logout.
+ */
+function sessionClientsPort(env: SessionClientStoreEnv): SessionClientsPort | null {
+  if (!env.AUTH_RUNTIME_PORTS) return null;
+  const port = env.AUTH_RUNTIME_PORTS.sessionClients;
+  if (!port) throw new RuntimePortUnavailableError(SESSION_CLIENTS_PORT);
+  return port;
 }
 
 function sessionClientStoreName(tenantId: string, sessionId: string): string {
@@ -55,6 +74,18 @@ export async function registerSessionClientInStore(
   tenantId: string,
   input: CreateSessionClientInput
 ): Promise<SessionClient | null> {
+  const port = sessionClientsPort(env);
+  if (port) {
+    // The client record and its sid alias are one write on this store.
+    const record = await port.register({
+      tenantId,
+      sessionId: input.session_id,
+      clientId: input.client_id,
+      ...(input.oidc_sid ? { oidcSid: input.oidc_sid } : {}),
+      ...(input.oidc_sub ? { oidcSub: input.oidc_sub } : {}),
+    });
+    return recordToSessionClient(record);
+  }
   const stub = getSessionClientStoreStub(env, tenantId, input.session_id);
   if (!stub) {
     return null;
@@ -86,6 +117,8 @@ export async function resolveSessionIdFromOidcSidStore(
   tenantId: string,
   oidcSid: string
 ): Promise<string | null> {
+  const port = sessionClientsPort(env);
+  if (port) return port.resolveOidcSid({ tenantId, oidcSid });
   if (!env.SESSION_CLIENT_STORE) {
     return null;
   }
@@ -98,6 +131,8 @@ export async function listSessionClientsFromStore(
   tenantId: string,
   sessionId: string
 ): Promise<SessionClient[] | null> {
+  const port = sessionClientsPort(env);
+  if (port) return (await port.list({ tenantId, sessionId })).map(recordToSessionClient);
   const stub = getSessionClientStoreStub(env, tenantId, sessionId);
   if (!stub) {
     return null;
@@ -113,6 +148,8 @@ async function loadLegacyCodeFlowRecord(
   oidcSid: string,
   clientId: string
 ): Promise<SessionClientRecord | null> {
+  // Records keyed by a derived sid exist only in the Durable Object store's older layout.
+  if (env.AUTH_RUNTIME_PORTS) return null;
   const legacyStub = getSessionClientStoreStub(env, tenantId, oidcSid);
   if (!legacyStub) return null;
 
@@ -217,8 +254,11 @@ export async function resolveLogoutTargetsFromSessionClientStore(
 
   // Old code-flow records were stored in a DO named from the derived sid instead
   // of the raw session key. Probe only logout-capable clients, and only while the
-  // raw store is empty or contains a legacy record.
-  if (storedClients.length === 0 || storedClients.some((client) => !client.oidc_sid)) {
+  // raw store is empty or contains a legacy record. A store behind ports never had that layout.
+  if (
+    !env.AUTH_RUNTIME_PORTS &&
+    (storedClients.length === 0 || storedClients.some((client) => !client.oidc_sid))
+  ) {
     const knownClientIds = new Set(sessionClients.map((client) => client.client_id));
     const candidateClientIds = (await repository.listLogoutCandidateClientIds()).filter(
       (clientId) => !knownClientIds.has(clientId)
@@ -245,6 +285,23 @@ export async function purgeEndedSessionsFromSessionClientStore(
   tenantId: string,
   sessionIds: string[]
 ): Promise<void> {
+  if (env.AUTH_RUNTIME_PORTS) {
+    const port = env.AUTH_RUNTIME_PORTS.sessionClients;
+    if (!port) {
+      log.warn('No session-client store to remove ended sessions from', {
+        code: `${SESSION_CLIENTS_PORT}_unavailable`,
+      });
+      return;
+    }
+    try {
+      await port.purgeEndedSessions({ tenantId, sessionIds: [...new Set(sessionIds)] });
+    } catch (error) {
+      log.warn('Failed to remove ended sessions from the session-client store', {
+        error: error instanceof Error ? error.message : 'unknown_error',
+      });
+    }
+    return;
+  }
   const store = env.SESSION_CLIENT_STORE;
   if (!store) {
     return;

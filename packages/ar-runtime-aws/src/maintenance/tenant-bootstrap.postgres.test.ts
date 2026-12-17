@@ -114,6 +114,8 @@ postgresIt(
       piiEndUser: role('pii', '_end_user', 'u'),
       coreEndUserPublication: role('core', '_end_user_route', 'o'),
       lookupEndUserPublication: role('lookup', '_end_user_route', 'l'),
+      identityMappingReader: role('admin', '_mapping_reader', 'm'),
+      identityMappingReviewWriter: role('admin', '_mapping_review', 'v'),
     };
     // The Lookup database takes part only beside the Admin API's Core and Lookup writers.
     const adminCoreWriter = role('core', '_admin_writer', 'w');
@@ -215,6 +217,7 @@ postgresIt(
         changed: {
           phase: true,
           signingKeys: true,
+          tenantSecrets: true,
           loginClient: true,
           approvedOrigin: true,
           loginFlow: true,
@@ -231,7 +234,13 @@ postgresIt(
       // Again: nothing changes.
       await expect(runTenantBootstrapAction(open(), BOOTSTRAP)).resolves.toMatchObject({
         phase: 'prepared',
-        changed: { phase: false, signingKeys: false, settings: [], loginFlow: false },
+        changed: {
+          phase: false,
+          signingKeys: false,
+          tenantSecrets: false,
+          settings: [],
+          loginFlow: false,
+        },
       });
 
       // Two connections race the enable: one phase change, one audit record.
@@ -253,7 +262,7 @@ postgresIt(
         runTenantBootstrapAction(open(), { action: 'tenant-status', tenantId: 'default' })
       ).resolves.toEqual({ tenantId: 'default', phase: 'enabled', readiness: 'ready' });
 
-      // The serving runtime over the five roles (the production adapters and state pool).
+      // The serving runtime over the seven roles (the production adapters and state pool).
       const coreEndUserDb = createAwsAdminDatabaseAdapter(
         tenantReaders.coreEndUser.connectionString
       );
@@ -267,8 +276,16 @@ postgresIt(
       const lookupEndUserPublicationDb = createAwsAdminDatabaseAdapter(
         tenantReaders.lookupEndUserPublication.connectionString
       );
+      const identityMappingReaderDb = createAwsAdminDatabaseAdapter(
+        tenantReaders.identityMappingReader.connectionString
+      );
+      const identityMappingReviewWriterDb = createAwsAdminDatabaseAdapter(
+        tenantReaders.identityMappingReviewWriter.connectionString
+      );
       const stateDb = new Pool({ connectionString: targets.state.connectionString, max: 2 });
       toClose.push(
+        () => identityMappingReaderDb.close(),
+        () => identityMappingReviewWriterDb.close(),
         () => coreEndUserDb.close(),
         () => settingsReaderDb.close(),
         () => piiEndUserDb.close(),
@@ -284,6 +301,8 @@ postgresIt(
         piiEndUserDb,
         coreEndUserPublicationDb,
         lookupEndUserPublicationDb,
+        identityMappingReaderDb,
+        identityMappingReviewWriterDb,
         stateStores: createAwsStateStores({ backend: 'postgresql', db: stateDb }),
         audit: createPostgresAuditRuntimePorts(stateDb, ['default']),
         assertStateReady: () => assertAwsRuntimeSchemaReady(stateDb),

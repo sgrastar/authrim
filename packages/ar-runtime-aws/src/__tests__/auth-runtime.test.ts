@@ -358,3 +358,81 @@ describe('AWS authentication runtime ports', () => {
     });
   });
 });
+
+describe('token revocation and session-client ports', () => {
+  function withPorts() {
+    const tokenRevocation = {
+      revoke: vi.fn().mockResolvedValue({ expiresAtMs: 1 }),
+      isRevoked: vi.fn().mockResolvedValue(false),
+    };
+    const sessionClients = {
+      register: vi.fn().mockResolvedValue({}),
+      list: vi.fn().mockResolvedValue([]),
+      resolveOidcSid: vi.fn().mockResolvedValue(null),
+      purgeEndedSessions: vi.fn().mockResolvedValue(undefined),
+    };
+    const ports = createAuthRuntimePorts({
+      state: {} as PostgresTransientStateStore,
+      accountAuthentication: {} as never,
+      authorizationCodes: {} as never,
+      rateLimit: { check: vi.fn() },
+      replayGuard: { record: vi.fn(), isRecorded: vi.fn() },
+      lifecycleCore: async () => ({}) as never,
+      tokenRevocation,
+      sessionClients,
+    });
+    if (!ports.tokenRevocation || !ports.sessionClients) throw new Error('ports_not_offered');
+    return {
+      revocation: ports.tokenRevocation,
+      clients: ports.sessionClients,
+      tokenRevocation,
+      sessionClients,
+    };
+  }
+
+  it('offers neither port unless given', () => {
+    expect(stores().ports.tokenRevocation).toBeUndefined();
+    expect(stores().ports.sessionClients).toBeUndefined();
+  });
+
+  it('passes requests for a tenant through unchanged', async () => {
+    const { revocation, clients, tokenRevocation, sessionClients } = withPorts();
+    const revoke = { tenantId: 'tenant-a', jti: 'j', ttlSeconds: 60, reason: 'r' };
+    await revocation.revoke(revoke);
+    await revocation.isRevoked({ tenantId: 'tenant-a', jti: 'j' });
+    await clients.register({ tenantId: 'tenant-a', sessionId: 's', clientId: 'c' });
+    await clients.list({ tenantId: 'tenant-a', sessionId: 's' });
+    await clients.resolveOidcSid({ tenantId: 'tenant-a', oidcSid: 'x' });
+    await clients.purgeEndedSessions({ tenantId: 'tenant-a', sessionIds: ['s'] });
+    expect(tokenRevocation.revoke).toHaveBeenCalledWith(revoke);
+    expect(tokenRevocation.isRevoked).toHaveBeenCalledTimes(1);
+    expect(sessionClients.register).toHaveBeenCalledTimes(1);
+    expect(sessionClients.list).toHaveBeenCalledTimes(1);
+    expect(sessionClients.resolveOidcSid).toHaveBeenCalledTimes(1);
+    expect(sessionClients.purgeEndedSessions).toHaveBeenCalledTimes(1);
+  });
+
+  it('refuses a tenant that is not a tenant identifier before the store is asked', async () => {
+    const { revocation, clients, tokenRevocation, sessionClients } = withPorts();
+    const tenantId = 'Tenant A';
+    const refusal = 'auth_runtime_tenant_invalid';
+    await expect(
+      revocation.revoke({ tenantId, jti: 'j', ttlSeconds: 60, reason: 'r' })
+    ).rejects.toThrow(refusal);
+    await expect(revocation.isRevoked({ tenantId, jti: 'j' })).rejects.toThrow(refusal);
+    await expect(clients.register({ tenantId, sessionId: 's', clientId: 'c' })).rejects.toThrow(
+      refusal
+    );
+    await expect(clients.list({ tenantId, sessionId: 's' })).rejects.toThrow(refusal);
+    await expect(clients.resolveOidcSid({ tenantId, oidcSid: 'x' })).rejects.toThrow(refusal);
+    await expect(
+      clients.purgeEndedSessions({ tenantId, sessionIds: ['s'] })
+    ).resolves.toBeUndefined();
+    expect(tokenRevocation.revoke).not.toHaveBeenCalled();
+    expect(tokenRevocation.isRevoked).not.toHaveBeenCalled();
+    expect(sessionClients.register).not.toHaveBeenCalled();
+    expect(sessionClients.list).not.toHaveBeenCalled();
+    expect(sessionClients.resolveOidcSid).not.toHaveBeenCalled();
+    expect(sessionClients.purgeEndedSessions).not.toHaveBeenCalled();
+  });
+});

@@ -13,7 +13,15 @@
  * 4. settlement: account lifecycle audit intents left without an outcome (a create, update,
  *    suspend, lock, activate or delete whose request ended before its outcome record), each
  *    settled against its account's Core as the Cloudflare five-minute admin job settles them
- *    (sweepAccountLifecycleIntents), one intent per unit, from a cursor in the cursor store.
+ *    (sweepAccountLifecycleIntents), one intent per unit, from a cursor in the cursor store;
+ * 5. state-sweep (where the runtime hands the tick its state database's sweep): the sign-in
+ *    state that has expired, in small pages: authorization codes (the revocations a replayed
+ *    code still owes are settled first; a code row is removed only once it owes nothing), the
+ *    revoked-token records that outlived their tokens and the session client records of ended
+ *    sessions. It runs in leftover time only, after leftover recovery and before leftover prune
+ *    (see AWS_ADMIN_TASK_BOUNDS_MS); without the sweep it is skipped. An environment whose Admin
+ *    API does not write users still signs end users in, so its tick runs this stage alone
+ *    (runAwsAdminTaskStateSweepTick).
  *
  * Time: each stage gets an absolute deadline measured from the tick's start (AWS_ADMIN_TASK_BOUNDS_MS)
  * that keeps one planned unit of every later stage in reserve; after each stage has had its first
@@ -136,12 +144,27 @@ export const AWS_ADMIN_TASK_BOUNDS_MS = Object.freeze({
    */
   leftoverPrunePage: 805_000,
   leftoverPruneRows: 819_000,
+  /**
+   * State sweep: no page starts after 840 − W_sweep_page − 7 s (the clearing of the unit record),
+   * and the stage starts only before that less its bookkeeping (14 s). W_sweep_page at the cap:
+   * the codes (the due read, the settlement's own budget of 10 s, the expired read, a read and a
+   * removal per code for 5 codes, the admission removal: 13 statements, 90 s, plus 10 s) and one
+   * statement each for the revoked tokens and the session clients (14 s): 114 s.
+   */
+  stateSweepStart: 705_000,
+  stateSweepPages: 719_000,
 } as const);
 
 /** The routing stage's rows per call (the Cloudflare routing job's row limit). */
 const ROUTING_ROW_LIMIT = 100;
 /** The credential-publication stage's rows per call (the Cloudflare recovery's limit). */
 const CREDENTIAL_PUBLICATION_ROW_LIMIT = 50;
+/** The state sweep's codes per page (each costs a read and a removal). */
+export const AWS_ADMIN_TASK_STATE_SWEEP_CODE_LIMIT = 5;
+/** The state sweep's revoked-token and session client rows per page (one statement each). */
+export const AWS_ADMIN_TASK_STATE_SWEEP_ROW_LIMIT = 500;
+/** The most the state sweep's code settlement may take in one page. */
+const STATE_SWEEP_SETTLEMENT_BUDGET_MS = 10_000;
 /** The key of the unit a stage started (cleared when the stage returns). */
 export const AWS_ADMIN_TASK_UNIT_KEY = 'admin_task_unit';
 
@@ -153,7 +176,29 @@ export type AwsAdminTaskStage =
   | 'recovery'
   | 'credential-publication'
   | 'routing'
-  | 'settlement';
+  | 'settlement'
+  | 'state-sweep';
+
+/**
+ * The expired sign-in state of the runtime's state database, one bounded page per call (AWS: the
+ * PostgreSQL stores of authorization codes, revoked tokens and session clients). Every removal is
+ * conditional on the row still being expired, so a page is safe beside requests and beside itself.
+ */
+export interface AwsAdminTaskStateSweep {
+  /** Settles the due revocations of up to `limit` codes, then removes expired codes owing none. */
+  expiredCodes(input: { limit: number; budgetMs: number }): Promise<{
+    attempted: number;
+    pending: number;
+    /** Codes that failed and were passed over (left for a later page or tick). */
+    failed: number;
+    deletedCodes: number;
+    deletedAdmissions: number;
+  }>;
+  /** Removes up to `limit` revoked-token records whose tokens have expired; how many. */
+  revokedTokens(limit: number): Promise<number>;
+  /** Removes up to `limit` session client records past their expiry; how many. */
+  sessionClients(limit: number): Promise<number>;
+}
 
 /** Where the cursors and the unit record live (AWS: the state database's transient store). */
 export interface AwsAdminTaskStateStore {
@@ -175,21 +220,40 @@ export interface AwsAdminTaskStageRun {
   failed: number;
   /** Work may remain that this call did not reach (a full page, or stopped by its deadline). */
   more: boolean;
+  /**
+   * A part of the stage failed while the rest ran on (its error code, as a thrown stage reports
+   * it); the stage's other units still count.
+   */
+  error?: string;
 }
 
-/** The stages; production uses the shared functions, tests may replace them. */
+/**
+ * The stages; production uses the shared functions, tests may replace them. A stage that is absent
+ * is not run (no unit record either): a tick without user writes has the state sweep alone.
+ */
 export interface AwsAdminTaskStages {
-  prune(input: { deadlineMs: number; clock: () => number }): Promise<AwsAdminTaskStageRun>;
-  recovery(input: { deadlineMs: number; clock: () => number }): Promise<AwsAdminTaskStageRun>;
-  'credential-publication'(input: {
+  prune?(input: { deadlineMs: number; clock: () => number }): Promise<AwsAdminTaskStageRun>;
+  recovery?(input: { deadlineMs: number; clock: () => number }): Promise<AwsAdminTaskStageRun>;
+  'credential-publication'?(input: {
     deadlineMs: number;
     clock: () => number;
   }): Promise<AwsAdminTaskStageRun>;
-  routing(input: { deadlineMs: number; clock: () => number }): Promise<AwsAdminTaskStageRun>;
-  settlement(input: { deadlineMs: number; clock: () => number }): Promise<AwsAdminTaskStageRun>;
+  routing?(input: { deadlineMs: number; clock: () => number }): Promise<AwsAdminTaskStageRun>;
+  settlement?(input: { deadlineMs: number; clock: () => number }): Promise<AwsAdminTaskStageRun>;
+  /** Absent where the tick has no state sweep: the stage is then not run. */
+  'state-sweep'?(input: { deadlineMs: number; clock: () => number }): Promise<AwsAdminTaskStageRun>;
   /** The opaque position a stage starts from (its cursor), for the unit record. */
   position(stage: AwsAdminTaskStage): Promise<string>;
 }
+
+/** The stages of a profile that writes users: each user stage is there. */
+export type AwsAdminTaskUserStages = AwsAdminTaskStages &
+  Required<
+    Pick<
+      AwsAdminTaskStages,
+      'prune' | 'recovery' | 'credential-publication' | 'routing' | 'settlement'
+    >
+  >;
 
 export interface AwsAdminTaskTickInput {
   /** The admin Env of a profile that writes users (`m5_users`). */
@@ -201,6 +265,8 @@ export interface AwsAdminTaskTickInput {
   startedAtMs?: number;
   /** Test seam; `Date.now` otherwise. */
   nowMs?: () => number;
+  /** The state database's sweep (the runtime's stores); without it the state-sweep stage is skipped. */
+  stateSweep?: AwsAdminTaskStateSweep;
   /** Test seam; the shared functions otherwise. */
   stages?: AwsAdminTaskStages;
 }
@@ -220,6 +286,7 @@ export interface AwsAdminTaskTickResult {
   'credential-publication': AwsAdminTaskStageResult;
   routing: AwsAdminTaskStageResult;
   settlement: AwsAdminTaskStageResult;
+  'state-sweep': AwsAdminTaskStageResult;
   /** Units found again where the previous tick had left them unfinished. */
   unfinished_repeats: number;
 }
@@ -279,14 +346,97 @@ export async function settleAccountLifecycleIntentsUntil(input: {
   }
 }
 
+/**
+ * The state sweep's loop: one page of each kind per unit, the deadline checked before each page,
+ * until a page of every kind comes back short (nothing expired is left that a page would reach).
+ * `failed` counts the codes whose revocations are still pending and the codes a page passed over
+ * (both retried by a later page or tick), and each page that threw.
+ *
+ * The three kinds are independent: a page that throws ends its own kind for this call (no retry
+ * loop) and the other kinds run on; the first such failure is the run's `error`.
+ */
+export async function sweepExpiredStateUntil(input: {
+  sweep: AwsAdminTaskStateSweep;
+  deadlineMs: number;
+  clock: () => number;
+}): Promise<AwsAdminTaskStageRun> {
+  let units = 0;
+  let failed = 0;
+  let error: string | undefined;
+  let codes = true;
+  let tokens = true;
+  let sessions = true;
+  const finish = (more: boolean): AwsAdminTaskStageRun => ({
+    units,
+    failed,
+    more,
+    ...(error !== undefined ? { error } : {}),
+  });
+  const pageFailed = (code: string) => {
+    failed += 1;
+    error ??= code;
+  };
+  while (codes || tokens || sessions) {
+    if (codes) {
+      if (input.clock() >= input.deadlineMs) return finish(true);
+      try {
+        const swept = await input.sweep.expiredCodes({
+          limit: AWS_ADMIN_TASK_STATE_SWEEP_CODE_LIMIT,
+          budgetMs: Math.max(
+            0,
+            Math.min(STATE_SWEEP_SETTLEMENT_BUDGET_MS, input.deadlineMs - input.clock())
+          ),
+        });
+        units += swept.attempted + swept.deletedCodes + swept.deletedAdmissions;
+        failed += swept.pending + swept.failed;
+        // Still due codes come round again (their next attempt time moved on), and codes passed
+        // over stay where they are, so only removals and settlements that filled a page say more
+        // may be waiting.
+        codes =
+          swept.deletedCodes >= AWS_ADMIN_TASK_STATE_SWEEP_CODE_LIMIT ||
+          swept.deletedAdmissions >= AWS_ADMIN_TASK_STATE_SWEEP_CODE_LIMIT ||
+          (swept.attempted >= AWS_ADMIN_TASK_STATE_SWEEP_CODE_LIMIT &&
+            swept.pending + swept.failed < swept.attempted);
+      } catch {
+        pageFailed('authorization_code_sweep_failed');
+        codes = false;
+      }
+    }
+    if (tokens) {
+      if (input.clock() >= input.deadlineMs) return finish(true);
+      try {
+        const removed = await input.sweep.revokedTokens(AWS_ADMIN_TASK_STATE_SWEEP_ROW_LIMIT);
+        units += removed;
+        tokens = removed >= AWS_ADMIN_TASK_STATE_SWEEP_ROW_LIMIT;
+      } catch {
+        pageFailed('revoked_token_sweep_failed');
+        tokens = false;
+      }
+    }
+    if (sessions) {
+      if (input.clock() >= input.deadlineMs) return finish(true);
+      try {
+        const removed = await input.sweep.sessionClients(AWS_ADMIN_TASK_STATE_SWEEP_ROW_LIMIT);
+        units += removed;
+        sessions = removed >= AWS_ADMIN_TASK_STATE_SWEEP_ROW_LIMIT;
+      } catch {
+        pageFailed('session_client_sweep_failed');
+        sessions = false;
+      }
+    }
+  }
+  return finish(false);
+}
+
 /** The production stages over the admin Env (spec 7.3). */
 export function createAwsAdminTaskStages(input: {
   env: Env;
   tenantId: string;
   state: AwsAdminTaskStateStore;
   log: AwsAdminTaskLogger;
-}): AwsAdminTaskStages {
-  const { env, tenantId, state, log } = input;
+  stateSweep?: AwsAdminTaskStateSweep;
+}): AwsAdminTaskUserStages {
+  const { env, tenantId, state, log, stateSweep } = input;
   // No in-process directory: removals are left to the routing stage (it runs after recovery).
   const taskEnv = { ...env, ACCOUNT_DIRECTORY: undefined } as Env;
   const stores = accountStoreResolverFromEnv(taskEnv);
@@ -390,6 +540,13 @@ export function createAwsAdminTaskStages(input: {
         clock,
       });
     },
+    ...(stateSweep
+      ? {
+          async 'state-sweep'({ deadlineMs, clock }: { deadlineMs: number; clock: () => number }) {
+            return sweepExpiredStateUntil({ sweep: stateSweep, deadlineMs, clock });
+          },
+        }
+      : {}),
     async position(stage) {
       if (stage === 'recovery')
         return (await state.get(ACCOUNT_DELETION_RECOVERY_CURSOR_KEY)) ?? '';
@@ -404,8 +561,8 @@ export function createAwsAdminTaskStages(input: {
           );
         return positions.join('\u0000');
       }
-      // The routing outbox and the prepared passkey routes have no cursor of their own here: the
-      // stage is the unit's position.
+      // The routing outbox, the prepared passkey routes and the expired state have no cursor of
+      // their own here: the stage is the unit's position.
       return '';
     },
   };
@@ -415,23 +572,59 @@ export function createAwsAdminTaskStages(input: {
 export async function runAwsAdminTaskTick(
   input: AwsAdminTaskTickInput
 ): Promise<AwsAdminTaskTickResult> {
+  return runTick(
+    input,
+    input.stages ??
+      createAwsAdminTaskStages({
+        env: input.env,
+        tenantId: input.tenantId,
+        state: input.state,
+        log: input.log,
+        ...(input.stateSweep ? { stateSweep: input.stateSweep } : {}),
+      })
+  );
+}
+
+/** The stages of a tick that has the state sweep and no user writes: the sweep alone. */
+export function createAwsAdminTaskStateSweepStages(
+  stateSweep: AwsAdminTaskStateSweep
+): AwsAdminTaskStages {
+  return {
+    'state-sweep': ({ deadlineMs, clock }) =>
+      sweepExpiredStateUntil({ sweep: stateSweep, deadlineMs, clock }),
+    // The expired state has no cursor of its own: the stage is the unit's position.
+    position: async () => '',
+  };
+}
+
+/**
+ * One tick of an environment whose Admin API does not write users: the expired sign-in state is
+ * still swept (codes, the revocations a replayed code owes, revoked tokens, session clients), with
+ * the same unit record and bounds as a full tick; the user stages are not run. Never throws for
+ * the stage's failure.
+ */
+export async function runAwsAdminTaskStateSweepTick(
+  input: Omit<AwsAdminTaskTickInput, 'env' | 'stages' | 'stateSweep'> & {
+    stateSweep: AwsAdminTaskStateSweep;
+  }
+): Promise<AwsAdminTaskTickResult> {
+  return runTick(input, createAwsAdminTaskStateSweepStages(input.stateSweep));
+}
+
+async function runTick(
+  input: Pick<AwsAdminTaskTickInput, 'state' | 'log' | 'startedAtMs' | 'nowMs'>,
+  stages: AwsAdminTaskStages
+): Promise<AwsAdminTaskTickResult> {
   const clock = input.nowMs ?? Date.now;
   const start = input.startedAtMs ?? clock();
   const at = (offsetMs: number) => start + offsetMs;
-  const stages =
-    input.stages ??
-    createAwsAdminTaskStages({
-      env: input.env,
-      tenantId: input.tenantId,
-      state: input.state,
-      log: input.log,
-    });
   const result: AwsAdminTaskTickResult = {
     prune: { units: 0, failed: 0, skipped_for_time: false },
     recovery: { units: 0, failed: 0, skipped_for_time: false },
     'credential-publication': { units: 0, failed: 0, skipped_for_time: false },
     routing: { units: 0, failed: 0, skipped_for_time: false },
     settlement: { units: 0, failed: 0, skipped_for_time: false },
+    'state-sweep': { units: 0, failed: 0, skipped_for_time: false },
     unfinished_repeats: 0,
   };
   // The unit the previous tick left unfinished, if it was killed inside one. Matched at most
@@ -451,6 +644,8 @@ export async function runAwsAdminTaskTick(
     startBeforeMs = deadlineMs
   ): Promise<AwsAdminTaskStageRun | null> {
     const stageResult = result[stage];
+    const call = stages[stage]?.bind(stages);
+    if (!call) return null;
     if (clock() >= startBeforeMs) {
       stageResult.skipped_for_time = true;
       return null;
@@ -472,9 +667,14 @@ export async function runAwsAdminTaskTick(
         stageResult.skipped_for_time = true;
         return null;
       }
-      const run = await stages[stage]({ deadlineMs, clock });
+      const run = await call({ deadlineMs, clock });
       stageResult.units += run.units;
       stageResult.failed += run.failed;
+      if (run.error !== undefined) {
+        // A part of the stage failed and the rest ran: reported as the stage's error all the same.
+        stageResult.error ??= run.error;
+        input.log.error('admin_task_stage_failed', { stage, code: run.error });
+      }
       // Work left when the time is up: the stage was cut short for time.
       stageResult.skipped_for_time = run.more && clock() >= deadlineMs;
       return run;
@@ -510,6 +710,8 @@ export async function runAwsAdminTaskTick(
   // Leftover time: recovery, then prune.
   if (recovered?.more && clock() < at(bounds.leftoverRecoveryItems))
     await run('recovery', at(bounds.leftoverRecoveryItems));
+  // The expired sign-in state, where the tick has the sweep.
+  await run('state-sweep', at(bounds.stateSweepPages), at(bounds.stateSweepStart));
   let prunedMore = pruned?.more ?? false;
   while (prunedMore && clock() < at(bounds.leftoverPrunePage)) {
     const page = await run('prune', at(bounds.leftoverPruneRows), at(bounds.leftoverPrunePage));

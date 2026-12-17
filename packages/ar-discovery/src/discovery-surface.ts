@@ -114,6 +114,11 @@ export function applySurfaceToDiscovery(
 
   // Lists the surface declares.
   intersect(result, 'grant_types_supported', surface.grantTypes);
+  // offline_access asks for a refresh token: not advertised where no refresh grant is mounted.
+  const scopes = result.scopes_supported;
+  if (Array.isArray(scopes) && !surface.grantTypes.includes('refresh_token')) {
+    result.scopes_supported = (scopes as unknown[]).filter((scope) => scope !== 'offline_access');
+  }
   if (!hasFeature('token_exchange')) {
     const grants = result.grant_types_supported;
     if (Array.isArray(grants)) {

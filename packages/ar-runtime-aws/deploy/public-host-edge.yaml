@@ -1089,51 +1089,6 @@ Resources:
                   OriginReadTimeout: 30
               - *a1
         CacheBehaviors:
-          - PathPattern: /api/auth/authentication-methods
-            TargetOriginId: api
-            ViewerProtocolPolicy: https-only
-            AllowedMethods: *a2
-            Compress: false
-            CachePolicyId:
-              Fn::FindInMap:
-                - ManagedPolicies
-                - Ids
-                - CachingDisabled
-            OriginRequestPolicyId:
-              Fn::FindInMap:
-                - ManagedPolicies
-                - Ids
-                - AllViewerAndCloudFrontHeaders
-          - PathPattern: /api/auth/tenant-status
-            TargetOriginId: api
-            ViewerProtocolPolicy: https-only
-            AllowedMethods: *a2
-            Compress: false
-            CachePolicyId:
-              Fn::FindInMap:
-                - ManagedPolicies
-                - Ids
-                - CachingDisabled
-            OriginRequestPolicyId:
-              Fn::FindInMap:
-                - ManagedPolicies
-                - Ids
-                - AllViewerAndCloudFrontHeaders
-          - PathPattern: /api/auth/discovery
-            TargetOriginId: api
-            ViewerProtocolPolicy: https-only
-            AllowedMethods: *a2
-            Compress: false
-            CachePolicyId:
-              Fn::FindInMap:
-                - ManagedPolicies
-                - Ids
-                - CachingDisabled
-            OriginRequestPolicyId:
-              Fn::FindInMap:
-                - ManagedPolicies
-                - Ids
-                - AllViewerAndCloudFrontHeaders
           - PathPattern: /api/set-language
             TargetOriginId: login
             ViewerProtocolPolicy: redirect-to-https
@@ -1149,7 +1104,7 @@ Resources:
                 - ManagedPolicies
                 - Ids
                 - AllViewerExceptHostHeader
-          - PathPattern: /api/v1/auth/passkey-enrolment/*
+          - PathPattern: /authorize
             TargetOriginId: api
             ViewerProtocolPolicy: https-only
             AllowedMethods: *a2
@@ -1164,7 +1119,7 @@ Resources:
                 - ManagedPolicies
                 - Ids
                 - AllViewerAndCloudFrontHeaders
-          - PathPattern: /api/v1/consent-statements/*
+          - PathPattern: /logout
             TargetOriginId: api
             ViewerProtocolPolicy: https-only
             AllowedMethods: *a2
@@ -1297,6 +1252,21 @@ Resources:
                 - ManagedPolicies
                 - Ids
                 - AllViewerExceptHostHeader
+          - PathPattern: /auth/*
+            TargetOriginId: api
+            ViewerProtocolPolicy: https-only
+            AllowedMethods: *a2
+            Compress: false
+            CachePolicyId:
+              Fn::FindInMap:
+                - ManagedPolicies
+                - Ids
+                - CachingDisabled
+            OriginRequestPolicyId:
+              Fn::FindInMap:
+                - ManagedPolicies
+                - Ids
+                - AllViewerAndCloudFrontHeaders
           - PathPattern: /error*
             TargetOriginId: login
             ViewerProtocolPolicy: redirect-to-https
@@ -1327,6 +1297,21 @@ Resources:
                 - ManagedPolicies
                 - Ids
                 - AllViewerExceptHostHeader
+          - PathPattern: /api/*
+            TargetOriginId: api
+            ViewerProtocolPolicy: https-only
+            AllowedMethods: *a2
+            Compress: false
+            CachePolicyId:
+              Fn::FindInMap:
+                - ManagedPolicies
+                - Ids
+                - CachingDisabled
+            OriginRequestPolicyId:
+              Fn::FindInMap:
+                - ManagedPolicies
+                - Ids
+                - AllViewerAndCloudFrontHeaders
         DefaultCacheBehavior:
           TargetOriginId: login
           ViewerProtocolPolicy: redirect-to-https

@@ -126,12 +126,15 @@ export interface AwsSamlDeploymentSecrets {
    */
   adminAuditLogStore?: AwsAdminAuditLogStore;
   /**
-   * A fresh environment with the Admin and Lookup databases only, all five or none: the tenant
+   * A fresh environment with the Admin and Lookup databases only, all seven or none: the tenant
    * runtime's login roles, `<core database>_end_user` (every Core manifest table, and the writes
-   * of consuming a passkey enrolment link), `<admin database>_settings_reader` (settings documents
-   * and coordination rows), `<pii database>_end_user` (the account PII record and the two
-   * identifier tables), and the two roles that publish an enrolled passkey's Lookup route,
-   * `<core database>_end_user_route` and `<lookup database>_end_user_route`. A secret
+   * of consuming a passkey enrolment link and of signing in), `<admin database>_settings_reader`
+   * (settings documents and coordination rows), `<pii database>_end_user` (the account PII record,
+   * the identifier tables and a Flow screen's answers), the two roles that publish an enrolled
+   * passkey's Lookup route, `<core database>_end_user_route` and
+   * `<lookup database>_end_user_route`, and the two identity mapping roles,
+   * `<admin database>_mapping_reader` (the mapping definitions' columns) and
+   * `<admin database>_mapping_review` (the counts of mapping failures). A secret
    * written before they existed has none. Never an owner user, never another served role's
    * user; a restored tenant's loader refuses any.
    */
@@ -140,6 +143,8 @@ export interface AwsSamlDeploymentSecrets {
   tenantPiiEndUserDatabaseUrl?: string;
   tenantCoreEndUserPublicationDatabaseUrl?: string;
   tenantLookupEndUserPublicationDatabaseUrl?: string;
+  adminIdentityMappingReaderDatabaseUrl?: string;
+  adminIdentityMappingReviewWriterDatabaseUrl?: string;
   /**
    * A fresh environment only, both or neither: the login UI server's shared secret (the API
    * verifies the statements it signs) and the CloudFront origin-verify secret of the login UI's
@@ -406,6 +411,12 @@ export function parseAwsSamlDeploymentSecrets(
       ...(Object.hasOwn(value, 'tenantLookupEndUserPublicationDatabaseUrl')
         ? ['tenantLookupEndUserPublicationDatabaseUrl']
         : []),
+      ...(Object.hasOwn(value, 'adminIdentityMappingReaderDatabaseUrl')
+        ? ['adminIdentityMappingReaderDatabaseUrl']
+        : []),
+      ...(Object.hasOwn(value, 'adminIdentityMappingReviewWriterDatabaseUrl')
+        ? ['adminIdentityMappingReviewWriterDatabaseUrl']
+        : []),
       ...(Object.hasOwn(value, 'loginUiProxySecret') ? ['loginUiProxySecret'] : []),
       ...(Object.hasOwn(value, 'loginUiOriginVerifySecret') ? ['loginUiOriginVerifySecret'] : []),
     ]);
@@ -454,7 +465,7 @@ export function parseAwsSamlDeploymentSecrets(
         !Object.hasOwn(value, 'adminLookupWriterDatabaseUrl'))
     )
       invalid();
-    // All five or none, only beside the Admin database and its readers and the Lookup database,
+    // All seven or none, only beside the Admin database and its readers and the Lookup database,
     // and only in a fresh environment's secret (the one that has the console ingress secret).
     if (
       [
@@ -462,6 +473,8 @@ export function parseAwsSamlDeploymentSecrets(
         'tenantPiiEndUserDatabaseUrl',
         'tenantCoreEndUserPublicationDatabaseUrl',
         'tenantLookupEndUserPublicationDatabaseUrl',
+        'adminIdentityMappingReaderDatabaseUrl',
+        'adminIdentityMappingReviewWriterDatabaseUrl',
       ].some(
         (key) => Object.hasOwn(value, key) !== Object.hasOwn(value, 'tenantCoreEndUserDatabaseUrl')
       ) ||
@@ -538,6 +551,12 @@ export function parseAwsSamlDeploymentSecrets(
         : []),
       ...(Object.hasOwn(value, 'tenantLookupEndUserPublicationDatabaseUrl')
         ? [value.tenantLookupEndUserPublicationDatabaseUrl]
+        : []),
+      ...(Object.hasOwn(value, 'adminIdentityMappingReaderDatabaseUrl')
+        ? [value.adminIdentityMappingReaderDatabaseUrl]
+        : []),
+      ...(Object.hasOwn(value, 'adminIdentityMappingReviewWriterDatabaseUrl')
+        ? [value.adminIdentityMappingReviewWriterDatabaseUrl]
         : []),
     ])
       assertAwsDatabaseTlsUrl(url);

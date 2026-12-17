@@ -57,6 +57,12 @@ export interface KeyRuntimeSecret extends KeyRuntimeStateIdentity {
   secretRef: string;
   active: KeyRuntimeSecretVersion;
   previous?: KeyRuntimeSecretVersion;
+  /**
+   * When the secret last changed (created or rotated), Unix milliseconds, as the key state records
+   * it for the secret as a whole. Optional: a reader that cannot tell leaves it out, and a caller
+   * that must check it (a salt whose history matters) treats its absence as unavailable.
+   */
+  updatedAt?: number;
 }
 
 export interface KeyRuntimePorts {

@@ -116,8 +116,11 @@ describe('the stage B1 mounts against the route inventory', () => {
   });
 
   it('serves every mounted read at B1 under a B1 entry, and nothing but GET and OPTIONS', () => {
-    const routes = [...AWS_PUBLIC_BOOTSTRAP_ROUTES, ...AWS_OIDC_END_USER_ROUTES].filter((route) =>
-      route.startsWith('GET ')
+    // The sign-in routes of a later stage are checked against their own entries below.
+    const routes = [...AWS_PUBLIC_BOOTSTRAP_ROUTES, ...AWS_OIDC_END_USER_ROUTES].filter(
+      (route) =>
+        route.startsWith('GET ') &&
+        servedApiEntry(concrete(route.split(' ')[1]), 'B1') !== undefined
     );
     expect(routes).toHaveLength(4);
     for (const route of routes) {
@@ -148,7 +151,7 @@ describe('the stage B1 mounts against the route inventory', () => {
       AWS_ROUTE_INVENTORY.findIndex((item) => item.pattern === '/api/*')
     );
     const posts = [...AWS_PUBLIC_BOOTSTRAP_ROUTES, ...AWS_OIDC_END_USER_ROUTES].filter(
-      (route) => !route.startsWith('GET ')
+      (route) => !route.startsWith('GET ') && route.includes('/passkey-enrolment/')
     );
     expect(posts).toEqual(ENROLMENT_CALLS.map((path) => `POST ${path}`));
     for (const path of ENROLMENT_CALLS) {
@@ -168,6 +171,19 @@ describe('the stage B1 mounts against the route inventory', () => {
       expect(mountedAt('POST', path), path).toEqual([]);
   });
 
+  it('serves every sign-in route of the end-user mount from the C inventory, and none before', () => {
+    const signIn = AWS_OIDC_END_USER_ROUTES.filter(
+      (route) => !route.includes('/passkey-enrolment/') && !route.includes('/consent-statements/')
+    );
+    expect(signIn).toHaveLength(17);
+    for (const route of signIn) {
+      const path = concrete(route.split(' ')[1]);
+      expect(servedApiEntry(path, 'C'), route).toBeDefined();
+      expect(servedApiEntry(path, 'B2'), route).toBeUndefined();
+      expect(mountedAt(route.split(' ')[0], path), route).toEqual(['oidc-end-user']);
+    }
+  });
+
   it('refuses the neighbours of the mounted routes', () => {
     for (const [method, path] of [
       ['POST', '/api/auth/discovery'],
@@ -179,9 +195,10 @@ describe('the stage B1 mounts against the route inventory', () => {
       ['GET', '/api/v1/consent-statements/'],
       ['GET', '/api/v1/consent-statements/a/b'],
       ['GET', '/api/v1/consent-statements/%74erms'],
-      ['GET', '/api/sessions/status'],
-      ['GET', '/auth/login-challenge'],
-      ['GET', '/authorize'],
+      ['GET', '/api/sessions/status/'],
+      ['GET', '/auth/login-challenge/'],
+      ['GET', '/authorize/'],
+      ['POST', '/api/v1/auth/direct/token'],
     ])
       expect(mountedAt(method, path), `${method} ${path}`).toEqual([]);
   });
@@ -201,7 +218,9 @@ describe('the stage B1 mounts against the route inventory', () => {
     expect(
       await call(fetchAwsPublicBootstrap, 'POST', `${ISSUER}/api/auth/discovery`, bare)
     ).toEqual({ status: 404, body: { error: 'not_found' } });
-    expect(await call(fetchAwsOidcEndUser, 'GET', `${ISSUER}/api/sessions/status`, bare)).toEqual({
+    expect(
+      await call(fetchAwsOidcEndUser, 'POST', `${ISSUER}/api/v1/auth/direct/token`, bare)
+    ).toEqual({
       status: 404,
       body: { error: 'not_found' },
     });
@@ -418,9 +437,11 @@ describe('the public reads on the fresh tenant', () => {
           ['GET', '/api/v1/consent-statements/a/b'],
           ['POST', '/api/v1/consent-statements/terms_of_service'],
           ['POST', '/api/auth/authentication-methods'],
-          ['GET', '/api/sessions/status'],
-          ['GET', '/auth/login-challenge'],
-          ['GET', '/authorize'],
+          ['GET', '/api/sessions/status/'],
+          ['GET', '/auth/login-challenge/'],
+          ['GET', '/authorize/'],
+          ['POST', '/api/v1/auth/direct/token'],
+          ['GET', '/api/v1/login/interactions/abc'],
           ['GET', '/api/auth/passkey/options'],
         ]) {
           const response = await app.request(`${origin}${path}`, { method, headers: HOP });

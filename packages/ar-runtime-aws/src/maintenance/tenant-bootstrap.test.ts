@@ -20,7 +20,9 @@ import {
   TENANT,
   type FreshTenantDatabases,
 } from '../__tests__/fresh-tenant-fixture';
+import { openKeyManagerState } from '@authrim/ar-lib-core/services/tenant-portability/key-manager-state-envelope';
 import { generateAwsAdminAuditLogStore } from '../admin/admin-audit-store';
+import { createKeyStateStore } from '../keys/key-state-store';
 import { createAwsFreshTenantEnv } from '../tenant/fresh-tenant-env';
 import { assertAwsFreshTenantReady } from '../tenant/tenant-readiness';
 import {
@@ -77,6 +79,8 @@ function tenantEnv(deployment: {
     piiEndUserDb: databases.piiEndUser,
     coreEndUserPublicationDb: databases.coreEndUserPublication,
     lookupEndUserPublicationDb: databases.lookupEndUserPublication,
+    identityMappingReaderDb: databases.identityMappingReader,
+    identityMappingReviewWriterDb: databases.identityMappingReviewWriter,
     stateStores: stubStateStores(),
     audit: { append: vi.fn(async () => undefined) },
     assertStateReady: vi.fn(async () => undefined),
@@ -114,6 +118,8 @@ beforeEach(async () => {
         piiEndUserDb: databases.piiEndUser,
         coreEndUserPublicationDb: databases.coreEndUserPublication,
         lookupEndUserPublicationDb: databases.lookupEndUserPublication,
+        identityMappingReaderDb: databases.identityMappingReader,
+        identityMappingReviewWriterDb: databases.identityMappingReviewWriter,
         loginUiOrigin: deployment.loginUiOrigin,
         assertStateReady: async () => undefined,
         kmsProbe,
@@ -171,6 +177,7 @@ describe('tenant-bootstrap', () => {
       changed: {
         phase: true,
         signingKeys: true,
+        tenantSecrets: true,
         settings: ['authentication-methods', 'oauth', 'security'],
         loginClient: true,
         approvedOrigin: true,
@@ -248,11 +255,58 @@ describe('tenant-bootstrap', () => {
     const again = await run(BOOTSTRAP);
     expect(again).toMatchObject({
       phase: 'prepared',
-      changed: { phase: false, loginFlow: false, signingKeys: false, settings: [] },
+      changed: {
+        phase: false,
+        loginFlow: false,
+        signingKeys: false,
+        tenantSecrets: false,
+        settings: [],
+      },
     });
     expect(adminAudits()).toBe(6);
     expect(coreAudits()).toBe(3);
     expect(JSON.stringify(prepared)).not.toMatch(/https?:|arn:|password|secret|key_/u);
+  });
+
+  it('writes the sign-in secrets into the key state once and never replaces them', async () => {
+    const secretsOf = async () => {
+      const row = await createKeyStateStore(databases.coreEndUser).read(TENANT);
+      if (!row) throw new Error('no key state');
+      const opened = await openKeyManagerState({
+        tenantId: TENANT,
+        envelope: row.envelope,
+        dataKeys: databases.kms.port,
+      });
+      return opened.snapshot.rsa.secrets;
+    };
+    await run(BOOTSTRAP);
+    const first = await secretsOf();
+    expect(Object.keys(first).sort()).toEqual(
+      [
+        'field-mapping-hash',
+        'identifier-salt:default',
+        'tenant:default:consent:ip-salt',
+        'tenant:default:subject-reference',
+      ].sort()
+    );
+    for (const secret of Object.values(first)) {
+      expect(secret.active.value).toMatch(/^[A-Za-z0-9_-]{43}$/u);
+      expect(secret.updatedAt).toBeGreaterThanOrEqual(secret.active.createdAt);
+    }
+    // One signing_key audit row names the secrets made, never a value.
+    const audits = databases.coreDb
+      .prepare(
+        `SELECT event_type, payload_json FROM core_audit_events
+          WHERE event_category = 'signing_key' AND resource_type = 'tenant_secrets'`
+      )
+      .all() as Array<{ event_type: string; payload_json: string }>;
+    expect(audits.map((row) => row.event_type)).toEqual(['key_manager.tenant_secrets.initialize']);
+    for (const secret of Object.values(first))
+      expect(audits[0].payload_json).not.toContain(secret.active.value);
+
+    const again = await run(BOOTSTRAP);
+    expect(again).toMatchObject({ changed: { tenantSecrets: false } });
+    expect(await secretsOf()).toEqual(first);
   });
 
   it('refuses the baseline login Flow with another method on, by its readiness code', async () => {

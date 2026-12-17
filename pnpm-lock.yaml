@@ -1084,6 +1084,12 @@ importers:
       '@authrim/ar-saml':
         specifier: workspace:*
         version: link:../ar-saml
+      '@authrim/ar-token':
+        specifier: workspace:*
+        version: link:../ar-token
+      '@authrim/ar-userinfo':
+        specifier: workspace:*
+        version: link:../ar-userinfo
       '@aws-sdk/client-dynamodb':
         specifier: 3.1152.0
         version: 3.1152.0

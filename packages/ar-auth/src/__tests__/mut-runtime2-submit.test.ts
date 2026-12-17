@@ -4,6 +4,7 @@
  * consent step's statements.
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { mocks } from './helpers/mut-runtime2-mocks';
 import { resetAdapter } from './helpers/mut-runtime2-requests';
 import {
   failures,
@@ -122,6 +123,31 @@ describe('a submit that holds its interaction', () => {
     expect(failures()).toEqual([
       { result: 'terminal_error', reason_code: 'blocked', branch: null, node: 'c' },
     ]);
+  });
+
+  it("records the Flow's failure through the runtime's audit writer where there is no archive", async () => {
+    const append = vi.fn(async () => undefined);
+    mocks.emitLog.mockClear();
+    const { response } = await submit(signed, {
+      runtime: flowOf(endsWith({ error: 'blocked' }), complete),
+      current: 'c',
+      env: { AUDIT_RUNTIME_PORTS: { append } },
+    });
+    expect(response.status).toBe(409);
+    expect(mocks.emitLog).not.toHaveBeenCalled();
+    expect(append).toHaveBeenCalledTimes(1);
+    const [event] = append.mock.calls[0] as unknown as [Record<string, unknown>];
+    expect(event).toMatchObject({
+      tenantId: 'tenant_test',
+      action: 'flow.interaction.failed',
+      resource: 'flow_interaction',
+      resourceId: 'interaction_1',
+      severity: 'warning',
+    });
+    expect(JSON.parse(String(event.metadata))).toMatchObject({
+      result: 'terminal_error',
+      node_id: 'c',
+    });
   });
 
   it('records and answers a Flow that ends on the steps after the submit', async () => {

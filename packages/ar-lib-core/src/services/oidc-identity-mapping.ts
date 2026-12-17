@@ -15,7 +15,10 @@ import {
   prepareMappedIdentifiers,
   resolvePairwiseSector,
 } from './mapped-identifiers';
-import { DEFAULT_IDENTIFIER_SALT_REF, readImportedIdentifierSalt } from './identifier-salt-refs';
+import {
+  DEFAULT_IDENTIFIER_SALT_REF,
+  readTenantImportedIdentifierSalt,
+} from './identifier-salt-refs';
 import type { DatabaseAdapter } from '../db/adapter';
 import { ensureDatabaseAdapter } from '../db/adapter-source';
 import type { Env } from '../types/env';
@@ -34,6 +37,7 @@ import {
   filterOidcClaimsWithoutDestinationProfile,
   isProtectedIdentityMappingDestinationClaim,
   loadDestinationProfileConsentDescriptor,
+  type DestinationProfileReader,
   type OidcDestinationReleaseTrace,
 } from './destination-profile-consent';
 import {
@@ -345,15 +349,17 @@ export async function applyOIDCIdentityMapping(
   // A mapping the platform owns releases into a Destination Profile the platform owns: the
   // profile is looked up under its owner, so a profile a tenant owns is never taken for it.
   const ownedByPlatform = binding.tenantId === PLATFORM_MAPPING_TENANT_ID;
-  const destinationProfileAdapter = requireDedicatedAdminDatabaseAdapter(
-    input.env,
-    'oidc-destination-profile-safety'
-  );
-  const destinationDescriptor = await loadDestinationProfileConsentDescriptor(
-    destinationProfileAdapter,
-    ownedByPlatform ? PLATFORM_MAPPING_TENANT_ID : input.tenantId,
-    binding.destinationProfileId
-  );
+  const destinationOwnerTenantId = ownedByPlatform ? PLATFORM_MAPPING_TENANT_ID : input.tenantId;
+  const destinationDescriptor = input.env.IDENTITY_MAPPING_READ_PORTS
+    ? await input.env.IDENTITY_MAPPING_READ_PORTS.loadDestinationProfile({
+        tenantId: destinationOwnerTenantId,
+        profileId: binding.destinationProfileId,
+      })
+    : await loadDestinationProfileConsentDescriptor(
+        requireDedicatedAdminDatabaseAdapter(input.env, 'oidc-destination-profile-safety'),
+        destinationOwnerTenantId,
+        binding.destinationProfileId
+      );
   // The app's namespace applies only where the app chose the set.
   const destinationNamespace =
     (selection.kind === 'bound' ? selection.selector?.destinationNamespace : undefined) ??
@@ -442,23 +448,8 @@ export async function applyOIDCIdentityMapping(
       }),
     },
     loadDefaultSalt: () => loadDefaultIdentifierSalt(input.env, input.tenantId),
-    loadImportedSalt: (name) =>
-      readImportedIdentifierSalt(input.env.KEY_MANAGER, input.tenantId, name),
-    lookupStoredIdentifier: (store, audience, accountId) =>
-      createStoredIdentifierLookup(
-        requireDedicatedAdminDatabaseAdapter(input.env, 'mapped-identifier-store'),
-        input.tenantId
-      )(store, audience, accountId),
-    lookupSourceValue: (source, accountId) =>
-      createIdentifierSourceReader(
-        requireDedicatedAdminDatabaseAdapter(input.env, 'identifier-source-values'),
-        input.tenantId
-      )(source, accountId),
-    lookupException: (list, accountId, audience) =>
-      createIdentifierExceptionReader(
-        requireDedicatedAdminDatabaseAdapter(input.env, 'identifier-exceptions'),
-        input.tenantId
-      )(list, accountId, audience),
+    loadImportedSalt: (name) => readTenantImportedIdentifierSalt(input.env, input.tenantId, name),
+    ...identifierLookups(input.env, input.tenantId),
     placeholder,
   });
   // Preparation awaits external reads. Rebuild the graph view from the selected binding so a
@@ -759,10 +750,7 @@ async function applyOIDCDestinationFieldConsent(
   }
   return filterOidcClaimsByDestinationConsent({
     coreAdapter: input.adapter,
-    adminAdapter: requireDedicatedAdminDatabaseAdapter(
-      input.env,
-      'oidc-destination-profile-consent'
-    ),
+    ...destinationProfileSource(input.env),
     tenantId: input.tenantId,
     subjectId,
     clientId: input.clientId,
@@ -835,11 +823,78 @@ function claimValuesEqual(left: unknown, right: unknown): boolean {
   return false;
 }
 
-/** The tenant's own identifier salt, from its key manager (made on first use). */
+/**
+ * Where the consent filter reads the Destination Profile: `IDENTITY_MAPPING_READ_PORTS` where the
+ * runtime has it, else DB_ADMIN, which must then be bound.
+ */
+function destinationProfileSource(
+  env: Partial<Env>
+): { profileReader: DestinationProfileReader } | { adminAdapter: DatabaseAdapter } {
+  const ports = env.IDENTITY_MAPPING_READ_PORTS;
+  if (ports) {
+    return {
+      profileReader: {
+        load: (tenantId, profileId) => ports.loadDestinationProfile({ tenantId, profileId }),
+      },
+    };
+  }
+  return {
+    adminAdapter: requireDedicatedAdminDatabaseAdapter(env, 'oidc-destination-profile-consent'),
+  };
+}
+
+/**
+ * The stored identifier, source value and exception lookups of the tenant: through
+ * `IDENTITY_MAPPING_READ_PORTS` where the runtime has it, else DB_ADMIN (bound when a lookup is
+ * made, as before).
+ */
+function identifierLookups(env: Partial<Env>, tenantId: string) {
+  const ports = env.IDENTITY_MAPPING_READ_PORTS;
+  if (ports) {
+    return {
+      lookupStoredIdentifier: (store: string, audience: string, accountId: string) =>
+        ports.lookupStoredIdentifier({ tenantId, store, audience, accountId }),
+      lookupSourceValue: (source: string, accountId: string) =>
+        ports.lookupSourceValue({ tenantId, source, accountId }),
+      lookupException: (list: string, accountId: string, audience: string) =>
+        ports.lookupException({ tenantId, list, accountId, audience }),
+    };
+  }
+  return {
+    lookupStoredIdentifier: (store: string, audience: string, accountId: string) =>
+      createStoredIdentifierLookup(
+        requireDedicatedAdminDatabaseAdapter(env, 'mapped-identifier-store'),
+        tenantId
+      )(store, audience, accountId),
+    lookupSourceValue: (source: string, accountId: string) =>
+      createIdentifierSourceReader(
+        requireDedicatedAdminDatabaseAdapter(env, 'identifier-source-values'),
+        tenantId
+      )(source, accountId),
+    lookupException: (list: string, accountId: string, audience: string) =>
+      createIdentifierExceptionReader(
+        requireDedicatedAdminDatabaseAdapter(env, 'identifier-exceptions'),
+        tenantId
+      )(list, accountId, audience),
+  };
+}
+
+/**
+ * The tenant's own identifier salt. Where tenant secrets are read through `KEY_RUNTIME_PORTS` it
+ * is read from the key state and never made (the tenant's setup writes it); otherwise from its key
+ * manager, made on first use.
+ */
 async function loadDefaultIdentifierSalt(
   env: Partial<Env>,
   tenantId: string
 ): Promise<string | null> {
+  if (env.KEY_RUNTIME_PORTS) {
+    const secret = await env.KEY_RUNTIME_PORTS.getSecret({
+      tenantId,
+      secretRef: DEFAULT_IDENTIFIER_SALT_REF,
+    });
+    return typeof secret?.active?.value === 'string' ? secret.active.value : null;
+  }
   if (!env.KEY_MANAGER) return null;
   return getPersistentIdentifierSecret(env.KEY_MANAGER, tenantId, DEFAULT_IDENTIFIER_SALT_REF);
 }

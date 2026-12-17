@@ -1,6 +1,7 @@
-// The tenant runtime's login roles that write: the Core end-user role (the consumption of a passkey
-// enrolment link) and the two publication roles (the passkey's Lookup route), read from the
-// manifests as their grants and their readiness checks both read them.
+// The tenant runtime's login roles that write: the Core end-user role (consuming a passkey
+// enrolment link and signing in), the PII end-user role (a Flow screen's answers) and the two
+// publication roles (the passkey's Lookup route), read from the manifests as their grants and
+// their readiness checks both read them.
 import { describe, expect, it } from 'vitest';
 import {
   ADMIN_RUNTIME_PERMISSION_MANIFEST,
@@ -12,6 +13,8 @@ import {
   tenantRuntimeRoleGrant,
   tenantRuntimeRolePrivileges,
   type RuntimeRolePermissionManifest,
+  type RuntimeRolePrivilege,
+  type StandbyWriteException,
 } from '../runtime-role-permissions';
 
 const END_USER = 'p_core_end_user';
@@ -30,19 +33,30 @@ describe('the Core end-user role', () => {
     END_USER
   );
 
-  it('reads every Core table and writes exactly the enrolment link consumption', () => {
+  it('reads every Core table and writes exactly what enrolment and sign-in write', () => {
     expect(statements.slice(0, reader.length)).toEqual(reader);
-    expect(statements.slice(reader.length)).toEqual([
-      `GRANT UPDATE ("updated_at") ON TABLE "identity_accounts" TO "${END_USER}"`,
-      `GRANT UPDATE ("status", "epoch_or_version", "correlation_id", "updated_at") ON TABLE "core_coordination_state" TO "${END_USER}"`,
-      `GRANT INSERT ON TABLE "passkeys" TO "${END_USER}"`,
-      `GRANT INSERT ON TABLE "core_event_outbox" TO "${END_USER}"`,
-      `GRANT INSERT ON TABLE "core_audit_events" TO "${END_USER}"`,
-    ]);
-    expect(statements.slice(reader.length).join('\n')).not.toMatch(FORBIDDEN);
-    // Never a link row of its own, nor a value or expiry of one.
-    expect(statements.join('\n')).not.toMatch(/INSERT[^\n]*"core_coordination_state"/u);
-    expect(statements.join('\n')).not.toMatch(/"value_json"|"expires_at"|"created_at"/u);
+    const writes = statements.slice(reader.length);
+    expect(writes).toHaveLength(16);
+    expect(writes.join('\n')).not.toMatch(FORBIDDEN);
+    // The coordination rows: inserted with the columns the consent statements name only, never
+    // an expiry or a lease (a link row needs an expiry to be consumed), and never a value moved.
+    expect(writes).toContain(
+      `GRANT INSERT ("scope_id", "namespace", "state_key", "status", "epoch_or_version", "fencing_token", "correlation_id", "value_json", "created_at", "updated_at") ON TABLE "core_coordination_state" TO "${END_USER}"`
+    );
+    expect(writes.join('\n')).not.toMatch(/INSERT ON TABLE "core_coordination_state"/u);
+    expect(writes.join('\n')).not.toMatch(/"lease_owner"|"lease_expires_at"/u);
+    expect(
+      writes.filter((sql) => sql.includes('"core_coordination_state"')).join('\n')
+    ).not.toMatch(/"expires_at"|UPDATE \([^)]*"value_json"/u);
+    // An account: its last sign-in only, never its identity or lifecycle.
+    expect(writes).toContain(
+      `GRANT UPDATE ("updated_at", "metadata_json") ON TABLE "identity_accounts" TO "${END_USER}"`
+    );
+    // A passkey: its counter mirror only, never its credential id or key.
+    expect(writes).toContain(
+      `GRANT UPDATE ("counter", "last_used_at") ON TABLE "passkeys" TO "${END_USER}"`
+    );
+    expect(writes.join('\n')).not.toMatch(/"credential_id"|"public_key"/u);
   });
 
   it('lists the same privileges the statements grant', () => {
@@ -50,26 +64,64 @@ describe('the Core end-user role', () => {
     expect(
       privileges.filter((item) => item.privilege === 'SELECT').map((item) => item.table)
     ).toEqual(CORE_RUNTIME_PERMISSION_MANIFEST.tables);
-    expect(privileges.filter((item) => item.privilege !== 'SELECT')).toEqual([
-      { table: 'identity_accounts', privilege: 'UPDATE', column: 'updated_at' },
-      { table: 'core_coordination_state', privilege: 'UPDATE', column: 'status' },
-      { table: 'core_coordination_state', privilege: 'UPDATE', column: 'epoch_or_version' },
-      { table: 'core_coordination_state', privilege: 'UPDATE', column: 'correlation_id' },
-      { table: 'core_coordination_state', privilege: 'UPDATE', column: 'updated_at' },
-      { table: 'passkeys', privilege: 'INSERT' },
-      { table: 'core_event_outbox', privilege: 'INSERT' },
-      { table: 'core_audit_events', privilege: 'INSERT' },
-    ]);
+    const writes: RuntimeRolePrivilege[] = privileges.filter((item) => item.privilege !== 'SELECT');
+    const exceptions: readonly StandbyWriteException[] =
+      CORE_RUNTIME_PERMISSION_MANIFEST.endUserWriteExceptions ?? [];
+    for (const write of exceptions) {
+      for (const privilege of write.tablePrivileges ?? [])
+        expect(writes).toContainEqual({ table: write.table, privilege });
+      for (const column of write.insertableColumns ?? [])
+        expect(writes).toContainEqual({ table: write.table, privilege: 'INSERT', column });
+      for (const column of write.updatableColumns ?? [])
+        expect(writes).toContainEqual({ table: write.table, privilege: 'UPDATE', column });
+    }
+    expect(writes).toHaveLength(
+      exceptions.reduce(
+        (total, write) =>
+          total +
+          (write.tablePrivileges?.length ?? 0) +
+          (write.insertableColumns?.length ?? 0) +
+          (write.updatableColumns?.length ?? 0),
+        0
+      )
+    );
   });
 
-  it('is SELECT only on a family that lists no end-user writes', () => {
-    expect(
-      buildPostgresTenantRuntimeRoleGrantStatements(
-        PII_RUNTIME_PERMISSION_MANIFEST,
-        END_USER,
+  it('PII: reads its five tables and writes a Flow screen and the PII anchor only', () => {
+    const pii = 'p_pii_end_user';
+    const statements = buildPostgresTenantRuntimeRoleGrantStatements(
+      PII_RUNTIME_PERMISSION_MANIFEST,
+      pii,
+      'end_user'
+    );
+    expect(statements).toEqual([
+      `GRANT USAGE ON SCHEMA public TO "${pii}"`,
+      `REVOKE CREATE ON SCHEMA public FROM "${pii}"`,
+      `REVOKE ALL ON ALL TABLES IN SCHEMA public FROM "${pii}"`,
+      `REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM "${pii}"`,
+      `GRANT SELECT ON TABLE "account_pii_records", "linked_identities", "pii_erasure_tombstones", "screen_responses", "subject_identifiers" TO "${pii}"`,
+      `GRANT INSERT ("tenant_id", "account_id", "user_id", "subject_id", "lifecycle_state", "claims_json", "custom_attributes_json", "version", "created_at", "updated_at") ON TABLE "account_pii_records" TO "${pii}"`,
+      `GRANT UPDATE ("version", "updated_at") ON TABLE "account_pii_records" TO "${pii}"`,
+      `GRANT INSERT, DELETE ON TABLE "screen_responses" TO "${pii}"`,
+      `GRANT UPDATE ("answers_json", "updated_at") ON TABLE "screen_responses" TO "${pii}"`,
+    ]);
+    expect(tenantRuntimeRolePrivileges(PII_RUNTIME_PERMISSION_MANIFEST, 'end_user')).toContainEqual(
+      { table: 'account_pii_records', privilege: 'INSERT', column: 'claims_json' }
+    );
+  });
+
+  it('refuses a column INSERT beside a whole-table INSERT', () => {
+    expect(() =>
+      tenantRuntimeRoleGrant(
+        {
+          ...CORE_RUNTIME_PERMISSION_MANIFEST,
+          endUserWriteExceptions: [
+            { table: 'passkeys', tablePrivileges: ['INSERT'], insertableColumns: ['counter'] },
+          ],
+        },
         'end_user'
       )
-    ).toEqual(buildPostgresSelectOnlyGrantStatements(PII_RUNTIME_PERMISSION_MANIFEST, END_USER));
+    ).toThrow('runtime_role_permission_invalid_profile:end_user');
   });
 });
 
@@ -154,8 +206,10 @@ describe('a tenant runtime role list', () => {
     for (const manifest of [
       CORE_RUNTIME_PERMISSION_MANIFEST,
       LOOKUP_RUNTIME_PERMISSION_MANIFEST,
+      PII_RUNTIME_PERMISSION_MANIFEST,
     ] as RuntimeRolePermissionManifest[])
       for (const item of [
+        ...(manifest.endUserReadTables ?? []).map((table) => ({ table })),
         ...(manifest.endUserWriteExceptions ?? []),
         ...(manifest.endUserPublicationWriteExceptions ?? []),
       ]) {

@@ -1,8 +1,18 @@
-import { describe, expect, it } from 'vitest';
-import {
+import { describe, expect, it, vi } from 'vitest';
+
+const loginOrigin = vi.hoisted(() => vi.fn());
+vi.mock('@authrim/ar-lib-core', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@authrim/ar-lib-core')>()),
+  getTenantIdFromContext: () => 'tenant-a',
+  resolveTenantLoginOrigin: loginOrigin,
+}));
+
+const {
+  buildAuthorizeContinuationUrl,
+  continuationBrowserOrigin,
   createAuthorizationRequestContinuation,
   parseAuthorizationRequestContinuation,
-} from '../authorization-continuation';
+} = await import('../authorization-continuation');
 
 const request = {
   response_type: 'code',
@@ -86,5 +96,56 @@ describe('authorization request continuation', () => {
         request_object_signed: value,
       })
     ).toBeNull();
+  });
+});
+
+describe('where the continuation of an authorization request is asked for', () => {
+  const INGRESS = { AUTH_RUNTIME_PORTS: {}, OIDC_PROTOCOL_SURFACE: {} };
+  const context = (headers: Record<string, string>, env: object = INGRESS) =>
+    ({ env, req: { header: (name: string) => headers[name.toLowerCase()] } }) as never;
+
+  it('is the issuer the request named, unless a browser origin is given', () => {
+    const metadata = { issuer: 'https://id.example.com' };
+    expect(buildAuthorizeContinuationUrl(metadata, 'c-1', 'https://fallback.example.com')).toBe(
+      'https://id.example.com/authorize?_confirmation_challenge=c-1'
+    );
+    expect(
+      buildAuthorizeContinuationUrl(
+        metadata,
+        'c-1',
+        'https://fallback.example.com',
+        '_consent_confirmation_challenge',
+        'https://login.example.com'
+      )
+    ).toBe('https://login.example.com/authorize?_consent_confirmation_challenge=c-1');
+  });
+
+  it("is the tenant's login origin for a request through the login UI, and nothing otherwise", async () => {
+    loginOrigin.mockReset().mockResolvedValue('https://login.example.com');
+    expect(await continuationBrowserOrigin(context({ 'x-authrim-ui-proxy': 'login-ui' }))).toBe(
+      'https://login.example.com'
+    );
+    expect(loginOrigin).toHaveBeenCalledWith(INGRESS, 'tenant-a');
+    loginOrigin.mockClear();
+    expect(await continuationBrowserOrigin(context({}))).toBeUndefined();
+    expect(
+      await continuationBrowserOrigin(context({ 'x-authrim-ui-proxy': 'other' }))
+    ).toBeUndefined();
+    expect(loginOrigin).not.toHaveBeenCalled();
+  });
+
+  it('ignores the marker where no ingress removes a client-sent one', async () => {
+    loginOrigin.mockReset().mockResolvedValue('https://login.example.com');
+    expect(
+      await continuationBrowserOrigin(context({ 'x-authrim-ui-proxy': 'login-ui' }, {}))
+    ).toBeUndefined();
+    expect(loginOrigin).not.toHaveBeenCalled();
+  });
+
+  it('falls back to the issuer when the login origin cannot be resolved', async () => {
+    loginOrigin.mockReset().mockRejectedValue(new Error('tenant_login_origin_unavailable'));
+    expect(
+      await continuationBrowserOrigin(context({ 'x-authrim-ui-proxy': 'login-ui' }))
+    ).toBeUndefined();
   });
 });

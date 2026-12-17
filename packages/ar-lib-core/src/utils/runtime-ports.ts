@@ -42,3 +42,14 @@ export function hasRefreshStore(env: Pick<Env, 'REFRESH_TOKEN_ROTATOR'>): boolea
   // A later runtime adds its own refresh port member here.
   return Boolean(env.REFRESH_TOKEN_ROTATOR);
 }
+
+/**
+ * Whether a grant that would get a refresh token gets one here. A runtime with ports but no refresh
+ * store issues none: a refresh token nothing records could neither be rotated nor revoked. Without
+ * ports the answer is always yes, as it always was.
+ */
+export function issuesRefreshTokens(
+  env: Pick<Env, 'REFRESH_TOKEN_ROTATOR' | 'AUTH_RUNTIME_PORTS'>
+): boolean {
+  return !env.AUTH_RUNTIME_PORTS || hasRefreshStore(env);
+}

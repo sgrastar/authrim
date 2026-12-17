@@ -40,6 +40,7 @@ import {
   getSessionStoreBySessionId,
   getTenantIdFromContext,
   hashIpAddress,
+  ConsentIpSaltUnavailableError,
   processConsentItemDecisions,
   readFlowConsentStatements,
   readStatementConsentDefinition,
@@ -3452,6 +3453,36 @@ async function insertAuditEvent(
   input: RuntimeAuditEventInput
 ) {
   const createdAt = nowSeconds();
+  const id = input.id ?? generateId();
+  // A runtime with its own audit writer and no log archive (AWS) records the Flow event there:
+  // the archive's writer needs the admin database such a runtime does not have.
+  if (env.AUDIT_RUNTIME_PORTS && !env.LOG_ARCHIVE_WRITER) {
+    await env.AUDIT_RUNTIME_PORTS.append({
+      id,
+      tenantId,
+      userId: input.userId ?? interaction.user_id ?? 'anonymous',
+      action: input.eventType,
+      resource: 'flow_interaction',
+      resourceId: interaction.id,
+      ipAddress: '',
+      userAgent: '',
+      metadata: JSON.stringify({
+        result: input.result,
+        error_code: input.errorCode ?? null,
+        flow_id: interaction.flow_id,
+        flow_version_id: interaction.flow_version_id,
+        client_id: interaction.client_id,
+        saml_sp_id: interaction.saml_sp_id,
+        node_id: input.nodeId ?? null,
+        branch_handle_id: input.branchHandleId ?? null,
+        contract_hash: interaction.contract_hash,
+        ...(input.metadata ? { details: input.metadata } : {}),
+      }),
+      severity: input.result === 'success' || input.result === 'completed' ? 'info' : 'warning',
+      createdAt: createdAt * 1000,
+    });
+    return;
+  }
   await emitLogIcebergRow(env, {
     tenantId,
     sourceDataset: 'core.flow_audit_events',
@@ -3466,7 +3497,7 @@ async function insertAuditEvent(
       subject_id: input.userId ?? interaction.user_id ?? null,
     },
     row: {
-      id: input.id ?? generateId(),
+      id,
       tenant_id: tenantId,
       interaction_id: interaction.id,
       flow_id: interaction.flow_id,
@@ -4707,19 +4738,34 @@ async function recordRuntimeConsent(input: {
   /** Consent held from before sign-in, recorded now (see recordFlowStatementConsents). */
   heldBeforeSignIn?: boolean;
 }): Promise<{ ok: true } | { ok: false; response: Response }> {
+  const ipAddress =
+    getRequestHeader(input.c, 'CF-Connecting-IP') ||
+    getRequestHeader(input.c, 'X-Forwarded-For') ||
+    '';
+  // Hashed before anything is written: without the tenant's salt nothing is recorded and the
+  // step can be submitted again.
+  let ipHash: string | undefined;
+  try {
+    ipHash = ipAddress
+      ? await hashIpAddress(ipAddress, input.tenantId, input.c.env.KV ?? null, input.c.env)
+      : undefined;
+  } catch (error) {
+    if (!(error instanceof ConsentIpSaltUnavailableError)) throw error;
+    return {
+      ok: false,
+      response: input.c.json(
+        { error: 'temporarily_unavailable', error_description: error.code },
+        503,
+        { 'Retry-After': '1', 'Cache-Control': 'no-store' }
+      ),
+    };
+  }
   if (!(await claimInteractionUser(input.db, input.tenantId, input.interaction, input.userId))) {
     return {
       ok: false,
       response: sessionUserMismatch(input.c, input.interaction.id),
     };
   }
-  const ipAddress =
-    getRequestHeader(input.c, 'CF-Connecting-IP') ||
-    getRequestHeader(input.c, 'X-Forwarded-For') ||
-    '';
-  const ipHash = ipAddress
-    ? await hashIpAddress(ipAddress, input.tenantId, input.c.env.KV ?? null, input.c.env)
-    : undefined;
   const userAgent = getRequestHeader(input.c, 'User-Agent');
   try {
     await recordFlowStatementConsents({

@@ -6,6 +6,7 @@ import { createHash } from 'node:crypto';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DatabaseAdapter } from '@authrim/ar-lib-core/db/adapter';
 import { generateAwsAdminAuditLogStore } from '../admin/admin-audit-store';
+import { AWS_RUNTIME_SCHEMA_REQUIRED_COLUMNS } from '../import/aws-schema-bootstrap';
 import { canonicalRestoreJson } from '../import/restore-evidence';
 import type { PostgresQueryClient } from '../storage/postgres-transient-state';
 import { loadAwsFreshEnvironmentDeployment, type AwsAssetReader } from './aws-assets';
@@ -445,33 +446,8 @@ function loaderHarness(controlFails = false) {
     () =>
       ({
         query: vi.fn(async () => ({
-          rows: Object.entries({
-            authrim_aws_account_auth_state: [
-              'tenant_id',
-              'user_id',
-              'lifecycle',
-              'revoked_after_ms',
-            ],
-            authrim_aws_passkey_counters: ['tenant_id', 'user_id', 'credential_id', 'counter'],
-            authrim_aws_transient_state: ['tenant_id', 'kind', 'id', 'expires_at_ms'],
-            authrim_aws_rate_limit_counters: [
-              'scope_kind',
-              'scope_id',
-              'key_hash',
-              'request_count',
-            ],
-            authrim_aws_replay_jtis: ['tenant_id', 'key_hash', 'expires_at_ms'],
-            authrim_aws_audit_events: ['tenant_id', 'id', 'payload'],
-            authrim_aws_saml_persistent_nameids: ['tenant_id', 'registry_key', 'value_json'],
-            authrim_aws_authorization_codes: ['tenant_id', 'code_sha256', 'expires_at_ms'],
-            authrim_aws_restore_activations: [
-              'tenant_id',
-              'restore_id',
-              'status',
-              'evidence_sha256',
-            ],
-          }).flatMap(([table_name, columns]) =>
-            columns.map((column_name) => ({ table_name, column_name }))
+          rows: Object.entries(AWS_RUNTIME_SCHEMA_REQUIRED_COLUMNS).flatMap(
+            ([table_name, columns]) => columns.map((column_name) => ({ table_name, column_name }))
           ),
           rowCount: null,
         })),

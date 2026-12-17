@@ -13,10 +13,15 @@ import {
   buildPostgresRuntimeGrantStatements,
   buildPostgresSelectOnlyGrantStatements,
   buildPostgresTenantRuntimeRoleGrantStatements,
+  type RuntimeRolePrivilege,
 } from '../../../ar-lib-core/src/db/runtime-role-permissions';
 import { AWS_RUNTIME_SCHEMA_FILES } from '../import/aws-schema-bootstrap';
 import { CONTROL_ROLLOUT_READER_TABLES } from '../control/control-rollout-tables';
-import { ADMIN_SETTINGS_READER_TABLES, PII_END_USER_TABLES } from '../tenant/tenant-reader-tables';
+import { ADMIN_SETTINGS_READER_TABLES } from '../tenant/tenant-reader-tables';
+import {
+  identityMappingReaderPrivileges,
+  identityMappingReviewWriterPrivileges,
+} from '../tenant/identity-mapping-grant-columns';
 import { freshInstallMigrationFiles } from '../migrations/fresh-install-files';
 import { adminSetupClosedSql } from '../admin/admin-setup-state';
 
@@ -275,30 +280,73 @@ export function adminSettingsReaderGrantStatements(role: string): string[] {
   identifier(role);
   return buildPostgresSelectOnlyGrantStatements(ADMIN_SETTINGS_READER_MANIFEST, role);
 }
-/** The PII end-user role's tables (tenant/tenant-reader-tables.ts), re-exported. */
-export { PII_END_USER_TABLES };
-/**
- * The canonical PII manifest narrowed to PII_END_USER_TABLES (built from it so a table renamed or
- * dropped there fails here, at module load), with no view. `migration_metadata` is never in it.
- */
-const PII_END_USER_MANIFEST = (() => {
-  const wanted = new Set<string>(PII_END_USER_TABLES);
-  const tables = PII_RUNTIME_PERMISSION_MANIFEST.tables.filter((table) => wanted.has(table));
-  if (tables.length !== wanted.size) throw new Error('aws_pii_end_user_manifest_incomplete');
-  return { ...PII_RUNTIME_PERMISSION_MANIFEST, tables, views: [] };
-})();
 /**
  * The statements that set the tenant runtime's PII end-user role's rights
- * (`<pii database>_end_user`): revoke everything, then SELECT on the account PII record and the
- * two identifier tables only. No write of any kind.
+ * (`<pii database>_end_user`): revoke everything, then the reads and the Flow screen writes the PII
+ * manifest lists (`endUserReadTables`, `endUserWriteExceptions`). Nothing else.
  */
 export function tenantPiiEndUserGrantStatements(role: string): string[] {
   identifier(role);
-  return buildPostgresSelectOnlyGrantStatements(PII_END_USER_MANIFEST, role);
+  return buildPostgresTenantRuntimeRoleGrantStatements(
+    PII_RUNTIME_PERMISSION_MANIFEST,
+    role,
+    'end_user'
+  );
 }
 /**
- * The tenant runtime's five login roles; given together or not at all. The two publication roles
- * need the Lookup database.
+ * Revoke everything, then exactly `privileges`, each of a whole table or of the columns listed
+ * (SELECT, INSERT and UPDATE by column; DELETE of a whole table only).
+ */
+function columnPrivilegeGrantStatements(
+  role: string,
+  privileges: readonly RuntimeRolePrivilege[]
+): string[] {
+  const grantee = identifier(role);
+  const statements = [
+    `GRANT USAGE ON SCHEMA public TO ${grantee}`,
+    `REVOKE CREATE ON SCHEMA public FROM ${grantee}`,
+    `REVOKE ALL ON ALL TABLES IN SCHEMA public FROM ${grantee}`,
+    `REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM ${grantee}`,
+  ];
+  const tables = [...new Set(privileges.map((item) => item.table))];
+  for (const table of tables) {
+    if (table === 'migration_metadata') invalid();
+    for (const privilege of ['SELECT', 'INSERT', 'UPDATE', 'DELETE'] as const) {
+      const items = privileges.filter(
+        (item) => item.table === table && item.privilege === privilege
+      );
+      if (items.length === 0) continue;
+      const columns = items.flatMap((item) => (item.column === undefined ? [] : [item.column]));
+      if (columns.length === 0 && privilege !== 'UPDATE')
+        statements.push(`GRANT ${privilege} ON TABLE ${identifier(table)} TO ${grantee}`);
+      else if (columns.length === items.length && privilege !== 'DELETE')
+        statements.push(
+          `GRANT ${privilege} (${columns.map(identifier).join(', ')}) ON TABLE ${identifier(table)} TO ${grantee}`
+        );
+      else invalid();
+    }
+  }
+  return statements;
+}
+/**
+ * The statements that set the identity mapping reader's rights
+ * (`<admin database>_mapping_reader`): revoke everything, then SELECT of exactly the columns the
+ * tenant runtime's mapping reads name (tenant/identity-mapping-grant-columns.ts). No write.
+ */
+export function adminIdentityMappingReaderGrantStatements(role: string): string[] {
+  return columnPrivilegeGrantStatements(role, identityMappingReaderPrivileges());
+}
+/**
+ * The statements that set the mapping review writer's rights (`<admin database>_mapping_review`):
+ * revoke everything, then the INSERT, UPDATE and SELECT columns of the one table a mapping failure
+ * is counted in. Nothing else.
+ */
+export function adminIdentityMappingReviewWriterGrantStatements(role: string): string[] {
+  return columnPrivilegeGrantStatements(role, identityMappingReviewWriterPrivileges());
+}
+/**
+ * The tenant runtime's login roles; given together or not at all. The two publication roles need
+ * the Lookup database.
  */
 export interface MaintenanceTenantRuntimeReaders {
   /** `<core database>_end_user`, on the Core database. */
@@ -311,7 +359,18 @@ export interface MaintenanceTenantRuntimeReaders {
   coreEndUserPublication: MaintenanceReaderRole;
   /** `<lookup database>_end_user_route`, on the Lookup database. */
   lookupEndUserPublication: MaintenanceReaderRole;
+  /** `<admin database>_mapping_reader`, on the Admin database. */
+  identityMappingReader: MaintenanceReaderRole;
+  /** `<admin database>_mapping_review`, on the Admin database. */
+  identityMappingReviewWriter: MaintenanceReaderRole;
 }
+/**
+ * The name suffixes of the two identity mapping roles on the Admin database. Short, because a role
+ * name is at most 63 characters: `<prefix>_admin_mapping_review` is no longer than
+ * `<prefix>_lookup_end_user_route`, so a prefix that fits the existing roles fits these too.
+ */
+export const TENANT_MAPPING_READER_SUFFIX = '_mapping_reader';
+export const TENANT_MAPPING_REVIEW_SUFFIX = '_mapping_review';
 export interface MaintenanceSqlClient {
   connect(this: void): Promise<void>;
   query<T extends QueryResultRow = QueryResultRow>(
@@ -664,6 +723,16 @@ export async function initializeMaintenanceDatabases(input: {
           role: tenantReaders.lookupEndUserPublication,
           suffix: '_end_user_route',
         },
+        {
+          family: 'admin' as const,
+          role: tenantReaders.identityMappingReader,
+          suffix: TENANT_MAPPING_READER_SUFFIX,
+        },
+        {
+          family: 'admin' as const,
+          role: tenantReaders.identityMappingReviewWriter,
+          suffix: TENANT_MAPPING_REVIEW_SUFFIX,
+        },
       ]
     : [];
   const otherRoles = [
@@ -903,21 +972,31 @@ export async function initializeMaintenanceDatabases(input: {
       master: input.master,
       owner: target(family),
       runtime: role,
-      statements:
-        family === 'lookup'
-          ? tenantLookupPublicationGrantStatements(role.user)
-          : family === 'core'
-            ? suffix === '_end_user'
-              ? tenantCoreEndUserGrantStatements(role.user)
-              : tenantCorePublicationGrantStatements(role.user)
-            : family === 'pii'
-              ? tenantPiiEndUserGrantStatements(role.user)
-              : adminSettingsReaderGrantStatements(role.user),
+      statements: tenantRuntimeRoleGrantStatements(family, suffix, role.user),
       marker,
       exists: before.roles.some((row) => row.name === role.user),
       factory,
     });
   return receipt;
+}
+
+/** The grant statements of the tenant runtime's role on `family` named with `suffix`. */
+function tenantRuntimeRoleGrantStatements(
+  family: MaintenanceDatabaseFamily,
+  suffix: string,
+  user: string
+): string[] {
+  if (family === 'lookup') return tenantLookupPublicationGrantStatements(user);
+  if (family === 'pii') return tenantPiiEndUserGrantStatements(user);
+  if (family === 'core')
+    return suffix === '_end_user'
+      ? tenantCoreEndUserGrantStatements(user)
+      : tenantCorePublicationGrantStatements(user);
+  if (suffix === TENANT_MAPPING_READER_SUFFIX)
+    return adminIdentityMappingReaderGrantStatements(user);
+  if (suffix === TENANT_MAPPING_REVIEW_SUFFIX)
+    return adminIdentityMappingReviewWriterGrantStatements(user);
+  return adminSettingsReaderGrantStatements(user);
 }
 
 /**

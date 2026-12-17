@@ -198,7 +198,7 @@ describe('OIDC persistent_identifier', () => {
     );
     const queryOne = vi.mocked(adminAdapter.queryOne);
     queryOne.mockImplementation((async (sql: string, params: unknown[]) =>
-      sql.includes('identifier_source_values') &&
+      sql.includes("record_kind = 'source_value'") &&
       params[0] === 'tenant-a' &&
       params[1] === 'staff' &&
       params[2] === 'usr_1'
@@ -236,7 +236,7 @@ describe('OIDC persistent_identifier', () => {
     const queryOne = vi.mocked(adminAdapter.queryOne);
     // Another account's row is never returned: the lookup is bound to this account's ID.
     queryOne.mockImplementation((async (sql: string, params: unknown[]) =>
-      sql.includes('mapped_identifier_values') && params[3] === 'usr_1'
+      sql.includes("record_kind = 'stored_value'") && params[3] === 'usr_1'
         ? { identifier: 'KEPT-FOR-USR-1' }
         : null) as never);
     const { claims } = await applyOIDCIdentityMapping(input({ KEY_MANAGER: keyManager }));

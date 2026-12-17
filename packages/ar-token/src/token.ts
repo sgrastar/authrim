@@ -39,6 +39,12 @@ import {
   buildDOInstanceName,
   resolveAuthCodeStoreForCode,
   hasRefreshStore,
+  issuesRefreshTokens,
+  authorizationCodeAuthorityPort,
+  reportedEffect,
+  requiredEffect,
+  RuntimePortUnavailableError,
+  DisclosedServerClaimsUnavailableError,
   getShardCount,
   getChallengeStoreByChallengeId,
   // Token Revocation Sharding (Region-aware)
@@ -197,6 +203,7 @@ import {
   validateJWEOptions,
   validateJWTBearerAssertion,
   validateClientAssertion,
+  clientAuthenticationSurfaceRefusal,
   parseOAuthClientAuthenticationParams,
   authenticateWalletClient,
   hasWalletAttestationHeaders,
@@ -2591,6 +2598,11 @@ async function handleAuthorizationCodeGrant(
     // Security: Generic message to prevent client_id enumeration
     return oauthError(c, 'invalid_client', 'Client authentication failed', 401);
   }
+  // A client whose authentication needs something this runtime's protocol surface does not mount
+  // (mutual TLS, keys fetched from a jwks_uri) is told which, before any credential is checked.
+  // Always null where no surface is declared.
+  const surfaceRefusal = clientAuthenticationSurfaceRefusal(c.env, clientMetadata);
+  if (surfaceRefusal) return oauthError(c, 'invalid_client', surfaceRefusal, 401);
 
   // Load TenantProfile for TTL limits (Human Auth / AI Ephemeral Auth two-layer model) - request-level cached
   const tenantId = (clientMetadata.tenant_id as string) || getTenantIdFromContext(c);
@@ -2829,7 +2841,8 @@ async function handleAuthorizationCodeGrant(
   // Consume authorization code using AuthorizationCodeStore Durable Object
   // This replaces KV-based getAuthCode() with strong consistency guarantees
   // Parse shard index from code to route to the correct DO instance
-  const shardInfo = parseShardedAuthCode(validCode);
+  // A runtime's code authority port is one store for the tenant: no shard, no shard count.
+  const shardInfo = authorizationCodeAuthorityPort(c.env) ? null : parseShardedAuthCode(validCode);
   let currentShardCount: number | undefined;
 
   if (shardInfo) {
@@ -2863,7 +2876,12 @@ async function handleAuthorizationCodeGrant(
   // A0: the code authority's semantics only when the store proves them; an older store keeps
   // today's sequence (legacy mode). An unreachable store is never treated as legacy.
   const codeAuthorityMode = await readCodeAuthorityMode(authCodeStore);
-  if (codeAuthorityMode === 'unavailable') {
+  // A runtime's code authority port has no older sequence to fall back to: anything but the proven
+  // authority is a store that cannot redeem this code now.
+  if (
+    codeAuthorityMode === 'unavailable' ||
+    (codeAuthorityMode === 'legacy' && authorizationCodeAuthorityPort(c.env) !== null)
+  ) {
     return oauthError(c, 'temporarily_unavailable', 'Authorization code store is unavailable', 503);
   }
   if (codeAuthorityMode === 'legacy') {
@@ -3084,6 +3102,17 @@ async function handleAuthorizationCodeGrant(
       error as Error
     );
     const errorMessage = error instanceof Error ? error.message : 'Unknown error';
+
+    // The store could not answer (its outcome may still be unknown): the client may retry, and the
+    // code is not reported as invalid.
+    if (errorMessage.startsWith('temporarily_unavailable:')) {
+      return oauthError(
+        c,
+        'temporarily_unavailable',
+        'Authorization code store is unavailable',
+        503
+      );
+    }
 
     // A0: a redemption overlapping another one on the same code (no mark, no obligation).
     if (errorMessage.includes('already being consumed')) {
@@ -3373,6 +3402,8 @@ async function handleAuthorizationCodeGrant(
   const lifetimes = tokenLifetimes(c, tenantId, client_id);
   const shouldIssueRefreshToken =
     !walletClient &&
+    // A runtime with no refresh store issues none (a token nothing records is never minted).
+    issuesRefreshTokens(c.env) &&
     (!isBrowserPublicClientRequest ||
       (browserRefreshTokenPolicy === 'dpop_bound' && tokenType === 'DPoP' && Boolean(dpopJkt))) &&
     (await lifetimes.issuesRefreshTokenFor(authCodeData.scope));
@@ -4227,6 +4258,18 @@ async function handleAuthorizationCodeGrant(
         idTokenClaims = requestedIdTokenClaims.claims;
         idTokenAssuranceReleased = Boolean(assuranceClaims.eduperson_assurance);
       } catch (claimsError) {
+        if (claimsError instanceof DisclosedServerClaimsUnavailableError) {
+          // The identity mapping could not be read: retryable, and no claim is guessed.
+          log.error('Identity mapping unavailable for ID token claims', {
+            code: claimsError.code,
+          });
+          return oauthError(
+            c,
+            'temporarily_unavailable',
+            'Identity mapping is temporarily unavailable',
+            503
+          );
+        }
         log.error('Failed to evaluate requested ID token claims', {}, claimsError as Error);
         return oauthError(c, 'server_error', 'Failed to evaluate requested ID token claims', 500);
       }
@@ -4669,6 +4712,38 @@ async function handleAuthorizationCodeGrant(
     //
     // This registration enables token revocation when a replay attack is detected.
     // The additional DO hop is acceptable as it's required for OIDC Conformance.
+    //
+    // With ports the session-client registration (and the sid alias logout resolves) is required,
+    // and it runs first: once the code's tokens are registered nothing may refuse the answer. The
+    // code is already consumed here and a new request with it is a replay, so a failure is not
+    // answered as retryable; the minted tokens are given up and the client starts a new
+    // authorization. A session-client row left behind by a registration failure below only makes
+    // logout notify a client that holds no token.
+    if (authCodeData.sessionId && authCodeData.sid && c.env.AUTH_RUNTIME_PORTS) {
+      const sessionId = authCodeData.sessionId;
+      const oidcSid = authCodeData.sid;
+      try {
+        await requiredEffect(c.env, 'oidc_sid_alias', () =>
+          registerSessionClientInStore(c.env, tenantId, {
+            session_id: sessionId,
+            client_id: client_id,
+            oidc_sid: oidcSid,
+            ...(typeof idTokenClaims.sub === 'string' ? { oidc_sub: idTokenClaims.sub } : {}),
+          })
+        );
+      } catch (error) {
+        const code =
+          error instanceof RuntimePortUnavailableError ? error.code : 'oidc_sid_alias_unavailable';
+        log.error('Failed to register the session client before token issuance', {
+          code,
+          action: 'Logout',
+        });
+        await revokeMintedTokens('Session client registration failed');
+        await abandonIssued('session_client_registration_failed', { revokeAccess: false });
+        return oauthError(c, 'server_error', code, 500);
+      }
+    }
+
     const registration = await timeTokenRequestDiagnosticOperation(c, 'token_code_register', () =>
       registerCodeTokens(authCodeStore, codeAuthorityMode, codeObligations())
     );
@@ -4702,7 +4777,9 @@ async function handleAuthorizationCodeGrant(
       dbPresent: !!authCtx.coreAdapter,
       action: 'Logout',
     });
-    if (authCodeData.sessionId && authCodeData.sid) {
+    if (authCodeData.sessionId && authCodeData.sid && c.env.AUTH_RUNTIME_PORTS) {
+      // Registered as a required effect before the code's tokens (above).
+    } else if (authCodeData.sessionId && authCodeData.sid) {
       try {
         log.debug('Attempting to register session-client', {
           sid: authCodeData.sid,
@@ -4802,62 +4879,67 @@ async function handleAuthorizationCodeGrant(
       }
     }
 
-    // Publish token events (non-blocking, use waitUntil to ensure completion)
-    c.executionCtx.waitUntil(
-      samlDrAll([
-        publishEvent(c, {
-          type: TOKEN_EVENTS.ACCESS_ISSUED,
-          tenantId,
-          data: {
-            jti: tokenJti,
-            clientId: client_id,
-            userId: authCodeData.sub,
-            scopes: authCodeData.scope.split(' '),
-            expiresAt: nowEpoch + expiresIn,
-            grantType: 'authorization_code',
-          } satisfies TokenEventData,
-        }).catch((err: unknown) => {
-          log.error(
-            'Failed to publish token.access.issued event',
-            { action: 'Event' },
-            err as Error
-          );
-        }),
-        // Only for a refresh token actually issued (none without offline_access for OIDC).
-        ...(refreshTokenJti
-          ? [
-              publishEvent(c, {
-                type: TOKEN_EVENTS.REFRESH_ISSUED,
-                tenantId,
-                data: {
-                  jti: refreshTokenJti,
-                  clientId: client_id,
-                  userId: authCodeData.sub,
-                  scopes: authCodeData.scope.split(' '),
-                  grantType: 'authorization_code',
-                } satisfies TokenEventData,
-              }).catch((err: unknown) => {
-                log.error(
-                  'Failed to publish token.refresh.issued event',
-                  { action: 'Event' },
-                  err as Error
-                );
-              }),
-            ]
-          : []),
-        // ID Token issued event (OIDC flows always include ID token)
-        publishEvent(c, {
-          type: TOKEN_EVENTS.ID_ISSUED,
-          tenantId,
-          data: {
-            clientId: client_id,
-            userId: authCodeData.sub,
-            grantType: 'authorization_code',
-          } satisfies TokenEventData,
-        }).catch((err: unknown) => {
-          log.error('Failed to publish token.id.issued event', { action: 'Event' }, err as Error);
-        }),
-      ])
+    // Publish token events (non-blocking, use waitUntil to ensure completion). Telemetry: never a
+    // reason to fail the request; with ports a failure is counted as well as logged.
+    reportedEffect(
+      c.env,
+      'token_events',
+      () =>
+        samlDrAll([
+          publishEvent(c, {
+            type: TOKEN_EVENTS.ACCESS_ISSUED,
+            tenantId,
+            data: {
+              jti: tokenJti,
+              clientId: client_id,
+              userId: authCodeData.sub,
+              scopes: authCodeData.scope.split(' '),
+              expiresAt: nowEpoch + expiresIn,
+              grantType: 'authorization_code',
+            } satisfies TokenEventData,
+          }).catch((err: unknown) => {
+            log.error(
+              'Failed to publish token.access.issued event',
+              { action: 'Event' },
+              err as Error
+            );
+          }),
+          // Only for a refresh token actually issued (none without offline_access for OIDC).
+          ...(refreshTokenJti
+            ? [
+                publishEvent(c, {
+                  type: TOKEN_EVENTS.REFRESH_ISSUED,
+                  tenantId,
+                  data: {
+                    jti: refreshTokenJti,
+                    clientId: client_id,
+                    userId: authCodeData.sub,
+                    scopes: authCodeData.scope.split(' '),
+                    grantType: 'authorization_code',
+                  } satisfies TokenEventData,
+                }).catch((err: unknown) => {
+                  log.error(
+                    'Failed to publish token.refresh.issued event',
+                    { action: 'Event' },
+                    err as Error
+                  );
+                }),
+              ]
+            : []),
+          // ID Token issued event (OIDC flows always include ID token)
+          publishEvent(c, {
+            type: TOKEN_EVENTS.ID_ISSUED,
+            tenantId,
+            data: {
+              clientId: client_id,
+              userId: authCodeData.sub,
+              grantType: 'authorization_code',
+            } satisfies TokenEventData,
+          }).catch((err: unknown) => {
+            log.error('Failed to publish token.id.issued event', { action: 'Event' }, err as Error);
+          }),
+        ]),
+      c.executionCtx
     );
 
     issued.published = true;

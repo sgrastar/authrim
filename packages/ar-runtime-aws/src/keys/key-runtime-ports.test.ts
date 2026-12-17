@@ -395,3 +395,55 @@ describe('request object encryption key filter', () => {
     expect(kept.keys.some((jwk) => jwk.use === 'enc')).toBe(false);
   });
 });
+
+describe('createAwsKeyRuntimePorts getSecret', () => {
+  const SECRET_REF = 'tenant:t1:consent:ip-salt';
+  const active = { kid: 'secret-a', value: 'a'.repeat(43), createdAt: NOW - 5_000 };
+  const previous = { kid: 'secret-p', value: 'p'.repeat(43), createdAt: NOW - 9_000 };
+
+  async function portsWith(secrets: KeyManagerTenantBackupSnapshot['rsa']['secrets']) {
+    const dataKeys = memoryDataKeys();
+    const snapshot = structuredClone(initial);
+    snapshot.rsa.secrets = secrets;
+    const rows = new Map([['t1', await row(dataKeys, 't1', snapshot)]]);
+    return createAwsKeyRuntimePorts({ store: storeOf(rows), dataKeys, now: () => NOW });
+  }
+
+  it('returns the secret with when it last changed, and the state it was read from', async () => {
+    const ports = await portsWith({
+      [SECRET_REF]: { secretRef: SECRET_REF, active, previous, updatedAt: NOW - 1_000 },
+    });
+    const secret = await ports.getSecret({ tenantId: 't1', secretRef: SECRET_REF });
+    expect(secret).toEqual({
+      secretRef: SECRET_REF,
+      active,
+      previous,
+      updatedAt: NOW - 1_000,
+      revision: '1',
+      digest: expect.any(String) as string,
+    });
+    const keys = await ports.getPublicKeys({ tenantId: 't1', set: 'oidc' });
+    expect(secret?.digest).toBe(keys.digest);
+  });
+
+  it('answers null for a missing secret, an inherited name and a tenant without state', async () => {
+    const ports = await portsWith({
+      [SECRET_REF]: { secretRef: SECRET_REF, active, updatedAt: NOW },
+    });
+    await expect(ports.getSecret({ tenantId: 't1', secretRef: 'other' })).resolves.toBeNull();
+    await expect(ports.getSecret({ tenantId: 't1', secretRef: 'constructor' })).resolves.toBeNull();
+    await expect(ports.getSecret({ tenantId: 't2', secretRef: SECRET_REF })).resolves.toBeNull();
+  });
+
+  it('hands out copies: changing a returned version never changes the next answer', async () => {
+    const ports = await portsWith({
+      [SECRET_REF]: { secretRef: SECRET_REF, active, updatedAt: NOW },
+    });
+    const first = await ports.getSecret({ tenantId: 't1', secretRef: SECRET_REF });
+    if (!first) throw new Error('missing');
+    first.active.value = 'changed';
+    const second = await ports.getSecret({ tenantId: 't1', secretRef: SECRET_REF });
+    expect(second?.active.value).toBe(active.value);
+    expect(second).not.toHaveProperty('previous');
+  });
+});

@@ -11,11 +11,15 @@ import type { AccountLifecycleAuditStore } from '@authrim/ar-lib-core';
 import {
   AWS_ADMIN_TASK_BOUNDS_MS,
   AWS_ADMIN_TASK_SETTLEMENT_CURSOR_KEY,
+  AWS_ADMIN_TASK_STATE_SWEEP_CODE_LIMIT,
+  AWS_ADMIN_TASK_STATE_SWEEP_ROW_LIMIT,
   AWS_ADMIN_TASK_UNIT_KEY,
   isAwsAdminTaskEvent,
   runAwsAdminTaskTick,
   settleAccountLifecycleIntentsUntil,
+  sweepExpiredStateUntil,
   type AwsAdminTaskStages,
+  type AwsAdminTaskStateSweep,
 } from '../aws-admin-task';
 
 const START = 1_900_000_000_000;
@@ -53,7 +57,14 @@ function simulation(input: {
     settlementIntents: input.settlementIntents ?? 0,
     credentialRows: input.credentialRows ?? 0,
   };
-  const done = { prune: 0, recovery: 0, 'credential-publication': 0, routing: 0, settlement: 0 };
+  const done = {
+    prune: 0,
+    recovery: 0,
+    'credential-publication': 0,
+    routing: 0,
+    settlement: 0,
+    'state-sweep': 0,
+  };
   let events_ = 1;
   const calls: Array<{ stage: string; startedAt: number; deadlineMs: number }> = [];
   const stages: AwsAdminTaskStages = {
@@ -205,7 +216,10 @@ describe('one AWS admin task tick', () => {
       'credential-publication': 0,
       routing: 2,
       settlement: 2,
+      'state-sweep': 0,
     });
+    // No state sweep was handed to the tick: the stage is not run.
+    expect(result['state-sweep']).toEqual({ units: 0, failed: 0, skipped_for_time: false });
     expect(result).toMatchObject({
       prune: { units: 3, skipped_for_time: false },
       recovery: { units: 1, skipped_for_time: false },
@@ -718,5 +732,243 @@ describe('the settlement stage loop', () => {
     });
     expect(empty).toEqual({ units: 0, failed: 0, more: false });
     expect(state.put).not.toHaveBeenCalled();
+  });
+});
+
+/** A state database with `codes`, `tokens` and `sessions` expired rows; each call costs `ms`. */
+function stateSweep(input: {
+  codes: number;
+  tokens: number;
+  sessions: number;
+  /** Codes whose revocations stay pending however often they are tried. */
+  stuck?: number;
+  ms: number;
+  clock: { now: number };
+}) {
+  const left = { ...input, stuck: input.stuck ?? 0 };
+  const calls: string[] = [];
+  const sweep: AwsAdminTaskStateSweep = {
+    expiredCodes: vi.fn(async ({ limit, budgetMs }: { limit: number; budgetMs: number }) => {
+      calls.push('codes');
+      expect(limit).toBe(AWS_ADMIN_TASK_STATE_SWEEP_CODE_LIMIT);
+      expect(budgetMs).toBeGreaterThanOrEqual(0);
+      expect(budgetMs).toBeLessThanOrEqual(10_000);
+      input.clock.now += input.ms;
+      const attempted = Math.min(limit, left.stuck);
+      const deletedCodes = Math.min(limit, left.codes);
+      left.codes -= deletedCodes;
+      return { attempted, pending: attempted, failed: 0, deletedCodes, deletedAdmissions: 0 };
+    }),
+    revokedTokens: vi.fn(async (limit: number) => {
+      calls.push('tokens');
+      expect(limit).toBe(AWS_ADMIN_TASK_STATE_SWEEP_ROW_LIMIT);
+      input.clock.now += input.ms;
+      const removed = Math.min(limit, left.tokens);
+      left.tokens -= removed;
+      return removed;
+    }),
+    sessionClients: vi.fn(async (limit: number) => {
+      calls.push('sessions');
+      input.clock.now += input.ms;
+      const removed = Math.min(limit, left.sessions);
+      left.sessions -= removed;
+      return removed;
+    }),
+  };
+  return { sweep, calls, left };
+}
+
+describe('the state sweep', () => {
+  it('takes pages of each kind until every kind comes back short', async () => {
+    const clock = { now: 0 };
+    const sim = stateSweep({ codes: 12, tokens: 1_200, sessions: 3, ms: 1, clock });
+    const run = await sweepExpiredStateUntil({
+      sweep: sim.sweep,
+      deadlineMs: 1_000,
+      clock: () => clock.now,
+    });
+    expect(sim.left).toMatchObject({ codes: 0, tokens: 0, sessions: 0 });
+    expect(run).toEqual({ units: 12 + 1_200 + 3, failed: 0, more: false });
+    // Codes: 5, 5, 2; tokens: 500, 500, 200; sessions: 3 (short at once, not asked again).
+    expect(sim.calls).toEqual([
+      'codes',
+      'tokens',
+      'sessions',
+      'codes',
+      'tokens',
+      'codes',
+      'tokens',
+    ]);
+  });
+
+  it('does not loop on codes whose revocations stay pending; counts them as failed', async () => {
+    const clock = { now: 0 };
+    const sim = stateSweep({ codes: 0, tokens: 0, sessions: 0, stuck: 5, ms: 1, clock });
+    const run = await sweepExpiredStateUntil({
+      sweep: sim.sweep,
+      deadlineMs: 1_000,
+      clock: () => clock.now,
+    });
+    expect(sim.calls).toEqual(['codes', 'tokens', 'sessions']);
+    expect(run).toEqual({ units: 5, failed: 5, more: false });
+  });
+
+  it('counts the codes a page passed over as failed and does not loop on them', async () => {
+    const clock = { now: 0 };
+    const sim = stateSweep({ codes: 0, tokens: 0, sessions: 0, ms: 1, clock });
+    vi.mocked(sim.sweep.expiredCodes).mockImplementation(async () => {
+      sim.calls.push('codes');
+      return { attempted: 5, pending: 0, failed: 5, deletedCodes: 0, deletedAdmissions: 0 };
+    });
+    const run = await sweepExpiredStateUntil({
+      sweep: sim.sweep,
+      deadlineMs: 1_000,
+      clock: () => clock.now,
+    });
+    expect(sim.calls).toEqual(['codes', 'tokens', 'sessions']);
+    expect(run).toEqual({ units: 5, failed: 5, more: false });
+  });
+
+  it('runs the other kinds when the code page throws, and names the failure', async () => {
+    const clock = { now: 0 };
+    const sim = stateSweep({ codes: 0, tokens: 700, sessions: 3, ms: 1, clock });
+    vi.mocked(sim.sweep.expiredCodes).mockImplementation(async () => {
+      sim.calls.push('codes');
+      throw new Error('temporarily_unavailable: authorization_code_store_unavailable');
+    });
+    const run = await sweepExpiredStateUntil({
+      sweep: sim.sweep,
+      deadlineMs: 1_000,
+      clock: () => clock.now,
+    });
+    // The failing kind is not asked again in this call; the other two finish.
+    expect(sim.calls).toEqual(['codes', 'tokens', 'sessions', 'tokens']);
+    expect(sim.left).toMatchObject({ tokens: 0, sessions: 0 });
+    expect(run).toEqual({
+      units: 700 + 3,
+      failed: 1,
+      more: false,
+      error: 'authorization_code_sweep_failed',
+    });
+  });
+
+  it('keeps each kind independent of a failing revoked-token or session-client page', async () => {
+    const clock = { now: 0 };
+    const sim = stateSweep({ codes: 7, tokens: 0, sessions: 0, ms: 1, clock });
+    vi.mocked(sim.sweep.revokedTokens).mockRejectedValue(new Error('store down'));
+    vi.mocked(sim.sweep.sessionClients).mockRejectedValue(new Error('store down'));
+    const run = await sweepExpiredStateUntil({
+      sweep: sim.sweep,
+      deadlineMs: 1_000,
+      clock: () => clock.now,
+    });
+    expect(sim.left.codes).toBe(0);
+    expect(sim.sweep.revokedTokens).toHaveBeenCalledTimes(1);
+    expect(sim.sweep.sessionClients).toHaveBeenCalledTimes(1);
+    expect(run).toEqual({
+      units: 7,
+      failed: 2,
+      more: false,
+      error: 'revoked_token_sweep_failed',
+    });
+  });
+
+  it('checks its deadline before each page and never starts one after it', async () => {
+    const clock = { now: 0 };
+    const sim = stateSweep({ codes: 1_000, tokens: 0, sessions: 0, ms: 10, clock });
+    const run = await sweepExpiredStateUntil({
+      sweep: sim.sweep,
+      deadlineMs: 35,
+      clock: () => clock.now,
+    });
+    // Pages at 0, 10 (tokens), 20 (sessions), 30 (codes); none at 40.
+    expect(sim.calls).toEqual(['codes', 'tokens', 'sessions', 'codes']);
+    expect(run.more).toBe(true);
+  });
+
+  it('runs in leftover time, after leftover recovery and before leftover prune, within its bounds', async () => {
+    const sim = simulation({ statementMs: 1, pruneRows: 250, recoveryItems: 0, routingRows: 0 });
+    const clock = { now: 0 };
+    const state = stateSweep({ codes: 7, tokens: 2, sessions: 1, ms: 1, clock });
+    const calls: Array<{ startedAt: number; deadlineMs: number }> = [];
+    const stages: AwsAdminTaskStages = {
+      ...sim.stages,
+      async 'state-sweep'({ deadlineMs, clock: tickClock }) {
+        calls.push({ startedAt: tickClock() - START, deadlineMs: deadlineMs - START });
+        sim.calls.push({
+          stage: 'state-sweep',
+          startedAt: tickClock() - START,
+          deadlineMs: deadlineMs - START,
+        });
+        return sweepExpiredStateUntil({ sweep: state.sweep, deadlineMs, clock: tickClock });
+      },
+    };
+    const result = await tick(stages, sim.clock);
+    expect(sim.calls.map((call) => call.stage)).toEqual([
+      'prune',
+      'recovery',
+      'credential-publication',
+      'routing',
+      'routing',
+      'settlement',
+      'state-sweep',
+      'prune',
+      'prune',
+    ]);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.deadlineMs).toBe(AWS_ADMIN_TASK_BOUNDS_MS.stateSweepPages);
+    expect(calls[0]?.startedAt).toBeLessThan(AWS_ADMIN_TASK_BOUNDS_MS.stateSweepStart);
+    expect(state.left).toMatchObject({ codes: 0, tokens: 0, sessions: 0 });
+    expect(result['state-sweep']).toEqual({ units: 10, failed: 0, skipped_for_time: false });
+  });
+
+  it('is skipped for time when leftover time ran out, and a failing sweep is that stage’s error only', async () => {
+    // Recovery takes every second up to the end.
+    const late = simulation({
+      statementMs: 6_875,
+      pruneRows: 0,
+      recoveryItems: 50,
+      routingRows: 0,
+    });
+    const sweep = vi.fn();
+    const lateResult = await tick({ ...late.stages, 'state-sweep': sweep }, late.clock);
+    expect(sweep).not.toHaveBeenCalled();
+    expect(lateResult['state-sweep'].skipped_for_time).toBe(true);
+
+    const sim = simulation({ statementMs: 1, pruneRows: 0, recoveryItems: 0, routingRows: 0 });
+    const result = await tick(
+      {
+        ...sim.stages,
+        'state-sweep': async () => {
+          throw new Error('aws_state_sweep_unavailable');
+        },
+      },
+      sim.clock
+    );
+    expect(result['state-sweep'].error).toBe('aws_state_sweep_unavailable');
+    expect(result.settlement.error).toBeUndefined();
+  });
+
+  it('reports a part of the sweep that failed while keeping the units the rest did', async () => {
+    const sim = simulation({ statementMs: 1, pruneRows: 0, recoveryItems: 0, routingRows: 0 });
+    const result = await tick(
+      {
+        ...sim.stages,
+        'state-sweep': async () => ({
+          units: 4,
+          failed: 1,
+          more: false,
+          error: 'authorization_code_sweep_failed',
+        }),
+      },
+      sim.clock
+    );
+    expect(result['state-sweep']).toEqual({
+      units: 4,
+      failed: 1,
+      skipped_for_time: false,
+      error: 'authorization_code_sweep_failed',
+    });
+    expect(result.settlement.error).toBeUndefined();
   });
 });

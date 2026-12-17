@@ -3,6 +3,7 @@ import {
   RuntimePortUnavailableError,
   hasRefreshStore,
   hasSessionStore,
+  issuesRefreshTokens,
   requirePort,
 } from '../runtime-ports';
 import type { Env } from '../../types/env';
@@ -70,5 +71,21 @@ describe('hasRefreshStore', () => {
     expect(hasRefreshStore({ REFRESH_TOKEN_ROTATOR: {} } as Env)).toBe(true);
     expect(hasRefreshStore({} as Env)).toBe(false);
     expect(hasRefreshStore({ AUTH_RUNTIME_PORTS: { sessions: {} } } as unknown as Env)).toBe(false);
+  });
+});
+
+describe('issuesRefreshTokens', () => {
+  it('keeps the Cloudflare answer (always) and needs a refresh store on a runtime with ports', () => {
+    expect(issuesRefreshTokens({} as Env)).toBe(true);
+    expect(issuesRefreshTokens({ REFRESH_TOKEN_ROTATOR: {} } as Env)).toBe(true);
+    expect(issuesRefreshTokens({ AUTH_RUNTIME_PORTS: { sessions: {} } } as unknown as Env)).toBe(
+      false
+    );
+    expect(
+      issuesRefreshTokens({
+        AUTH_RUNTIME_PORTS: { sessions: {} },
+        REFRESH_TOKEN_ROTATOR: {},
+      } as unknown as Env)
+    ).toBe(true);
   });
 });

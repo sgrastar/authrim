@@ -1,7 +1,11 @@
 /** AWS state composition for the existing Authrim Direct Auth passkey handlers. */
 
 import { randomBytes } from 'node:crypto';
-import type { AuthRuntimePorts } from '@authrim/ar-lib-core/types/auth-runtime-ports';
+import type {
+  AuthRuntimePorts,
+  SessionClientsPort,
+  TokenRevocationPort,
+} from '@authrim/ar-lib-core/types/auth-runtime-ports';
 import type {
   Challenge,
   ChallengeType,
@@ -25,6 +29,10 @@ import type {
   TransientChallenge,
   TransientSession,
 } from './storage/state-ports';
+import {
+  offersAuthorizationCodeAuthority,
+  type AuthorizationCodeObligationSettler,
+} from './storage/postgres-authorization-code';
 
 const SESSION_REVOCATION_AUTHORITY = 'user-session-do-v1' as const;
 /** ar-lib-core SessionStore's `SESSION_BOUND_CONTRACT` (that module is Cloudflare-only). */
@@ -36,8 +44,18 @@ const REGION_KEYS = new Set<RegionKey>(['apac', 'weur', 'eeur', 'enam', 'wnam', 
 export interface CreateAuthRuntimePortsInput {
   state: TransientStateStore;
   accountAuthentication: AccountAuthStateStore;
-  /** Normal SAML passkey sign-in emits a Direct Auth code before session redemption. */
+  /**
+   * Normal SAML passkey sign-in emits a Direct Auth code before session redemption. A PostgreSQL
+   * store also offers the code authority (redemption at the token endpoint).
+   */
   authorizationCodes: AuthorizationCodeStore;
+  /**
+   * Refuse composition unless the code store offers the authority: a runtime that redeems codes
+   * must not start on a state backend that can only store them.
+   */
+  requireAuthorizationCodeAuthority?: boolean;
+  /** Settles the revocations a code replay owes (the token revocation store). */
+  authorizationCodeObligationSettler?: AuthorizationCodeObligationSettler;
   rateLimit: RateLimitStore;
   /** One-time token jtis (DPoP, client assertions, Native SSO, logout tokens). */
   replayGuard: ReplayGuardStore;
@@ -52,6 +70,10 @@ export interface CreateAuthRuntimePortsInput {
     | null;
   /** Stored only in the opaque session ID; The state store does not shard by this label. */
   sessionRegion?: RegionKey;
+  /** Revoked token JWT IDs; without it token revocation is refused by name. */
+  tokenRevocation?: TokenRevocationPort;
+  /** A session's relying parties and `sid` aliases; without it they are refused by name. */
+  sessionClients?: SessionClientsPort;
 }
 
 function assertTenantId(tenantId: string): void {
@@ -181,6 +203,78 @@ async function requireActiveSessionAccount(
 }
 
 /**
+ * The code port: `store` alone for a backend that only stores codes, or every authority operation
+ * over PostgreSQL. A code stored without a bound gets the epoch-relative one from the account's
+ * authentication state, as the Cloudflare store assigns it.
+ */
+function authorizationCodePort(
+  input: CreateAuthRuntimePortsInput
+): NonNullable<AuthRuntimePorts['authorizationCodes']> {
+  const codes = input.authorizationCodes;
+  if (!offersAuthorizationCodeAuthority(codes)) {
+    if (input.requireAuthorizationCodeAuthority === true) {
+      throw new Error('auth_runtime_authorization_code_authority_requires_postgresql');
+    }
+    return { store: (request) => codes.store(request) };
+  }
+  const readRevocationEpoch = async (tenantId: string, userId: string) =>
+    (await input.accountAuthentication.getAccountStateRpc(tenantId, userId, `account:${userId}`))
+      .revokedAfterMs;
+  const authority = codes.authority(
+    input.authorizationCodeObligationSettler
+      ? { settler: input.authorizationCodeObligationSettler }
+      : {}
+  );
+  return {
+    store: (request) => codes.store(request, readRevocationEpoch),
+    storeCodeRpc: (request) => codes.store(request, readRevocationEpoch),
+    consumeCodeRpc: (request) => authority.consumeCodeRpc(request),
+    registerIssuedTokensV2Rpc: (request) => authority.registerIssuedTokensV2Rpc(request),
+    abandonIssuedTokensRpc: (request) => authority.abandonIssuedTokensRpc(request),
+    attachReplayedIssueRpc: (request) => authority.attachReplayedIssueRpc(request),
+    settleRpc: (request) => authority.settleRpc(request),
+    authorityInfoRpc: () => authority.authorityInfoRpc(),
+  };
+}
+
+/** The revocation store, refusing any tenant that is not a tenant identifier. */
+function tokenRevocationPort(port: TokenRevocationPort): TokenRevocationPort {
+  return {
+    async revoke(request) {
+      assertTenantId(request.tenantId);
+      return port.revoke(request);
+    },
+    async isRevoked(request) {
+      assertTenantId(request.tenantId);
+      return port.isRevoked(request);
+    },
+  };
+}
+
+/** The session-client store, refusing any tenant that is not a tenant identifier. */
+function sessionClientsPort(port: SessionClientsPort): SessionClientsPort {
+  return {
+    async register(request) {
+      assertTenantId(request.tenantId);
+      return port.register(request);
+    },
+    async list(request) {
+      assertTenantId(request.tenantId);
+      return port.list(request);
+    },
+    async resolveOidcSid(request) {
+      assertTenantId(request.tenantId);
+      return port.resolveOidcSid(request);
+    },
+    async purgeEndedSessions(request) {
+      // Never throws, as the port promises: a refused tenant purges nothing.
+      if (!TENANT_ID_PATTERN.test(request.tenantId)) return;
+      await port.purgeEndedSessions(request);
+    },
+  };
+}
+
+/**
  * Returned selectors close over tenant and account identity. No Cloudflare namespace or DO stub
  * is emulated; each RPC maps to an atomic state operation or a scoped account check.
  */
@@ -208,7 +302,11 @@ export function createAuthRuntimePorts(input: CreateAuthRuntimePortsInput): Auth
         return input.replayGuard.isRecorded(request);
       },
     },
-    authorizationCodes: { store: (request) => input.authorizationCodes.store(request) },
+    authorizationCodes: authorizationCodePort(input),
+    ...(input.tokenRevocation
+      ? { tokenRevocation: tokenRevocationPort(input.tokenRevocation) }
+      : {}),
+    ...(input.sessionClients ? { sessionClients: sessionClientsPort(input.sessionClients) } : {}),
     challenges: {
       forIdentity(identity) {
         assertTenantId(identity.tenantId);
@@ -270,6 +368,9 @@ export function createAuthRuntimePorts(input: CreateAuthRuntimePortsInput): Auth
         assertTenantId(identity.tenantId);
         assertIdentity(identity.userId, 'user_id');
         const { tenantId, userId } = identity;
+        const reserveGrantBound = input.accountAuthentication.reserveGrantBoundRpc?.bind(
+          input.accountAuthentication
+        );
         return {
           async getAccountStateRpc(requestTenantId, requestUserId, accountId) {
             assertAccountIdentity(tenantId, userId, requestTenantId, requestUserId, accountId);
@@ -361,6 +462,27 @@ export function createAuthRuntimePorts(input: CreateAuthRuntimePortsInput): Auth
               observedAtMs
             );
           },
+          // Offered only when the state store reserves bounds itself; without it the sign-in
+          // carries the proof instant clamped against the epoch it reads (producer-bound.ts).
+          ...(reserveGrantBound
+            ? {
+                async reserveGrantBoundRpc(
+                  requestTenantId: string,
+                  requestUserId: string,
+                  accountId: string,
+                  provenAtMs: number
+                ) {
+                  assertAccountIdentity(
+                    tenantId,
+                    userId,
+                    requestTenantId,
+                    requestUserId,
+                    accountId
+                  );
+                  return reserveGrantBound(tenantId, userId, accountId, provenAtMs);
+                },
+              }
+            : {}),
         };
       },
     },

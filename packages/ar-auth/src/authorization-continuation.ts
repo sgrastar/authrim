@@ -1,3 +1,7 @@
+import type { Context } from 'hono';
+import { getTenantIdFromContext, resolveTenantLoginOrigin, type Env } from '@authrim/ar-lib-core';
+import { hasIngressOriginEvidence } from './browser-csrf';
+
 const AUTHORIZATION_REQUEST_STRING_FIELDS = [
   'response_type',
   'client_id',
@@ -115,14 +119,41 @@ export function parseAuthorizationRequestContinuation(
   return result;
 }
 
+/**
+ * `browserOrigin`: where the browser that is to follow the URL keeps its cookies, when that is not
+ * the issuer's host (continuationBrowserOrigin). The confirmation is bound to a cookie set on that
+ * host, so the continuation must be requested there.
+ */
 export function buildAuthorizeContinuationUrl(
   metadata: Record<string, unknown>,
   confirmationChallengeId: string,
   fallbackIssuer: string,
-  confirmationParameter = '_confirmation_challenge'
+  confirmationParameter = '_confirmation_challenge',
+  browserOrigin?: string
 ): string {
-  const issuer = readString(metadata, 'issuer') || fallbackIssuer;
+  const issuer = browserOrigin || readString(metadata, 'issuer') || fallbackIssuer;
   const authorizeUrl = new URL('/authorize', issuer);
   authorizeUrl.searchParams.set(confirmationParameter, confirmationChallengeId);
   return authorizeUrl.toString();
+}
+
+/**
+ * The tenant's login origin, when the request came through the login UI on a host of its own: the
+ * browser then calls the API on that host, so the cookies the continuation is bound to are there
+ * and not on the issuer's host, and that host serves /authorize too. The origin is the tenant's
+ * configured one, never one a header names. Undefined on a runtime without such an ingress
+ * (a client could send the marker there), otherwise, or when it cannot be resolved
+ * (the issuer's host is used then, as before).
+ */
+export async function continuationBrowserOrigin(
+  c: Context<{ Bindings: Env }>
+): Promise<string | undefined> {
+  // The marker is trusted only where an ingress removes a client-sent one and sets its own.
+  if (!hasIngressOriginEvidence(c.env)) return undefined;
+  if (c.req.header('x-authrim-ui-proxy') !== 'login-ui') return undefined;
+  try {
+    return await resolveTenantLoginOrigin(c.env, getTenantIdFromContext(c));
+  } catch {
+    return undefined;
+  }
 }

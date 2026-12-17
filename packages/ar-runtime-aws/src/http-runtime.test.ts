@@ -202,6 +202,27 @@ describe('AWS trusted runtime ingress', () => {
     }
   });
 
+  it('drops a client-sent presented origin and login UI assertion, in any case or repeated', async () => {
+    const { app } = createAwsSamlRuntime({ tenants: [tenant()] });
+    const headers = new Headers();
+    headers.append(
+      'X-Authrim-Presented-Origin',
+      '{"kind":"present","origin":"https://a.example.test"}'
+    );
+    headers.append('x-authrim-presented-origin', '{"kind":"present","origin":"https://evil.test"}');
+    headers.append('X-AUTHRIM-LOGIN-UI-ASSERTION', 'forged');
+    const response = await app.request(
+      'https://a.example.test/api/auth/health',
+      { headers },
+      { requestContext: { http: { sourceIp: '203.0.113.8' } } }
+    );
+    expect(response.status).toBe(200);
+    const seen = await response.json<Record<string, string>>();
+    expect(seen).not.toHaveProperty('x-authrim-presented-origin');
+    expect(seen).not.toHaveProperty('x-authrim-login-ui-assertion');
+    expect(seen['x-forwarded-for']).toBe('203.0.113.8');
+  });
+
   it.each(['', 'not-an-ip', '203.0.113.8, 198.51.100.99'])(
     'rejects invalid gateway IP %s',
     async (ip) => {
@@ -324,6 +345,23 @@ describe('AWS admin host routing', () => {
     expect(tenantRoute.status).toBe(200);
     expect(runSamlDrCoveredOperation).toHaveBeenCalledTimes(1);
     expect(vi.mocked(runSamlDrCoveredOperation).mock.calls[0][0]).toBe(configured.env);
+  });
+
+  it('drops a client-sent presented origin before the console routes', async () => {
+    const { app } = createAwsSamlRuntime({ tenants: [withAdmin()] });
+    const headers = new Headers();
+    headers.append('X-Authrim-Presented-Origin', '{"kind":"present","origin":"https://x.test"}');
+    headers.append('x-authrim-presented-origin', '{"kind":"present","origin":"https://y.test"}');
+    headers.append('x-authrim-login-ui-assertion', 'forged');
+    await app.request('https://admin.example.test/api/admin/users', { headers }, gateway);
+    await app.request('https://admin.example.test/api/admin/auth/methods', { headers }, gateway);
+    for (const request of [
+      vi.mocked(fetchAwsAdminApi).mock.calls[0][0],
+      vi.mocked(fetchAwsAdminSignIn).mock.calls[0][0],
+    ]) {
+      expect(request.headers.get('x-authrim-presented-origin')).toBeNull();
+      expect(request.headers.get('x-authrim-login-ui-assertion')).toBeNull();
+    }
   });
 
   it('serves no tenant route on the console host and no admin route on the tenant host', async () => {

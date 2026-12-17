@@ -272,15 +272,32 @@ describe('fresh environment with its tenant through the lazy Lambda handler', ()
     return { lambda, databases, fixture, core, platform, close };
   }
 
-  it('serves discovery on the issuer host of an enabled tenant, and 404 for other paths', async () => {
+  it('serves discovery and the sign-in endpoints on the issuer host of an enabled tenant, and 404 for other paths', async () => {
     const { lambda } = await handler('enabled');
     const discovery = await body(
       await lambda.handler(event(ISSUER_HOST, '/.well-known/openid-configuration'))
     );
     expect(discovery.status).toBe(200);
     expect(discovery.body.issuer).toBe(ISSUER);
-    for (const path of ['/authorize', '/token', '/login', '/saml/idp/metadata'])
-      expect((await body(await lambda.handler(event(ISSUER_HOST, path)))).status).toBe(404);
+    // The sign-in endpoints reach their handlers: a request without parameters is refused by the
+    // endpoint itself, not by the router.
+    const authorize = (await lambda.handler(event(ISSUER_HOST, '/authorize'))) as {
+      statusCode: number;
+      body: string;
+    };
+    expect(authorize.statusCode).toBe(400);
+    expect(authorize.body).toContain('Invalid Authorization Request');
+    expect(await body(await lambda.handler(event(ISSUER_HOST, '/userinfo')))).toEqual({
+      status: 401,
+      body: { error: 'invalid_request', error_description: 'Missing Authorization header' },
+    });
+    // The token endpoint takes POST only; the login UI is not served on the issuer host in this
+    // layout; SAML, introspection, revocation and pushed requests are not served by this runtime.
+    for (const path of ['/token', '/login', '/saml/idp/metadata', '/introspect', '/revoke', '/par'])
+      expect(await body(await lambda.handler(event(ISSUER_HOST, path)))).toEqual({
+        status: 404,
+        body: { error: 'not_found' },
+      });
     expect(await body(await lambda.handler(event(ISSUER_HOST, '/health/ready')))).toEqual({
       status: 200,
       body: { status: 'ready', admin: 'ready', tenant: 'ready' },

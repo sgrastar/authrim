@@ -74,6 +74,8 @@ import {
   withMaintenanceLock,
   ADMIN_DATABASE_PROFILES,
   ADMIN_READER_FAMILIES,
+  TENANT_MAPPING_READER_SUFFIX,
+  TENANT_MAPPING_REVIEW_SUFFIX,
   type AdminDatabaseProfile,
   type MaintenanceAdminReaders,
   type MaintenanceDatabaseFamily,
@@ -531,13 +533,15 @@ function maintenanceFamilies(
   ];
 }
 /** Whether a written runtime secret has the Lookup database (its owner URL). */
-/** The runtime secret's keys of the tenant runtime's five login roles: all present or none. */
+/** The runtime secret's keys of the tenant runtime's seven login roles: all present or none. */
 const TENANT_RUNTIME_SECRET_KEYS = [
   'tenantCoreEndUserDatabaseUrl',
   'adminSettingsReaderDatabaseUrl',
   'tenantPiiEndUserDatabaseUrl',
   'tenantCoreEndUserPublicationDatabaseUrl',
   'tenantLookupEndUserPublicationDatabaseUrl',
+  'adminIdentityMappingReaderDatabaseUrl',
+  'adminIdentityMappingReviewWriterDatabaseUrl',
 ] as const;
 function lookupFor(secret: AwsSamlDeploymentSecrets): boolean {
   return Object.hasOwn(secret, 'lookupDatabaseOwnerUrl');
@@ -810,9 +814,11 @@ function controlRuntimeRole(
  * `<database>_end_user` user), adminSettingsReaderDatabaseUrl (the Admin database,
  * `<database>_settings_reader` user), tenantPiiEndUserDatabaseUrl (the PII database,
  * `<database>_end_user` user), tenantCoreEndUserPublicationDatabaseUrl (the Core database,
- * `<database>_end_user_route` user) and tenantLookupEndUserPublicationDatabaseUrl (the
- * Lookup database, `<database>_end_user_route` user). A fresh environment's secret written
- * before they existed has none: nothing is created for it.
+ * `<database>_end_user_route` user), tenantLookupEndUserPublicationDatabaseUrl (the
+ * Lookup database, `<database>_end_user_route` user), adminIdentityMappingReaderDatabaseUrl and
+ * adminIdentityMappingReviewWriterDatabaseUrl (the Admin database, `<database>_mapping_reader` and
+ * `<database>_mapping_review` users). A fresh environment's secret written before they existed
+ * has none: nothing is created for it.
  */
 function tenantRuntimeReaderRoles(
   config: MaintenanceConfiguration,
@@ -855,6 +861,16 @@ function tenantRuntimeReaderRoles(
       'lookup',
       '_end_user_route',
       secret.tenantLookupEndUserPublicationDatabaseUrl
+    ),
+    identityMappingReader: role(
+      'admin',
+      TENANT_MAPPING_READER_SUFFIX,
+      secret.adminIdentityMappingReaderDatabaseUrl
+    ),
+    identityMappingReviewWriter: role(
+      'admin',
+      TENANT_MAPPING_REVIEW_SUFFIX,
+      secret.adminIdentityMappingReviewWriterDatabaseUrl
     ),
   };
 }
@@ -1010,6 +1026,8 @@ export async function handler(event: unknown) {
                 `${config.databasePrefix}_pii_end_user`,
                 `${config.databasePrefix}_core_end_user_route`,
                 `${config.databasePrefix}_lookup_end_user_route`,
+                `${config.databasePrefix}_admin${TENANT_MAPPING_READER_SUFFIX}`,
+                `${config.databasePrefix}_admin${TENANT_MAPPING_REVIEW_SUFFIX}`,
               ]
             : []),
         ]);
@@ -1078,10 +1096,11 @@ export async function handler(event: unknown) {
                   }),
                   // The Admin API's cursor HMAC key: 256 random bits, base64url (43 characters).
                   loggingCursorHmacSecret: password(),
-                  // A fresh environment's tenant runtime roles: the Core end-user role (reads, and
-                  // consuming a passkey enrolment link), the Admin settings reader, the PII
-                  // end-user reader and the two roles that publish an enrolled passkey's Lookup
-                  // route. The Lookup database exists beside the audit store only.
+                  // A fresh environment's tenant runtime roles: the Core end-user role (reads,
+                  // consuming a passkey enrolment link and signing in), the Admin settings reader,
+                  // the PII end-user role, the two roles that publish an enrolled passkey's Lookup
+                  // route, and the identity mapping reader and review writer. The Lookup database
+                  // exists beside the audit store only.
                   ...(config.freshEnvironment && config.adminAuditStore
                     ? {
                         tenantCoreEndUserDatabaseUrl: maintenanceDatabaseUrl({
@@ -1117,6 +1136,20 @@ export async function handler(event: unknown) {
                           port: config.port,
                           database: `${config.databasePrefix}_lookup`,
                           username: `${config.databasePrefix}_lookup_end_user_route`,
+                          password: password(),
+                        }),
+                        adminIdentityMappingReaderDatabaseUrl: maintenanceDatabaseUrl({
+                          host: config.host,
+                          port: config.port,
+                          database: `${config.databasePrefix}_admin`,
+                          username: `${config.databasePrefix}_admin${TENANT_MAPPING_READER_SUFFIX}`,
+                          password: password(),
+                        }),
+                        adminIdentityMappingReviewWriterDatabaseUrl: maintenanceDatabaseUrl({
+                          host: config.host,
+                          port: config.port,
+                          database: `${config.databasePrefix}_admin`,
+                          username: `${config.databasePrefix}_admin${TENANT_MAPPING_REVIEW_SUFFIX}`,
                           password: password(),
                         }),
                       }

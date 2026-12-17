@@ -49,11 +49,14 @@ const KEYS = [
   'ENVIRONMENT',
   'EVENT_RUNTIME_PORTS',
   'FLOW_RUNTIME_HMAC_SECRET',
+  'IDENTITY_MAPPING_READ_PORTS',
+  'IDENTITY_MAPPING_REVIEW_WRITE_PORTS',
   'ISSUER_URL',
   'KEY_RUNTIME_PORTS',
   'KV',
   'LOGIN_UI_ENABLED',
   'LOGIN_UI_EXECUTION_HOST_MODE',
+  'NAMED_PROFILE_READ_PORTS',
   'OIDC_PROTOCOL_SURFACE',
   'PASSKEY_ENROLMENT_PUBLICATION',
   'RUNTIME_DATA_PORTS',
@@ -137,7 +140,7 @@ describe('the tenant Env', () => {
         /^aws_fresh_tenant_input_invalid$/u
       );
     }
-    expect(() => freshTenantRuntime(databases, { manifest: oidcManifest({ stage: 'C' }) })).toThrow(
+    expect(() => freshTenantRuntime(databases, { manifest: oidcManifest({ stage: 'D' }) })).toThrow(
       'oidc_protocol_surface_invalid'
     );
   });
@@ -337,6 +340,29 @@ describe('the tenant ports', () => {
       KEY_STATE_SEAL_UNAVAILABLE
     );
     expect(databases.kms.port.generateDataKey).not.toHaveBeenCalled();
+  });
+
+  it('records the two-segment events of consent and sign-out, and refuses one segment', async () => {
+    const { runtime, audit } = freshTenantRuntime(databases);
+    const events = runtime.env.EVENT_RUNTIME_PORTS!;
+    for (const type of ['consent.granted', 'user.logout']) {
+      await expect(
+        events.publish({ type, tenantId: TENANT, data: { userId: 'user-1', clientId: 'app' } })
+      ).resolves.toMatchObject({ success: true });
+    }
+    expect(audit.append).toHaveBeenCalledTimes(2);
+    await expect(
+      events.publish({ type: 'consent', tenantId: TENANT, data: { userId: 'user-1' } })
+    ).rejects.toThrow('aws_event_delivery_unsupported');
+  });
+
+  it("reads a platform-wide setting as the tenant's own: absent unless written there", async () => {
+    await databases.prepare();
+    const { runtime } = freshTenantRuntime(databases);
+    const config = runtime.env.AUTHRIM_CONFIG as unknown as {
+      get(key: string): Promise<string | null>;
+    };
+    await expect(config.get('rate_limit_profile_override')).resolves.toBeNull();
   });
 
   it('keeps transient SAML keys to their prefix', async () => {

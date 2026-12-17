@@ -1,4 +1,4 @@
-// The tenant runtime's five roles on real PostgreSQL Core, Admin, PII and Lookup databases, migrated
+// The tenant runtime's seven roles on real PostgreSQL Core, Admin, PII and Lookup databases, migrated
 // as a fresh install and granted exactly as the bootstrap grants them: every granted table exists
 // (a grant naming a missing table fails), each role may SELECT its tables and write exactly its
 // listed writes, the server refuses every other write and every other table (migration_metadata
@@ -20,7 +20,9 @@ import {
   passkeyRouteOutboxId,
   readAccountGateSnapshot,
   readEnrolmentLink,
+  ensureActiveAccountPiiAnchorStatement,
 } from '@authrim/ar-lib-core';
+import { recordLastLoginStatement } from '../../../ar-lib-core/src/db/protected-identity-mutations';
 import type { DatabaseAdapter } from '@authrim/ar-lib-core/db/adapter';
 import {
   TENANT_RUNTIME_BOOTSTRAP_CONFLICT,
@@ -33,6 +35,7 @@ import {
 import {
   CORE_RUNTIME_PERMISSION_MANIFEST,
   LOOKUP_RUNTIME_PERMISSION_MANIFEST,
+  PII_RUNTIME_PERMISSION_MANIFEST,
   tenantRuntimeRolePrivileges,
   type RuntimeRolePrivilege,
 } from '../../../ar-lib-core/src/db/runtime-role-permissions';
@@ -43,14 +46,21 @@ import { freshInstallMigrationFiles } from '../migrations/fresh-install-files';
 import {
   AWS_CORE_PUBLICATION_GRANTS_INVALID,
   AWS_END_USER_GRANTS_INVALID,
+  AWS_IDENTITY_MAPPING_READER_GRANTS_INVALID,
+  AWS_IDENTITY_MAPPING_REVIEW_WRITER_GRANTS_INVALID,
   AWS_LOOKUP_PUBLICATION_GRANTS_INVALID,
   AWS_PII_END_USER_GRANTS_INVALID,
   AWS_SETTINGS_READER_GRANTS_INVALID,
   assertAwsFreshEndUserGrantsReady,
 } from '../tenant/end-user-grants';
 import {
+  identityMappingReaderPrivileges,
+  identityMappingReviewWriterPrivileges,
+} from '../tenant/identity-mapping-grant-columns';
+import {
   ADMIN_SETTINGS_READER_TABLES,
-  PII_END_USER_TABLES,
+  adminIdentityMappingReaderGrantStatements,
+  adminIdentityMappingReviewWriterGrantStatements,
   adminSettingsReaderGrantStatements,
   tenantCoreEndUserGrantStatements,
   tenantCorePublicationGrantStatements,
@@ -60,15 +70,32 @@ import {
 
 type Family = 'admin' | 'core' | 'pii' | 'lookup';
 const FAMILIES: readonly Family[] = ['admin', 'core', 'pii', 'lookup'];
-/** The five roles, by the name the tenant runtime gives their connection. */
-type Role = 'core' | 'admin' | 'pii' | 'corePublication' | 'lookupPublication';
-const ROLES: readonly Role[] = ['core', 'admin', 'pii', 'corePublication', 'lookupPublication'];
+/** The seven roles, by the name the tenant runtime gives their connection. */
+type Role =
+  | 'core'
+  | 'admin'
+  | 'pii'
+  | 'corePublication'
+  | 'lookupPublication'
+  | 'mappingReader'
+  | 'mappingReview';
+const ROLES: readonly Role[] = [
+  'core',
+  'admin',
+  'pii',
+  'corePublication',
+  'lookupPublication',
+  'mappingReader',
+  'mappingReview',
+];
 const FAMILY_OF: Record<Role, Family> = {
   core: 'core',
   admin: 'admin',
   pii: 'pii',
   corePublication: 'core',
   lookupPublication: 'lookup',
+  mappingReader: 'admin',
+  mappingReview: 'admin',
 };
 const selectOnly = (tables: readonly string[]): RuntimeRolePrivilege[] =>
   tables.map((table) => ({ table, privilege: 'SELECT' }));
@@ -76,7 +103,7 @@ const selectOnly = (tables: readonly string[]): RuntimeRolePrivilege[] =>
 const PRIVILEGES: Record<Role, readonly RuntimeRolePrivilege[]> = {
   core: tenantRuntimeRolePrivileges(CORE_RUNTIME_PERMISSION_MANIFEST, 'end_user'),
   admin: selectOnly(ADMIN_SETTINGS_READER_TABLES),
-  pii: selectOnly(PII_END_USER_TABLES),
+  pii: tenantRuntimeRolePrivileges(PII_RUNTIME_PERMISSION_MANIFEST, 'end_user'),
   corePublication: tenantRuntimeRolePrivileges(
     CORE_RUNTIME_PERMISSION_MANIFEST,
     'end_user_publication'
@@ -85,6 +112,8 @@ const PRIVILEGES: Record<Role, readonly RuntimeRolePrivilege[]> = {
     LOOKUP_RUNTIME_PERMISSION_MANIFEST,
     'end_user_publication'
   ),
+  mappingReader: identityMappingReaderPrivileges(),
+  mappingReview: identityMappingReviewWriterPrivileges(),
 };
 const migrationsOf = (family: Family) =>
   new URL(`../../../../migrations/${family}/postgresql/`, import.meta.url);
@@ -117,6 +146,8 @@ async function migrate(url: string, family: Family) {
     pii: `${names.pii}_end_user`,
     corePublication: `${names.core}_end_user_route`,
     lookupPublication: `${names.lookup}_end_user_route`,
+    mappingReader: `${names.admin}_mapping_reader`,
+    mappingReview: `${names.admin}_mapping_review`,
   } as const satisfies Record<Role, string>;
   const grantsOf: Record<Role, () => readonly string[]> = {
     core: () => tenantCoreEndUserGrantStatements(roles.core),
@@ -124,11 +155,17 @@ async function migrate(url: string, family: Family) {
     pii: () => tenantPiiEndUserGrantStatements(roles.pii),
     corePublication: () => tenantCorePublicationGrantStatements(roles.corePublication),
     lookupPublication: () => tenantLookupPublicationGrantStatements(roles.lookupPublication),
+    mappingReader: () => adminIdentityMappingReaderGrantStatements(roles.mappingReader),
+    mappingReview: () => adminIdentityMappingReviewWriterGrantStatements(roles.mappingReview),
   };
   const readable = Object.fromEntries(
     ROLES.map((role) => [
       role,
-      PRIVILEGES[role].filter((item) => item.privilege === 'SELECT').map((item) => item.table),
+      [
+        ...new Set(
+          PRIVILEGES[role].filter((item) => item.privilege === 'SELECT').map((item) => item.table)
+        ),
+      ],
     ])
   ) as unknown as Record<Role, readonly string[]>;
   const password = randomUUID().replaceAll('-', '');
@@ -166,6 +203,8 @@ async function migrate(url: string, family: Family) {
       piiEndUser: adapters.pii,
       coreEndUserPublication: adapters.corePublication,
       lookupEndUserPublication: adapters.lookupPublication,
+      identityMappingReader: adapters.mappingReader,
+      identityMappingReviewWriter: adapters.mappingReview,
     });
 
   beforeAll(async () => {
@@ -218,20 +257,47 @@ async function migrate(url: string, family: Family) {
         PRIVILEGES[role].some(
           (item) => item.table === table && item.privilege === privilege && !item.column
         );
+      const columnsHeld = (table: string, privilege: string) =>
+        PRIVILEGES[role]
+          .filter((item) => item.table === table && item.privilege === privilege && item.column)
+          .map((item) => item.column as string);
       await as(role, async (client) => {
         for (const table of readable[role]) {
           await client.query(`SELECT 1 FROM "${table}" LIMIT 1`);
-          const updatable = PRIVILEGES[role]
-            .filter((item) => item.table === table && item.privilege === 'UPDATE')
-            .map((item) => item.column as string);
+          // SELECT of the listed columns only, where it is granted by column.
+          const selectable = columnsHeld(table, 'SELECT');
+          if (selectable.length > 0) {
+            await client.query(
+              `SELECT ${selectable.map((column) => `"${column}"`).join(', ')} FROM "${table}" LIMIT 1`
+            );
+            const hidden = columnsOf(table).filter((column) => !selectable.includes(column));
+            for (const column of hidden)
+              await expect(
+                client.query(`SELECT "${column}" FROM "${table}" LIMIT 1`),
+                `${table}.${column}`
+              ).rejects.toThrow(REFUSED);
+          }
+          const updatable = columnsHeld(table, 'UPDATE');
           const others = columnsOf(table).filter((column) => !updatable.includes(column));
           expect(others.length, table).toBeGreaterThan(0);
+          // `= NULL` reads no column, so only the UPDATE right is asked for (no row matches).
           for (const column of updatable)
-            await client.query(`UPDATE "${table}" SET "${column}" = "${column}" WHERE false`);
+            await client.query(`UPDATE "${table}" SET "${column}" = NULL WHERE false`);
+          // An INSERT by column: the listed columns only.
+          const insertable = columnsHeld(table, 'INSERT');
+          for (const column of insertable)
+            await client.query(`INSERT INTO "${table}" ("${column}") SELECT NULL WHERE false`);
           const refused = [
-            `UPDATE "${table}" SET "${others[0]}" = "${others[0]}" WHERE false`,
+            `UPDATE "${table}" SET "${others[0]}" = NULL WHERE false`,
             `TRUNCATE "${table}"`,
-            ...(listed(table, 'INSERT') ? [] : [`INSERT INTO "${table}" DEFAULT VALUES`]),
+            ...(listed(table, 'INSERT') || insertable.length > 0
+              ? []
+              : [`INSERT INTO "${table}" DEFAULT VALUES`]),
+            ...(insertable.length > 0
+              ? columnsOf(table)
+                  .filter((column) => !insertable.includes(column))
+                  .map((column) => `INSERT INTO "${table}" ("${column}") SELECT NULL WHERE false`)
+              : []),
             ...(listed(table, 'DELETE') ? [] : [`DELETE FROM "${table}" WHERE false`]),
           ];
           for (const sql of refused) await expect(client.query(sql), sql).rejects.toThrow(REFUSED);
@@ -270,10 +336,9 @@ async function migrate(url: string, family: Family) {
     );
     const others = piiTables.rows
       .map((row) => row.name)
-      .filter((name) => !PII_END_USER_TABLES.some((table) => table === name));
-    // The PII audit, outbox, tombstone and screen-response tables are among them.
-    for (const table of ['pii_audit_events', 'pii_erasure_tombstones', 'screen_responses'])
-      expect(others).toContain(table);
+      .filter((name) => !readable.pii.includes(name));
+    // The PII audit table is among them.
+    expect(others).toContain('pii_audit_events');
     await owners.pii.query('CREATE SCHEMA other_schema');
     await owners.pii.query('CREATE TABLE other_schema.account_pii_records (id text)');
     try {
@@ -335,6 +400,44 @@ async function migrate(url: string, family: Family) {
     await expect(ready()).rejects.toThrow(AWS_PII_END_USER_GRANTS_INVALID);
     await regrant('pii');
     await expect(ready()).resolves.toBeUndefined();
+    // The PII role: a profile value of the PII record, an erasure tombstone, a lost answer write.
+    for (const grant of [
+      `GRANT UPDATE (claims_json) ON account_pii_records TO "${roles.pii}"`,
+      `GRANT DELETE ON pii_erasure_tombstones TO "${roles.pii}"`,
+      `REVOKE DELETE ON screen_responses FROM "${roles.pii}"`,
+      `REVOKE INSERT (subject_id) ON account_pii_records FROM "${roles.pii}"`,
+    ]) {
+      await owners.pii.query(grant);
+      await expect(ready(), grant).rejects.toThrow(AWS_PII_END_USER_GRANTS_INVALID);
+      await regrant('pii');
+      await expect(ready()).resolves.toBeUndefined();
+    }
+    // The mapping reader: a whole table, a column not read, any write.
+    for (const grant of [
+      `GRANT SELECT ON field_mapping_sets TO "${roles.mappingReader}"`,
+      `GRANT SELECT ON settings_documents TO "${roles.mappingReader}"`,
+      `GRANT INSERT (tenant_id) ON mapped_identifiers TO "${roles.mappingReader}"`,
+      `REVOKE SELECT (salt_name) ON mapped_identifiers FROM "${roles.mappingReader}"`,
+    ]) {
+      await owners.admin.query(grant);
+      await expect(ready(), grant).rejects.toThrow(AWS_IDENTITY_MAPPING_READER_GRANTS_INVALID);
+      await regrant('mappingReader');
+      await expect(ready()).resolves.toBeUndefined();
+    }
+    // The review writer: a DELETE, a whole-table INSERT, a lost column, another table.
+    for (const grant of [
+      `GRANT DELETE ON identity_mapping_reviews TO "${roles.mappingReview}"`,
+      `GRANT INSERT ON identity_mapping_reviews TO "${roles.mappingReview}"`,
+      `REVOKE UPDATE (occurrence_count) ON identity_mapping_reviews FROM "${roles.mappingReview}"`,
+      `GRANT SELECT ON mapped_identifiers TO "${roles.mappingReview}"`,
+    ]) {
+      await owners.admin.query(grant);
+      await expect(ready(), grant).rejects.toThrow(
+        AWS_IDENTITY_MAPPING_REVIEW_WRITER_GRANTS_INVALID
+      );
+      await regrant('mappingReview');
+      await expect(ready()).resolves.toBeUndefined();
+    }
   });
 
   it('fails the start-up grant check once a writing role holds more or less than its list', async () => {
@@ -342,7 +445,12 @@ async function migrate(url: string, family: Family) {
     // The Core end-user role: a link row of its own, its value, a lost INSERT, a DELETE.
     for (const grant of [
       `GRANT INSERT ON core_coordination_state TO "${roles.core}"`,
+      `GRANT INSERT (expires_at) ON core_coordination_state TO "${roles.core}"`,
+      `GRANT INSERT (lease_owner) ON core_coordination_state TO "${roles.core}"`,
       `GRANT UPDATE (value_json) ON core_coordination_state TO "${roles.core}"`,
+      `GRANT UPDATE (credential_id) ON passkeys TO "${roles.core}"`,
+      `GRANT DELETE ON flow_interactions TO "${roles.core}"`,
+      `REVOKE UPDATE (signature) ON flow_interactions FROM "${roles.core}"`,
       `GRANT DELETE ON passkeys TO "${roles.core}"`,
       `GRANT UPDATE ON identity_accounts TO "${roles.core}"`,
       `REVOKE INSERT ON passkeys FROM "${roles.core}"`,
@@ -434,6 +542,129 @@ async function migrate(url: string, family: Family) {
     await expect(ready()).rejects.toThrow(AWS_END_USER_GRANTS_INVALID);
     await regrant('core');
     await expect(ready()).resolves.toBeUndefined();
+  });
+
+  it('records a sign-in and a Flow screen answer as the end-user roles, and refuses a link row of their own', async () => {
+    const coreOwner = createAwsAdminDatabaseAdapter(urlOf(names.core));
+    try {
+      const id = randomUUID().replaceAll('-', '').slice(0, 12);
+      const tenantId = `signin-${id}`;
+      const userId = `user-${id}`;
+      const accountId = `account-${id}`;
+      await coreOwner.execute(
+        `INSERT INTO identity_accounts (id, tenant_id, account_type, lifecycle_state, user_id,
+           metadata_json, created_at, updated_at, directory_publication_state, account_route_generation)
+         VALUES (?, ?, 'user', 'active', ?, '{"status":"active"}', 1, 1, 'active', 1)`,
+        [accountId, tenantId, userId]
+      );
+      // The last sign-in, as the passkey sign-in records it.
+      const login = recordLastLoginStatement('postgres', {
+        tenantId,
+        userId,
+        accountId,
+        operationId: `login-${id}`,
+        observedAtMs: 1_800_000_000_000,
+      });
+      await adapters.core.execute(login.sql, login.params);
+      const account = await coreOwner.queryOne<{ metadata_json: string }>(
+        'SELECT metadata_json FROM identity_accounts WHERE id = ?',
+        [accountId]
+      );
+      expect(JSON.parse(account?.metadata_json ?? '{}')).toMatchObject({
+        last_login_at: 1_800_000_000_000,
+      });
+      // Never the account's lifecycle.
+      await expect(
+        adapters.core.execute(
+          "UPDATE identity_accounts SET lifecycle_state = 'active' WHERE id = ?",
+          [accountId]
+        )
+      ).rejects.toThrow(REFUSED);
+      // A consent statement guard, with the columns its statement names; never a row that has
+      // an expiry (the shape an enrolment link row needs to be consumed).
+      await adapters.core.execute(
+        `INSERT INTO core_coordination_state (scope_id, namespace, state_key, status,
+           epoch_or_version, fencing_token, correlation_id, value_json, created_at, updated_at)
+         VALUES (?, 'schema_metadata', ?, 'enforced', 0, 0, NULL, NULL, 1, 1)
+         ON CONFLICT (scope_id, namespace, state_key) DO NOTHING`,
+        [tenantId, `statement-${id}`]
+      );
+      await expect(
+        adapters.core.execute(
+          `INSERT INTO core_coordination_state (scope_id, namespace, state_key, status, expires_at,
+             created_at, updated_at) VALUES (?, 'passkey_enrolment_link', ?, 'issued', ?, 1, 1)`,
+          [tenantId, userId, 9_999_999_999_999]
+        )
+      ).rejects.toThrow(REFUSED);
+      await expect(
+        adapters.core.execute(
+          'UPDATE core_coordination_state SET expires_at = NULL WHERE scope_id = ?',
+          [tenantId]
+        )
+      ).rejects.toThrow(REFUSED);
+      // A Flow screen's answers, committed with the account's PII anchor, then cleared.
+      const now = 1_800_000_000_000;
+      const rowId = `screen-${id}`;
+      await adapters.pii.batch([
+        ensureActiveAccountPiiAnchorStatement({ tenantId, userId, accountId, now }),
+        {
+          sql: `INSERT INTO screen_responses (
+                  id, tenant_id, user_id, screen_id, screen_key, flow_id, flow_version_id,
+                  interaction_id, step_id, answers_json, created_at, updated_at, account_id
+                )
+                SELECT ?, ?, ?, 'screen-1', 'profile', 'flow-1', 'flow-version-1', 'interaction-1',
+                       'step-1', '{"a":1}', ?, ?, ?
+                  FROM (SELECT 1) AS guard
+                 WHERE NOT EXISTS (
+                   SELECT 1 FROM pii_erasure_tombstones
+                    WHERE tenant_id = ? AND (user_id = ? OR account_id = ?)
+                 ) AND NOT EXISTS (
+                   SELECT 1 FROM account_pii_records
+                    WHERE tenant_id = ? AND account_id = ? AND lifecycle_state <> 'active'
+                 )
+                ON CONFLICT (id) DO UPDATE SET answers_json = excluded.answers_json,
+                  updated_at = excluded.updated_at
+                WHERE screen_responses.tenant_id = excluded.tenant_id
+                  AND screen_responses.user_id = excluded.user_id`,
+          params: [
+            rowId,
+            tenantId,
+            userId,
+            now,
+            now,
+            accountId,
+            tenantId,
+            userId,
+            accountId,
+            tenantId,
+            accountId,
+          ],
+        },
+      ]);
+      // The second anchor bumps the version only.
+      const anchor = ensureActiveAccountPiiAnchorStatement({ tenantId, userId, accountId, now });
+      await adapters.pii.execute(anchor.sql, anchor.params);
+      const piiOwner = owners.pii;
+      const record = await piiOwner.query<{ version: string | number; claims_json: string }>(
+        'SELECT version, claims_json FROM account_pii_records WHERE tenant_id = $1 AND account_id = $2',
+        [tenantId, accountId]
+      );
+      expect(Number(record.rows[0]?.version)).toBe(2);
+      expect(record.rows[0]?.claims_json).toBe('{}');
+      await adapters.pii.execute(
+        'DELETE FROM screen_responses WHERE tenant_id = ? AND user_id = ? AND id = ?',
+        [tenantId, userId, rowId]
+      );
+      // Never a profile value, nor another account's PII.
+      await expect(
+        adapters.pii.execute("UPDATE account_pii_records SET claims_json = '{}' WHERE false")
+      ).rejects.toThrow(REFUSED);
+      await expect(
+        adapters.pii.execute('DELETE FROM account_pii_records WHERE false')
+      ).rejects.toThrow(REFUSED);
+    } finally {
+      await coreOwner.close();
+    }
   });
 
   it('consumes an enrolment link as the Core end-user role, and readies its route as the publication role', async () => {

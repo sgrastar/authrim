@@ -138,9 +138,13 @@ export async function recordIdentityMappingFailure(
     throw new Error('identity_mapping_failure_unavailable');
 }
 
-/** Best-effort telemetry only. Without a request lifetime there is no detached database work. */
+/**
+ * Best-effort telemetry only. Without a request lifetime there is no detached database work. The
+ * count is written through `IDENTITY_MAPPING_REVIEW_WRITE_PORTS` where the runtime has it, else to
+ * DB_ADMIN.
+ */
 export function scheduleIdentityMappingFailure(input: {
-  env: Partial<Pick<Env, 'DB_ADMIN'>>;
+  env: Partial<Pick<Env, 'DB_ADMIN' | 'IDENTITY_MAPPING_REVIEW_WRITE_PORTS'>>;
   tenantId: string;
   clientId: string;
   failure: IdentityMappingFailureContext;
@@ -161,6 +165,8 @@ export function scheduleIdentityMappingFailure(input: {
     const work = Promise.resolve()
       .then(() => {
         if (!registered) return;
+        const ports = input.env.IDENTITY_MAPPING_REVIEW_WRITE_PORTS;
+        if (ports) return ports.recordFailure(observed);
         return recordIdentityMappingFailure(
           requireDedicatedAdminDatabaseAdapter(input.env, 'identity-mapping-failures'),
           observed

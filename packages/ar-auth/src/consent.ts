@@ -25,6 +25,7 @@ import type {
 } from '@authrim/ar-lib-core';
 import {
   buildAuthorizeContinuationUrl,
+  continuationBrowserOrigin,
   CONSENT_CONFIRMATION_COOKIE_NAME,
   createAuthorizationRequestContinuation,
 } from './authorization-continuation';
@@ -60,6 +61,7 @@ import {
   type StatementConsentStores,
   processConsentItemDecisions,
   hashIpAddress,
+  ConsentIpSaltUnavailableError,
   upsertOAuthClientConsent,
   findOAuthClientConsentRevocation,
   isOAuthClientConsentGenerationChanged,
@@ -75,6 +77,7 @@ import {
 } from '@authrim/ar-lib-core';
 import { answerFormPostAsData, formPostAnsweredAsData, redirectWithError } from './authorize';
 import { answerInformationRelease, loadInformationReleaseScreen } from './consent-release';
+import { isDisclosureUnavailable } from './release-candidates';
 import { samlConsentGet, samlConsentPost } from './consent-saml';
 import { credentialConsentGet, credentialConsentPost } from './consent-credential';
 import { CREDENTIAL_CONSENT_PROTOCOL } from './credential-consent-shared';
@@ -479,9 +482,11 @@ async function handleJsonConsentGet(
     const acceptLang = c.req.header('Accept-Language');
     consentLanguage = uiLocales?.split(' ')[0] || acceptLang?.split(',')[0]?.split('-')[0] || 'en';
 
-    // Get default language from settings
+    // Get default language from settings. A runtime that reads tenant secrets through its key
+    // ports (AWS) has no readable KV: the read is not attempted there, and statements without a
+    // text in the asked language fall back to English, as when no default is set.
     let defaultLang = 'en';
-    if (c.env.KV) {
+    if (c.env.KV && !c.env.KEY_RUNTIME_PORTS) {
       try {
         const kvLang = await c.env.KV.get('consent:default_language');
         if (kvLang) defaultLang = kvLang;
@@ -1224,6 +1229,9 @@ export async function consentPostHandler(c: Context<{ Bindings: Env }>) {
           }
         }
       } catch (err) {
+        // Without the tenant's salt no decision is recorded: the outer handler gives the
+        // approval back and answers 503, so the person can submit again.
+        if (err instanceof ConsentIpSaltUnavailableError) throw err;
         if (
           err instanceof Error &&
           ['document_changed', 'statement_consent_transition_rejected'].includes(err.message)
@@ -1329,7 +1337,8 @@ export async function consentPostHandler(c: Context<{ Bindings: Env }>) {
       authorizationMetadata,
       consentConfirmation.id,
       c.env.ISSUER_URL || 'https://authrim.local',
-      '_consent_confirmation_challenge'
+      '_consent_confirmation_challenge',
+      await continuationBrowserOrigin(c)
     );
 
     const response = c.json({ redirect_url: redirectUrl });
@@ -1376,6 +1385,24 @@ export async function consentPostHandler(c: Context<{ Bindings: Env }>) {
     // not a failed submission, and nothing was recorded.
     if (error instanceof StatementConsentAccountReadError) {
       return consentRecordsUnavailable(c, error);
+    }
+    if (isDisclosureUnavailable(error)) {
+      log.error('Information release unavailable', { action: 'consent_release' });
+      return c.json(
+        {
+          error: 'temporarily_unavailable',
+          error_description: 'The information to approve is temporarily unavailable',
+        },
+        503,
+        { 'Retry-After': '1', 'Cache-Control': 'no-store' }
+      );
+    }
+    if (error instanceof ConsentIpSaltUnavailableError) {
+      log.error('Consent IP salt unavailable', { action: 'consent_items', code: error.code });
+      return c.json({ error: 'temporarily_unavailable', error_description: error.code }, 503, {
+        'Retry-After': '1',
+        'Cache-Control': 'no-store',
+      });
     }
     log.error('Consent post error', { action: 'post_consent' }, error as Error);
     return c.json(

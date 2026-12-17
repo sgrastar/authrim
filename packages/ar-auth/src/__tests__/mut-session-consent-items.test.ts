@@ -241,6 +241,56 @@ describe('consent item decisions', () => {
   });
 });
 
+describe('consent item decisions without the tenant IP salt', () => {
+  const env = {
+    KEY_RUNTIME_PORTS: { getSecret: vi.fn(async () => Promise.reject(new Error('down'))) },
+  };
+
+  it('answers 503 before recording anything, and gives the approval back', async () => {
+    const res = await approveWith(
+      [item('terms', { is_required: true })],
+      { consent_item_decisions: { terms: 'granted' } },
+      {
+        env,
+        headers: { 'CF-Connecting-IP': '203.0.113.9' },
+        challengeStore: challengeWith(METADATA, { expiresAt: Date.now() + 60_000 }),
+      }
+    );
+    expect([res.status, res.json]).toEqual([
+      503,
+      { error: 'temporarily_unavailable', error_description: 'consent_ip_salt_unavailable' },
+    ]);
+    expect(res.c.json).toHaveBeenLastCalledWith(
+      expect.anything(),
+      503,
+      expect.objectContaining({ 'Retry-After': '1' })
+    );
+    expect(m.processDecisions).not.toHaveBeenCalled();
+    expect(res.challengeStore._stub.storeChallengeRpc).toHaveBeenCalledWith(
+      expect.objectContaining({ id: 'ch-1', type: 'consent', userId: 'user-123' })
+    );
+  });
+
+  it('answers 503 for an optional item too, where a write failure is otherwise ignored', async () => {
+    const res = await approveWith(
+      [item('optional')],
+      {},
+      {
+        env,
+        headers: { 'CF-Connecting-IP': '203.0.113.9' },
+      }
+    );
+    expect(res.status).toBe(503);
+    expect(m.processDecisions).not.toHaveBeenCalled();
+  });
+
+  it('needs no salt when the request carries no client address', async () => {
+    const res = await approveWith([item('optional')], {}, { env });
+    expect(res.status).toBe(200);
+    expect(m.processDecisions).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('consent approval record', () => {
   function consentInsertArgs(db: ReturnType<typeof createConsentDB>) {
     const calls = (db._statement.bind as unknown as { mock: { calls: unknown[][] } }).mock.calls;

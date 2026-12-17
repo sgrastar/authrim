@@ -13,6 +13,7 @@
 
 import type { DatabaseAdapter } from '../db';
 import type { Env } from '../types/env';
+import type { KeyRuntimePorts } from '../types/key-runtime-ports';
 import { readSamlDrConsentIpSalt } from '../services/tenant-portability/saml-dr-runtime-settings';
 import type {
   ConsentStatement,
@@ -922,17 +923,75 @@ export async function computeContentHash(
 // IP Hash (D7)
 // =============================================================================
 
+/** The consent IP salt's name in a tenant's key state. */
+export const consentIpSaltSecretRef = (tenantId: string): string =>
+  `tenant:${tenantId}:consent:ip-salt`;
+
+/**
+ * The tenant's consent IP salt could not be read where it must be (a runtime that reads tenant
+ * secrets through `KEY_RUNTIME_PORTS`). No other value is used in its place: a hash under another
+ * salt could not be matched with the tenant's earlier records, and one under the tenant id would
+ * be guessable.
+ */
+export class ConsentIpSaltUnavailableError extends Error {
+  readonly code = 'consent_ip_salt_unavailable';
+  constructor() {
+    super('consent_ip_salt_unavailable');
+    this.name = 'ConsentIpSaltUnavailableError';
+  }
+}
+
+/**
+ * The consent IP salt from the tenant's key state, checked as strictly as the export reader
+ * checks the same secret: its name, a value of at least 32 characters, a version id, and
+ * consistent timestamps (a missing `updatedAt` is not accepted).
+ */
+async function readConsentIpSaltFromKeyState(
+  ports: Pick<KeyRuntimePorts, 'getSecret'>,
+  tenantId: string
+): Promise<string> {
+  if (!tenantId) throw new ConsentIpSaltUnavailableError();
+  const secretRef = consentIpSaltSecretRef(tenantId);
+  let secret: Awaited<ReturnType<KeyRuntimePorts['getSecret']>>;
+  try {
+    secret = await ports.getSecret({ tenantId, secretRef });
+  } catch {
+    throw new ConsentIpSaltUnavailableError();
+  }
+  const active = secret?.active;
+  if (
+    !secret ||
+    secret.secretRef !== secretRef ||
+    typeof active?.value !== 'string' ||
+    active.value.length < 32 ||
+    typeof active.kid !== 'string' ||
+    active.kid.length === 0 ||
+    !Number.isSafeInteger(active.createdAt) ||
+    active.createdAt < 0 ||
+    !Number.isSafeInteger(secret.updatedAt) ||
+    (secret.updatedAt as number) < active.createdAt
+  )
+    throw new ConsentIpSaltUnavailableError();
+  return active.value;
+}
+
 /**
  * Hash an IP address with a tenant-scoped salt.
+ *
+ * Where tenant secrets are read through `KEY_RUNTIME_PORTS`, the salt is the tenant's secret and
+ * nothing else: a failed or missing read throws `ConsentIpSaltUnavailableError`. Without that
+ * port the KV salt (made on first use) is read as before, so earlier hashes still match.
  */
 export async function hashIpAddress(
   ip: string,
   tenantId: string,
   kv: KVNamespace | null,
-  env?: Pick<Env, 'ENABLE_SAML_DR_EXPORT' | 'KEY_MANAGER'>
+  env?: Pick<Env, 'ENABLE_SAML_DR_EXPORT' | 'KEY_MANAGER'> & Partial<Pick<Env, 'KEY_RUNTIME_PORTS'>>
 ): Promise<string> {
   let salt = '';
-  if (env?.ENABLE_SAML_DR_EXPORT === 'true') {
+  if (env?.KEY_RUNTIME_PORTS) {
+    salt = await readConsentIpSaltFromKeyState(env.KEY_RUNTIME_PORTS, tenantId);
+  } else if (env?.ENABLE_SAML_DR_EXPORT === 'true') {
     salt = await readSamlDrConsentIpSalt(env, tenantId);
   } else if (kv) {
     try {

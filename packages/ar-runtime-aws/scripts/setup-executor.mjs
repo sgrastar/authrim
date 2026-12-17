@@ -478,12 +478,20 @@ export async function executeAwsSetup(
         ? { DynamoDbGatewayPrefixListId: foundation('DynamoDbGatewayPrefixListId') }
         : {};
     const boot = (key) => output('bootstrap', key);
-    // A state without the schedule role predates the admin task: it cannot take `users`, refused
-    // at the database stage (before the phase's first stack update) and again at the workload.
+    // The scheduled admin task runs where the Admin API writes users (its recovery stages) and
+    // wherever end users sign in (the public hosts, freshEnvironment.oidc): the expired codes,
+    // revocations and session clients of the state database are swept only by it, whatever the
+    // Admin API writes. A state without the schedule role predates the admin task: it cannot take
+    // `users` (nor public hosts, which the plan already refuses without the task roles stack),
+    // refused at the database stage (before the phase's first stack update) and at the workload.
     const adminTaskParams = () => {
-      if (!fresh || normalizeSetupAdminApi(config)?.profile !== 'm5_users') return {};
+      if (!fresh) return {};
+      const users = normalizeSetupAdminApi(config)?.profile === 'm5_users';
+      const signIn = config.freshEnvironment.oidc !== undefined;
+      if (!users && !signIn) return {};
       const roleArn = state.stages[ADMIN_TASK_ROLES_RECORD]?.outputs?.AdminTaskScheduleRoleArn;
-      if (typeof roleArn !== 'string' || roleArn === '') fail('users_requires_new_environment');
+      if (typeof roleArn !== 'string' || roleArn === '')
+        fail(users ? 'users_requires_new_environment' : 'sign_in_requires_admin_task');
       return { AdminTaskEnabled: 'true', AdminTaskScheduleRoleArn: roleArn };
     };
     const signingKeyArn = () => output(SIGNING_KEY_RECORD, SIGNING_KEY_ARN_OUTPUT);
@@ -875,8 +883,8 @@ export async function executeAwsSetup(
             // A new environment's workload serves its public hosts (see the template's
             // DeploymentKind); a restored tenant's parameters are unchanged.
             ...(fresh ? { DeploymentKind: 'fresh_environment' } : {}),
-            // Admin API user writes: the scheduled admin task, invoked with the schedule role the
-            // bootstrap stage created. Other profiles keep the template defaults (no task).
+            // Admin API user writes or public hosts: the scheduled admin task, invoked with the
+            // schedule role the bootstrap stage created. Otherwise the template defaults (no task).
             ...adminTaskParams(),
             ...hostParams(),
             IssuerHost: publicHost(),

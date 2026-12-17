@@ -378,6 +378,24 @@
       "servedOnSeparateLoginHost": true,
       "servedFrom": "C",
       "aws": "supported"
+    },
+    {
+      "pattern": "/token",
+      "match": "exact",
+      "role": "api",
+      "origin": "api",
+      "servedOnSeparateLoginHost": false,
+      "servedFrom": "C",
+      "aws": "supported"
+    },
+    {
+      "pattern": "/userinfo",
+      "match": "exact",
+      "role": "api",
+      "origin": "api",
+      "servedOnSeparateLoginHost": false,
+      "servedFrom": "C",
+      "aws": "supported"
     }
   ]
 }

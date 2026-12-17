@@ -161,7 +161,7 @@ test('the whole guided sequence, phase two on the same stacks, and nothing secre
     adminUiOrigin: CONSOLE,
     tokenFamilyId: TOKEN_FAMILY_ID,
     keyState: { kmsKeyArn: phaseOneManifest.oidc.keyState.kmsKeyArn },
-    stage: 'B2',
+    stage: 'C',
   });
   assert.match(phaseOneManifest.oidc.keyState.kmsKeyArn, /^arn:aws:kms:/u);
   // Running again is a no-op that still re-derives the plan.
@@ -396,15 +396,19 @@ test('the admin task roles stack: created at bootstrap from the generated config
     WorkloadStackName: `${NAME}-workload`,
     WorkloadCfnServiceRoleName: `${NAME}-bootstrap-workload-cfn`,
   });
-  // Phase one (setup routes) runs no admin task.
+  // Phase one already runs the admin task: its public hosts sign end users in, and the task
+  // sweeps the sign-in state they leave (the user stages wait for users).
+  const roleArn = state.stages['bootstrap-admin-task'].outputs.AdminTaskScheduleRoleArn;
   const workload = fake.parameters(`${NAME}-workload`);
-  for (const key of ['AdminTaskEnabled', 'AdminTaskScheduleRoleArn'])
-    assert.equal(Object.hasOwn(workload, key), false, key);
+  assert.deepEqual(
+    [workload.AdminTaskEnabled, workload.AdminTaskScheduleRoleArn],
+    ['true', roleArn]
+  );
   await command(['issue-admin', '--name', NAME, '--email', 'first@example.test']);
   fake.world.admin.enrolled = true;
   await command(['close-admin', '--name', NAME]);
   assert.equal((await command(['finalize', '--name', NAME])).writes, 'clients');
-  // Phase two carries the record (and its role ARN) and, at clients, still runs no admin task.
+  // Phase two carries the record (and its role ARN) and, at clients, keeps the admin task.
   const state2 = await readSetupJson(join(directory, 'state-2.json'), { privateFile: true });
   assert.deepEqual(state2.stages['bootstrap-admin-task'], state.stages['bootstrap-admin-task']);
   assert.match(
@@ -412,8 +416,10 @@ test('the admin task roles stack: created at bootstrap from the generated config
     /:role\/authrim-dr\/workload\/.+-admin-schedule$/u
   );
   const finalWorkload = fake.parameters(`${NAME}-workload`);
-  for (const key of ['AdminTaskEnabled', 'AdminTaskScheduleRoleArn'])
-    assert.equal(Object.hasOwn(finalWorkload, key), false, key);
+  assert.deepEqual(
+    [finalWorkload.AdminTaskEnabled, finalWorkload.AdminTaskScheduleRoleArn],
+    ['true', roleArn]
+  );
 });
 
 test('finalize --writes users: the users grant, m5_users and the admin task with the carried schedule role; no way back', async (t) => {
@@ -500,63 +506,24 @@ test('a saved write set that is not one of the finalize choices makes the record
   assert.equal((await command(['finalize', '--name', NAME])).writes, 'clients');
 });
 
-test('an environment configured before the admin task cannot take users, and still finishes with clients', async (t) => {
-  const { command, refused, fake, directory, answersPath } = await environment(t);
-  await command(['configure', '--answers', answersPath]);
-  // The configuration an older setup wrote: no admin task roles stack.
-  const configPath = join(directory, 'config.json');
-  const { adminTaskRoles: _roles, ...stacks } = (
-    await readSetupJson(configPath, { privateFile: true })
-  ).stacks;
-  const config = await readSetupJson(configPath, { privateFile: true });
-  await writeGuidedFile(configPath, { ...config, stacks });
-  await command(['run', '--name', NAME]);
-  const state = await readSetupJson(join(directory, 'state.json'), { privateFile: true });
-  assert.equal(state.stages['bootstrap-admin-task'], undefined);
-  assert.equal(fake.world.stacks.has(`${NAME}-bootstrap-task`), false);
-  await command(['issue-admin', '--name', NAME, '--email', 'first@example.test']);
-  fake.world.admin.enrolled = true;
-  await command(['close-admin', '--name', NAME]);
-  const changes = fake.world.changes.size;
-  await refused(
-    ['finalize', '--name', NAME, '--writes', 'users'],
-    'aws_setup_users_requires_new_environment'
-  );
-  // Refused before plan-2, state-2 or any change: the environment can still finish narrower.
-  assert.equal(fake.world.changes.size, changes);
-  for (const file of ['plan-2.json', 'state-2.json'])
-    await assert.rejects(stat(join(directory, file)), { code: 'ENOENT' });
-  const finalized = await command(['finalize', '--name', NAME, '--writes', 'clients']);
-  assert.deepEqual([finalized.writes, finalized.adminApi.profile], ['clients', 'm4_clients']);
-  const workload = fake.parameters(`${NAME}-workload`);
-  assert.equal(Object.hasOwn(workload, 'AdminTaskEnabled'), false);
-});
-
-test('configure re-run on an environment configured before the admin task keeps its config', async (t) => {
+test('public hosts without the admin task roles stack are refused before any AWS change', async (t) => {
+  // Public hosts sign end users in, and only the admin task sweeps the sign-in state they leave:
+  // a configuration with them always has the task's schedule role (an older configuration, from
+  // before the admin task, also predates the public hosts and is refused for that).
   const { command, refused, fake, directory, answersPath } = await environment(t);
   await command(['configure', '--answers', answersPath]);
   const configPath = join(directory, 'config.json');
   const config = await readSetupJson(configPath, { privateFile: true });
+  assert.notEqual(config.freshEnvironment.oidc, undefined);
   const { adminTaskRoles: _roles, ...stacks } = config.stacks;
   await writeGuidedFile(configPath, { ...config, stacks });
-  const before = await readFile(configPath, 'utf8');
-  // The re-run regenerates the same config (no admin task roles stack) and passes.
+  const changes = fake.world.changes.size;
+  await refused(['run', '--name', NAME], 'aws_setup_config_invalid');
+  // A configure re-run keeps that configuration, which is refused again.
   await command(['configure', '--answers', answersPath]);
-  assert.equal(await readFile(configPath, 'utf8'), before);
-  // users is refused by name, and nothing is saved.
-  const recordPath = join(directory, 'guided.json');
-  const record = await readFile(recordPath, 'utf8');
-  await refused(
-    ['configure', '--answers', answersPath, '--writes', 'users'],
-    'aws_setup_users_requires_new_environment'
-  );
-  assert.equal(await readFile(recordPath, 'utf8'), record);
-  assert.equal(await readFile(configPath, 'utf8'), before);
-  await command(['run', '--name', NAME]);
-  await command(['issue-admin', '--name', NAME, '--email', 'first@example.test']);
-  fake.world.admin.enrolled = true;
-  await command(['close-admin', '--name', NAME]);
-  assert.equal((await command(['finalize', '--name', NAME])).writes, 'clients');
+  await refused(['run', '--name', NAME], 'aws_setup_config_invalid');
+  assert.equal(fake.world.changes.size, changes);
+  assert.equal(fake.world.stacks.has(`${NAME}-bootstrap-task`), false);
 });
 
 test('the database job refusing users for an older runtime secret is reported by its name', async (t) => {
@@ -567,13 +534,15 @@ test('the database job refusing users for an older runtime secret is reported by
   fake.world.admin.enrolled = true;
   await command(['close-admin', '--name', NAME]);
   fake.world.initializeRefusal = 'aws_db_bootstrap_users_requires_new_environment';
+  const workload = fake.parameters(`${NAME}-workload`);
   await refused(
     ['finalize', '--name', NAME, '--writes', 'users'],
     'aws_db_bootstrap_users_requires_new_environment'
   );
   const state2 = await readSetupJson(join(directory, 'state-2.json'), { privateFile: true });
   assert.equal(state2.stages.initialize.code, 'aws_db_bootstrap_users_requires_new_environment');
-  assert.equal(Object.hasOwn(fake.parameters(`${NAME}-workload`), 'AdminTaskEnabled'), false);
+  // The workload was not updated: it is still phase one's.
+  assert.deepEqual(fake.parameters(`${NAME}-workload`), workload);
   // Any other refusal text of the job is never read: the generic code.
   fake.world.initializeRefusal = 'aws_db_bootstrap_something_else';
   await refused(

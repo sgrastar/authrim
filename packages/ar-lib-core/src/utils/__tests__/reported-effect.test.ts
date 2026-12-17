@@ -17,7 +17,7 @@ describe('effect classification', () => {
     expect(EFFECT_CLASSIFICATION).toEqual({
       family_index: 'required',
       session_client: 'required',
-      sid_alias: 'required',
+      oidc_sid_alias: 'required',
       token_events: 'telemetry',
       passkey_success: 'telemetry',
       consent_items: 'telemetry',

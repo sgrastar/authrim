@@ -30,7 +30,7 @@ import {
 import { applyReleaseApproval, RELEASE_APPROVAL_CLAIM } from './information-release-consent';
 import { accessTokenConsentClaims } from './oauth-client-consent-revocation';
 import {
-  isSubjectReferenceAvailable,
+  isSubjectReferenceAvailableForTenant,
   SUBJECT_ACCOUNT_CLAIM,
   SUBJECT_REFERENCE_CLAIM,
   sealSubjectReference,
@@ -297,7 +297,9 @@ export async function idTokenGrantClaims(
     [RELEASE_APPROVAL_CLAIM]: [...(grant.releaseApproval ?? [])],
   };
   if (claims.sub === grant.userId) return { ...consentClaims, [SUBJECT_ACCOUNT_CLAIM]: true };
-  if (!isSubjectReferenceAvailable(env)) throw new IDTokenSubjectReferenceUnavailableError();
+  if (!(await isSubjectReferenceAvailableForTenant(env, tenantId))) {
+    throw new IDTokenSubjectReferenceUnavailableError();
+  }
   return {
     ...consentClaims,
     [SUBJECT_REFERENCE_CLAIM]: await sealSubjectReference(
@@ -324,7 +326,9 @@ export async function issuedSubjectClaims(
   accountUserId: string
 ): Promise<{ sub: string; authrim_subject_ref?: string }> {
   if (issuedSub === accountUserId) return { sub: accountUserId };
-  if (!isSubjectReferenceAvailable(env)) throw new IDTokenSubjectReferenceUnavailableError();
+  if (!(await isSubjectReferenceAvailableForTenant(env, binding.tenantId))) {
+    throw new IDTokenSubjectReferenceUnavailableError();
+  }
   return {
     sub: issuedSub,
     [SUBJECT_REFERENCE_CLAIM]: await sealSubjectReference(env, binding, accountUserId),

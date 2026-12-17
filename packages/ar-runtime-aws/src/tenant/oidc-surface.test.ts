@@ -26,8 +26,9 @@ describe('the AWS protocol surface', () => {
 
   it('mounts the metadata endpoints only, and nothing that issues or accepts tokens', () => {
     const surface = awsOidcSurface('A');
-    // The login UI's public reads arrive at B1 without any protocol endpoint.
+    // The login UI's public reads (B1) and the enrolment link (B2) are no protocol endpoints.
     expect(awsOidcSurface('B1')).toBe(surface);
+    expect(awsOidcSurface('B2')).toBe(surface);
     expect([...surface.endpoints].sort()).toEqual(['discovery', 'jwks', 'webfinger']);
     expect(surface.grantTypes).toEqual([]);
     expect(surface.responseTypes).toEqual([]);
@@ -46,6 +47,50 @@ describe('the AWS protocol surface', () => {
         expect(isAwsDiscoveryRoute('GET', path)).toBe(true);
     for (const path of ['/authorize', '/token', '/userinfo', '/par', '/logout', '/register'])
       expect(isAwsDiscoveryRoute('GET', path)).toBe(false);
+  });
+
+  it('mounts code sign-in with PKCE, without refresh tokens or any refused feature', () => {
+    const surface = awsOidcSurface('C');
+    expect(protocolSurface({ OIDC_PROTOCOL_SURFACE: surface })).toBe(surface);
+    expect([...surface.endpoints].sort()).toEqual(
+      ['authorization', 'discovery', 'end_session', 'jwks', 'token', 'userinfo', 'webfinger'].sort()
+    );
+    expect(surface.grantTypes).toEqual(['authorization_code']);
+    expect(surface.responseTypes).toEqual(['code']);
+    expect([...surface.responseModes].sort()).toEqual(['form_post', 'query']);
+    expect(surface.subjectTypes).toEqual(['public']);
+    expect(surface.requestObjects).toEqual({ byValue: true });
+    expect(surface.logout).toEqual(['rp_initiated']);
+    expect([...surface.tokenEndpointAuthMethods].sort()).toEqual(
+      [
+        'client_secret_basic',
+        'client_secret_jwt',
+        'client_secret_post',
+        'none',
+        'private_key_jwt',
+      ].sort()
+    );
+    for (const refused of [
+      'par',
+      'request_uri_https',
+      'request_object_encryption',
+      'client_jwks_uri',
+      'mtls',
+      'pairwise_subject',
+      'token_encryption',
+      'logout_propagation',
+      'prompt_create',
+      'claims_parameter',
+      'native_sso',
+      'rar',
+      'id_jag',
+      'token_exchange',
+      'dynamic_registration',
+    ] as const) {
+      expect(surface.features).not.toContain(refused);
+    }
+    expect(surface.grantTypes).not.toContain('refresh_token');
+    expect(Object.isFrozen(surface.endpoints)).toBe(true);
   });
 
   it('refuses a stage without a row', () => {

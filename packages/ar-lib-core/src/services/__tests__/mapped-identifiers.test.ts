@@ -258,9 +258,13 @@ describe('prepareMappedIdentifiers', () => {
     await createIdentifierSourceReader(adapter, 'tenant-a')('staff', 'acct-1');
     await createStoredIdentifierLookup(adapter, 'tenant-a')('shibpid', 'https://sp', 'acct-1');
     expect(calls[0][1]).toEqual(['tenant-a', 'staff', 'acct-1']);
-    expect(calls[0][0]).toMatch(/identifier_source_values[\s\S]*account_id = \?/);
+    expect(calls[0][0]).toMatch(
+      /FROM mapped_identifiers[\s\S]*record_kind = 'source_value'[\s\S]*account_id = \?/
+    );
     expect(calls[1][1]).toEqual(['tenant-a', 'shibpid', 'https://sp', 'acct-1']);
-    expect(calls[1][0]).toMatch(/mapped_identifier_values[\s\S]*account_id = \?/);
+    expect(calls[1][0]).toMatch(
+      /FROM mapped_identifiers[\s\S]*record_kind = 'stored_value'[\s\S]*account_id = \?/
+    );
   });
 
   it('makes a migrated identifier with an imported salt, read as bytes, never made up', async () => {

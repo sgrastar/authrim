@@ -136,6 +136,8 @@ import type { Session, SessionData, PARRequestData } from '@authrim/ar-lib-core'
 import type { PublicJWK, JWKS } from '@authrim/ar-lib-core';
 import { isSigningJWK } from '@authrim/ar-lib-core';
 import { safeFetch, safeFetchJson, surfaceRefusal } from '@authrim/ar-lib-core';
+import { refuseClientBeyondSurface } from './authorize-surface';
+import { recordRequiredSidAlias } from './session-client-alias';
 import { validateAuthorizationDetails } from '@authrim/ar-lib-core';
 import {
   admitGrant,
@@ -189,7 +191,7 @@ import {
 } from './end-user-credential-authorize';
 import type { FAPI2MessageSigningConfig } from './fapi-message-signing';
 import { timeAuthRequestDiagnosticOperation } from './request-diagnostics';
-import { computeReleaseCandidates } from './release-candidates';
+import { computeReleaseCandidates, isDisclosureUnavailable } from './release-candidates';
 import { resolveDirectIssuanceRBACClaims } from './authorize-rbac-claims';
 
 const DEFAULT_HANDOFF_ARTIFACT_TTL_SECONDS = 60;
@@ -2876,6 +2878,12 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
       errorUri: validatedErrorUri,
     });
 
+  // A runtime that mounts less than everything refuses a client registered for what it does not
+  // mount, before any state is written: its tokens could not be issued as registered. With no
+  // declared surface (Cloudflare) nothing is refused here.
+  const clientRefusal = refuseClientBeyondSurface(c.env, clientMetadata);
+  if (clientRefusal) return sendError('unauthorized_client', clientRefusal);
+
   if (configuredResponseTypes && !configuredResponseTypes.includes(response_type)) {
     return sendError(
       'unsupported_response_type',
@@ -4500,6 +4508,9 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
         releaseNeedsAsking = releaseApproval === null;
       } catch (error) {
         log.error('Failed to check information release consent', {}, error as Error);
+        if (isDisclosureUnavailable(error)) {
+          return sendError('temporarily_unavailable', 'The information release is unavailable');
+        }
         return sendError('server_error', 'Failed to evaluate information release consent');
       }
     }
@@ -5368,19 +5379,12 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
       // Create ID token with appropriate claims
       // Build base claims for ID token
       // Note: sid (session ID) is required for RP-Initiated Logout per OIDC Session Management 1.0
-      let idTokenClaims: Record<string, unknown> = {
-        iss: issuer,
-        sub,
-        aud: validClientId,
-        auth_time: currentAuthTime,
-        nonce, // Include nonce (required for implicit/hybrid flows)
-        c_hash: cHash,
-        at_hash: atHash,
-        ...(oidcSid && { sid: oidcSid }), // OIDC Session Management: derived RP-specific session identifier
+      let disclosedServerClaims: Record<string, unknown>;
+      try {
         // The server-computed authorization claims (roles, groups, ...): only those the app's
         // Destination Profile lists, so an SAO rule below cannot tell what it does not release
         // (deep copies, as the evaluator edits values in place and the cache holds the originals).
-        ...(await resolveDisclosedServerClaims({
+        disclosedServerClaims = await resolveDisclosedServerClaims({
           env: c.env,
           tenantId,
           clientId: validClientId,
@@ -5391,7 +5395,22 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
             ? { alsoSurfaces: ['userinfo' as const] }
             : {}),
           claims: idTokenRBACClaims,
-        })),
+        });
+      } catch (error) {
+        if (!isDisclosureUnavailable(error)) throw error;
+        log.error('Destination Profile unavailable for the ID token', {}, error as Error);
+        return sendError('temporarily_unavailable', 'The information release is unavailable');
+      }
+      let idTokenClaims: Record<string, unknown> = {
+        iss: issuer,
+        sub,
+        aud: validClientId,
+        auth_time: currentAuthTime,
+        nonce, // Include nonce (required for implicit/hybrid flows)
+        c_hash: cHash,
+        at_hash: atHash,
+        ...(oidcSid && { sid: oidcSid }), // OIDC Session Management: derived RP-specific session identifier
+        ...disclosedServerClaims,
       };
 
       // Add acr claim if acr_values was requested (OIDC Core 2: SHOULD return acr)
@@ -5561,7 +5580,17 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
   // OIDC Session Management: Register session-client association for logout (Implicit/Hybrid flows)
   // This enables frontchannel/backchannel logout to notify the correct RPs
   // For code flow, this is done in the token endpoint; for implicit/hybrid, we do it here
-  if ((includesIdToken || includesToken) && sessionId) {
+  if ((includesIdToken || includesToken) && sessionId && c.env.AUTH_RUNTIME_PORTS) {
+    // With ports the registration (and the sid alias logout resolves) is required: a token whose
+    // session logout cannot find is not returned.
+    const aliasRefusal = await recordRequiredSidAlias(c.env, getTenantIdFromContext(c), {
+      sessionId,
+      clientId: validClientId,
+      oidcSid,
+      ...(idTokenSubject ? { oidcSub: idTokenSubject } : {}),
+    });
+    if (aliasRefusal) return sendError('temporarily_unavailable', aliasRefusal);
+  } else if ((includesIdToken || includesToken) && sessionId) {
     try {
       const tenantId = getTenantIdFromContext(c);
       log.debug('Registering session-client for implicit/hybrid logout', {

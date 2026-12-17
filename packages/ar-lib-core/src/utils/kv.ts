@@ -24,6 +24,7 @@ import { KV_MIN_TTL_SECONDS } from './kv-ttl';
 import { createCompatibilityError } from './errors';
 import { readResponseTextWithLimit } from './url-security';
 import { provesDoCapability } from './do-capability';
+import { RuntimePortUnavailableError } from './runtime-ports';
 import { TOKEN_REVOCATION_SEMANTICS } from '../durable-objects/TokenRevocationStore';
 import { CanonicalRuntimeUserStore } from '../repositories/identity';
 import { resolveWalletClient } from '../vc/wallet-allowlist-read';
@@ -1293,6 +1294,21 @@ export async function deleteClientFromKV(
   }
 }
 
+/** The refusal name when a runtime with ports has no revocation store or it cannot answer. */
+const TOKEN_REVOCATION_PORT = 'token_revocation_state';
+
+/**
+ * The revocation store of a runtime with ports. Its absence is refused by name: such a runtime has
+ * no Durable Object to fall back to.
+ */
+function tokenRevocationPort(
+  env: Env
+): NonNullable<NonNullable<Env['AUTH_RUNTIME_PORTS']>['tokenRevocation']> {
+  const port = env.AUTH_RUNTIME_PORTS?.tokenRevocation;
+  if (!port) throw new RuntimePortUnavailableError(TOKEN_REVOCATION_PORT);
+  return port;
+}
+
 /**
  * Revoke an access token by adding its JTI to the revocation list
  *
@@ -1312,6 +1328,15 @@ export async function revokeToken(
   reason: string | undefined,
   tenantId: string
 ): Promise<void> {
+  if (env.AUTH_RUNTIME_PORTS) {
+    await tokenRevocationPort(env).revoke({
+      tenantId,
+      jti,
+      ttlSeconds: expiresIn,
+      reason: reason || 'Token revoked',
+    });
+    return;
+  }
   if (!env.TOKEN_REVOCATION_STORE) {
     throw new Error('TOKEN_REVOCATION_STORE Durable Object not available');
   }
@@ -1439,6 +1464,19 @@ export async function readTokenRevocationState(
  * @returns Promise<boolean> - True if token is revoked
  */
 export async function isTokenRevoked(env: Env, jti: string, tenantId: string): Promise<boolean> {
+  if (env.AUTH_RUNTIME_PORTS) {
+    // A runtime with ports answers from its revocation store or not at all: a revocation that
+    // cannot be read must not let the token through.
+    const port = tokenRevocationPort(env);
+    try {
+      const revoked: unknown = await port.isRevoked({ tenantId, jti });
+      if (typeof revoked !== 'boolean') throw new Error('Malformed token revocation answer');
+      return revoked;
+    } catch (error) {
+      log.error('Token revocation state unavailable', {}, error as Error);
+      throw new RuntimePortUnavailableError(TOKEN_REVOCATION_PORT);
+    }
+  }
   if (!env.TOKEN_REVOCATION_STORE) {
     log.warn('TOKEN_REVOCATION_STORE binding is not configured; skipping revocation check');
     return false;
