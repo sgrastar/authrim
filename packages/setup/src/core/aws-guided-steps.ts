@@ -85,6 +85,9 @@ export const GUIDED_BLOCKED_GROUPS: Record<string, readonly string[]> = {
     'aws_setup_guided_finalize_inputs_changed',
     'aws_setup_guided_config_changed',
   ],
+  // `adopt-source` found a difference it may not adopt (anything but the source digest and
+  // templates no stage has used).
+  adoptionRefused: ['aws_setup_guided_adoption_inputs_changed'],
   consoleBuild: [CONSOLE_BUILD_MISSING, 'aws_setup_guided_console_start_missing'],
   // `configure` builds the login UI itself, with the environment's values.
   loginUiBuild: [
@@ -268,6 +271,8 @@ export const GUIDED_WEB_BLOCKED_GROUPS: Record<string, readonly string[]> = {
 /** Codes the engine builds with a variable ending (`console_output_missing_<output>`). */
 export const GUIDED_WEB_BLOCKED_PREFIXES: readonly (readonly [string, string])[] = [
   ['aws_setup_guided_console_output_missing_', 'unexpectedAws'],
+  // Every other refusal of `adopt-source`: the environment's files are not as setup left them.
+  ['aws_setup_guided_adoption_', 'localState'],
 ];
 
 /** The wizard's message group of a blocked code: the terminal's group first, then its own. */
