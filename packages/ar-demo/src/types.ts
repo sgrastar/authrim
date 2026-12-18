@@ -40,6 +40,11 @@ export interface Env {
   MAX_ACTIVE_TENANTS?: string | number;
   MAX_STARTS_PER_IP_PER_DAY?: string | number;
   TENANT_TTL_HOURS?: string | number;
+  /**
+   * Optional. When the whole environment was last rebuilt, as an ISO 8601 instant. The start page
+   * says so in UTC. Absent or unreadable: the start page says nothing (never a reason to refuse).
+   */
+  ENVIRONMENT_REBUILT_AT?: string;
   ENVIRONMENT?: string;
   TURNSTILE_SECRET_KEY?: string;
   MACHINE_CLIENT_ID?: string;

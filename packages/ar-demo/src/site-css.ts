@@ -44,6 +44,7 @@ a:focus-visible,button:focus-visible{outline:2px solid var(--accent);outline-off
 .hero h1 span{color:var(--ink-muted);font-weight:420}
 .hero .intro{max-width:31em;margin:0 auto;color:var(--ink-soft);font-size:clamp(.98rem,1.5vw,1.12rem);line-height:1.85;text-wrap:balance}
 .hero h1+.intro{margin-top:1.6rem}
+.hero .rebuilt{max-width:34rem;margin:1rem auto 0;color:var(--ink-muted);font-size:.84rem;line-height:1.7;text-wrap:balance}
 .notices{max-width:34rem;margin:1.5rem auto 0;color:var(--ink-muted);font-size:.88rem;line-height:1.7}
 .notices h2{font-size:.88rem;font-weight:620;color:var(--ink-soft)}
 .notices ul{list-style:none;padding:0;margin-top:.3rem;display:grid;gap:.15rem}

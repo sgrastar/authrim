@@ -69,6 +69,8 @@ export interface Copy extends GateTexts {
    */
   tallyActive: string;
   tallyCreated: string;
+  /** The start page's line about the last rebuild; `when` is "YYYY-MM-DD HH:mm" (UTC, no zone). */
+  rebuilt: (when: string) => string;
   /** The line above the link for a tenant that already exists. */
   adminLead: string;
   /** The link into the admin console's sign-in. */
@@ -133,6 +135,8 @@ export const COPY: Record<Lang, Copy> = {
     startChecking: '確認しています…',
     tallyActive: p('使用中の|枠'),
     tallyCreated: p('これまでに|作られた|テナント'),
+    rebuilt: (when) =>
+      p(`${when} UTC に|環境を|再構築しました。|これまでの|環境は|削除されました。`),
     adminLead: p('すでに|作成済みの|テナントの|管理画面は|こちらから'),
     adminConsole: 'Admin Console へ',
     gateTitle: p('デモ環境を|準備しています'),
@@ -206,6 +210,8 @@ export const COPY: Record<Lang, Copy> = {
     startChecking: 'Checking…',
     tallyActive: 'Demo slots in use',
     tallyCreated: 'Tenants created so far',
+    rebuilt: (when) =>
+      `The environment was rebuilt at ${when} UTC. The previous environment has been deleted.`,
     adminLead: 'To open the admin console of a tenant you have already created, go here',
     adminConsole: 'Go to the Admin Console',
     gateTitle: 'Preparing your demo environment',
@@ -269,6 +275,8 @@ export const COPY: Record<Lang, Copy> = {
     startChecking: 'Wird geprüft…',
     tallyActive: 'Belegte Demo-Plätze',
     tallyCreated: 'Bisher angelegte Tenants',
+    rebuilt: (when) =>
+      `Die Umgebung wurde am ${when} UTC neu aufgebaut. Die bisherige Umgebung wurde gelöscht.`,
     adminLead: 'Zur Verwaltungsoberfläche eines bereits angelegten Tenants geht es hier',
     adminConsole: 'Zur Admin Console',
     gateTitle: 'Deine Demo-Umgebung wird vorbereitet',
@@ -335,6 +343,7 @@ export const COPY: Record<Lang, Copy> = {
     startChecking: 'جارٍ التحقق…',
     tallyActive: 'الأماكن المشغولة الآن',
     tallyCreated: 'المستأجرون المُنشَؤون حتى الآن',
+    rebuilt: (when) => `أُعيد بناء البيئة في ${when} UTC. وقد حُذفت البيئة السابقة.`,
     adminLead: 'للدخول إلى لوحة إدارة مستأجر أنشأتَه من قبل، تفضّل من هنا',
     adminConsole: 'إلى Admin Console',
     gateTitle: 'جارٍ تجهيز البيئة التجريبية',
