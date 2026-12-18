@@ -183,6 +183,7 @@ const completion = {
 	reauth_verifyWithPasskey: 'Mit Passkey bestätigen',
 	reauth_verifyWithEmailCode: 'Per E-Mail bestätigen',
 	reauth_verifyWithTotp: 'Mit Authenticator-App bestätigen',
+	reauth_useAnotherAccount: 'Anderes Konto verwenden',
 	callback_title: 'Anmeldung läuft',
 	callback_processing: 'Authentifizierung wird verarbeitet...',
 	callback_pleaseWait: 'Bitte warten Sie, während wir Ihre Anmeldung abschließen.',

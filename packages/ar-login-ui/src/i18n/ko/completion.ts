@@ -173,6 +173,7 @@ const completion = {
 	reauth_verifyWithPasskey: 'Passkey로 확인',
 	reauth_verifyWithEmailCode: '이메일 코드로 확인',
 	reauth_verifyWithTotp: '인증 앱으로 확인',
+	reauth_useAnotherAccount: '다른 계정 사용',
 	callback_title: '로그인 중',
 	callback_processing: '인증 처리 중...',
 	callback_pleaseWait: '로그인을 완료하는 동안 잠시 기다려 주세요.',

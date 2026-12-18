@@ -9,6 +9,7 @@
 	import { loginUiDisplayError, messageForCaughtError } from '#lib/errors/display-error.js';
 	import { messageForRateLimitError } from '#lib/errors/sdk-error-mapper.js';
 	import { isValidRedirectUrl } from '#lib/utils/url-validation.js';
+	import { auth } from '#lib/stores/auth.js';
 	import {
 		fetchAuthenticationMethods,
 		isHumanVerificationUnavailableFor
@@ -34,6 +35,7 @@
 	// Required by the tenant but the provider cannot verify: kept apart from `error`, which actions clear.
 	let humanVerificationUnavailable = $state(false);
 	let challengeId = $state('');
+	let switchingAccount = $state(false);
 
 	// Challenge data
 	let challengeData = $state<ChallengeData | null>(null);
@@ -345,6 +347,25 @@
 		}
 	}
 
+	// "Use another account": sign the session out, then resume the same authorization request, which
+	// now meets a signed-out browser and shows the ordinary sign-in screen (with sign-up if offered).
+	// The URL comes only from the server's challenge answer and is checked again here.
+	async function handleUseAnotherAccount() {
+		const restartUrl = challengeData?.restart_authorization_url;
+		if (switchingAccount || authActionLoading || !restartUrl || !isValidRedirectUrl(restartUrl)) {
+			return;
+		}
+		error = '';
+		switchingAccount = true;
+		try {
+			await auth.logout();
+			window.location.href = restartUrl;
+		} catch (err) {
+			error = messageForCaughtError(err, $LL.error_unknown());
+			switchingAccount = false;
+		}
+	}
+
 	function handleTotpKeyPress(event: KeyboardEvent) {
 		if (event.key !== 'Enter') return;
 		event.preventDefault();
@@ -387,5 +408,10 @@
 		onTotpVerify={handleTotpVerify}
 		onTotpKeyPress={handleTotpKeyPress}
 		onDismissError={() => (error = '')}
+		{switchingAccount}
+		onUseAnotherAccount={challengeData?.restart_authorization_url &&
+		isValidRedirectUrl(challengeData.restart_authorization_url)
+			? handleUseAnotherAccount
+			: undefined}
 	/>
 </AuthPageShell>

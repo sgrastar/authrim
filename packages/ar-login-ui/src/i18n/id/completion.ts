@@ -177,6 +177,7 @@ const completion = {
 	reauth_verifyWithPasskey: 'Verifikasi dengan Passkey',
 	reauth_verifyWithEmailCode: 'Verifikasi dengan kode email',
 	reauth_verifyWithTotp: 'Verifikasi dengan autentikator',
+	reauth_useAnotherAccount: 'Gunakan akun lain',
 	callback_title: 'Sedang masuk',
 	callback_processing: 'Memproses autentikasi...',
 	callback_pleaseWait: 'Harap tunggu sementara kami menyelesaikan proses masuk Anda.',

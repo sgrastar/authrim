@@ -114,3 +114,15 @@
 >
 	{#snippet template(args)}{@render page(args)}{/snippet}
 </Story>
+
+<Story
+	name="Use another account"
+	args={{
+		challengeData: challenge,
+		onUseAnotherAccount: fn(),
+		showPasskey: true,
+		emailCodeEnabled: true
+	}}
+>
+	{#snippet template(args)}{@render page(args)}{/snippet}
+</Story>

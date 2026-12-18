@@ -541,6 +541,7 @@ const en = {
 	reauth_verifyWithPasskey: 'Verify with passkey',
 	reauth_verifyWithEmailCode: 'Verify with email code',
 	reauth_verifyWithTotp: 'Verify with authenticator app',
+	reauth_useAnotherAccount: 'Use another account',
 
 	callback_title: 'Signing in',
 	callback_processing: 'Processing authentication...',

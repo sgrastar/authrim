@@ -544,6 +544,7 @@ const ja = {
 	reauth_verifyWithPasskey: 'Passkeyで確認',
 	reauth_verifyWithEmailCode: 'メールコードで確認',
 	reauth_verifyWithTotp: '認証アプリで確認',
+	reauth_useAnotherAccount: '別のアカウントを使用',
 
 	callback_title: 'ログイン中',
 	callback_processing: '認証を処理しています...',
