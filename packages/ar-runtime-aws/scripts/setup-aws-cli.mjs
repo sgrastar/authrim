@@ -43,6 +43,9 @@ const OPERATIONS = new Set([
   'acm/list-certificates',
   'acm/list-tags-for-certificate',
 ]);
+/** Total attempts for a read-only request that fails for an unrecognised reason, and the waits. */
+const READ_ATTEMPTS = 3;
+const READ_RETRY_DELAYS_MS = [1000, 3000];
 const MUTATIONS = new Set([
   'cloudformation/create-change-set',
   'cloudformation/execute-change-set',
@@ -597,16 +600,31 @@ export function createAwsSetupCli({ region, profile, credentials, scope }, depen
       });
     }
   };
+  const sleep = dependencies.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
   return async (service, action, input, files) => {
-    let sent = false;
-    try {
-      return await transport(service, action, input, files, () => {
-        sent = true;
-      });
-    } catch (error) {
-      // Everything thrown before the CLI process started: nothing reached AWS.
-      if (!sent && error instanceof AwsSetupError) error.notSent = true;
-      throw error;
+    const operation = `${service}/${action}`;
+    for (let attempt = 1; ; attempt += 1) {
+      let sent = false;
+      try {
+        return await transport(service, action, input, files, () => {
+          sent = true;
+        });
+      } catch (error) {
+        // Everything thrown before the CLI process started: nothing reached AWS.
+        if (!sent && error instanceof AwsSetupError) error.notSent = true;
+        // A read that failed for no recognised reason is asked again (a poll during a long wait
+        // must not end the run for one dropped request). A change is never repeated, and every
+        // recognised failure (login, access, not found, ...) is final. An interrupt is raised by
+        // `beforeSend` on the next attempt, so it ends the loop instead of sending again.
+        if (
+          attempt >= READ_ATTEMPTS ||
+          !(error instanceof AwsSetupError) ||
+          error.code !== 'aws_setup_request_failed' ||
+          MUTATIONS.has(operation)
+        )
+          throw error;
+        await sleep(READ_RETRY_DELAYS_MS[attempt - 1]);
+      }
     }
   };
 }
