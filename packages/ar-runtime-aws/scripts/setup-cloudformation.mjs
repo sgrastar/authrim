@@ -7,6 +7,14 @@ const fail = (code) => {
 const complete = (status) =>
   ['CREATE_COMPLETE', 'UPDATE_COMPLETE', 'IMPORT_COMPLETE'].includes(status);
 const pending = (status) => typeof status === 'string' && status.endsWith('_IN_PROGRESS');
+/** How often one stage sends its stack again after AWS failed on its own side. */
+export const STACK_RETRY_LIMIT = 2;
+// The reasons CloudFormation gives for a failure that is the service's, not the template's: the
+// resource handler's own class of error, an HTTP 5xx from the service, or throttling.
+const TRANSIENT_REASON =
+  /HandlerErrorCode: (?:ServiceInternalError|InternalFailure|Throttling|NetworkFailure)\b|Status Code: 5\d\d\b|Rate exceeded/u;
+// What CloudFormation writes on the resources it stopped because another one failed.
+const CANCELLED_REASON = /^Resource (?:creation|update) cancelled$/u;
 
 export async function assertSetupIdentity(aws, expected, target) {
   const identity = await aws('sts', 'get-caller-identity');
@@ -25,7 +33,11 @@ export async function assertSetupIdentity(aws, expected, target) {
   return { accountId: target.accountId, principalArn: expected.principalArn };
 }
 
-export function validateSetupChanges(changes, body) {
+/**
+ * `replaceable`: logical ids whose creation failed, so nothing of theirs is in use. Only for those
+ * may a change replace the resource (how CloudFormation words creating a failed one again).
+ */
+export function validateSetupChanges(changes, body, replaceable = new Set()) {
   const resources = body.split('\nResources:\n')[1]?.split(/\n[A-Za-z][A-Za-z0-9]*:/u)[0];
   if (!resources || !Array.isArray(changes)) fail('change_set_invalid');
   const allowed = new Map(
@@ -42,7 +54,9 @@ export function validateSetupChanges(changes, body) {
       !resource ||
       allowed.get(resource.LogicalResourceId) !== resource.ResourceType ||
       !['Add', 'Modify'].includes(resource.Action) ||
-      (resource.Action === 'Modify' && resource.Replacement !== 'False')
+      (resource.Action === 'Modify' &&
+        resource.Replacement !== 'False' &&
+        !(resource.Replacement === 'True' && replaceable.has(resource.LogicalResourceId)))
     )
       fail('destructive_or_unknown_change');
   }
@@ -76,7 +90,64 @@ async function stackOrMissing(aws, name) {
   }
 }
 
-/** One bounded observation per call. Resume reconciles the same named change set; never deletes or rolls back. */
+/**
+ * Sends a failed stack again when the failure was AWS's own. A stack is created with rollback
+ * disabled, so what it did create is still there, and an UPDATE change set with the same template
+ * and parameters makes CloudFormation create only what failed. Allowed only when the stack stopped
+ * in CREATE_FAILED or UPDATE_FAILED, every failed resource names a transient reason (or was only
+ * cancelled because another failed), and the stage has not used up its retries. The record then
+ * names a new change set (the old one is spent) and returns to `preparing`. Anything else is left
+ * for a person: returns false and changes nothing.
+ */
+async function retryFailedStack({ aws, state, stage, record, stack, inputHash, save }) {
+  if (!['CREATE_FAILED', 'UPDATE_FAILED'].includes(stack.StackStatus)) return false;
+  const retries = record.retries ?? 0;
+  if (!Number.isSafeInteger(retries) || retries < 0 || retries >= STACK_RETRY_LIMIT) return false;
+  let listed;
+  try {
+    listed = await aws('cloudformation', 'list-stack-resources', { StackName: stack.StackId });
+  } catch (error) {
+    // A role that may not list the stack's resources keeps the answer it had before.
+    if (error.code === 'aws_setup_access_denied') return false;
+    throw error;
+  }
+  if (listed.NextToken || !Array.isArray(listed.StackResourceSummaries)) return false;
+  const failed = listed.StackResourceSummaries.filter(
+    (item) => typeof item.ResourceStatus === 'string' && item.ResourceStatus.endsWith('_FAILED')
+  );
+  const reason = (item) =>
+    typeof item.ResourceStatusReason === 'string' ? item.ResourceStatusReason : '';
+  if (
+    !failed.some((item) => TRANSIENT_REASON.test(reason(item))) ||
+    !failed.every(
+      (item) =>
+        typeof item.LogicalResourceId === 'string' &&
+        (TRANSIENT_REASON.test(reason(item)) || CANCELLED_REASON.test(reason(item)))
+    )
+  )
+    return false;
+  const requestId = setupDigest(
+    `${state.operationId}:${stage}:${inputHash}:retry:${retries + 1}`
+  ).slice(0, 48);
+  record.status = 'preparing';
+  record.retries = retries + 1;
+  record.requestId = requestId;
+  record.changeSetName = `authrim-${stage}-${requestId}`;
+  record.changeSetType = 'UPDATE';
+  record.stackId = stack.StackId;
+  record.replaceable = failed
+    .filter((item) => item.ResourceStatus === 'CREATE_FAILED')
+    .map((item) => item.LogicalResourceId)
+    .sort();
+  delete record.changeSetId;
+  await save();
+  return true;
+}
+
+/**
+ * One bounded observation per call. Resume reconciles the same named change set; never deletes or
+ * rolls back. A stack AWS failed on its own side is sent again (see retryFailedStack).
+ */
 export async function executeSetupStack({
   aws,
   state,
@@ -120,7 +191,12 @@ export async function executeSetupStack({
     // created for that record, and its change-set name comes from the old input hash, so no later
     // run can execute it: dropping the record and starting again with the new inputs is safe.
     // Any other case (change set found, other status, id recorded, other error) stays refused.
-    if (record.status !== 'preparing' || record.changeSetId !== undefined)
+    // A record that is retrying a failed stack is not such a case: its stack exists.
+    if (
+      record.status !== 'preparing' ||
+      record.changeSetId !== undefined ||
+      record.retries !== undefined
+    )
       fail('stage_inputs_changed');
     try {
       await aws('cloudformation', 'describe-change-set', {
@@ -180,6 +256,7 @@ export async function executeSetupStack({
   }
   if (stack && record.stackId && stack.StackId !== record.stackId) fail('stack_identity_changed');
   let change;
+  let executionFailed = false;
   try {
     change = await aws('cloudformation', 'describe-change-set', {
       StackName: record.stackId ?? spec.name,
@@ -233,7 +310,11 @@ export async function executeSetupStack({
       fail('change_set_failed');
   } else {
     if (change.Status !== 'CREATE_COMPLETE') fail('change_set_failed');
-    validateSetupChanges(change.Changes, body);
+    validateSetupChanges(
+      change.Changes,
+      body,
+      new Set(Array.isArray(record.replaceable) ? record.replaceable : [])
+    );
     const actualParameters = Object.fromEntries(
       (change.Parameters ?? []).map((p) => [p.ParameterKey, p.ParameterValue])
     );
@@ -271,13 +352,20 @@ export async function executeSetupStack({
       }
       return { ...record, status: 'inProgress' };
     }
-    if (!['EXECUTE_IN_PROGRESS', 'EXECUTE_COMPLETE'].includes(change.ExecutionStatus))
+    // A failed execution is judged on the stack below: it may be one that can be sent again.
+    if (change.ExecutionStatus === 'EXECUTE_FAILED') executionFailed = true;
+    else if (!['EXECUTE_IN_PROGRESS', 'EXECUTE_COMPLETE'].includes(change.ExecutionStatus))
       fail('change_set_execution_failed');
   }
   stack = await stackOrMissing(aws, record.stackId);
   if (!stack) fail('stack_missing');
   if (pending(stack.StackStatus)) return { ...record, status: 'inProgress' };
-  if (!complete(stack.StackStatus)) fail('stack_failed_requires_review');
+  if (!complete(stack.StackStatus)) {
+    if (await retryFailedStack({ aws, state, stage, record, stack, inputHash, save }))
+      return { ...record, status: 'inProgress' };
+    fail(executionFailed ? 'change_set_execution_failed' : 'stack_failed_requires_review');
+  }
+  if (executionFailed) fail('change_set_execution_failed');
   if (roleArn && stack.RoleARN !== roleArn) fail('stack_role_changed');
   const deployed = await aws('cloudformation', 'get-template', {
     StackName: record.stackId,

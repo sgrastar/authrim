@@ -10,7 +10,12 @@
  *                   its static files, DNS, readiness); its `.assets` directory holds the packaged
  *                   console;
  * - `guided.json`   the guided steps' own record (input secret location, console host domain and
- *                   certificates, signing keys, issue, close, finalize), public values only.
+ *                   certificates, signing keys, issue, close, finalize), public values only;
+ * - `adoptions.json`  every source adoption (`adopt-source`): when, the plan digests before and
+ *                   after, the source digests and the templates whose pin changed (digests only);
+ *                   `adoption-pending.json` exists only while an adoption is being written, and
+ *                   `plan.<digest>.json` / `plan-2.<digest>.json` keep each plan an adoption
+ *                   replaced (see setup-guided-adopt-source.mjs).
  *
  * No file here ever holds a secret value, a setup token or operator credentials, not even for a
  * moment: the generated secret values go to `create-secret` on the AWS CLI's stdin (an interrupt
@@ -40,6 +45,8 @@ export function guidedPaths(root, name) {
     state2: join(directory, 'state-2.json'),
     guided: join(directory, 'guided.json'),
     console: join(directory, 'console-state.json'),
+    adoptions: join(directory, 'adoptions.json'),
+    adoptionPending: join(directory, 'adoption-pending.json'),
   };
 }
 
