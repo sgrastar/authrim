@@ -15,7 +15,7 @@
  *
  * "Used" is read from the state files, conservatively: a template is used when any stage that
  * deploys it has a record in its state file, unless that record is still `preparing` without a
- * change-set id (executeSetupStack restarts exactly such a record with new inputs, once AWS
+ * change-set id and is not retrying a failed stack (executeSetupStack restarts exactly such a record with new inputs, once AWS
  * confirms its change set does not exist). A template id this module cannot map to its stages is
  * always used. The stages that deploy each template (`STAGE_TEMPLATES`) are those of
  * setup-executor.mjs (`stack(stage, kind, ...)`, recorded in `state.json` / `state-2.json`) and of
@@ -127,7 +127,12 @@ function templateUsed(id, config, states) {
   if (!Object.hasOwn(mapping.executor, id) && !Object.hasOwn(mapping.console, id)) return true;
   const started = (record) =>
     record !== undefined &&
-    !(plain(record) && record.status === 'preparing' && record.changeSetId === undefined);
+    !(
+      plain(record) &&
+      record.status === 'preparing' &&
+      record.changeSetId === undefined &&
+      record.retries === undefined
+    );
   return STATES.some(({ key, kind }) => {
     const state = states[key];
     const stages = Object.hasOwn(mapping[kind], id) ? mapping[kind][id] : [];
