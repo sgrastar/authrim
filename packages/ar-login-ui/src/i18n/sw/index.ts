@@ -528,6 +528,7 @@ const translation = {
 	reauth_verifyWithPasskey: 'Thibitisha kwa Passkey',
 	reauth_verifyWithEmailCode: 'Thibitisha kwa msimbo wa barua pepe',
 	reauth_verifyWithTotp: 'Thibitisha kwa programu ya 2FA',
+	reauth_useAnotherAccount: 'Tumia akaunti nyingine',
 	callback_title: 'Inaingia',
 	callback_processing: 'Kusindika uthibitisho...',
 	callback_pleaseWait: 'Tafadhali subiri tunapokamilisha kuingia kwako.',

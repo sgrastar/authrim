@@ -164,6 +164,7 @@ const completion = {
 	reauth_verifyWithPasskey: '使用 Passkey 验证',
 	reauth_verifyWithEmailCode: '使用电子邮件验证码验证',
 	reauth_verifyWithTotp: '使用身份验证器应用验证',
+	reauth_useAnotherAccount: '使用其他账户',
 	callback_title: '正在登录',
 	callback_processing: '正在处理身份验证...',
 	callback_pleaseWait: '请稍候，我们正在完成登录。',

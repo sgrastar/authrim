@@ -174,5 +174,12 @@
 				<button type="submit">{data.text.another}</button>
 			</form>
 		{/if}
+		{#if data.canSwitchAccount}
+			<!-- Use another account: the session is signed out and the request starts over. -->
+			<form method="post" action={actionOf(data.search, 'reauth_switch')}>
+				{@render hidden(data.txnId, data.csrfToken, data.op)}
+				<button type="submit">{data.text.useAnotherAccount}</button>
+			</form>
+		{/if}
 	</LiteShell>
 {/if}

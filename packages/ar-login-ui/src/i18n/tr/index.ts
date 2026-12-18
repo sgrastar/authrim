@@ -529,6 +529,7 @@ const translation = {
 	reauth_verifyWithPasskey: 'Geçiş anahtarıyla doğrula',
 	reauth_verifyWithEmailCode: 'E-posta koduyla doğrula',
 	reauth_verifyWithTotp: 'Doğrulama uygulaması ile doğrulama',
+	reauth_useAnotherAccount: 'Başka bir hesap kullan',
 	callback_title: 'Giriş yapılıyor',
 	callback_processing: 'Kimlik doğrulama işlemi...',
 	callback_pleaseWait: 'Giriş işleminiz tamamlanırken lütfen bekleyin.',

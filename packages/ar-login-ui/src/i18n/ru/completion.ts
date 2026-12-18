@@ -181,6 +181,7 @@ const completion = {
 	reauth_verifyWithPasskey: 'Подтвердить с помощью Passkey',
 	reauth_verifyWithEmailCode: 'Подтвердить кодом из письма',
 	reauth_verifyWithTotp: 'Подтвердить через приложение',
+	reauth_useAnotherAccount: 'Использовать другую учётную запись',
 	callback_title: 'Выполняется вход',
 	callback_processing: 'Обработка аутентификации...',
 	callback_pleaseWait: 'Подождите, пока мы завершим вход.',

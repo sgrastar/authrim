@@ -511,6 +511,7 @@ const th = createTranslation({
 	reauth_verifyWithPasskey: 'ยืนยันด้วยพาสคีย์',
 	reauth_verifyWithEmailCode: 'ยืนยันด้วยรหัสทางอีเมล',
 	reauth_verifyWithTotp: 'ยืนยันด้วยแอปยืนยันตัวตน',
+	reauth_useAnotherAccount: 'ใช้บัญชีอื่น',
 	callback_title: 'กำลังเข้าสู่ระบบ',
 	callback_processing: 'กำลังประมวลผลการยืนยันตัวตน...',
 	callback_pleaseWait: 'โปรดรอขณะที่เราดำเนินการเข้าสู่ระบบให้เสร็จ',

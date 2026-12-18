@@ -528,6 +528,7 @@ const translation = {
 	reauth_verifyWithPasskey: 'Potwierdź kluczem dostępu',
 	reauth_verifyWithEmailCode: 'Potwierdź kodem e-mail',
 	reauth_verifyWithTotp: 'Potwierdź w aplikacji 2FA',
+	reauth_useAnotherAccount: 'Użyj innego konta',
 	callback_title: 'Logowanie',
 	callback_processing: 'Przetwarzanie uwierzytelniania...',
 	callback_pleaseWait: 'Proszę poczekać, aż zakończymy twoje logowanie.',
