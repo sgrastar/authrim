@@ -13,6 +13,7 @@
  */
 import type { AccountLifecycleAudit } from '@authrim/ar-lib-core';
 import {
+  emitEndUserCredentialReevaluateEvent,
   invalidateSubjectRBACCache,
   invalidateUserCache,
   type DatabaseAdapter,
@@ -95,6 +96,15 @@ export async function removeRoleAssignment(
   );
   const outcome = (result.rowsAffected ?? 0) > 0 ? 'removed' : 'already_removed';
   await dropAccessCaches(context, input.userId);
+  // The identity credential the user holds may rest on this role. This removal does not go
+  // through RoleAssignmentStore, so the re-evaluation is asked for here; also on a retry of a
+  // removal whose row is already gone, because the first attempt may have stopped before this
+  // line. It never fails the removal: a lost event is covered by the daily re-check.
+  await emitEndUserCredentialReevaluateEvent(context.env, {
+    tenantId: context.tenantId,
+    userId: input.userId,
+    cause: 'role',
+  });
   await context.audit(
     'role_assignment.removed',
     'role_assignment',
