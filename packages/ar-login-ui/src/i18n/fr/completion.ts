@@ -183,6 +183,7 @@ const completion = {
 	reauth_verifyWithPasskey: 'Vérifier avec une Passkey',
 	reauth_verifyWithEmailCode: 'Vérifier par e-mail',
 	reauth_verifyWithTotp: 'Vérifier avec l’application',
+	reauth_useAnotherAccount: 'Utiliser un autre compte',
 	callback_title: 'Connexion en cours',
 	callback_processing: 'Traitement de l’authentification...',
 	callback_pleaseWait: 'Veuillez patienter pendant la connexion.',

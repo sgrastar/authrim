@@ -529,6 +529,7 @@ const vi = createTranslation({
 	reauth_verifyWithPasskey: 'Xác minh bằng khoá truy cập',
 	reauth_verifyWithEmailCode: 'Xác minh bằng mã email',
 	reauth_verifyWithTotp: 'Xác minh bằng ứng dụng xác thực',
+	reauth_useAnotherAccount: 'Dùng tài khoản khác',
 	callback_title: 'Đang đăng nhập',
 	callback_processing: 'Đang xử lý xác thực...',
 	callback_pleaseWait: 'Vui lòng chờ trong khi chúng tôi hoàn tất đăng nhập.',

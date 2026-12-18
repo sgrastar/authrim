@@ -180,6 +180,7 @@ const completion = {
 	reauth_verifyWithPasskey: 'Verificar com Passkey',
 	reauth_verifyWithEmailCode: 'Verificar com código por e-mail',
 	reauth_verifyWithTotp: 'Verificar com app autenticador',
+	reauth_useAnotherAccount: 'Usar outra conta',
 	callback_title: 'Entrando',
 	callback_processing: 'Processando autenticação...',
 	callback_pleaseWait: 'Aguarde enquanto concluímos seu login.',

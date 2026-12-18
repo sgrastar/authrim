@@ -472,4 +472,66 @@ describe('the lite re-authentication page', () => {
 		await post('reauth_back', { target: 'attempt-1' }).catch(done);
 		expect(store.txn.data.reauthCode).toBeUndefined();
 	});
+
+	describe('use another account', () => {
+		const RESTART =
+			'https://id.example/authorize?client_id=client-1&request_uri=urn%3Aietf%3Aparams%3Aoauth%3Arequest_uri%3Aabc';
+		const withRestart = () => {
+			routes['/auth/login-challenge'] = () =>
+				json({
+					challenge_id: CHALLENGE,
+					client: { client_id: 'client-1', client_name: 'App' },
+					restart_authorization_url: RESTART
+				});
+			routes['/api/v1/auth/direct/logout'] = () =>
+				json({ success: true }, 200, {
+					'Set-Cookie': 'authrim_session=; Path=/; Max-Age=0; HttpOnly; Secure'
+				});
+		};
+
+		it('is offered only when ar-auth gives the restart URL', async () => {
+			expect(await view()).toMatchObject({ canSwitchAccount: false });
+			withRestart();
+			expect(await view()).toMatchObject({ canSwitchAccount: true });
+		});
+
+		it('gives up the transaction, signs out and sends the browser to the restart URL', async () => {
+			withRestart();
+			await view();
+			await expect(post('reauth_switch')).rejects.toMatchObject({
+				status: 303,
+				location: RESTART
+			});
+			expect(store.txn.state).toBe('abandoned');
+			expect(paths()).toContain('/api/v1/auth/direct/logout');
+		});
+
+		it('takes the URL from ar-auth, never from the form', async () => {
+			withRestart();
+			await view();
+			await expect(
+				post('reauth_switch', { restart_authorization_url: 'https://evil.example/' })
+			).rejects.toMatchObject({ status: 303, location: RESTART });
+		});
+
+		it('signs nobody out when the restart URL is unavailable', async () => {
+			await view();
+			await expect(post('reauth_switch')).resolves.toMatchObject({
+				status: 409,
+				data: { restart: true }
+			});
+			expect(paths()).not.toContain('/api/v1/auth/direct/logout');
+			expect(store.txn.state).not.toBe('abandoned');
+		});
+
+		it('stays on the page when the sign-out fails', async () => {
+			withRestart();
+			routes['/api/v1/auth/direct/logout'] = () => json({ error: 'server_error' }, 500);
+			await view();
+			await expect(post('reauth_switch')).resolves.toMatchObject({
+				status: 503,
+				data: { error: 'retry' }
+			});
+		});
+	});
 });

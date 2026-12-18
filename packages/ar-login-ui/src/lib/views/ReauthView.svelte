@@ -17,6 +17,8 @@
 		};
 		max_age?: number;
 		login_hint?: string;
+		/** Present only when the request can be resumed by a signed-out browser. */
+		restart_authorization_url?: string;
 	}
 </script>
 
@@ -65,6 +67,10 @@
 		onTotpVerify?: () => void;
 		onTotpKeyPress?: (event: KeyboardEvent) => void;
 		onDismissError?: () => void;
+		/** Signs the session out and resumes the request; given only when that is possible. */
+		onUseAnotherAccount?: () => void;
+		/** The sign-out is in progress. */
+		switchingAccount?: boolean;
 	};
 
 	let {
@@ -96,7 +102,9 @@
 		onTotpStart,
 		onTotpVerify,
 		onTotpKeyPress,
-		onDismissError
+		onDismissError,
+		onUseAnotherAccount,
+		switchingAccount = false
 	}: Props = $props();
 </script>
 
@@ -267,6 +275,20 @@
 				<div class="i-ph-device-mobile h-5 w-5"></div>
 				{totpCodeRequested ? $LL.login_totpVerify() : $LL.reauth_verifyWithTotp()}
 			</Button>
+		{/if}
+
+		{#if onUseAnotherAccount}
+			<div class="text-center mt-4">
+				<button
+					type="button"
+					onclick={onUseAnotherAccount}
+					disabled={authActionLoading || switchingAccount}
+					class="text-sm"
+					style="color: var(--primary); background: none; border: none; cursor: pointer; padding: 0;"
+				>
+					{$LL.reauth_useAnotherAccount()}
+				</button>
+			</div>
 		{/if}
 	</Card>
 {/if}

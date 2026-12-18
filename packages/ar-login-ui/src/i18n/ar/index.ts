@@ -503,6 +503,7 @@ const ar = createTranslation({
 	reauth_verifyWithPasskey: 'التحقق باستخدام مفتاح مرور',
 	reauth_verifyWithEmailCode: 'التحقق باستخدام رمز البريد الإلكتروني',
 	reauth_verifyWithTotp: 'التحقق باستخدام تطبيق المصادقة',
+	reauth_useAnotherAccount: 'استخدام حساب آخر',
 	callback_title: 'جارٍ تسجيل الدخول',
 	callback_processing: 'جارٍ معالجة المصادقة...',
 	callback_pleaseWait: 'يرجى الانتظار حتى نكمل تسجيل دخولك.',

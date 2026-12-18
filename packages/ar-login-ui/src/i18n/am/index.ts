@@ -490,6 +490,7 @@ const translation = {
 	reauth_verifyWithPasskey: 'በ Passkey አማካኝነት ያረጋግጡ',
 	reauth_verifyWithEmailCode: 'በኢሜይል ኮድ ያረጋግጡ',
 	reauth_verifyWithTotp: 'በማረጋገጫ መተግበሪያ አማካኝነት ያረጋግጡ',
+	reauth_useAnotherAccount: 'ሌላ መለያ ይጠቀሙ',
 	callback_title: 'በመግባት ላይ',
 	callback_processing: 'የማረጋገጫ ማቀነባበሪያ...',
 	callback_pleaseWait: 'እባክዎን ምዝገባዎን እስከምናጠናቅቅ ድረስ ይጠብቁ።',

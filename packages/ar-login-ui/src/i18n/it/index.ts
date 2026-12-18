@@ -530,6 +530,7 @@ const it = createTranslation({
 	reauth_verifyWithPasskey: 'Verifica con una passkey',
 	reauth_verifyWithEmailCode: 'Verifica con un codice email',
 	reauth_verifyWithTotp: 'Verifica con l’app di autenticazione',
+	reauth_useAnotherAccount: 'Usa un altro account',
 	callback_title: 'Accesso in corso',
 	callback_processing: 'Elaborazione dell’autenticazione...',
 	callback_pleaseWait: 'Attendi mentre completiamo l’accesso.',

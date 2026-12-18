@@ -1760,6 +1760,11 @@ interface LoginChallengeData {
 	web_origin_registry?: {
 		origins: LoginChallengeWebOrigin[];
 	};
+	/**
+	 * Re-authentication of a PAR request only: the same-issuer authorization URL that resumes the
+	 * request once the session is gone ("Use another account").
+	 */
+	restart_authorization_url?: string;
 }
 
 /**

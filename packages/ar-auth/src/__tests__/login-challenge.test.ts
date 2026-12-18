@@ -77,7 +77,7 @@ describe('login challenge metadata contract', () => {
     const { loginChallengeGetHandler } = await import('../login-challenge');
 
     const response = await loginChallengeGetHandler(createContext() as never);
-    const body = (await response.json()) as Record<string, unknown>;
+    const body = await response.json<Record<string, unknown>>();
 
     expect(response.status).toBe(200);
     expect(body).toMatchObject({
@@ -142,6 +142,53 @@ describe('login challenge metadata contract', () => {
     expect(text).not.toContain('person@example.com');
   });
 
+  describe('restart_authorization_url ("Use another account")', () => {
+    const baseMetadata = {
+      client_id: 'rp_web',
+      redirect_uri: 'https://app.example.com/callback',
+      issuer: 'https://issuer.example.com',
+      par_request_uri: 'urn:ietf:params:oauth:request_uri:abc123',
+    };
+
+    async function readBody(type: string, metadata: Record<string, unknown>) {
+      challengeStore.getChallengeRpc.mockResolvedValue({
+        id: 'challenge_123',
+        type,
+        userId: 'user_123',
+        metadata,
+      });
+      const { loginChallengeGetHandler } = await import('../login-challenge');
+      const response = await loginChallengeGetHandler(createContext() as never);
+      expect(response.status).toBe(200);
+      return await response.json<Record<string, unknown>>();
+    }
+
+    it('is present for the re-authentication of a PAR request', async () => {
+      const body = await readBody('reauth', baseMetadata);
+      expect(body.restart_authorization_url).toBe(
+        'https://issuer.example.com/authorize?client_id=rp_web&request_uri=urn%3Aietf%3Aparams%3Aoauth%3Arequest_uri%3Aabc123'
+      );
+    });
+
+    it('is absent for a login challenge', async () => {
+      const body = await readBody('login', baseMetadata);
+      expect(body).not.toHaveProperty('restart_authorization_url');
+    });
+
+    it('is absent when the request was not pushed', async () => {
+      const body = await readBody('reauth', { ...baseMetadata, par_request_uri: undefined });
+      expect(body).not.toHaveProperty('restart_authorization_url');
+    });
+
+    it('is absent for an assurance step-up', async () => {
+      const body = await readBody('reauth', {
+        ...baseMetadata,
+        assurance_step_up: { required_aal: 'aal2', issued_at: 1 },
+      });
+      expect(body).not.toHaveProperty('restart_authorization_url');
+    });
+  });
+
   it('maps token sessions to DPoP handoff when explicit metadata is absent', async () => {
     challengeStore.getChallengeRpc.mockResolvedValue({
       id: 'challenge_123',
@@ -156,7 +203,7 @@ describe('login challenge metadata contract', () => {
     const { loginChallengeGetHandler } = await import('../login-challenge');
 
     const response = await loginChallengeGetHandler(createContext() as never);
-    const body = (await response.json()) as Record<string, unknown>;
+    const body = await response.json<Record<string, unknown>>();
 
     expect(response.status).toBe(200);
     expect(body).toMatchObject({
@@ -208,7 +255,7 @@ describe('login challenge metadata contract', () => {
     const response = await loginChallengeGetHandler(
       createContext('challenge_123', { DB: {}, DEFAULT_TENANT_ID: 'default' }, 'tenant_a') as never
     );
-    const body = (await response.json()) as Record<string, unknown>;
+    const body = await response.json<Record<string, unknown>>();
 
     expect(response.status).toBe(200);
     expect(getWebOriginRegistry).toHaveBeenCalledWith(
@@ -247,7 +294,7 @@ describe('login challenge metadata contract', () => {
     const response = await loginChallengeGetHandler(
       createContext('challenge_123', { DB: {}, DEFAULT_TENANT_ID: 'default' }, 'tenant_a') as never
     );
-    const body = (await response.json()) as Record<string, unknown>;
+    const body = await response.json<Record<string, unknown>>();
 
     expect(response.status).toBe(400);
     expect(body).toMatchObject({
@@ -280,7 +327,7 @@ describe('login challenge metadata contract', () => {
       const { loginChallengeGetHandler } = await import('../login-challenge');
 
       const response = await loginChallengeGetHandler(createContext() as never);
-      const body = (await response.json()) as Record<string, unknown>;
+      const body = await response.json<Record<string, unknown>>();
 
       expect(response.status).toBe(200);
       expect(body).toEqual({

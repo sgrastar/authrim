@@ -165,6 +165,7 @@ const completion = {
 	reauth_verifyWithPasskey: '使用 Passkey 驗證',
 	reauth_verifyWithEmailCode: '使用電子郵件驗證碼驗證',
 	reauth_verifyWithTotp: '使用驗證器應用程式驗證',
+	reauth_useAnotherAccount: '使用其他帳戶',
 	callback_title: '正在登入',
 	callback_processing: '正在處理驗證...',
 	callback_pleaseWait: '請稍候，我們正在完成登入。',

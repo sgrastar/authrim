@@ -532,6 +532,7 @@ const translation = {
 	reauth_verifyWithPasskey: 'Passkey দিয়ে যাচাই করুন',
 	reauth_verifyWithEmailCode: 'ইমেইল কোড দিয়ে যাচাই করুন',
 	reauth_verifyWithTotp: 'প্রমাণীকরণ অ্যাপ্লিকেশন দিয়ে যাচাই করুন',
+	reauth_useAnotherAccount: 'অন্য অ্যাকাউন্ট ব্যবহার করুন',
 	callback_title: 'সাইন ইন হচ্ছে',
 	callback_processing: 'প্রমাণীকরণ প্রক্রিয়াকরণ...',
 	callback_pleaseWait: 'আপনার সাইন-ইন সম্পন্ন হওয়া পর্যন্ত অপেক্ষা করুন।',

@@ -15,6 +15,7 @@
  */
 
 import { Context } from 'hono';
+import { getRequestIssuer } from './issuer';
 import type { Env } from '@authrim/ar-lib-core';
 import {
   getChallengeStoreByChallengeId,
@@ -54,6 +55,10 @@ interface LoginChallengeMetadata {
   policy_uri?: string;
   tos_uri?: string;
   client_uri?: string;
+  // Re-authentication context (set by /authorize)
+  par_request_uri?: string;
+  issuer?: string;
+  assurance_step_up?: unknown;
 }
 
 export type LoginChallengeSessionMode =
@@ -117,6 +122,42 @@ export interface LoginChallengeData {
   web_origin_registry: {
     origins: LoginChallengeWebOrigin[];
   };
+  /**
+   * Re-authentication of a PAR request only: the authorization URL that resumes the same request
+   * once the browser has no session ("Use another account"). Absent for every other challenge.
+   */
+  restart_authorization_url?: string;
+}
+
+/**
+ * The URL that resumes a PAR authorization request from a signed-out browser.
+ * Only a plain re-authentication of a PAR request qualifies: a step-up must stay bound to the
+ * session it steps up from, and a non-PAR request has no stored request to resume.
+ */
+function buildRestartAuthorizationUrl(
+  c: Context<{ Bindings: Env }>,
+  type: string,
+  metadata: LoginChallengeMetadata
+): string | undefined {
+  if (type !== 'reauth' || metadata.assurance_step_up) return undefined;
+  const requestUri = metadata.par_request_uri;
+  if (typeof requestUri !== 'string' || !requestUri || !metadata.client_id) return undefined;
+  let issuer = typeof metadata.issuer === 'string' ? metadata.issuer : '';
+  if (!issuer) {
+    try {
+      issuer = getRequestIssuer(c);
+    } catch {
+      return undefined;
+    }
+  }
+  try {
+    const url = new URL('authorize', issuer.endsWith('/') ? issuer : `${issuer}/`);
+    url.searchParams.set('client_id', metadata.client_id);
+    url.searchParams.set('request_uri', requestUri);
+    return url.toString();
+  } catch {
+    return undefined;
+  }
 }
 
 function normalizeSessionMode(value: unknown): LoginChallengeSessionMode {
@@ -384,6 +425,11 @@ export async function loginChallengeGetHandler(c: Context<{ Bindings: Env }>) {
     // Build response with client info from challenge metadata
     // After the type guard above, client_id is guaranteed to be a string
     const sessionMode = normalizeSessionMode(metadata.session_mode);
+    const restartAuthorizationUrl = buildRestartAuthorizationUrl(
+      c,
+      typedChallengeData.type,
+      metadata
+    );
     const responseData: LoginChallengeData = {
       challenge_id,
       client: {
@@ -400,6 +446,7 @@ export async function loginChallengeGetHandler(c: Context<{ Bindings: Env }>) {
       session_mode: sessionMode,
       handoff_methods: normalizeHandoffMethods(metadata.handoff_methods, sessionMode),
       web_origin_registry: await resolveWebOriginRegistry(c.env, metadata, requestTenantId),
+      ...(restartAuthorizationUrl ? { restart_authorization_url: restartAuthorizationUrl } : {}),
     };
 
     return c.json(responseData);

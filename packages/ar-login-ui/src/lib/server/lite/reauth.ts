@@ -175,6 +175,27 @@ async function errorPage(
 	};
 }
 
+/**
+ * The URL that resumes the challenge's PAR request from a signed-out browser, as ar-auth gives it
+ * (only for a plain re-authentication of a pushed request): never taken from the browser.
+ */
+async function restartUrlOf(
+	backend: NonNullable<ReturnType<typeof liteBackendForEvent>>,
+	challengeId: string
+): Promise<string | null> {
+	const answer = await backend
+		.request(`/auth/login-challenge?challenge_id=${encodeURIComponent(challengeId)}`)
+		.catch(() => null);
+	const value = answer?.status === 200 ? record(answer.json).restart_authorization_url : null;
+	if (typeof value !== 'string') return null;
+	try {
+		const url = new URL(value);
+		return url.protocol === 'https:' || url.protocol === 'http:' ? url.toString() : null;
+	} catch {
+		return null;
+	}
+}
+
 /** The page: the methods to choose from, or the one under way. */
 export async function liteReauthPage(event: RequestEvent) {
 	const { LL } = await liteMessages(event.locals.locale);
@@ -198,6 +219,8 @@ export async function liteReauthPage(event: RequestEvent) {
 	);
 	if (challenge.status !== 200) return errorPage(event, 'expired');
 	const client = record(record(challenge.json).client);
+	// Whether "Use another account" is offered (the action reads the URL itself).
+	const canSwitchAccount = typeof record(challenge.json).restart_authorization_url === 'string';
 	const clientId = typeof client.client_id === 'string' ? client.client_id : null;
 
 	const created = await txns.create({
@@ -252,8 +275,10 @@ export async function liteReauthPage(event: RequestEvent) {
 		passkey: passkey ? { options: passkey.options, challenge: passkey.challengeId } : null,
 		// What "another way" gives up (a form of an older page gives up nothing newer).
 		underway: underwayOf(txn.data),
+		canSwitchAccount,
 		pow,
 		text: {
+			useAnotherAccount: LL.reauth_useAnotherAccount(),
 			title: LL.reauth_title(),
 			subtitle: LL.reauth_subtitle(),
 			email: LL.common_email(),
@@ -714,6 +739,31 @@ export async function liteReauthBackAction(event: RequestEvent) {
 	backToPage(event);
 }
 
+/**
+ * `reauth_switch`: "Use another account". The session is signed out and the browser sent back to
+ * the pushed authorization request, which now meets a signed-out browser (the ordinary sign-in,
+ * with sign-up where the tenant offers it). The URL is the one ar-auth gives for the challenge.
+ */
+export async function liteReauthSwitchAction(event: RequestEvent) {
+	const opened = await openReauthPost(event);
+	if ('failure' in opened) return opened.failure;
+	const post = opened.post;
+	const restartUrl = await restartUrlOf(post.backend, post.challengeId);
+	if (!restartUrl) return fail(409, { restart: true });
+	// The transaction is given up first, while its session still is (as the account's sign-out).
+	const ended = await post.txns
+		.transition(post.txn.id, { expectedVersion: post.txn.version, to: 'abandoned' })
+		.catch(() => null);
+	if (!ended?.ok) return fail(409, { error: 'retry' as const });
+	const answer = await post.backend
+		.request('/api/v1/auth/direct/logout', { json: {} })
+		.catch(() => null);
+	if (!answer || answer.status >= 400) return fail(503, { error: 'retry' as const });
+	forwardSetCookies(event, post.backend.setCookies());
+	const origin = new URL(restartUrl).origin;
+	redirect(303, restartUrl, { external: [origin] });
+}
+
 export const liteReauthActions = {
 	reauth_send: liteReauthSendAction,
 	reauth_verify: liteReauthVerifyAction,
@@ -721,5 +771,6 @@ export const liteReauthActions = {
 	reauth_totp_verify: liteReauthTotpVerifyAction,
 	reauth_passkey_start: liteReauthPasskeyStartAction,
 	reauth_passkey_finish: liteReauthPasskeyFinishAction,
-	reauth_back: liteReauthBackAction
+	reauth_back: liteReauthBackAction,
+	reauth_switch: liteReauthSwitchAction
 };

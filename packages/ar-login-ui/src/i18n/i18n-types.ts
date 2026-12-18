@@ -1973,6 +1973,10 @@ type RootTranslation = {
 	 */
 	reauth_verifyWithTotp: string;
 	/**
+	 * U​s​e​ ​a​n​o​t​h​e​r​ ​a​c​c​o​u​n​t
+	 */
+	reauth_useAnotherAccount: string;
+	/**
 	 * S​i​g​n​i​n​g​ ​i​n
 	 */
 	callback_title: string;
@@ -4306,6 +4310,10 @@ export type TranslationFunctions = {
 	 * Verify with authenticator app
 	 */
 	reauth_verifyWithTotp: () => LocalizedString;
+	/**
+	 * Use another account
+	 */
+	reauth_useAnotherAccount: () => LocalizedString;
 	/**
 	 * Signing in
 	 */

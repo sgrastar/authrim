@@ -524,6 +524,7 @@ const translation = {
 	reauth_verifyWithPasskey: 'Passkey के साथ सत्यापित करें',
 	reauth_verifyWithEmailCode: 'ईमेल कोड के साथ सत्यापित करें',
 	reauth_verifyWithTotp: 'प्रमाणीकरण ऐप के साथ सत्यापित करें',
+	reauth_useAnotherAccount: 'दूसरा खाता उपयोग करें',
 	callback_title: 'साइन इन करना',
 	callback_processing: 'प्रमाणीकरण प्रसंस्करण...',
 	callback_pleaseWait: 'आपका साइन-इन पूरा होने तक कृपया प्रतीक्षा करें।',
