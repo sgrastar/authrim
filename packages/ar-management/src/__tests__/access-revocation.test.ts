@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 const mocks = vi.hoisted(() => ({
   invalidateUserCache: vi.fn(),
   invalidateSubjectRBACCache: vi.fn(),
+  reevaluate: vi.fn(),
   getStatus: vi.fn(),
   lifecycle: vi.fn(),
 }));
@@ -14,6 +15,7 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
     ...actual,
     invalidateUserCache: mocks.invalidateUserCache,
     invalidateSubjectRBACCache: mocks.invalidateSubjectRBACCache,
+    emitEndUserCredentialReevaluateEvent: mocks.reevaluate,
   };
 });
 vi.mock('../account-status', () => ({
@@ -94,6 +96,31 @@ describe('access revocation', () => {
       { user_id: 'user-1', access_review_id: 'rev-1' },
       { id: 'access-review.rev-1.item-1', at: 1 }
     );
+  });
+
+  it('asks for a re-evaluation of the identity credential that may rest on the role', async () => {
+    const ctx = context();
+    await removeRoleAssignment(ctx.value, { userId: 'user-1', assignmentId: 'ra-1' });
+    expect(mocks.reevaluate).toHaveBeenCalledTimes(1);
+    expect(mocks.reevaluate).toHaveBeenCalledWith(ctx.value.env, {
+      tenantId: 'tenant-a',
+      userId: 'user-1',
+      cause: 'role',
+    });
+    // After the row is gone, so the worker never reads the role as still held.
+    expect(ctx.adapter.execute.mock.invocationCallOrder[0]).toBeLessThan(
+      mocks.reevaluate.mock.invocationCallOrder[0]
+    );
+  });
+
+  it('asks again when the assignment is already gone: the first attempt may have stopped early', async () => {
+    const ctx = context(0);
+    await removeRoleAssignment(ctx.value, { userId: 'user-1', assignmentId: 'ra-1' });
+    expect(mocks.reevaluate).toHaveBeenCalledWith(ctx.value.env, {
+      tenantId: 'tenant-a',
+      userId: 'user-1',
+      cause: 'role',
+    });
   });
 
   it('finishes the rest when the assignment is already gone (a retry)', async () => {
