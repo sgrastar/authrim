@@ -130,6 +130,66 @@ describe('AWS discovery mount: routes', () => {
     expect(body.id_token_signing_alg_values_supported).toEqual(['RS256']);
   });
 
+  it('lists refresh, revocation and introspection where the surface mounts them', async () => {
+    const lifecycle: OidcProtocolSurface = {
+      version: 2,
+      endpoints: [
+        'discovery',
+        'jwks',
+        'webfinger',
+        'authorization',
+        'token',
+        'userinfo',
+        'end_session',
+        'revocation',
+        'introspection',
+      ],
+      grantTypes: ['authorization_code', 'refresh_token'],
+      responseTypes: ['code'],
+      responseModes: ['query', 'form_post'],
+      subjectTypes: ['public'],
+      tokenEndpointAuthMethods: [
+        'client_secret_basic',
+        'client_secret_post',
+        'client_secret_jwt',
+        'private_key_jwt',
+        'none',
+      ],
+      requestObjects: { byValue: true },
+      logout: ['rp_initiated'],
+      features: ['dpop', 'resource_indicators'],
+    };
+    const { env } = awsEnv({ OIDC_PROTOCOL_SURFACE: lifecycle });
+    const response = await fetchAwsDiscovery(
+      get('/.well-known/openid-configuration'),
+      env,
+      context
+    );
+    expect(response.status).toBe(200);
+    const body = await response.json<Record<string, unknown>>();
+    expect(body.grant_types_supported).toEqual(['authorization_code', 'refresh_token']);
+    expect(body.scopes_supported).toContain('offline_access');
+    expect(body.revocation_endpoint).toBe(`${ORIGIN}/revoke`);
+    expect(body.introspection_endpoint).toBe(`${ORIGIN}/introspect`);
+    expect(body.token_endpoint_auth_methods_supported).toEqual([
+      'client_secret_basic',
+      'client_secret_post',
+      'private_key_jwt',
+      'none',
+    ]);
+    // The document names no method list for these two endpoints, and the filter never adds one.
+    expect(body).not.toHaveProperty('revocation_endpoint_auth_methods_supported');
+    expect(body).not.toHaveProperty('introspection_endpoint_auth_methods_supported');
+    for (const member of [
+      'pushed_authorization_request_endpoint',
+      'registration_endpoint',
+      'device_authorization_endpoint',
+      'backchannel_authentication_endpoint',
+      'check_session_iframe',
+    ])
+      expect(body, member).not.toHaveProperty(member);
+  });
+
   it('serves the same document on the OAuth metadata path', async () => {
     const { env } = awsEnv();
     const response = await fetchAwsDiscovery(

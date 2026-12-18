@@ -246,6 +246,9 @@ async function tenantHandlerFor(
   if (token.isAwsTokenRoute(method, pathname)) return token.fetchAwsToken;
   const userinfo = await import('@authrim/ar-userinfo/aws-userinfo');
   if (userinfo.isAwsUserinfoRoute(method, pathname)) return userinfo.fetchAwsUserinfo;
+  const tokenManagement = await import('@authrim/ar-management/aws-token-management');
+  if (tokenManagement.isAwsTokenManagementRoute(method, pathname))
+    return tokenManagement.fetchAwsTokenManagement;
   return undefined;
 }
 

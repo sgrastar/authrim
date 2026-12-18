@@ -1180,3 +1180,73 @@ describe('the release filter for an explanation', () => {
     });
   });
 });
+
+describe('the Resource Server profile read through a reader', () => {
+  const descriptor = {
+    profileId: 'profile_rs',
+    profileVersionId: 'version_1',
+    destinationType: 'resource_server' as const,
+    fields: [
+      { key: 'active', required: true, requiredScopes: [] },
+      { key: 'roles', required: false, requiredScopes: ['roles'] },
+    ].map((field) => ({
+      ...field,
+      label: field.key,
+      nullable: false,
+      classification: 'internal',
+      surfaces: [],
+      valueType: null,
+      valueMultiplicity: null,
+      allowedValues: [],
+    })),
+  };
+
+  it('filters as the Admin database read does, without reading it', async () => {
+    const loadResourceServerProfile = vi.fn().mockResolvedValue(descriptor);
+    const claims = await filterIntrospectionClaimsByResourceServerProfile({
+      profileReader: { loadResourceServerProfile },
+      tenantId: 'tenant_a',
+      resourceServerId: 'payments-api',
+      profileId: 'profile_rs',
+      grantedScopes: ['roles'],
+      claims: { active: true, sub: 'user_1', roles: ['approver'], private_note: 'no' },
+    });
+    expect(claims).toEqual({ active: true, sub: 'user_1', roles: ['approver'] });
+    expect(loadResourceServerProfile).toHaveBeenCalledWith(
+      'tenant_a',
+      'payments-api',
+      'profile_rs'
+    );
+  });
+
+  it('keeps the protocol envelope only when the reader finds no profile', async () => {
+    const claims = await filterIntrospectionClaimsByResourceServerProfile({
+      profileReader: { loadResourceServerProfile: vi.fn().mockResolvedValue(null) },
+      tenantId: 'tenant_a',
+      resourceServerId: 'payments-api',
+      grantedScopes: ['roles'],
+      claims: { active: true, sub: 'user_1', roles: ['admin'] },
+    });
+    expect(claims).toEqual({ active: true, sub: 'user_1' });
+  });
+
+  it('passes a read failure on, and refuses with neither a reader nor an Admin database', async () => {
+    const base = {
+      tenantId: 'tenant_a',
+      resourceServerId: 'payments-api',
+      grantedScopes: [],
+      claims: { active: true, sub: 'user_1' },
+    };
+    await expect(
+      filterIntrospectionClaimsByResourceServerProfile({
+        ...base,
+        profileReader: {
+          loadResourceServerProfile: vi.fn().mockRejectedValue(new Error('down')),
+        },
+      })
+    ).rejects.toThrow('down');
+    await expect(filterIntrospectionClaimsByResourceServerProfile(base)).rejects.toThrow(
+      'DB_ADMIN is not configured'
+    );
+  });
+});

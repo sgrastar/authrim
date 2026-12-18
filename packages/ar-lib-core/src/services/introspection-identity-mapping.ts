@@ -2,6 +2,7 @@ import { executeTenantMapping } from './mapping-hash';
 import type { SourceValueEnvelope } from '@authrim/ar-lib-field-mapping/contract';
 import type { DatabaseAdapter } from '../db/adapter';
 import type { Env } from '../types/env';
+import type { IdentityMappingReadPorts } from '../types/identity-mapping-ports';
 import {
   createCustomClaimSchemaResolverFromSources,
   loadFeatureConfig,
@@ -12,16 +13,91 @@ import {
   filterIntrospectionProtocolEnvelopeClaims,
   isProtectedIdentityMappingDestinationClaim,
   loadResourceServerDestinationProfileDescriptor,
+  type DestinationProfileConsentDescriptor,
+  type ResourceServerProfileReader,
 } from './destination-profile-consent';
 import {
   assertRuntimeIdentityMappingReleaseSafety,
   resolveRuntimeIdentityMappingBinding,
   type RuntimeIdentityMappingBinding,
 } from './identity-mapping-runtime-resolver';
+import { RuntimePortUnavailableError } from '../utils/runtime-ports';
+
+/**
+ * What introspection reads of a Resource Server's profile and mapping, for a runtime that does not
+ * read them from the Admin database. Each read throws when it cannot be made.
+ */
+export interface IntrospectionMappingReader extends ResourceServerProfileReader {
+  loadIntrospectionBinding(
+    tenantId: string,
+    resourceServerId: string,
+    destinationProfileId: string
+  ): Promise<RuntimeIdentityMappingBinding | null>;
+}
+
+/** The refusal name when a runtime's mapping ports cannot read introspection's profile. */
+export const INTROSPECTION_MAPPING_PORT = 'introspection_identity_mapping';
+
+/**
+ * The reader over a runtime's identity mapping ports. A runtime whose ports lack the
+ * introspection reads is refused by name (`introspection_identity_mapping_unavailable`) when a
+ * read is made, so a tenant with extended claims on is answered "unavailable", never given the
+ * protocol claims alone as if it had no profile.
+ */
+export function introspectionMappingReaderFromPorts(
+  ports:
+    | Pick<IdentityMappingReadPorts, 'loadResourceServerProfile' | 'loadIntrospectionBinding'>
+    | undefined
+): IntrospectionMappingReader {
+  const required = <T>(member: T | undefined): T => {
+    if (!member) throw new RuntimePortUnavailableError(INTROSPECTION_MAPPING_PORT);
+    return member;
+  };
+  return {
+    loadResourceServerProfile: async (tenantId, resourceServerId, profileId) =>
+      required(ports?.loadResourceServerProfile).call(ports, {
+        tenantId,
+        resourceServerId,
+        ...(profileId !== undefined ? { profileId } : {}),
+      }),
+    loadIntrospectionBinding: async (tenantId, resourceServerId, destinationProfileId) =>
+      required(ports?.loadIntrospectionBinding).call(ports, {
+        tenantId,
+        resourceServerId,
+        destinationProfileId,
+      }),
+  };
+}
+
+/**
+ * The introspection binding of `resourceServerId` that releases into `destinationProfileId`, read
+ * from the Admin database: the tenant's own activations for protocol `introspection` and role
+ * `authorization_server`. A port reading another store answers the same through this function.
+ */
+export function loadIntrospectionMappingBinding(
+  adminAdapter: DatabaseAdapter,
+  tenantId: string,
+  resourceServerId: string,
+  destinationProfileId: string
+): Promise<RuntimeIdentityMappingBinding | null> {
+  return resolveRuntimeIdentityMappingBinding(adminAdapter, {
+    tenantId,
+    protocol: 'introspection',
+    role: 'authorization_server',
+    partnerEntityId: resourceServerId,
+    clientId: resourceServerId,
+    destinationProfileId,
+  });
+}
 
 export interface ApplyIntrospectionIdentityMappingInput {
   coreAdapter: DatabaseAdapter;
-  adminAdapter: DatabaseAdapter;
+  /**
+   * Where the profile and the mapping are read: the Admin database, or `reader` in its place. One
+   * is required; `reader` wins when both are given.
+   */
+  adminAdapter?: DatabaseAdapter;
+  reader?: IntrospectionMappingReader;
   env: Env;
   tenantId: string;
   resourceServerId: string;
@@ -39,24 +115,33 @@ export async function applyIntrospectionIdentityMapping(
   input: ApplyIntrospectionIdentityMappingInput
 ): Promise<Record<string, unknown>> {
   const envelope = filterIntrospectionProtocolEnvelopeClaims(input.claims);
-  const descriptor = await loadResourceServerDestinationProfileDescriptor(
-    input.adminAdapter,
-    input.tenantId,
-    input.resourceServerId
-  );
+  const reader = input.reader;
+  const adminAdapter = reader ? undefined : requiredAdminAdapter(input.adminAdapter);
+  const profileSource = reader ? { profileReader: reader } : { adminAdapter };
+  const descriptor: DestinationProfileConsentDescriptor | null = reader
+    ? await reader.loadResourceServerProfile(input.tenantId, input.resourceServerId)
+    : await loadResourceServerDestinationProfileDescriptor(
+        adminAdapter as DatabaseAdapter,
+        input.tenantId,
+        input.resourceServerId
+      );
   if (!descriptor) return envelope;
 
-  const binding = await resolveRuntimeIdentityMappingBinding(input.adminAdapter, {
-    tenantId: input.tenantId,
-    protocol: 'introspection',
-    role: 'authorization_server',
-    partnerEntityId: input.resourceServerId,
-    clientId: input.resourceServerId,
-    destinationProfileId: descriptor.profileId,
-  });
+  const binding = reader
+    ? await reader.loadIntrospectionBinding(
+        input.tenantId,
+        input.resourceServerId,
+        descriptor.profileId
+      )
+    : await loadIntrospectionMappingBinding(
+        adminAdapter as DatabaseAdapter,
+        input.tenantId,
+        input.resourceServerId,
+        descriptor.profileId
+      );
   if (!binding) {
     return filterIntrospectionClaimsByResourceServerProfile({
-      adminAdapter: input.adminAdapter,
+      ...profileSource,
       tenantId: input.tenantId,
       resourceServerId: input.resourceServerId,
       profileId: descriptor.profileId,
@@ -119,13 +204,18 @@ export async function applyIntrospectionIdentityMapping(
   }
 
   return filterIntrospectionClaimsByResourceServerProfile({
-    adminAdapter: input.adminAdapter,
+    ...profileSource,
     tenantId: input.tenantId,
     resourceServerId: input.resourceServerId,
     profileId: descriptor.profileId,
     grantedScopes: input.grantedScopes,
     claims: mappedClaims,
   });
+}
+
+function requiredAdminAdapter(adapter: DatabaseAdapter | undefined): DatabaseAdapter {
+  if (!adapter) throw new Error('DB_ADMIN is not configured');
+  return adapter;
 }
 
 function normalizeDestinationProfileReference(value: string): string {

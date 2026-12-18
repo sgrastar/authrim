@@ -53,7 +53,7 @@ const ADMIN_GROUP = [
 ];
 
 test('the build stage is read from the stage constant', () => {
-  assert.equal(buildStage(), 'C');
+  assert.equal(buildStage(), 'D');
   assert.deepEqual(STAGES, ['A', 'B1', 'B2', 'C', 'D']);
   assert.equal(EDGE_BEHAVIOUR_QUOTA, 25);
 });
@@ -416,6 +416,10 @@ const committed = await readFile(TEMPLATE_PATH, 'utf8');
 
 test('the committed template equals the generator output', () => {
   assert.equal(generatePublicHostEdgeTemplate(), committed);
+  assert.equal(generatePublicHostEdgeTemplate({ stage: 'D' }), committed);
+  // Revocation and introspection are served on the issuer host only, which the distribution's
+  // default behaviour already sends to the API: the template is the code sign-in one, byte for
+  // byte.
   assert.equal(generatePublicHostEdgeTemplate({ stage: 'C' }), committed);
   assert.notEqual(generatePublicHostEdgeTemplate({ stage: 'B2' }), committed);
   assert.notEqual(generatePublicHostEdgeTemplate({ stage: 'B1' }), committed);

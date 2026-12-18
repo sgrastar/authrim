@@ -1,9 +1,12 @@
 // An end user signs in at an app on a new environment, end to end through the real ingress and
-// mounts: /authorize, the sign-in Flow with a passkey, consent, the code, the token endpoint (no
-// refresh token), the ID token checked against the JWKS, /userinfo, a replayed code, logout and a
-// silent request after it. The tenant's Admin, Core, PII and Lookup databases are the SQLite
-// stand-ins of the fresh tenant fixture; the state stores (codes, sessions, challenges,
-// revocations, session clients) are the PostgreSQL ones on a throwaway schema.
+// mounts: /authorize, the sign-in Flow with a passkey, consent, the code, the token endpoint, the
+// ID token checked against the JWKS, /userinfo, a replayed code, logout and a silent request
+// after it. A second app (a confidential client) asks for offline access and walks its refresh
+// token's life: rotation, a replayed refresh token, a replaced family, introspection, revocation
+// (one, a family, a batch), and both logouts. The tenant's Admin, Core, PII and Lookup databases
+// are the SQLite stand-ins of the fresh tenant fixture; the state stores (codes, sessions,
+// challenges, revocations, session clients, refresh families) are the PostgreSQL ones on a
+// throwaway schema.
 // Skipped without AUTHRIM_AWS_TEST_DATABASE_URL.
 import { createHash, randomUUID, webcrypto } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -30,6 +33,9 @@ import {
   seedAccount,
   seedApp,
   seedLoginUiClient,
+  seedServerApp,
+  SERVER_APP_ID,
+  SERVER_APP_REDIRECT,
   softwarePasskey,
   USER_ID,
   type SoftwarePasskey,
@@ -253,6 +259,95 @@ async function signIn(
   return output.redirect_url;
 }
 
+/** The consent page's read and its approval; returns where the approval sends the browser. */
+async function approveConsent(
+  call: ReturnType<typeof browser>['call'],
+  loginUiOrigin: string,
+  consentPage: URL,
+  clientId: string
+): Promise<string> {
+  const consentChallenge = consentPage.searchParams.get('challenge_id') ?? '';
+  const consentRead = await call(
+    'GET',
+    `${loginUiOrigin}/auth/consent?challenge_id=${encodeURIComponent(consentChallenge)}`
+  );
+  expect(consentRead.status, JSON.stringify(consentRead.json)).toBe(200);
+  expect(
+    consentRead.json.client_id ?? (consentRead.json.client as { client_id?: string })?.client_id
+  ).toBe(clientId);
+  const approved = await call('POST', `${loginUiOrigin}/auth/consent`, {
+    origin: loginUiOrigin,
+    body: {
+      challenge_id: consentChallenge,
+      approved: true,
+      // The statements shown, echoed as the consent screen does.
+      consent_item_versions: Object.fromEntries(
+        (
+          (consentRead.json.consent_items ?? []) as Array<{
+            statement_id: string;
+            version_id: string;
+            content_hash?: string | null;
+          }>
+        ).map((item): [string, { version_id: string; content_hash: string | null }] => [
+          item.statement_id,
+          { version_id: item.version_id, content_hash: item.content_hash ?? null },
+        ])
+      ),
+      // The information release shown: every item is required, so none is chosen.
+      release_selected: [],
+      release_presentation_key: (
+        consentRead.json.information_release as { presentation_key: string }
+      ).presentation_key,
+    },
+  });
+  expect(approved.status, JSON.stringify(approved.json)).toBe(200);
+  const afterConsent = approved.json.redirect_url as string;
+  expect(new URL(afterConsent).origin).toBe(loginUiOrigin);
+  return afterConsent;
+}
+
+/**
+ * Follow the browser from `url` until it reaches `redirectUri`, approving consent on the way when
+ * the consent page asks for it; returns the code. The session must already exist.
+ */
+async function codeFor(
+  call: ReturnType<typeof browser>['call'],
+  loginUiOrigin: string,
+  url: string,
+  redirectUri: string,
+  clientId: string
+): Promise<string> {
+  let next = url;
+  for (let hop = 0; hop < 6; hop += 1) {
+    const answer = await call('GET', next);
+    expect(answer.status, `${next} ${JSON.stringify(answer.json)}`).toBe(302);
+    const location = new URL(answer.location ?? '', next);
+    if (`${location.origin}${location.pathname}` === redirectUri) {
+      expect(location.searchParams.get('error'), location.toString()).toBeNull();
+      expect(location.searchParams.get('iss')).toBe(ISSUER);
+      const code = location.searchParams.get('code') ?? '';
+      expect(code).not.toBe('');
+      return code;
+    }
+    next =
+      `${location.origin}${location.pathname}` === `${loginUiOrigin}/consent`
+        ? await approveConsent(call, loginUiOrigin, location, clientId)
+        : location.toString();
+  }
+  throw new Error(`no code reached ${redirectUri}`);
+}
+
+/** A PKCE verifier and its S256 challenge. */
+function pkce() {
+  const verifier = randomUUID() + randomUUID();
+  return { verifier, challenge: sha256(verifier) };
+}
+
+/** RFC 6749 2.3.1: the id and the secret are encoded, then Base64. */
+function basic(clientId: string, secret: string): string {
+  return `Basic ${btoa(`${encodeURIComponent(clientId)}:${encodeURIComponent(secret)}`)}`;
+}
+
 let databases: FreshTenantDatabases;
 let state: Awaited<ReturnType<typeof openStateSchema>>;
 
@@ -281,6 +376,7 @@ let state: Awaited<ReturnType<typeof openStateSchema>>;
       if (loginOnIssuer) await enableWithLoginOnIssuer(databases);
       await seedLoginUiClient(databases, loginUiOrigin);
       seedApp(databases);
+      const serverSecret = seedServerApp(databases);
       const passkey = await softwarePasskey();
       await seedAccount(databases, state.db, passkey, new URL(loginUiOrigin).hostname);
       const tenant = freshTenantRuntime(databases, {
@@ -326,42 +422,7 @@ let state: Awaited<ReturnType<typeof openStateSchema>>;
       const consentPage = new URL(toConsent.location ?? '');
       expect(`${consentPage.origin}${consentPage.pathname}`).toBe(`${loginUiOrigin}/consent`);
       const consentChallenge = consentPage.searchParams.get('challenge_id') ?? '';
-      const consentRead = await call(
-        'GET',
-        `${loginUiOrigin}/auth/consent?challenge_id=${encodeURIComponent(consentChallenge)}`
-      );
-      expect(consentRead.status, JSON.stringify(consentRead.json)).toBe(200);
-      expect(
-        consentRead.json.client_id ?? (consentRead.json.client as { client_id?: string })?.client_id
-      ).toBe(APP_ID);
-      const approved = await call('POST', `${loginUiOrigin}/auth/consent`, {
-        ...asUi,
-        body: {
-          challenge_id: consentChallenge,
-          approved: true,
-          // The statements shown, echoed as the consent screen does.
-          consent_item_versions: Object.fromEntries(
-            (
-              (consentRead.json.consent_items ?? []) as Array<{
-                statement_id: string;
-                version_id: string;
-                content_hash?: string | null;
-              }>
-            ).map((item): [string, { version_id: string; content_hash: string | null }] => [
-              item.statement_id,
-              { version_id: item.version_id, content_hash: item.content_hash ?? null },
-            ])
-          ),
-          // The information release shown: every item is required, so none is chosen.
-          release_selected: [],
-          release_presentation_key: (
-            consentRead.json.information_release as { presentation_key: string }
-          ).presentation_key,
-        },
-      });
-      expect(approved.status, JSON.stringify(approved.json)).toBe(200);
-      const afterConsent = approved.json.redirect_url as string;
-      expect(new URL(afterConsent).origin).toBe(loginUiOrigin);
+      const afterConsent = await approveConsent(call, loginUiOrigin, consentPage, APP_ID);
 
       // The code, to the exact redirect URI, with the state and the issuer.
       const coded = await call('GET', afterConsent);
@@ -388,6 +449,8 @@ let state: Awaited<ReturnType<typeof openStateSchema>>;
       expect(wrongVerifier.status, JSON.stringify(wrongVerifier.json)).toBe(400);
       expect(wrongVerifier.json.error, JSON.stringify(wrongVerifier.json)).toBe('invalid_grant');
 
+      // OpenID Connect without offline_access: no refresh token (oauth.offline_access_required
+      // is on by default).
       const issued = await call('POST', `${ISSUER}/token`, { body: tokenForm(verifier) });
       expect(issued.status, JSON.stringify(issued.json)).toBe(200);
       expect(issued.json.token_type).toMatch(/^Bearer$/i);
@@ -398,10 +461,8 @@ let state: Awaited<ReturnType<typeof openStateSchema>>;
       // The ID token, checked against the runtime's JWKS.
       const jwks = await call('GET', `${ISSUER}/.well-known/jwks.json`);
       expect(jwks.status, JSON.stringify(jwks.json)).toBe(200);
-      const claims = await verifiedClaims(
-        idToken,
-        jwks.json as { keys: Array<Record<string, unknown>> }
-      );
+      const keys = jwks.json as { keys: Array<Record<string, unknown>> };
+      const claims = await verifiedClaims(idToken, keys);
       expect(claims.iss).toBe(ISSUER);
       expect(
         claims.aud === APP_ID || (Array.isArray(claims.aud) && claims.aud.includes(APP_ID))
@@ -434,8 +495,252 @@ let state: Awaited<ReturnType<typeof openStateSchema>>;
       });
       expect(foreign.status, JSON.stringify(foreign.json)).toBe(403);
 
+      // ----- An app with a server and offline access: the refresh token's life. -----
+      const serverAuth = { authorization: basic(SERVER_APP_ID, serverSecret) };
+      // The app's server calls from its own addresses, a new one each time, so the token
+      // endpoint's limit per address (10 a minute) is not what this walk runs into.
+      let serverAddress = 0;
+      const fromServer = (headers: Record<string, string>) => ({
+        ...headers,
+        'cloudfront-viewer-address': `203.0.113.${(serverAddress += 1)}:443`,
+      });
+      const asServer = (path: string, form: Record<string, string>, auth = serverAuth) =>
+        call('POST', `${ISSUER}${path}`, {
+          headers: fromServer(auth),
+          body: new URLSearchParams(form),
+        });
+      /** A code for the server app on the current session (consent approved when asked). */
+      const serverGrant = async (scope: string) => {
+        const { verifier: codeVerifier, challenge } = pkce();
+        const serverCode = await codeFor(
+          call,
+          loginUiOrigin,
+          authorizeUrl(
+            {
+              response_type: 'code',
+              client_id: SERVER_APP_ID,
+              redirect_uri: SERVER_APP_REDIRECT,
+              scope,
+              state: 'server-state',
+              nonce: 'server-nonce',
+              code_challenge: challenge,
+              code_challenge_method: 'S256',
+            },
+            loginUiOrigin
+          ),
+          SERVER_APP_REDIRECT,
+          SERVER_APP_ID
+        );
+        const answer = await asServer('/token', {
+          grant_type: 'authorization_code',
+          code: serverCode,
+          redirect_uri: SERVER_APP_REDIRECT,
+          code_verifier: codeVerifier,
+        });
+        expect(answer.status, JSON.stringify(answer.json)).toBe(200);
+        return answer.json as {
+          access_token: string;
+          refresh_token?: string;
+          id_token: string;
+          scope?: string;
+        };
+      };
+      const refresh = (refreshToken: string) =>
+        asServer('/token', { grant_type: 'refresh_token', refresh_token: refreshToken });
+      const refused = async (refreshToken: string) => {
+        const answer = await refresh(refreshToken);
+        expect(answer.status, JSON.stringify(answer.json)).toBe(400);
+        expect(answer.json.error, JSON.stringify(answer.json)).toBe('invalid_grant');
+        expect(answer.json.access_token).toBeUndefined();
+      };
+      const introspect = async (token: string, hint?: string) => {
+        const answer = await asServer('/introspect', {
+          token,
+          ...(hint ? { token_type_hint: hint } : {}),
+        });
+        expect(answer.status, JSON.stringify(answer.json)).toBe(200);
+        return answer.json;
+      };
+      const userinfoStatus = async (token: string) =>
+        (await call('GET', `${ISSUER}/userinfo`, { headers: { authorization: `Bearer ${token}` } }))
+          .status;
+      const offline = 'openid email offline_access';
+      /** A grant that must carry a refresh token. */
+      const offlineGrant = async (scope = offline) => {
+        const grant = await serverGrant(scope);
+        expect(grant.refresh_token, JSON.stringify(grant)).toEqual(expect.any(String));
+        return { ...grant, refresh_token: grant.refresh_token as string };
+      };
+
+      // With offline_access, once consented to, the code gives a refresh token.
+      const consented = await offlineGrant();
+      // Without offline_access, under the default rule, none.
+      expect((await serverGrant('openid email')).refresh_token).toBeUndefined();
+      // With oauth.offline_access_required off, an OpenID Connect code gives one without it.
+      await databases.saveSettings('oauth', { 'oauth.offline_access_required': false });
+      const unrequired = await offlineGrant('openid email');
+      await databases.saveSettings('oauth', { 'oauth.offline_access_required': true });
+      expect((await serverGrant('openid email')).refresh_token).toBeUndefined();
+
+      // A new code gives a new family, which replaces the app's earlier one: the earlier
+      // families' tokens are refused, and refusing them does not touch the new family.
+      const grantA = await offlineGrant();
+      const idA = await verifiedClaims(grantA.id_token, keys);
+      await refused(consented.refresh_token);
+      await refused(unrequired.refresh_token);
+
+      // Refresh: a new access token, refresh token and ID token, for the same session and user.
+      const refreshedB = await refresh(grantA.refresh_token);
+      expect(refreshedB.status, JSON.stringify(refreshedB.json)).toBe(200);
+      const accessB = refreshedB.json.access_token as string;
+      const refreshB = refreshedB.json.refresh_token as string;
+      expect(refreshB).toEqual(expect.any(String));
+      expect(refreshB).not.toBe(grantA.refresh_token);
+      const idB = await verifiedClaims(refreshedB.json.id_token as string, keys);
+      expect(idB.iss).toBe(ISSUER);
+      expect(
+        idB.aud === SERVER_APP_ID || (Array.isArray(idB.aud) && idB.aud.includes(SERVER_APP_ID))
+      ).toBe(true);
+      expect(idB.sub).toBe(idA.sub);
+      expect(idB.sub).toBe(claims.sub);
+      expect(typeof idA.sid).toBe('string');
+      expect(idB.sid).toBe(idA.sid);
+      const refreshedUserinfo = await call('GET', `${ISSUER}/userinfo`, {
+        headers: { authorization: `Bearer ${accessB}` },
+      });
+      expect(refreshedUserinfo.status, JSON.stringify(refreshedUserinfo.json)).toBe(200);
+      expect(refreshedUserinfo.json.sub).toBe(idA.sub);
+
+      // Introspection by the app (HTTP Basic): its own access and refresh tokens are active.
+      const accessState = await introspect(accessB);
+      expect(accessState, JSON.stringify(accessState)).toMatchObject({
+        active: true,
+        client_id: SERVER_APP_ID,
+        sub: idA.sub,
+      });
+      const refreshState = await introspect(refreshB, 'refresh_token');
+      expect(refreshState, JSON.stringify(refreshState)).toMatchObject({
+        active: true,
+        client_id: SERVER_APP_ID,
+      });
+      // Another app's live token is not this app's to read.
+      const { verifier: otherVerifier, challenge: otherChallenge } = pkce();
+      const otherCode = await codeFor(
+        call,
+        loginUiOrigin,
+        authorizeUrl(
+          { ...request, state: 'state-o', code_challenge: otherChallenge },
+          loginUiOrigin
+        ),
+        APP_REDIRECT,
+        APP_ID
+      );
+      const other = await call('POST', `${ISSUER}/token`, {
+        body: new URLSearchParams({
+          grant_type: 'authorization_code',
+          code: otherCode,
+          redirect_uri: APP_REDIRECT,
+          client_id: APP_ID,
+          code_verifier: otherVerifier,
+        }),
+      });
+      expect(other.status, JSON.stringify(other.json)).toBe(200);
+      const otherAccess = other.json.access_token as string;
+      expect(await userinfoStatus(otherAccess)).toBe(200);
+      expect(await introspect(otherAccess)).toEqual({ active: false });
+
+      // The replaced refresh token again: refused, and its whole family is revoked, so the
+      // newest token is refused too and reads inactive.
+      await refused(grantA.refresh_token);
+      await refused(refreshB);
+      expect(await introspect(refreshB, 'refresh_token')).toEqual({ active: false });
+
+      // A new sign-in at the app gives a new family. A token of a family that a newer one replaced
+      // is refused without revoking the newer family.
+      const grantC = await offlineGrant();
+      const refreshedC = await refresh(grantC.refresh_token);
+      expect(refreshedC.status, JSON.stringify(refreshedC.json)).toBe(200);
+      const grantD = await offlineGrant();
+      await refused(refreshedC.json.refresh_token as string);
+      await refused(grantA.refresh_token);
+      const refreshedD = await refresh(grantD.refresh_token);
+      expect(refreshedD.status, JSON.stringify(refreshedD.json)).toBe(200);
+      const accessD = refreshedD.json.access_token as string;
+      const refreshD = refreshedD.json.refresh_token as string;
+
+      // Revoking an access token: /userinfo refuses it and it reads inactive.
+      expect(await userinfoStatus(accessD)).toBe(200);
+      const revokedAccess = await asServer('/revoke', {
+        token: accessD,
+        token_type_hint: 'access_token',
+      });
+      expect(revokedAccess.status, revokedAccess.text).toBe(200);
+      expect(await userinfoStatus(accessD)).toBe(401);
+      expect(await introspect(accessD)).toEqual({ active: false });
+      // The refresh token of the same family is still live.
+      expect((await introspect(refreshD, 'refresh_token')).active).toBe(true);
+
+      // Revoking a refresh token that is no longer the newest of its live family revokes the
+      // family (RFC 7009: the grant it belongs to).
+      const revokedOld = await asServer('/revoke', {
+        token: grantD.refresh_token,
+        token_type_hint: 'refresh_token',
+      });
+      expect(revokedOld.status, revokedOld.text).toBe(200);
+      expect(await introspect(refreshD, 'refresh_token')).toEqual({ active: false });
+      await refused(refreshD);
+
+      // A batch: an access token and a refresh token, both revoked.
+      const grantE = await offlineGrant();
+      const batch = await call('POST', `${ISSUER}/revoke/batch`, {
+        headers: fromServer(serverAuth),
+        body: {
+          tokens: [
+            { token: grantE.access_token, token_type_hint: 'access_token' },
+            { token: grantE.refresh_token, token_type_hint: 'refresh_token' },
+          ],
+        },
+      });
+      expect(batch.status, batch.text).toBe(200);
+      expect(batch.json.summary).toEqual({ total: 2, revoked: 2, invalid: 0, failed: 0 });
+      expect(await userinfoStatus(grantE.access_token)).toBe(401);
+      expect(await introspect(grantE.access_token)).toEqual({ active: false });
+      await refused(grantE.refresh_token);
+
+      // The app authenticates with HTTP Basic only: the same secret in the body is refused.
+      const grantF = await offlineGrant();
+      const asPost = { client_id: SERVER_APP_ID, client_secret: serverSecret };
+      for (const [path, form] of [
+        ['/token', { grant_type: 'refresh_token', refresh_token: grantF.refresh_token }],
+        ['/introspect', { token: grantF.access_token }],
+        ['/revoke', { token: grantF.refresh_token }],
+      ] as const) {
+        const wrong = await asServer(path, { ...form, ...asPost }, {} as typeof serverAuth);
+        expect(wrong.status, `${path} ${wrong.text}`).toBe(401);
+        expect(wrong.json.error, `${path} ${wrong.text}`).toBe('invalid_client');
+      }
+      // Nothing of that was spent or revoked.
+      const refreshedF = await refresh(grantF.refresh_token);
+      expect(refreshedF.status, JSON.stringify(refreshedF.json)).toBe(200);
+      const refreshF = refreshedF.json.refresh_token as string;
+      const idTokenF = refreshedF.json.id_token as string;
+      expect((await verifiedClaims(idTokenF, keys)).sid).toBe(idA.sid);
+
+      // The state database stops while a refresh is under way (at the rotation's write): the
+      // runtime cannot tell whether the rotation landed, so 500 and no token, without inviting
+      // the same token again. It never ran here, so once the database is back the same refresh
+      // token is still the family's current one.
+      state.stopAt((sql) => /^\s*UPDATE authrim_aws_refresh_families/u.test(sql));
+      const during = await refresh(refreshF);
+      state.restore();
+      expect(during.status, JSON.stringify(during.json)).toBe(500);
+      expect(during.json.error).toBe('server_error');
+      expect(during.json.access_token).toBeUndefined();
+      expect(during.json.refresh_token).toBeUndefined();
+      expect((await introspect(refreshF, 'refresh_token')).active).toBe(true);
+
       // A silent request where the session cookie is (the login host) is answered with a code;
-      // after logout with the ID token, it is answered with login_required.
+      // after logout with the refreshed ID token, it is answered with login_required.
       const silentBefore = await call(
         'GET',
         authorizeUrl({ ...request, prompt: 'none', state: 'state-s' }, loginUiOrigin)
@@ -445,17 +750,18 @@ let state: Awaited<ReturnType<typeof openStateSchema>>;
         new URL(silentBefore.location ?? '').searchParams.get('code'),
         silentBefore.location ?? ''
       ).toBeTruthy();
-      // The ID token names the session; the logout page asks to confirm, and its form ends it.
+      // The refreshed ID token names the session; the logout page asks to confirm, and its form
+      // ends it.
       const confirm = await call(
         'GET',
-        `${loginUiOrigin}/logout?id_token_hint=${encodeURIComponent(idToken)}`
+        `${loginUiOrigin}/logout?id_token_hint=${encodeURIComponent(idTokenF)}`
       );
-      expect(confirm.status).toBe(200);
+      expect(confirm.status, confirm.text.slice(0, 300)).toBe(200);
       const token = /name="confirmation_token" value="([^"]+)"/u.exec(confirm.text)?.[1] ?? '';
       expect(token).not.toBe('');
       const logout = await call('POST', `${loginUiOrigin}/logout`, {
         ...asUi,
-        body: new URLSearchParams({ confirmation_token: token, id_token_hint: idToken }),
+        body: new URLSearchParams({ confirmation_token: token, id_token_hint: idTokenF }),
       });
       expect(
         [200, 302, 303],
@@ -471,7 +777,66 @@ let state: Awaited<ReturnType<typeof openStateSchema>>;
       expect(`${silentAnswer.origin}${silentAnswer.pathname}`).toBe(APP_REDIRECT);
       expect(silentAnswer.searchParams.get('error')).toBe('login_required');
       expect(silentAnswer.searchParams.get('state')).toBe('state-2');
+      // RP-initiated logout ends the session, not the app's offline access: it revokes no refresh
+      // family (the logout handler revokes device secrets and guest resumption only).
+      const afterLogout = await refresh(refreshF);
+      expect(afterLogout.status, JSON.stringify(afterLogout.json)).toBe(200);
+      const refreshAfterLogout = afterLogout.json.refresh_token as string;
+
+      // Signed in again: a Direct Auth logout that asks for it revokes the user's refresh
+      // families before it ends the session.
+      const { challenge: againChallenge, verifier: againVerifier } = pkce();
+      const again = await call(
+        'GET',
+        authorizeUrl({
+          response_type: 'code',
+          client_id: SERVER_APP_ID,
+          redirect_uri: SERVER_APP_REDIRECT,
+          scope: offline,
+          state: 'server-again',
+          nonce: 'server-again',
+          code_challenge: againChallenge,
+          code_challenge_method: 'S256',
+        })
+      );
+      expect(again.status, JSON.stringify(again.json)).toBe(302);
+      const againContinuation = await signIn(call, loginUiOrigin, again.location ?? '', passkey);
+      const againCode = await codeFor(
+        call,
+        loginUiOrigin,
+        againContinuation,
+        SERVER_APP_REDIRECT,
+        SERVER_APP_ID
+      );
+      const grantG = await asServer('/token', {
+        grant_type: 'authorization_code',
+        code: againCode,
+        redirect_uri: SERVER_APP_REDIRECT,
+        code_verifier: againVerifier,
+      });
+      expect(grantG.status, JSON.stringify(grantG.json)).toBe(200);
+      const refreshG = grantG.json.refresh_token as string;
+      expect(refreshG).toEqual(expect.any(String));
+      // The new code replaced the family that survived the RP-initiated logout; its token is
+      // refused and the new family stays live.
+      await refused(refreshAfterLogout);
+      expect((await introspect(refreshG, 'refresh_token')).active).toBe(true);
+      const directLogout = await call('POST', `${loginUiOrigin}/api/v1/auth/direct/logout`, {
+        ...asUi,
+        body: { client_id: 'login-ui', revoke_tokens: true },
+      });
+      expect(directLogout.status, directLogout.text).toBe(200);
+      expect(cookieNames(loginHost)).not.toContain('authrim_session');
+      await refused(refreshG);
+      expect(await introspect(refreshG, 'refresh_token')).toEqual({ active: false });
+
+      // Still: a POST whose presented origin is no origin of this deployment is refused.
+      const foreignAgain = await call('POST', `${loginUiOrigin}/auth/consent`, {
+        origin: 'https://attacker.example.test',
+        body: { challenge_id: consentChallenge, approved: true },
+      });
+      expect(foreignAgain.status, JSON.stringify(foreignAgain.json)).toBe(403);
     },
-    60_000
+    120_000
   );
 });

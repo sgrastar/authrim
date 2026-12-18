@@ -2,6 +2,7 @@ import {
   addFail,
   addPass,
   addWarn,
+  clientBasicAuthorization,
   fetchJsonWithTimeout,
   finalizeCheck,
   isRecord,
@@ -138,10 +139,6 @@ function firstRecordArray(value: unknown): Record<string, unknown>[] {
   return Array.isArray(value)
     ? value.filter((item): item is Record<string, unknown> => isRecord(item))
     : [];
-}
-
-function encodeBasicAuth(clientId: string, clientSecret: string): string {
-  return Buffer.from(`${clientId}:${clientSecret}`).toString('base64');
 }
 
 function resolveProtectedResourcePath(pathTemplate: string | null, userId: string): string | null {
@@ -780,7 +777,7 @@ export async function runGeneratedApprovalsSmoke(
         fetchJsonWithTimeout(`${target.baseUrl}/token`, timeoutMs, {
           method: 'POST',
           headers: {
-            authorization: `Basic ${encodeBasicAuth(resolvedClientId, resolvedClientSecret)}`,
+            authorization: clientBasicAuthorization(resolvedClientId, resolvedClientSecret),
             accept: 'application/json',
             'content-type': 'application/x-www-form-urlencoded',
           },
@@ -834,7 +831,7 @@ export async function runGeneratedApprovalsSmoke(
           {
             method: 'POST',
             headers: {
-              authorization: `Basic ${encodeBasicAuth(resolvedClientId, resolvedClientSecret)}`,
+              authorization: clientBasicAuthorization(resolvedClientId, resolvedClientSecret),
               accept: 'application/json',
               'content-type': 'application/x-www-form-urlencoded',
             },

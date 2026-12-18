@@ -7,7 +7,10 @@ const mocks = vi.hoisted(() => ({
   cleanup: vi.fn(),
 }));
 
-vi.mock('../core/generated-smoke-common.js', () => ({
+vi.mock('../core/generated-smoke-common.js', async (importOriginal) => ({
+  clientBasicAuthorization: (
+    await importOriginal<typeof import('../core/generated-smoke-common.js')>()
+  ).clientBasicAuthorization,
   fetchJsonWithTimeout: mocks.fetchJsonWithTimeout,
   isRecord: (value: unknown) =>
     value !== null && typeof value === 'object' && !Array.isArray(value),
@@ -136,6 +139,25 @@ describe('generated local capacity runner', () => {
       }
     }
   );
+
+  it('sends the client credentials encoded, as the server decodes them', async () => {
+    mocks.createContext.mockResolvedValue({ ...context, clientSecret: 'p%25:+ q' });
+    await runGeneratedLocalCapacity({
+      scenario: 'introspection',
+      lps: 1,
+      durationSeconds: 0.001,
+      maxInFlight: 1,
+      timeoutMs: 50,
+    });
+    const [, , init] = mocks.fetchJsonWithTimeout.mock.calls.find(([url]) =>
+      String(url).endsWith('/introspect')
+    ) as [string, number, { headers: Record<string, string> }];
+    const encoded = init.headers.authorization.replace(/^Basic /u, '');
+    const decoded = Buffer.from(encoded, 'base64').toString('utf8');
+    expect(decoded).toBe('client-1:p%2525%3A%2B%20q');
+    const [id, secret] = decoded.split(':').map(decodeURIComponent);
+    expect([id, secret]).toEqual(['client-1', 'p%25:+ q']);
+  });
 
   it('rotates all request types in mixed mode', async () => {
     const result = await runGeneratedLocalCapacity({

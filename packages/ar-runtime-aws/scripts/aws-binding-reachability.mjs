@@ -2,9 +2,9 @@
 /**
  * Which Cloudflare-only bindings can the AWS sign-in mounts reach?
  *
- * Starting from the three AWS mount entries, follows every runtime import (relative files and
+ * Starting from the AWS mount entries, follows every runtime import (relative files and
  * `@authrim/*` workspace packages, resolved to their sources; `import type` / `export type` are not
- * followed) and lists each `env.<NAME>` / `env?.<NAME>` / `c.env.<NAME>` reference to a binding the
+ * followed; a module mounted for a few of its routes only is followed as NARROWED says) and lists each `env.<NAME>` / `env?.<NAME>` / `c.env.<NAME>` reference to a binding the
  * Cloudflare Env declares as a Durable Object namespace, KV namespace, queue or service binding.
  *
  * A reference is accounted for when:
@@ -30,7 +30,25 @@ export const ENTRIES = Object.freeze([
   'packages/ar-auth/src/aws-oidc-end-user.ts',
   'packages/ar-token/src/aws-token.ts',
   'packages/ar-userinfo/src/aws-userinfo.ts',
+  'packages/ar-management/src/aws-token-management.ts',
 ]);
+
+/**
+ * Modules a mount reaches for a few of their routes only: of their relative imports only `follow`
+ * is followed (their `@authrim/*` package imports always are), each with why. The module's own
+ * references are still read. The script's test checks that each such module is reached only
+ * through the mount named, and that the routes it serves there are registered from the modules
+ * followed.
+ */
+export const NARROWED = Object.freeze({
+  'packages/ar-management/src/index.ts': {
+    mount: 'packages/ar-management/src/aws-token-management.ts',
+    routes: ['/revoke', '/revoke/batch', '/introspect'],
+    follow: ['./revoke', './introspect'],
+    reason:
+      'aws-token-management.ts hands only POST and OPTIONS of /revoke, /revoke/batch and /introspect to the Management app; their handlers come from revoke.ts and introspect.ts, and the middleware those paths pass through is defined in index.ts itself or comes from @authrim/ar-lib-core',
+  },
+});
 
 const ENV_FILE = 'packages/ar-lib-core/src/types/env.ts';
 const AWS_ENV_FILE = 'packages/ar-runtime-aws/src/tenant/fresh-tenant-env.ts';
@@ -133,6 +151,10 @@ export const ALLOWED = Object.freeze({
     REBAC_CACHE:
       'TOTP sign-in; its routes are not in the AWS end-user allow-set (aws-oidc-end-user.ts)',
   },
+  'packages/ar-management/src/index.ts': {
+    VERSION_MANAGER:
+      'only in the /api/internal/version-manager routes; aws-token-management.ts hands the Management app /revoke, /revoke/batch and /introspect only',
+  },
   'packages/ar-lib-core/src/entrypoints/RuntimeSmokeEntrypoint.ts': {
     TENANT_RUNTIME_REGISTRY: 'a Workers entrypoint class; the AWS runtime never instantiates it',
   },
@@ -155,7 +177,7 @@ export const ALLOWED = Object.freeze({
   },
   'packages/ar-lib-core/src/services/device-secret-route.ts': {
     DEVICE_SECRET_ROUTE_STORE:
-      'Native SSO device secrets, unmounted on the AWS surface; absent throws by name',
+      'Native SSO device secrets, unmounted on the AWS surface; revoke.ts and introspect.ts reach it only on their binding paths (with AUTH_RUNTIME_PORTS a device_secret hint is answered unsupported_token_type first), and absent throws by name',
   },
   'packages/ar-lib-core/src/services/disclosed-server-claims.ts': {
     REBAC_CACHE:
@@ -191,10 +213,6 @@ export const ALLOWED = Object.freeze({
     RATE_LIMITER:
       'email notification quota; absent throws by name, and no mounted route sends email',
   },
-  'packages/ar-lib-core/src/services/refresh-token-family-store.ts': {
-    REFRESH_TOKEN_ROTATOR:
-      'refresh tokens; the AWS token endpoint issues none, and absent throws by name',
-  },
   'packages/ar-lib-core/src/services/runtime-data-context.ts': {
     TENANT_RUNTIME_REGISTRY: 'checked for presence first: absent is the single-tenant path',
   },
@@ -212,11 +230,11 @@ export const ALLOWED = Object.freeze({
   },
   'packages/ar-lib-core/src/utils/ciba-sharding.ts': {
     CIBA_REQUEST_STORE:
-      'CIBA; only for a grant other than authorization_code, which aws-token.ts refuses before the app, and its endpoints are unmounted',
+      'CIBA; only for a grant other than authorization_code and refresh_token, which aws-token.ts refuses before the app, and its endpoints are unmounted',
   },
   'packages/ar-lib-core/src/utils/device-code-sharding.ts': {
     DEVICE_CODE_STORE:
-      'the device flow; only for a grant other than authorization_code, which aws-token.ts refuses before the app, and its endpoints are unmounted',
+      'the device flow; only for a grant other than authorization_code and refresh_token, which aws-token.ts refuses before the app, and its endpoints are unmounted',
   },
   'packages/ar-lib-core/src/utils/dpop-jti-sharding.ts': {
     DPOP_JTI_STORE: 'dpop.ts takes AUTH_RUNTIME_PORTS first and reaches this only without the port',
@@ -237,10 +255,8 @@ export const ALLOWED = Object.freeze({
     PAR_REQUEST_STORE: 'PAR; the AWS surface does not mount it (refuseUnmounted)',
   },
   'packages/ar-lib-core/src/utils/refresh-token-sharding.ts': {
-    REFRESH_TOKEN_ROTATOR: 'refresh tokens; the AWS token endpoint issues none',
-  },
-  'packages/ar-lib-core/src/utils/refresh-token-store.ts': {
-    REFRESH_TOKEN_ROTATOR: 'refresh tokens; the AWS token endpoint issues none',
+    REFRESH_TOKEN_ROTATOR:
+      'routeRefreshToken, routeRefreshTokenWithRegion and getRefreshTokenRotatorId have no caller outside this file; reached only through the package index (AWS refresh families go through AUTH_RUNTIME_PORTS)',
   },
   'packages/ar-lib-core/src/utils/request-cache.ts': {
     CLIENTS_CACHE: 'optional chaining: absent skips the cache delete',
@@ -257,18 +273,18 @@ export const ALLOWED = Object.freeze({
   },
   'packages/ar-token/src/admin-agent-token.ts': {
     AUTH_CODE_STORE:
-      'the admin agent grant; only for a grant other than authorization_code, which aws-token.ts refuses before the app',
+      'the admin agent routes (/oauth/admin-agent/token and /delegation); aws-token.ts hands the Token app /token only',
     KEY_MANAGER:
-      'the admin agent grant; only for a grant other than authorization_code, which aws-token.ts refuses before the app',
+      'the admin agent routes (/oauth/admin-agent/token and /delegation); aws-token.ts hands the Token app /token only',
   },
   'packages/ar-token/src/entrypoints/AgentDownscopeEntrypoint.ts': {
     KEY_MANAGER: 'a Workers entrypoint class; the AWS runtime never instantiates it',
   },
   'packages/ar-token/src/token.ts': {
     CIBA_REQUEST_STORE:
-      'the CIBA grant; only for a grant other than authorization_code, which aws-token.ts refuses before the app',
+      'the CIBA grant; only for a grant other than authorization_code and refresh_token, which aws-token.ts refuses before the app',
     DEVICE_CODE_STORE:
-      'the device grant; only for a grant other than authorization_code, which aws-token.ts refuses before the app',
+      'the device grant; only for a grant other than authorization_code and refresh_token, which aws-token.ts refuses before the app',
     REBAC_CACHE:
       'an optional cache argument: absent, the claims are computed from the database each time',
   },
@@ -351,7 +367,7 @@ export function runtimeSpecifiers(source) {
 }
 
 /** Every source file reachable from the entries. */
-export function reachableFiles(entries = ENTRIES) {
+export function reachableFiles(entries = ENTRIES, narrowed = NARROWED) {
   const seen = new Set();
   const queue = entries.map((entry) => (isAbsolute(entry) ? entry : join(REPO, entry)));
   while (queue.length > 0) {
@@ -359,7 +375,9 @@ export function reachableFiles(entries = ENTRIES) {
     if (seen.has(file)) continue;
     seen.add(file);
     const source = readFileSync(file, 'utf8');
+    const narrowing = narrowed[relative(REPO, file)];
     for (const specifier of runtimeSpecifiers(source)) {
+      if (narrowing && specifier.startsWith('.') && !narrowing.follow.includes(specifier)) continue;
       const target = resolveSpecifier(file, specifier);
       if (target && !seen.has(target) && !/\.test\.ts$/u.test(target)) queue.push(target);
     }
@@ -379,11 +397,16 @@ export function bindingReferences(source, names) {
 }
 
 /** Each reference with how it is accounted for (`provided`, `port`, `allowed`) or `finding`. */
-export function classify({ entries = ENTRIES, allowed = ALLOWED, ports = PORT_FOR_BINDING } = {}) {
+export function classify({
+  entries = ENTRIES,
+  allowed = ALLOWED,
+  ports = PORT_FOR_BINDING,
+  narrowed = NARROWED,
+} = {}) {
   const names = bindingNames();
   const provided = awsEnvKeys();
   const rows = [];
-  for (const file of reachableFiles(entries)) {
+  for (const file of reachableFiles(entries, narrowed)) {
     const source = readFileSync(file, 'utf8');
     const relativePath = relative(REPO, file);
     for (const binding of [...bindingReferences(source, names)].sort()) {

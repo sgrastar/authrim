@@ -19,6 +19,25 @@ export class RuntimePortUnavailableError extends Error {
 }
 
 /**
+ * The code of `RefreshFamilyOutcomeUnknownError`: a refresh family store failed after a write of
+ * the operation may already have been applied, and could not read back whether it was.
+ */
+export const REFRESH_FAMILY_OUTCOME_UNAVAILABLE = 'refresh_family_outcome_unavailable';
+
+/**
+ * A refresh family store failure after which the family may or may not have changed. Still a store
+ * failure (callers that only tell a store failure from a refusal treat it as one), but a caller
+ * whose request spends what it presents (a rotation) must not invite the client to present it
+ * again: once the change was applied, the old token is a replay.
+ */
+export class RefreshFamilyOutcomeUnknownError extends RuntimePortUnavailableError {
+  constructor() {
+    super('refresh_family_outcome');
+    this.name = 'RefreshFamilyOutcomeUnknownError';
+  }
+}
+
+/**
  * The port, or a named refusal `<name>_unavailable`. The name must be a lower-case identifier
  * (a programming error otherwise, thrown as a plain TypeError).
  */
@@ -37,16 +56,17 @@ export function hasSessionStore(env: Pick<Env, 'SESSION_STORE' | 'AUTH_RUNTIME_P
   return Boolean(env.SESSION_STORE) || Boolean(env.AUTH_RUNTIME_PORTS?.sessions);
 }
 
-/** Whether a refresh token store is available: the Cloudflare binding. */
-export function hasRefreshStore(env: Pick<Env, 'REFRESH_TOKEN_ROTATOR'>): boolean {
-  // A later runtime adds its own refresh port member here.
-  return Boolean(env.REFRESH_TOKEN_ROTATOR);
+/** Whether a refresh token store is available: the Cloudflare binding or the refresh port. */
+export function hasRefreshStore(
+  env: Pick<Env, 'REFRESH_TOKEN_ROTATOR'> & Partial<Pick<Env, 'AUTH_RUNTIME_PORTS'>>
+): boolean {
+  return Boolean(env.REFRESH_TOKEN_ROTATOR) || Boolean(env.AUTH_RUNTIME_PORTS?.refreshTokens);
 }
 
 /**
- * Whether a grant that would get a refresh token gets one here. A runtime with ports but no refresh
- * store issues none: a refresh token nothing records could neither be rotated nor revoked. Without
- * ports the answer is always yes, as it always was.
+ * Whether a grant that would get a refresh token gets one here. A runtime with ports issues them
+ * only with its refresh port: a refresh token nothing records could neither be rotated nor
+ * revoked. Without ports the answer is always yes, as it always was.
  */
 export function issuesRefreshTokens(
   env: Pick<Env, 'REFRESH_TOKEN_ROTATOR' | 'AUTH_RUNTIME_PORTS'>

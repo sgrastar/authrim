@@ -46,7 +46,10 @@ const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite') as {
 };
 /** The Admin seeding helpers the shared mapping tests use (loaded at run time, untyped here). */
 interface MappingSeeds {
-  seedMapping(db: SQLiteDatabase, input: { owner: string; id: string }): void;
+  seedMapping(
+    db: SQLiteDatabase,
+    input: { owner: string; id: string; scope?: unknown; profiles?: string[] }
+  ): void;
   seedDestinationProfile(db: SQLiteDatabase, input: { owner: string; id: string }): void;
 }
 const FIXTURE = '../../../ar-lib-core/src/services/__tests__/identity-mapping-sqlite-fixture';
@@ -86,6 +89,33 @@ async function fixtureRows(): Promise<Record<string, Record<string, unknown>[]>>
   seedDestinationProfile(db, { owner: TENANT, id: 'profile-own' });
   seedMapping(db, { owner: 'platform', id: 'plat' });
   seedDestinationProfile(db, { owner: 'platform', id: 'profile-plat' });
+  // A Resource Server `rs-1` owning a profile, and an introspection mapping releasing into it.
+  db.prepare(
+    `INSERT INTO mapping_profiles (
+       id, tenant_id, profile_kind, profile_type, profile_key, display_name, owner_scope_type,
+       owner_scope_id, lifecycle_state, active_version_id, created_at, updated_at
+     ) VALUES ('rs-profile', ?, 'destination', 'resource_server', 'key-rs', 'RS', 'client',
+               'rs-1', 'active', 'rs-profile-v1', 1, 1)`
+  ).run(TENANT);
+  db.prepare(
+    `INSERT INTO mapping_profile_versions (
+       id, tenant_id, version_kind, profile_id, version_label, lifecycle_state, schema_hash,
+       schema_json, details_json, created_at, updated_at
+     ) VALUES ('rs-profile-v1', ?, 'destination_version', 'rs-profile', 'v1', 'active', 'hash',
+               ?, '{}', 1, 1)`
+  ).run(
+    TENANT,
+    JSON.stringify({
+      destinationType: 'resource_server',
+      claims: [{ claimName: 'active', required: true }, { claimName: 'email' }],
+    })
+  );
+  seedMapping(db, {
+    owner: TENANT,
+    id: 'introspection',
+    scope: { protocol: 'introspection', role: 'authorization_server', clientId: 'rs-1' },
+    profiles: ['rs-profile'],
+  });
   const rows = Object.fromEntries(
     SEEDED_TABLES.map((table) => [
       table,
@@ -213,6 +243,40 @@ async function fixtureRows(): Promise<Record<string, Record<string, unknown>[]>>
     await expect(
       ports.lookupException({ tenantId: TENANT, list: 'list', accountId: 'acct-1', audience: 'x' })
     ).resolves.toEqual({ action: 'block' });
+  });
+
+  it("reads a Resource Server's profile and introspection mapping under the reader role alone", async () => {
+    const ports = createAwsIdentityMappingReadPorts({ tenantId: TENANT, reader: readerDb });
+    await expect(
+      ports.loadResourceServerProfile!({ tenantId: TENANT, resourceServerId: 'rs-1' })
+    ).resolves.toMatchObject({
+      profileId: 'rs-profile',
+      profileVersionId: 'rs-profile-v1',
+      destinationType: 'resource_server',
+      fields: [
+        expect.objectContaining({ key: 'active' }),
+        expect.objectContaining({ key: 'email' }),
+      ],
+    });
+    await expect(
+      ports.loadResourceServerProfile!({ tenantId: TENANT, resourceServerId: 'rs-2' })
+    ).resolves.toBeNull();
+    const binding = await ports.loadIntrospectionBinding!({
+      tenantId: TENANT,
+      resourceServerId: 'rs-1',
+      destinationProfileId: 'rs-profile',
+    });
+    expect(binding).toMatchObject({
+      fieldMappingSetId: 'set-introspection',
+      destinationProfileIds: ['rs-profile'],
+    });
+    await expect(
+      ports.loadIntrospectionBinding!({
+        tenantId: TENANT,
+        resourceServerId: 'rs-2',
+        destinationProfileId: 'rs-profile',
+      })
+    ).resolves.toBeNull();
   });
 
   it('counts a failure under the review writer role alone', async () => {

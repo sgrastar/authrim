@@ -156,6 +156,27 @@ describe('generated auth flow smoke', () => {
     expect(result.checks.map((check) => check.id)).toContain('token-introspect-after-revoke');
     const createHeaders = fetchMock.mock.calls[1]?.[1]?.headers as Record<string, string>;
     expect(createHeaders['Idempotency-Key']).toMatch(/^setup-auth-flow-smoke-client-\d+$/u);
+    // The client registered client_secret_basic, so it authenticates with HTTP Basic at the token,
+    // introspection and revocation endpoints, never with credentials in the body.
+    // (The first token call is the setup machine's own, before the client exists.)
+    const clientCalls = fetchMock.mock.calls
+      .filter(([input]) => /\/(?:token|introspect|revoke)$/u.test(String(input)))
+      .slice(1);
+    expect(clientCalls.map(([input]) => new URL(String(input)).pathname)).toEqual([
+      '/token',
+      '/introspect',
+      '/revoke',
+      '/introspect',
+    ]);
+    for (const [, init] of clientCalls) {
+      const headers = init?.headers as Record<string, string>;
+      expect(headers.authorization).toBe(
+        `Basic ${Buffer.from('client-1:secret-1').toString('base64')}`
+      );
+      const body = new URLSearchParams(String(init?.body));
+      expect(body.has('client_id')).toBe(false);
+      expect(body.has('client_secret')).toBe(false);
+    }
   });
 
   it('downgrades client_credentials unsupported response to warning in auto mode', async () => {

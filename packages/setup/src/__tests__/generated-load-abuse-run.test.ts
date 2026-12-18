@@ -13,7 +13,10 @@ const mocks = vi.hoisted(() => ({
   contextCleanup: vi.fn(),
 }));
 
-vi.mock('../core/generated-smoke-common.js', () => ({
+vi.mock('../core/generated-smoke-common.js', async (importOriginal) => ({
+  clientBasicAuthorization: (
+    await importOriginal<typeof import('../core/generated-smoke-common.js')>()
+  ).clientBasicAuthorization,
   fetchJsonWithTimeout: mocks.fetchJsonWithTimeout,
   isRecord: (value: unknown) =>
     value !== null && typeof value === 'object' && !Array.isArray(value),

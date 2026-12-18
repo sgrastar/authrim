@@ -130,22 +130,24 @@ export function applySurfaceToDiscovery(
   intersect(result, 'response_modes_supported', surface.responseModes);
   intersect(result, 'subject_types_supported', surface.subjectTypes);
   intersect(result, 'token_endpoint_auth_methods_supported', surface.tokenEndpointAuthMethods);
+  // A runtime with a surface authenticates the client at revocation and introspection with the
+  // registered method only, and never with client_secret_jwt there (only a hash of the secret is
+  // kept, which cannot verify that assertion). Introspection admits no public client either.
+  const managementMethods = surface.tokenEndpointAuthMethods.filter(
+    (method) => method !== 'client_secret_jwt'
+  );
   if (hasEndpoint('introspection')) {
     intersect(
       result,
       'introspection_endpoint_auth_methods_supported',
-      surface.tokenEndpointAuthMethods
+      managementMethods.filter((method) => method !== 'none')
     );
   } else {
     delete result.introspection_endpoint_auth_methods_supported;
     delete result.introspection_endpoint_auth_signing_alg_values_supported;
   }
   if (hasEndpoint('revocation')) {
-    intersect(
-      result,
-      'revocation_endpoint_auth_methods_supported',
-      surface.tokenEndpointAuthMethods
-    );
+    intersect(result, 'revocation_endpoint_auth_methods_supported', managementMethods);
   } else {
     delete result.revocation_endpoint_auth_methods_supported;
     delete result.revocation_endpoint_auth_signing_alg_values_supported;

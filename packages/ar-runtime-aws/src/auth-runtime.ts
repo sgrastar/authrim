@@ -3,6 +3,7 @@
 import { randomBytes } from 'node:crypto';
 import type {
   AuthRuntimePorts,
+  RefreshTokenFamiliesPort,
   SessionClientsPort,
   TokenRevocationPort,
 } from '@authrim/ar-lib-core/types/auth-runtime-ports';
@@ -74,6 +75,8 @@ export interface CreateAuthRuntimePortsInput {
   tokenRevocation?: TokenRevocationPort;
   /** A session's relying parties and `sid` aliases; without it they are refused by name. */
   sessionClients?: SessionClientsPort;
+  /** Refresh token families; without it no refresh token is issued, redeemed or revoked. */
+  refreshTokens?: RefreshTokenFamiliesPort;
 }
 
 function assertTenantId(tenantId: string): void {
@@ -274,6 +277,21 @@ function sessionClientsPort(port: SessionClientsPort): SessionClientsPort {
   };
 }
 
+/** The refresh family store, refusing any tenant that is not a tenant identifier. */
+function refreshTokensPort(port: RefreshTokenFamiliesPort): RefreshTokenFamiliesPort {
+  return {
+    forFamily(input) {
+      assertTenantId(input.tenantId);
+      return port.forFamily(input);
+    },
+    async revokeUserFamilies(input) {
+      assertTenantId(input.tenantId);
+      return port.revokeUserFamilies(input);
+    },
+    pruneExpired: (input) => port.pruneExpired(input),
+  };
+}
+
 /**
  * Returned selectors close over tenant and account identity. No Cloudflare namespace or DO stub
  * is emulated; each RPC maps to an atomic state operation or a scoped account check.
@@ -307,6 +325,7 @@ export function createAuthRuntimePorts(input: CreateAuthRuntimePortsInput): Auth
       ? { tokenRevocation: tokenRevocationPort(input.tokenRevocation) }
       : {}),
     ...(input.sessionClients ? { sessionClients: sessionClientsPort(input.sessionClients) } : {}),
+    ...(input.refreshTokens ? { refreshTokens: refreshTokensPort(input.refreshTokens) } : {}),
     challenges: {
       forIdentity(identity) {
         assertTenantId(identity.tenantId);

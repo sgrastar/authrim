@@ -43,6 +43,7 @@ function portEnv(auth: Record<string, unknown> = {}): Env {
       authorizationCodes: authority(),
       tokenRevocation: {},
       sessionClients: {},
+      refreshTokens: {},
       ...auth,
     },
   } as unknown as Env;
@@ -66,9 +67,9 @@ beforeEach(() => {
 });
 
 describe('the AWS token entrypoint', () => {
-  it('serves POST /token (and its preflight) for the authorization code grant only', () => {
+  it('serves POST /token (and its preflight) for the code and refresh grants only', () => {
     expect(AWS_TOKEN_ROUTES).toEqual(['POST /token']);
-    expect(AWS_TOKEN_GRANT_TYPES).toEqual(['authorization_code']);
+    expect(AWS_TOKEN_GRANT_TYPES).toEqual(['authorization_code', 'refresh_token']);
     expect(isAwsTokenRoute('POST', '/token')).toBe(true);
     expect(isAwsTokenRoute('options', '/token')).toBe(true);
     for (const [method, path] of [
@@ -94,9 +95,22 @@ describe('the AWS token entrypoint', () => {
     expect(app.fetch).toHaveBeenCalledTimes(1);
   });
 
+  it('hands a refresh token form to the token app with its body unchanged', async () => {
+    const body = 'grant_type=refresh_token&refresh_token=x&client_id=app';
+    const response = await fetchAwsToken(post(body), portEnv(), context);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ handled: body });
+    expect(app.fetch).toHaveBeenCalledTimes(1);
+  });
+
   it.each([
-    ['refresh_token', 'grant_type=refresh_token&refresh_token=x'],
     ['client_credentials', 'grant_type=client_credentials'],
+    ['password', 'grant_type=password&username=u&password=p'],
+    ['urn:openid:params:grant-type:ciba', 'grant_type=urn%3Aopenid%3Aparams%3Agrant-type%3Aciba'],
+    [
+      'urn:ietf:params:oauth:grant-type:jwt-bearer',
+      'grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer',
+    ],
     [
       'urn:ietf:params:oauth:grant-type:token-exchange',
       'grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange',
@@ -121,6 +135,7 @@ describe('the AWS token entrypoint', () => {
     ['an empty grant type', 'grant_type='],
     ['two grant types', 'grant_type=authorization_code&grant_type=refresh_token'],
     ['the same grant type twice', 'grant_type=authorization_code&grant_type=authorization_code'],
+    ['the refresh grant twice', 'grant_type=refresh_token&grant_type=refresh_token'],
   ])('refuses %s', async (_name, body) => {
     const result = await refusal(await fetchAwsToken(post(body), portEnv(), context));
     expect(result.status).toBe(400);
@@ -225,13 +240,15 @@ describe('the AWS token entrypoint', () => {
     ],
     ['no revocation store', { tokenRevocation: undefined }, 'token_revocation_state_unavailable'],
     ['no session-client store', { sessionClients: undefined }, 'session_client_store_unavailable'],
+    ['no refresh family store', { refreshTokens: undefined }, 'refresh_family_store_unavailable'],
   ])('names %s', async (_name, auth, code) => {
-    const result = await refusal(
-      await fetchAwsToken(post('grant_type=authorization_code'), portEnv(auth), context)
-    );
-    expect(result.status).toBe(503);
-    expect(result.body.error_description).toBe(code);
-    expect(app.fetch).not.toHaveBeenCalled();
+    for (const body of ['grant_type=authorization_code', 'grant_type=refresh_token']) {
+      app.fetch.mockClear();
+      const result = await refusal(await fetchAwsToken(post(body), portEnv(auth), context));
+      expect(result.status).toBe(503);
+      expect(result.body.error_description).toBe(code);
+      expect(app.fetch).not.toHaveBeenCalled();
+    }
   });
 
   it('declares the types it exports', () => {

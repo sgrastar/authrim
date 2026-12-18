@@ -17,8 +17,10 @@
  * 5. state-sweep (where the runtime hands the tick its state database's sweep): the sign-in
  *    state that has expired, in small pages: authorization codes (the revocations a replayed
  *    code still owes are settled first; a code row is removed only once it owes nothing), the
- *    revoked-token records that outlived their tokens and the session client records of ended
- *    sessions. It runs in leftover time only, after leftover recovery and before leftover prune
+ *    revoked-token records that outlived their tokens, the session client records of ended
+ *    sessions, the refresh token families past their end, the transient sign-in state (sessions,
+ *    challenges, keys), the rate limit counters and the one-time token records that have expired.
+ *    Each kind is swept on its own: one that fails does not stop the others. It runs in leftover time only, after leftover recovery and before leftover prune
  *    (see AWS_ADMIN_TASK_BOUNDS_MS); without the sweep it is skipped. An environment whose Admin
  *    API does not write users still signs end users in, so its tick runs this stage alone
  *    (runAwsAdminTaskStateSweepTick).
@@ -149,10 +151,11 @@ export const AWS_ADMIN_TASK_BOUNDS_MS = Object.freeze({
    * and the stage starts only before that less its bookkeeping (14 s). W_sweep_page at the cap:
    * the codes (the due read, the settlement's own budget of 10 s, the expired read, a read and a
    * removal per code for 5 codes, the admission removal: 13 statements, 90 s, plus 10 s) and one
-   * statement each for the revoked tokens and the session clients (14 s): 114 s.
+   * statement each for the revoked tokens, the session clients, the refresh families, the
+   * transient state, the rate limit counters and the one-time token records (42 s): 142 s.
    */
-  stateSweepStart: 705_000,
-  stateSweepPages: 719_000,
+  stateSweepStart: 677_000,
+  stateSweepPages: 691_000,
 } as const);
 
 /** The routing stage's rows per call (the Cloudflare routing job's row limit). */
@@ -161,7 +164,7 @@ const ROUTING_ROW_LIMIT = 100;
 const CREDENTIAL_PUBLICATION_ROW_LIMIT = 50;
 /** The state sweep's codes per page (each costs a read and a removal). */
 export const AWS_ADMIN_TASK_STATE_SWEEP_CODE_LIMIT = 5;
-/** The state sweep's revoked-token and session client rows per page (one statement each). */
+/** The state sweep's rows per page of every kind but the codes (one statement each). */
 export const AWS_ADMIN_TASK_STATE_SWEEP_ROW_LIMIT = 500;
 /** The most the state sweep's code settlement may take in one page. */
 const STATE_SWEEP_SETTLEMENT_BUDGET_MS = 10_000;
@@ -181,8 +184,9 @@ export type AwsAdminTaskStage =
 
 /**
  * The expired sign-in state of the runtime's state database, one bounded page per call (AWS: the
- * PostgreSQL stores of authorization codes, revoked tokens and session clients). Every removal is
- * conditional on the row still being expired, so a page is safe beside requests and beside itself.
+ * PostgreSQL stores of authorization codes, revoked tokens, session clients, refresh families,
+ * transient state, rate limit counters and one-time token records). Every removal is conditional
+ * on the row still being expired, so a page is safe beside requests and beside itself.
  */
 export interface AwsAdminTaskStateSweep {
   /** Settles the due revocations of up to `limit` codes, then removes expired codes owing none. */
@@ -198,7 +202,28 @@ export interface AwsAdminTaskStateSweep {
   revokedTokens(limit: number): Promise<number>;
   /** Removes up to `limit` session client records past their expiry; how many. */
   sessionClients(limit: number): Promise<number>;
+  /** Removes up to `limit` refresh token families past their end; how many. */
+  refreshFamilies(limit: number): Promise<number>;
+  /** Removes up to `limit` expired transient records (sessions, challenges, keys); how many. */
+  transientState(limit: number): Promise<number>;
+  /** Removes up to `limit` rate limit counters whose window has passed; how many. */
+  rateLimitCounters(limit: number): Promise<number>;
+  /** Removes up to `limit` expired one-time token records (replay protection); how many. */
+  replayRecords(limit: number): Promise<number>;
 }
+
+/** The sweep's kinds that remove one page of rows in one statement, with their failure codes. */
+const STATE_SWEEP_ROW_KINDS = [
+  ['revokedTokens', 'revoked_token_sweep_failed'],
+  ['sessionClients', 'session_client_sweep_failed'],
+  ['refreshFamilies', 'refresh_family_sweep_failed'],
+  ['transientState', 'transient_state_sweep_failed'],
+  ['rateLimitCounters', 'rate_limit_sweep_failed'],
+  ['replayRecords', 'replay_record_sweep_failed'],
+] as const satisfies readonly (readonly [
+  Exclude<keyof AwsAdminTaskStateSweep, 'expiredCodes'>,
+  string,
+])[];
 
 /** Where the cursors and the unit record live (AWS: the state database's transient store). */
 export interface AwsAdminTaskStateStore {
@@ -352,8 +377,8 @@ export async function settleAccountLifecycleIntentsUntil(input: {
  * `failed` counts the codes whose revocations are still pending and the codes a page passed over
  * (both retried by a later page or tick), and each page that threw.
  *
- * The three kinds are independent: a page that throws ends its own kind for this call (no retry
- * loop) and the other kinds run on; the first such failure is the run's `error`.
+ * The kinds are independent: a page that throws ends its own kind for this call (no retry loop)
+ * and the other kinds run on; the first such failure is the run's `error`.
  */
 export async function sweepExpiredStateUntil(input: {
   sweep: AwsAdminTaskStateSweep;
@@ -364,8 +389,9 @@ export async function sweepExpiredStateUntil(input: {
   let failed = 0;
   let error: string | undefined;
   let codes = true;
-  let tokens = true;
-  let sessions = true;
+  const rows = new Map<(typeof STATE_SWEEP_ROW_KINDS)[number][0], boolean>(
+    STATE_SWEEP_ROW_KINDS.map(([kind]) => [kind, true])
+  );
   const finish = (more: boolean): AwsAdminTaskStageRun => ({
     units,
     failed,
@@ -376,7 +402,7 @@ export async function sweepExpiredStateUntil(input: {
     failed += 1;
     error ??= code;
   };
-  while (codes || tokens || sessions) {
+  while (codes || [...rows.values()].some(Boolean)) {
     if (codes) {
       if (input.clock() >= input.deadlineMs) return finish(true);
       try {
@@ -389,9 +415,9 @@ export async function sweepExpiredStateUntil(input: {
         });
         units += swept.attempted + swept.deletedCodes + swept.deletedAdmissions;
         failed += swept.pending + swept.failed;
-        // Still due codes come round again (their next attempt time moved on), and codes passed
-        // over stay where they are, so only removals and settlements that filled a page say more
-        // may be waiting.
+        // Still due codes come round again later (their next attempt time moved on, a code that
+        // failed included), so only removals and settlements that filled a page say more may be
+        // waiting.
         codes =
           swept.deletedCodes >= AWS_ADMIN_TASK_STATE_SWEEP_CODE_LIMIT ||
           swept.deletedAdmissions >= AWS_ADMIN_TASK_STATE_SWEEP_CODE_LIMIT ||
@@ -402,26 +428,16 @@ export async function sweepExpiredStateUntil(input: {
         codes = false;
       }
     }
-    if (tokens) {
+    for (const [kind, failure] of STATE_SWEEP_ROW_KINDS) {
+      if (!rows.get(kind)) continue;
       if (input.clock() >= input.deadlineMs) return finish(true);
       try {
-        const removed = await input.sweep.revokedTokens(AWS_ADMIN_TASK_STATE_SWEEP_ROW_LIMIT);
+        const removed = await input.sweep[kind](AWS_ADMIN_TASK_STATE_SWEEP_ROW_LIMIT);
         units += removed;
-        tokens = removed >= AWS_ADMIN_TASK_STATE_SWEEP_ROW_LIMIT;
+        rows.set(kind, removed >= AWS_ADMIN_TASK_STATE_SWEEP_ROW_LIMIT);
       } catch {
-        pageFailed('revoked_token_sweep_failed');
-        tokens = false;
-      }
-    }
-    if (sessions) {
-      if (input.clock() >= input.deadlineMs) return finish(true);
-      try {
-        const removed = await input.sweep.sessionClients(AWS_ADMIN_TASK_STATE_SWEEP_ROW_LIMIT);
-        units += removed;
-        sessions = removed >= AWS_ADMIN_TASK_STATE_SWEEP_ROW_LIMIT;
-      } catch {
-        pageFailed('session_client_sweep_failed');
-        sessions = false;
+        pageFailed(failure);
+        rows.set(kind, false);
       }
     }
   }
@@ -599,7 +615,8 @@ export function createAwsAdminTaskStateSweepStages(
 
 /**
  * One tick of an environment whose Admin API does not write users: the expired sign-in state is
- * still swept (codes, the revocations a replayed code owes, revoked tokens, session clients), with
+ * still swept (codes, the revocations a replayed code owes, revoked tokens, session clients,
+ * refresh families, transient state, rate limit counters, one-time token records), with
  * the same unit record and bounds as a full tick; the user stages are not run. Never throws for
  * the stage's failure.
  */

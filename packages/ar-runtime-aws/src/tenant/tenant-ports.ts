@@ -35,8 +35,9 @@ export const ACCOUNT_PII_UNAVAILABLE = 'account_pii_unavailable';
 export const TENANT_KV_UNAVAILABLE = 'tenant_kv_unavailable';
 export const KEY_STATE_SEAL_UNAVAILABLE = 'key_state_seal_unavailable';
 /**
- * The state stores lack the token revocation or session client store: only the PostgreSQL state
- * backend has them, and the token endpoint of a fresh environment redeems codes against both.
+ * The state stores lack the token revocation, session client or refresh family store: only the
+ * PostgreSQL state backend has them, and the token endpoint of a fresh environment redeems codes
+ * and refresh tokens against them.
  */
 export const TENANT_AUTH_STORES_UNAVAILABLE = 'aws_fresh_tenant_auth_stores_unavailable';
 
@@ -93,18 +94,21 @@ export function tenantDataPorts(input: AwsTenantPortsInput) {
 }
 
 /**
- * The auth state ports over the tenant's state stores. The token endpoint redeems codes here, so
- * the code store must be the full authority (PostgreSQL), the revocations a replay owes are
- * written to the revocation store, and a session's clients are kept for its logout. A store set
- * without the revocation or session client store (any backend but PostgreSQL) is refused here, so
- * the runtime never starts serving without them.
+ * The auth state ports over the tenant's state stores. The token endpoint redeems codes and
+ * refresh tokens here, so the code store must be the full authority (PostgreSQL), the revocations
+ * a replay owes (access tokens and refresh families) are settled against the revocation and
+ * family stores, a session's clients are kept for its logout, and refresh families are kept in
+ * their own store. A store set without the revocation, session client or family store (any
+ * backend but PostgreSQL) is refused here, so the runtime never starts serving without them.
  */
 export function tenantAuthRuntimePorts(
   stores: AwsStateStores,
   lifecycleCore: Parameters<typeof createAuthRuntimePorts>[0]['lifecycleCore']
 ) {
-  const { tokenRevocation, sessionClients } = stores;
-  if (!tokenRevocation || !sessionClients) throw new Error(TENANT_AUTH_STORES_UNAVAILABLE);
+  const { tokenRevocation, sessionClients, refreshFamilies } = stores;
+  if (!tokenRevocation || !sessionClients || !refreshFamilies) {
+    throw new Error(TENANT_AUTH_STORES_UNAVAILABLE);
+  }
   return createAuthRuntimePorts({
     state: stores.state,
     accountAuthentication: stores.accountAuthentication,
@@ -114,8 +118,12 @@ export function tenantAuthRuntimePorts(
     lifecycleCore,
     requireAuthorizationCodeAuthority: true,
     tokenRevocation,
-    authorizationCodeObligationSettler: createTokenRevocationObligationSettler(tokenRevocation),
+    authorizationCodeObligationSettler: createTokenRevocationObligationSettler(
+      tokenRevocation,
+      refreshFamilies
+    ),
     sessionClients,
+    refreshTokens: refreshFamilies,
   });
 }
 

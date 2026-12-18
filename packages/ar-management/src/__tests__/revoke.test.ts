@@ -202,7 +202,9 @@ describe('Token Revocation Endpoint', () => {
     vi.clearAllMocks();
   });
 
-  it('keeps disabled batch callers limited to their own device secrets', async () => {
+  // A disabled client is refused as the token endpoint refuses it, so it can no longer revoke even
+  // its own device secrets in a batch.
+  it('refuses a disabled batch caller before any device secret is read', async () => {
     mockValidateClientId.mockReturnValue({ valid: true });
     mockClientRepository.findByClientId.mockResolvedValue({
       client_id: 'client-123',
@@ -212,11 +214,6 @@ describe('Token Revocation Endpoint', () => {
       trust_group_id: 'wallet-suite',
       device_secret_revoke_trust_groups: ['*'],
     });
-    mockDeviceSecretRepository.findByRawSecret.mockImplementation(async (secret: string) => ({
-      id: secret,
-      client_id: secret === 'own-secret' ? 'client-123' : 'other-client',
-      trust_group_id: 'wallet-suite',
-    }));
     const c = createMockContext({
       headers: {
         'Content-Type': 'application/json',
@@ -230,16 +227,10 @@ describe('Token Revocation Endpoint', () => {
       },
     }) as Context<{ Bindings: Env }>;
     const response = await batchRevokeHandler(c);
-    expect(response.status).toBe(200);
-    expect(await response.json()).toMatchObject({
-      summary: { total: 2, revoked: 1, invalid: 1 },
-      results: [{ status: 'revoked' }, { status: 'invalid' }],
-    });
-    expect(mockDeviceSecretRepository.revoke).toHaveBeenCalledExactlyOnceWith(
-      'own-secret',
-      'batch_token_revocation',
-      'default'
-    );
+    expect(response.status).toBe(401);
+    expect(await response.json()).toMatchObject({ error: 'invalid_client' });
+    expect(mockDeviceSecretRepository.findByRawSecret).not.toHaveBeenCalled();
+    expect(mockDeviceSecretRepository.revoke).not.toHaveBeenCalled();
   });
 
   describe('Content-Type Validation', () => {
@@ -1256,7 +1247,8 @@ describe('Token Revocation Endpoint', () => {
       expect(mockDeviceSecretRepository.revoke).not.toHaveBeenCalled();
     });
 
-    it.each([true, false])(
+    // Only an enabled client: a disabled one is refused as the token endpoint refuses it (below).
+    it.each([true])(
       'allows confidential own device_secret revoke with opt-in and enabled=%s',
       async (enabled) => {
         const c = createMockContext({
@@ -1303,6 +1295,31 @@ describe('Token Revocation Endpoint', () => {
         expect(c.body).toHaveBeenCalledWith(null, 200);
       }
     );
+
+    // Changed: a disabled client could revoke its own device secret before; it is now refused as
+    // the token endpoint refuses it.
+    it('refuses a disabled client before its device secret is read', async () => {
+      const c = createMockContext({
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: {
+          token: 'raw-device-secret',
+          token_type_hint: 'device_secret',
+          client_id: 'client-123',
+          client_secret: 'client-secret',
+        },
+      }) as Context<{ Bindings: Env }>;
+      vi.mocked(validateClientId).mockReturnValue({ valid: true });
+      mockClientRepository.findByClientId.mockResolvedValue({
+        client_id: 'client-123',
+        client_secret_hash: 'hash_client-secret',
+        enabled: false,
+        device_secret_revoke_enabled: true,
+      });
+      const response = await revokeHandler(c);
+      expect(response.status).toBe(401);
+      expect(mockDeviceSecretRepository.findByRawSecret).not.toHaveBeenCalled();
+      expect(mockDeviceSecretRepository.revoke).not.toHaveBeenCalled();
+    });
 
     it('denies confidential cross-client revoke without trust-group allowlist', async () => {
       const c = createMockContext({

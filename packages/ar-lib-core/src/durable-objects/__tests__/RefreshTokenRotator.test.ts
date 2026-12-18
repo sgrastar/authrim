@@ -606,6 +606,43 @@ describe('RefreshTokenRotator V2', () => {
       expect(current.family?.auth_context).toEqual({ pushed_signed_request: true });
     });
 
+    it('keeps the session of the grant across rotations, only as bounded strings', async () => {
+      const create = (jti: string, session: Record<string, unknown>) =>
+        rotator.createFamilyRpc({
+          jti,
+          userId: 'user_123',
+          clientId: 'client_1',
+          tenantId: 'default',
+          scope: 'openid',
+          ttl: 2592000,
+          ...session,
+        });
+      await create('session-family-jti', { sessionId: 'session-1', sid: 'sid-1' });
+      await rotator.rotateRpc({
+        incomingVersion: 1,
+        incomingJti: 'session-family-jti',
+        userId: 'user_123',
+        clientId: 'client_1',
+        tenantId: 'default',
+      });
+      expect(await rotator.getFamilyRpc('user_123')).toMatchObject({
+        version: 2,
+        session_id: 'session-1',
+        sid: 'sid-1',
+      });
+
+      for (const session of [{ sessionId: '' }, { sid: 'x'.repeat(513) }, { sid: 7 }]) {
+        await expect(create('bad-session-jti', session)).rejects.toThrow(
+          'Invalid refresh token family input'
+        );
+      }
+      // A family made without a session (an older Worker, or a grant without one) has none.
+      await create('no-session-jti', {});
+      const family = await rotator.getFamilyRpc('user_123');
+      expect(family).not.toHaveProperty('session_id');
+      expect(family).not.toHaveProperty('sid');
+    });
+
     it('stores no context whose fields are all malformed', async () => {
       await rotator.createFamilyRpc({
         jti: 'bad-context-jti',

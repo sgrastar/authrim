@@ -16,6 +16,10 @@
     "./aws-passkey-enrolment-publication": {
       "types": "./src/aws-passkey-enrolment-publication.public.d.ts",
       "default": "./src/aws-passkey-enrolment-publication.ts"
+    },
+    "./aws-token-management": {
+      "types": "./src/aws-token-management.public.d.ts",
+      "default": "./src/aws-token-management.ts"
     }
   },
   "scripts": {

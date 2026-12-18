@@ -4,7 +4,7 @@ import app from './index';
 
 /**
  * The token endpoint as an AWS ingress may expose it: `POST /token` (and the CORS preflight of the
- * same path) for the authorization code grant only.
+ * same path) for the authorization code and refresh token grants only.
  *
  * The handler, its middleware (request context, rate limit, security headers, CORS) and its
  * answers are the ones Cloudflare runs. This entrypoint only narrows what reaches them: any other
@@ -15,7 +15,7 @@ import app from './index';
  * Matching is on the pathname exactly as received: no decoding, no trailing-slash folding.
  */
 const TOKEN_PATH = '/token';
-const SUPPORTED_GRANT_TYPE = 'authorization_code';
+const SUPPORTED_GRANT_TYPES: readonly string[] = ['authorization_code', 'refresh_token'];
 /** Far above any form a token request carries (a client assertion is a few kilobytes). */
 const MAX_FORM_BYTES = 64 * 1024;
 
@@ -23,7 +23,7 @@ const MAX_FORM_BYTES = 64 * 1024;
 export const AWS_TOKEN_ROUTES: readonly string[] = Object.freeze([`POST ${TOKEN_PATH}`]);
 
 /** The grant types this entrypoint hands to the token handler. */
-export const AWS_TOKEN_GRANT_TYPES: readonly string[] = Object.freeze([SUPPORTED_GRANT_TYPE]);
+export const AWS_TOKEN_GRANT_TYPES: readonly string[] = Object.freeze([...SUPPORTED_GRANT_TYPES]);
 
 export function isAwsTokenRoute(method: string, pathname: string): boolean {
   const verb = method.toUpperCase();
@@ -37,7 +37,10 @@ function answer(status: number, error: string, description: string): Response {
   );
 }
 
-/** The ports the code grant reads on AWS, each named when missing. */
+/**
+ * The ports the code and refresh grants read on AWS, each named when missing. The refresh store is
+ * required for both: a code grant with offline access issues a refresh token into it.
+ */
 function missingPort(env: Env): string | null {
   if (!env.RUNTIME_DATA_PORTS) return 'runtime_data_ports_unavailable';
   if (!env.AUTH_RUNTIME_PORTS) return 'auth_runtime_ports_unavailable';
@@ -49,6 +52,7 @@ function missingPort(env: Env): string | null {
   }
   if (!env.AUTH_RUNTIME_PORTS.tokenRevocation) return 'token_revocation_state_unavailable';
   if (!env.AUTH_RUNTIME_PORTS.sessionClients) return 'session_client_store_unavailable';
+  if (!env.AUTH_RUNTIME_PORTS.refreshTokens) return 'refresh_family_store_unavailable';
   return null;
 }
 
@@ -74,8 +78,8 @@ async function formGrantType(request: Request): Promise<string | null> {
 
 /**
  * The caller supplies the tenant's Env with its data ports (clients and accounts are read through
- * them), its auth ports (code authority, revocation, session clients, rate limits) and its key
- * ports (signing).
+ * them), its auth ports (code authority, revocation, session clients, refresh families, rate
+ * limits) and its key ports (signing).
  */
 export async function fetchAwsToken(
   request: Request,
@@ -101,7 +105,7 @@ export async function fetchAwsToken(
   const forwarded = request.clone();
   const grantType = await formGrantType(request);
   if (grantType === null) return answer(400, 'invalid_request', 'Failed to parse request body');
-  if (grantType !== SUPPORTED_GRANT_TYPE) {
+  if (!SUPPORTED_GRANT_TYPES.includes(grantType)) {
     return answer(
       400,
       'unsupported_grant_type',

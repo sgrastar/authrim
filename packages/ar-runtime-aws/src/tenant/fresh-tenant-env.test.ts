@@ -140,9 +140,10 @@ describe('the tenant Env', () => {
         /^aws_fresh_tenant_input_invalid$/u
       );
     }
-    expect(() => freshTenantRuntime(databases, { manifest: oidcManifest({ stage: 'D' }) })).toThrow(
-      'oidc_protocol_surface_invalid'
-    );
+    // A stage with no protocol surface row (every known stage has one) cannot start serving.
+    expect(() =>
+      freshTenantRuntime(databases, { manifest: oidcManifest({ stage: 'E' as never }) })
+    ).toThrow('oidc_protocol_surface_invalid');
   });
 
   it('opens nothing until asked', () => {

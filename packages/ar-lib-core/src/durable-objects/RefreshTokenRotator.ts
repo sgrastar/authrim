@@ -126,6 +126,8 @@ export interface TokenFamilyV2 {
   consent_generation?: number; // The consent withdrawal generation the family was granted under
   release_approval?: string[]; // Claim names the information release was approved for
   issued_subject?: string; // The sub the grant's ID token carried (OIDC Core 12.2: a refresh keeps it)
+  session_id?: string; // The browser session the grant came from, kept across rotations
+  sid?: string; // The RP-facing sid the grant's ID token carried: a refreshed ID token carries it too
   user_id: string; // For tenant boundary enforcement
   client_id: string; // For scope validation
   allowed_scope: string; // Prevent scope amplification
@@ -183,6 +185,10 @@ export interface CreateFamilyRequestV2 {
   releaseApproval?: string[];
   /** The sub the grant's ID token carried, kept across rotations. */
   issuedSubject?: string;
+  /** The browser session the grant came from, kept across rotations. */
+  sessionId?: string;
+  /** The RP-facing `sid` the grant's ID token carried, so a refreshed ID token carries it too. */
+  sid?: string;
   /**
    * The grant bound the creator supplies (A0). Absent from old Workers: the rotator then assigns
    * the Tier-2 bound itself (`store_assigned`, or `store_unbounded` on a read failure).
@@ -724,7 +730,9 @@ export class RefreshTokenRotator extends DurableObject<Env> {
       (family.consent_generation !== undefined &&
         (!Number.isSafeInteger(family.consent_generation) || family.consent_generation < 0)) ||
       (family.release_approval !== undefined && !isReleaseApprovalList(family.release_approval)) ||
-      (family.issued_subject !== undefined && !isIssuedSubject(family.issued_subject))
+      (family.issued_subject !== undefined && !isIssuedSubject(family.issued_subject)) ||
+      (family.session_id !== undefined && !isBoundedIdentifier(family.session_id)) ||
+      (family.sid !== undefined && !isBoundedIdentifier(family.sid))
     ) {
       throw new Error('refresh_token_family_storage_invalid');
     }
@@ -834,7 +842,9 @@ export class RefreshTokenRotator extends DurableObject<Env> {
       (request.consentGeneration !== undefined &&
         (!Number.isSafeInteger(request.consentGeneration) || request.consentGeneration < 0)) ||
       (request.releaseApproval !== undefined && !isReleaseApprovalList(request.releaseApproval)) ||
-      (request.issuedSubject !== undefined && !isIssuedSubject(request.issuedSubject))
+      (request.issuedSubject !== undefined && !isIssuedSubject(request.issuedSubject)) ||
+      (request.sessionId !== undefined && !isBoundedIdentifier(request.sessionId)) ||
+      (request.sid !== undefined && !isBoundedIdentifier(request.sid))
     ) {
       throw new Error('invalid_request: Invalid refresh token family input');
     }
@@ -901,6 +911,8 @@ export class RefreshTokenRotator extends DurableObject<Env> {
         release_approval: [...request.releaseApproval],
       }),
       ...(request.issuedSubject !== undefined && { issued_subject: request.issuedSubject }),
+      ...(request.sessionId !== undefined && { session_id: request.sessionId }),
+      ...(request.sid !== undefined && { sid: request.sid }),
       ...boundFields,
     };
 

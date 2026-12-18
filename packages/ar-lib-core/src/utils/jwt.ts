@@ -505,6 +505,11 @@ export interface RefreshTokenClaims extends JWTPayload {
   token_use?: 'refresh'; // Authrim token-purpose discriminator
   cnf?: { jkt: string }; // DPoP confirmation (RFC 9449 Section 6)
   rtv?: number; // Refresh Token Version (V2) - for theft detection
+  /**
+   * The token's family: the JWT ID the family was issued with. It tells a stale token of a family
+   * a newer grant replaced (refused, nothing revoked) from a replayed token of the current family.
+   */
+  fid?: string;
 }
 
 /**

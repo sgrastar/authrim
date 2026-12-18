@@ -2,7 +2,8 @@
  * The identity mapping ports of an AWS tenant runtime, over its Admin PostgreSQL database:
  *
  * - `createAwsIdentityMappingReadPorts`: the Mapping Set binding, the Destination Profile, stored
- *   identifiers, source values and exception lists, on the connection of
+ *   identifiers, source values and exception lists, and introspection's Resource Server profile
+ *   and mapping, on the connection of
  *   `<admin database>_mapping_reader` (column rights in identity-mapping-grant-columns.ts).
  * - `createAwsIdentityMappingReviewWritePorts`: the mapping failure count, on the connection of
  *   `<admin database>_mapping_review` (one table).
@@ -20,7 +21,9 @@ import {
   createNamedProfileReads,
   createStoredIdentifierLookup,
   loadDestinationProfileConsentDescriptor,
+  loadIntrospectionMappingBinding,
   loadMappingBindingBySetId,
+  loadResourceServerDestinationProfileDescriptor,
   PLATFORM_MAPPING_TENANT_ID,
   recordIdentityMappingFailure,
   type DatabaseAdapter,
@@ -82,6 +85,25 @@ export function createAwsIdentityMappingReadPorts(input: {
     async lookupException({ tenantId, list, accountId, audience }) {
       assertTenant(tenantId);
       return createIdentifierExceptionReader(reader, tenantId)(list, accountId, audience);
+    },
+    // A Resource Server profile and its introspection mapping are always the tenant's own.
+    async loadResourceServerProfile({ tenantId, resourceServerId, profileId }) {
+      assertTenant(tenantId);
+      return loadResourceServerDestinationProfileDescriptor(
+        reader,
+        tenantId,
+        resourceServerId,
+        profileId
+      );
+    },
+    async loadIntrospectionBinding({ tenantId, resourceServerId, destinationProfileId }) {
+      assertTenant(tenantId);
+      return loadIntrospectionMappingBinding(
+        reader,
+        tenantId,
+        resourceServerId,
+        destinationProfileId
+      );
     },
   };
   return Object.freeze(ports);

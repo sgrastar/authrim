@@ -396,6 +396,33 @@
       "servedOnSeparateLoginHost": false,
       "servedFrom": "C",
       "aws": "supported"
+    },
+    {
+      "pattern": "/revoke",
+      "match": "exact",
+      "role": "api",
+      "origin": "api",
+      "servedOnSeparateLoginHost": false,
+      "servedFrom": "D",
+      "aws": "supported"
+    },
+    {
+      "pattern": "/revoke/batch",
+      "match": "exact",
+      "role": "api",
+      "origin": "api",
+      "servedOnSeparateLoginHost": false,
+      "servedFrom": "D",
+      "aws": "supported"
+    },
+    {
+      "pattern": "/introspect",
+      "match": "exact",
+      "role": "api",
+      "origin": "api",
+      "servedOnSeparateLoginHost": false,
+      "servedFrom": "D",
+      "aws": "supported"
     }
   ]
 }

@@ -140,6 +140,12 @@ paths:
         deletion or revoke-all, or with a malformed bound, is reported as inactive. An unmarked
         token keeps the earlier checks only. An account or authentication state that cannot be
         read answers 503 server_error.
+
+        The client authenticates as at the token endpoint: with the token_endpoint_auth_method
+        it is registered with, and only that one (client_secret_basic, client_secret_post or
+        private_key_jwt; one method per request). A disabled client, a client using another
+        method than its registered one, a client registered for client_secret_jwt, and a
+        public client are refused with 401 invalid_client and a WWW-Authenticate challenge.
       security:
         - clientAuth: []
       requestBody:
@@ -166,6 +172,17 @@ paths:
       tags:
         - Token Management
       summary: Revoke an OAuth token.
+      description: >-
+        Revokes an access token, or the refresh token family a refresh token belongs to, when it
+        was issued to the authenticated client; an unknown, invalid or another client's token is
+        answered 200 and nothing is revoked (RFC 7009).
+
+        The client authenticates as at the token endpoint: with the token_endpoint_auth_method
+        it is registered with, and only that one (one method per request). A public client
+        (registered as none) presents only its client_id and may revoke its own tokens. A disabled
+        client, a client using another method than its registered one, a client presenting a
+        secret it does not hold, and a client registered for client_secret_jwt are refused with
+        401 invalid_client and a WWW-Authenticate challenge.
       security:
         - clientAuth: []
       requestBody:
@@ -190,6 +207,11 @@ paths:
       tags:
         - Token Management
       summary: Revoke OAuth tokens in batch.
+      description: >-
+        The client authenticates with HTTP Basic (the body is JSON), so only a client registered
+        for client_secret_basic, or a record without a registered method that holds a secret, is
+        accepted. A disabled or public client, or a wrong secret, is refused with 401
+        invalid_client and a WWW-Authenticate challenge.
       security:
         - clientAuth: []
       requestBody:
@@ -197,6 +219,8 @@ paths:
       responses:
         '200':
           $ref: '#/components/responses/BatchRevoke'
+        '401':
+          $ref: '#/components/responses/OAuthError'
         '503':
           description: At least one token could not be revoked because of an operational failure.
             The body lists each token's result (`failed` items may still be valid); revocation is

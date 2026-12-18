@@ -7,17 +7,27 @@
  * name. A sign-in whose release would fail on one of these is found here instead, before the
  * tenant serves: the first failure throws AWS_TENANT_IDENTITY_MAPPING_UNAVAILABLE.
  *
+ * Where the tenant releases extended claims at introspection (`tokens.introspection_extended_claims`),
+ * each app's Resource Server profile is read as introspection reads it: one that cannot be read or
+ * is ambiguous (more than one active profile for the app) refuses, and so does an introspection
+ * mapping that cannot be read, does not release into exactly that profile, or would release a
+ * claim the profile does not allow. An app with no active profile is answered the protocol claims
+ * alone at introspection, as on Cloudflare, and passes.
+ *
  * Reads only: the apps' `identity_mapping` over the Core end-user role, the mapping rows over the
  * mapping reader, the settings over the settings reader, the salts through the key ports.
  */
 import {
+  assertRuntimeIdentityMappingReleaseSafety,
   PLATFORM_MAPPING_TENANT_ID,
   readTenantImportedIdentifierSalt,
+  resolveEffectiveSettings,
   resolveOidcIdentityMappingBinding,
   type Env,
 } from '@authrim/ar-lib-core';
 import type { DatabaseAdapter } from '@authrim/ar-lib-core/db/adapter';
 import type { RuntimeIdentityMappingBinding } from '@authrim/ar-lib-core/services/identity-mapping-runtime-resolver';
+import type { DestinationProfileConsentDescriptor } from '@authrim/ar-lib-core/services/destination-profile-consent';
 
 export const AWS_TENANT_IDENTITY_MAPPING_UNAVAILABLE =
   'aws_tenant_identity_mapping_dependency_unavailable';
@@ -137,5 +147,58 @@ export async function assertIdentityMappingDependenciesReady(input: {
       unavailable();
     }
     if (!value) unavailable();
+  }
+  await assertIntrospectionProfilesReady(env, tenantId, clients);
+}
+
+/** A Destination Profile reference without its id prefix (a mapping may name it either way). */
+function bareProfileId(value: string): string {
+  return value.startsWith('destination-profile-')
+    ? value.slice('destination-profile-'.length)
+    : value;
+}
+
+async function assertIntrospectionProfilesReady(
+  env: Env,
+  tenantId: string,
+  clients: ReadonlyArray<{ client_id: string }>
+): Promise<void> {
+  let extendedClaims: boolean;
+  try {
+    const tokens = await resolveEffectiveSettings(env, 'tokens', { tenantId, fresh: true });
+    extendedClaims = tokens['tokens.introspection_extended_claims'] === true;
+  } catch {
+    unavailable();
+  }
+  if (!extendedClaims || clients.length === 0) return;
+  const ports = env.IDENTITY_MAPPING_READ_PORTS;
+  if (!ports?.loadResourceServerProfile || !ports.loadIntrospectionBinding) unavailable();
+  for (const { client_id: resourceServerId } of clients) {
+    let read: {
+      profile: DestinationProfileConsentDescriptor | null;
+      binding: RuntimeIdentityMappingBinding | null;
+    };
+    try {
+      const profile = await ports.loadResourceServerProfile({ tenantId, resourceServerId });
+      const binding = profile
+        ? await ports.loadIntrospectionBinding({
+            tenantId,
+            resourceServerId,
+            destinationProfileId: profile.profileId,
+          })
+        : null;
+      read = { profile, binding };
+    } catch {
+      unavailable();
+    }
+    const { profile, binding } = read;
+    if (!profile || !binding) continue;
+    const targets = new Set(binding.destinationProfileIds.map(bareProfileId));
+    if (targets.size !== 1 || !targets.has(bareProfileId(profile.profileId))) unavailable();
+    try {
+      assertRuntimeIdentityMappingReleaseSafety(binding, profile.fields, true);
+    } catch {
+      unavailable();
+    }
   }
 }

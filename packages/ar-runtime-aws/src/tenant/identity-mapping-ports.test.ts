@@ -9,7 +9,9 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import {
   createIdentifierExceptionReader,
   loadDestinationProfileConsentDescriptor,
+  loadIntrospectionMappingBinding,
   loadMappingBindingBySetId,
+  loadResourceServerDestinationProfileDescriptor,
   NamedProfileRepository,
   type DatabaseAdapter,
 } from '@authrim/ar-lib-core';
@@ -43,7 +45,10 @@ const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite') as {
 type DatabaseSync = SQLiteDatabase;
 /** The Admin seeding helpers the shared mapping tests use (loaded at run time, untyped here). */
 interface MappingSeeds {
-  seedMapping(db: SQLiteDatabase, input: { owner: string; id: string }): void;
+  seedMapping(
+    db: SQLiteDatabase,
+    input: { owner: string; id: string; scope?: unknown; profiles?: string[] }
+  ): void;
   seedDestinationProfile(db: SQLiteDatabase, input: { owner: string; id: string }): void;
 }
 const FIXTURE = '../../../ar-lib-core/src/services/__tests__/identity-mapping-sqlite-fixture';
@@ -98,6 +103,45 @@ function identifier(row: {
   );
 }
 
+/** A Resource Server profile owned by the client `owner`, with one active version. */
+function resourceServerProfile(input: {
+  id: string;
+  owner: string;
+  tenant?: string;
+  updatedAt?: number;
+  state?: string;
+}) {
+  db.prepare(
+    `INSERT INTO mapping_profiles (
+       id, tenant_id, profile_kind, profile_type, profile_key, display_name, owner_scope_type,
+       owner_scope_id, lifecycle_state, active_version_id, created_at, updated_at
+     ) VALUES (?, ?, 'destination', 'resource_server', ?, ?, 'client', ?, ?, ?, 1, ?)`
+  ).run(
+    input.id,
+    input.tenant ?? TENANT,
+    `key-${input.id}`,
+    `Profile ${input.id}`,
+    input.owner,
+    input.state ?? 'active',
+    `${input.id}-v1`,
+    input.updatedAt ?? 1
+  );
+  db.prepare(
+    `INSERT INTO mapping_profile_versions (
+       id, tenant_id, version_kind, profile_id, version_label, lifecycle_state, schema_hash,
+       schema_json, details_json, created_at, updated_at
+     ) VALUES (?, ?, 'destination_version', ?, 'v1', 'active', 'hash', ?, '{}', 1, 1)`
+  ).run(
+    `${input.id}-v1`,
+    input.tenant ?? TENANT,
+    input.id,
+    JSON.stringify({
+      destinationType: 'resource_server',
+      claims: [{ claimName: 'active', required: true }, { claimName: 'email' }],
+    })
+  );
+}
+
 beforeEach(async () => {
   const { seedMapping, seedDestinationProfile } = await loadSeeds();
   db = new DatabaseSync(':memory:', { enableForeignKeyConstraints: false });
@@ -109,6 +153,14 @@ beforeEach(async () => {
   seedDestinationProfile(db, { owner: 'platform', id: 'profile-plat' });
   seedMapping(db, { owner: 'other', id: 'other' });
   seedDestinationProfile(db, { owner: 'other', id: 'profile-other' });
+  // A Resource Server `rs-1` with its profile, and an introspection mapping that releases into it.
+  resourceServerProfile({ id: 'rs-profile', owner: 'rs-1' });
+  seedMapping(db, {
+    owner: TENANT,
+    id: 'introspection',
+    scope: { protocol: 'introspection', role: 'authorization_server', clientId: 'rs-1' },
+    profiles: ['rs-profile'],
+  });
   identifier({
     id: 'a',
     kind: 'stored_value',
@@ -217,6 +269,78 @@ describe('createAwsIdentityMappingReadPorts', () => {
     ).rejects.toThrow(IDENTITY_MAPPING_PORT_TENANT_REFUSED);
   });
 
+  it("reads a Resource Server's profile and introspection mapping as DB_ADMIN's readers do", async () => {
+    const profile = await ports().loadResourceServerProfile!({
+      tenantId: TENANT,
+      resourceServerId: 'rs-1',
+    });
+    expect(profile).toEqual(
+      await loadResourceServerDestinationProfileDescriptor(admin, TENANT, 'rs-1')
+    );
+    expect(profile).toMatchObject({ profileId: 'rs-profile', destinationType: 'resource_server' });
+    const binding = await ports().loadIntrospectionBinding!({
+      tenantId: TENANT,
+      resourceServerId: 'rs-1',
+      destinationProfileId: 'rs-profile',
+    });
+    expect(binding).toEqual(
+      await loadIntrospectionMappingBinding(admin, TENANT, 'rs-1', 'rs-profile')
+    );
+    expect(binding).toMatchObject({ fieldMappingSetId: 'set-introspection' });
+  });
+
+  it('answers none for a client that owns no profile, or a mapping of another client', async () => {
+    await expect(
+      ports().loadResourceServerProfile!({ tenantId: TENANT, resourceServerId: 'rs-2' })
+    ).resolves.toBeNull();
+    await expect(
+      ports().loadIntrospectionBinding!({
+        tenantId: TENANT,
+        resourceServerId: 'rs-2',
+        destinationProfileId: 'rs-profile',
+      })
+    ).resolves.toBeNull();
+  });
+
+  it('reads the one active profile of a client; an inactive one is not read', async () => {
+    // A second active profile of the same client is refused by the Admin schema itself, so the
+    // reader's ambiguity refusal can only be met by rows written around it.
+    expect(() => resourceServerProfile({ id: 'rs-profile-2', owner: 'rs-1' })).toThrow(/UNIQUE/u);
+    resourceServerProfile({ id: 'rs-profile-draft', owner: 'rs-1', state: 'draft' });
+    await expect(
+      ports().loadResourceServerProfile!({ tenantId: TENANT, resourceServerId: 'rs-1' })
+    ).resolves.toMatchObject({ profileId: 'rs-profile' });
+    await expect(
+      ports().loadResourceServerProfile!({
+        tenantId: TENANT,
+        resourceServerId: 'rs-1',
+        profileId: 'rs-profile-draft',
+      })
+    ).resolves.toBeNull();
+  });
+
+  it("never reads another tenant's Resource Server profile or mapping", async () => {
+    resourceServerProfile({ id: 'rs-profile-other', owner: 'rs-1', tenant: 'other' });
+    await expect(
+      ports().loadResourceServerProfile!({ tenantId: 'other', resourceServerId: 'rs-1' })
+    ).rejects.toThrow(IDENTITY_MAPPING_PORT_TENANT_REFUSED);
+    await expect(
+      ports().loadIntrospectionBinding!({
+        tenantId: 'other',
+        resourceServerId: 'rs-1',
+        destinationProfileId: 'rs-profile-other',
+      })
+    ).rejects.toThrow(IDENTITY_MAPPING_PORT_TENANT_REFUSED);
+    // The tenant's own read does not see it either.
+    await expect(
+      ports().loadResourceServerProfile!({
+        tenantId: TENANT,
+        resourceServerId: 'rs-1',
+        profileId: 'rs-profile-other',
+      })
+    ).resolves.toBeNull();
+  });
+
   it('cannot be made without a tenant', () => {
     expect(() => createAwsIdentityMappingReadPorts({ tenantId: '', reader: admin })).toThrow(
       IDENTITY_MAPPING_PORT_TENANT_REFUSED
@@ -241,6 +365,12 @@ describe('createAwsIdentityMappingReadPorts', () => {
     await p.lookupStoredIdentifier({ tenantId: TENANT, store: 'k', audience: 'a', accountId: 'x' });
     await p.lookupSourceValue({ tenantId: TENANT, source: 's', accountId: 'x' });
     await p.lookupException({ tenantId: TENANT, list: 'l', accountId: 'x', audience: 'a' });
+    await p.loadResourceServerProfile!({ tenantId: TENANT, resourceServerId: 'rs-1' });
+    await p.loadIntrospectionBinding!({
+      tenantId: TENANT,
+      resourceServerId: 'rs-1',
+      destinationProfileId: 'rs-profile',
+    });
     const tables = new Set(Object.keys(IDENTITY_MAPPING_READER_SELECT_COLUMNS));
     for (const sql of seen) {
       expect(sql).not.toMatch(/SELECT\s+\*/iu);
