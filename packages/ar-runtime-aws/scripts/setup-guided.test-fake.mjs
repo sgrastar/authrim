@@ -351,6 +351,7 @@ export function createFakeAws(root, { bootstrap = 'role', zone = true } = {}) {
         changed: {
           phase: moved,
           signingKeys: first,
+          tenantSecrets: first,
           settings: first ? ['oauth', 'login-ui'] : [],
           loginClient: first,
           approvedOrigin: first,
