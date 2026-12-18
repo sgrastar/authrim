@@ -40,10 +40,13 @@ export function createFakePasskeyLinks(
 					error: 'user_already_has_passkey'
 				});
 			}
-			const expiresAt = LINK_NOW + 24 * 3_600_000;
+			// The card decides "expired" by the real clock, so a link issued here is issued now: one
+			// dated at the fixed `LINK_NOW` would read as expired from the day after that date on.
+			const issuedAt = Math.max(LINK_NOW, Date.now());
+			const expiresAt = issuedAt + 24 * 3_600_000;
 			current = {
 				status: 'issued',
-				issuedAt: LINK_NOW,
+				issuedAt,
 				expiresAt,
 				issuedBy: 'admin',
 				allowAdditional: input.allowAdditional === true
