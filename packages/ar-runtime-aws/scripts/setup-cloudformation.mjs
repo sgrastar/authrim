@@ -114,7 +114,27 @@ export async function executeSetupStack({
     })
   );
   let record = state.stages[stage];
-  if (record && record.inputHash !== inputHash) fail('stage_inputs_changed');
+  if (record && record.inputHash !== inputHash) {
+    // A record still 'preparing' with no change-set id may be a stage whose template was refused
+    // before anything was created. When AWS confirms the change set does not exist, nothing was
+    // created for that record, and its change-set name comes from the old input hash, so no later
+    // run can execute it: dropping the record and starting again with the new inputs is safe.
+    // Any other case (change set found, other status, id recorded, other error) stays refused.
+    if (record.status !== 'preparing' || record.changeSetId !== undefined)
+      fail('stage_inputs_changed');
+    try {
+      await aws('cloudformation', 'describe-change-set', {
+        StackName: record.stackId ?? spec.name,
+        ChangeSetName: record.changeSetName,
+      });
+    } catch (error) {
+      if (error.code !== 'aws_setup_not_found') throw error;
+      delete state.stages[stage];
+      await save();
+      record = undefined;
+    }
+    if (record) fail('stage_inputs_changed');
+  }
   if (spec.disposition === 'reuse' && !allowUpdate) {
     const stack = await stackOrMissing(aws, spec.stackId);
     if (!stack || stack.StackId !== spec.stackId || !complete(stack.StackStatus))

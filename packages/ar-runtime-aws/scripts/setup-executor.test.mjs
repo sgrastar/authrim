@@ -181,7 +181,7 @@ test('CLI distinguishes cache access denial from expired login without exposing 
   ]) {
     const client = createAwsSetupCli(
       { region, profile: 'operator' },
-      { runProcess: async () => ({ exitCode: 255, stderr }) }
+      { runProcess: async () => ({ exitCode: 255, stderr }), sleep: async () => {} }
     );
     await assert.rejects(client('sts', 'get-caller-identity'), (error) => {
       assert.equal(error.code, expected);
@@ -1292,3 +1292,110 @@ for (const [authBackend, adminProfile, adminConsole, engine] of [
       )
     );
   });
+
+test('a stage that was refused before any change set existed restarts with new inputs', async () => {
+  const created = [];
+  let changeSetExists = false;
+  const aws = async (_service, action, input) => {
+    if (action === 'describe-stacks') throw new AwsSetupError('aws_setup_not_found');
+    if (action === 'describe-change-set') {
+      if (changeSetExists) return { ChangeSetName: input.ChangeSetName };
+      throw new AwsSetupError('aws_setup_not_found');
+    }
+    if (action === 'validate-template') return {};
+    if (action === 'create-change-set') {
+      created.push(input.ChangeSetName);
+      return { StackId: 'stack-id', Id: 'change-id' };
+    }
+    throw new Error(`unexpected ${action}`);
+  };
+  const stale = (extra = {}) => ({
+    status: 'preparing',
+    inputHash: 'f'.repeat(64),
+    changeSetName: 'authrim-workload-old',
+    requestId: 'old',
+    changeSetType: 'CREATE',
+    ...extra,
+  });
+  const run = (state) =>
+    executeSetupStack({
+      aws,
+      state,
+      stage: 'workload',
+      save: async () => {},
+      spec: { name: 'example-workload', disposition: 'create' },
+      body,
+      parameters: {},
+    });
+  // No change set exists: the old record is dropped and a new one is written for the new inputs.
+  const fresh = { operationId: uuid, stages: { workload: stale() } };
+  await run(fresh);
+  assert.notEqual(fresh.stages.workload.inputHash, 'f'.repeat(64));
+  assert.notEqual(fresh.stages.workload.changeSetName, 'authrim-workload-old');
+  assert.deepEqual(created, [fresh.stages.workload.changeSetName]);
+  // The change set exists: refused.
+  changeSetExists = true;
+  await assert.rejects(
+    run({ operationId: uuid, stages: { workload: stale() } }),
+    /stage_inputs_changed/u
+  );
+  // A record past 'preparing' is refused without asking AWS.
+  changeSetExists = false;
+  await assert.rejects(
+    run({ operationId: uuid, stages: { workload: stale({ changeSetId: 'change-id' }) } }),
+    /stage_inputs_changed/u
+  );
+  await assert.rejects(
+    run({ operationId: uuid, stages: { workload: stale({ status: 'complete' }) } }),
+    /stage_inputs_changed/u
+  );
+  assert.equal(created.length, 1);
+});
+
+test('a read that fails for an unrecognised reason is repeated, a change or a recognised failure is not', async () => {
+  const build = (failures, stderr = 'connection reset') => {
+    const calls = [];
+    const waits = [];
+    const aws = createAwsSetupCli(
+      { region, profile: 'operator' },
+      {
+        sleep: async (ms) => {
+          waits.push(ms);
+        },
+        runProcess: async (...args) => {
+          if (args[1][0] === 'configure') return { exitCode: 1, stdout: '' };
+          calls.push(args);
+          return calls.length <= failures
+            ? { exitCode: 255, stderr }
+            : { exitCode: 0, stdout: '{"Stacks":[]}' };
+        },
+      }
+    );
+    return { aws, calls, waits };
+  };
+  const stack = { StackName: 'example-workload' };
+  const recovered = build(2);
+  assert.deepEqual(await recovered.aws('cloudformation', 'describe-stacks', stack), {
+    Stacks: [],
+  });
+  assert.equal(recovered.calls.length, 3);
+  assert.deepEqual(recovered.waits, [1000, 3000]);
+  const failing = build(3);
+  await assert.rejects(
+    failing.aws('cloudformation', 'describe-stacks', stack),
+    (error) => error.code === 'aws_setup_request_failed'
+  );
+  assert.equal(failing.calls.length, 3);
+  const change = build(1);
+  await assert.rejects(
+    change.aws('cloudformation', 'create-change-set', { TemplateBody: 'Resources: {}' }),
+    (error) => error.code === 'aws_setup_request_failed' && error.ambiguous === true
+  );
+  assert.equal(change.calls.length, 1);
+  const denied = build(3, 'AccessDenied: nope');
+  await assert.rejects(
+    denied.aws('cloudformation', 'describe-stacks', stack),
+    (error) => error.code === 'aws_setup_access_denied'
+  );
+  assert.equal(denied.calls.length, 1);
+});

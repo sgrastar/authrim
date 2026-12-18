@@ -231,6 +231,21 @@ export async function initializeGuidedSigningKeys({ aws, functionArn, directory 
   return maintenanceReceipt(value, 'initialize-signing-keys', { tenantId: PLATFORM_TENANT_ID });
 }
 
+/**
+ * The keys of `changed` in the job's `tenant-bootstrap` answer (src/maintenance/tenant-bootstrap.ts):
+ * `settings` is the list of written setting names, every other key a boolean.
+ */
+export const TENANT_BOOTSTRAP_CHANGED_KEYS = Object.freeze([
+  'phase',
+  'signingKeys',
+  'tenantSecrets',
+  'settings',
+  'loginClient',
+  'approvedOrigin',
+  'loginFlow',
+  'regionShard',
+]);
+
 const TENANT_PHASES = ['bootstrapping', 'prepared', 'enabled'];
 const TOKEN_FAMILY_ID = /^[A-Za-z0-9_-]{22}$/u;
 const tenantResponseInvalid = () => {
@@ -293,17 +308,9 @@ export async function invokeTenantBootstrap({
     !exact(value, ['tenantId', 'phase', 'changed']) ||
     value.tenantId !== PLATFORM_TENANT_ID ||
     !['prepared', 'enabled'].includes(value.phase) ||
-    !exact(changed, [
-      'phase',
-      'signingKeys',
-      'settings',
-      'loginClient',
-      'approvedOrigin',
-      'loginFlow',
-      'regionShard',
-    ]) ||
-    ['phase', 'signingKeys', 'loginClient', 'approvedOrigin', 'loginFlow', 'regionShard'].some(
-      (key) => typeof changed[key] !== 'boolean'
+    !exact(changed, TENANT_BOOTSTRAP_CHANGED_KEYS) ||
+    TENANT_BOOTSTRAP_CHANGED_KEYS.some(
+      (key) => key !== 'settings' && typeof changed[key] !== 'boolean'
     ) ||
     !Array.isArray(changed.settings) ||
     changed.settings.some((item) => typeof item !== 'string')

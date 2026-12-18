@@ -12,6 +12,7 @@ import {
   guidedAdminSetupStatus,
   initializeGuidedSigningKeys,
   invokeTenantBootstrap,
+  TENANT_BOOTSTRAP_CHANGED_KEYS,
   invokeTenantEnable,
   issueGuidedAdminSetup,
   maintenanceFailureCode,
@@ -452,6 +453,7 @@ test("the tenant actions send exactly the job's input and check its exact answer
     changed: {
       phase: true,
       signingKeys: true,
+      tenantSecrets: true,
       settings: ['oauth'],
       loginClient: true,
       approvedOrigin: true,
@@ -553,4 +555,55 @@ test("the tenant actions send exactly the job's input and check its exact answer
       code: 'aws_setup_guided_tenant_status_invalid',
     });
   }
+});
+
+test('the tenant-bootstrap keys setup accepts are the ones the job answers with', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const source = await readFile(
+    new URL('../src/maintenance/tenant-bootstrap.ts', import.meta.url),
+    'utf8'
+  );
+  // The `changed` object of the job's result: the last one in the file is the returned literal.
+  const block = [...source.matchAll(/\n {4}changed: \{\n([\s\S]*?)\n {4}\},\n/gu)].at(-1)?.[1];
+  assert.ok(block);
+  const keys = [...block.matchAll(/^ {6}([A-Za-z]+)(?::|,)/gmu)].map((match) => match[1]);
+  assert.deepEqual([...keys].sort(), [...TENANT_BOOTSTRAP_CHANGED_KEYS].sort());
+});
+
+test('the answer keys setup accepts for tenant-status and tenant-enable are the ones the job returns', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const source = await readFile(
+    new URL('../src/maintenance/tenant-bootstrap.ts', import.meta.url),
+    'utf8'
+  );
+  // The declared result type of each job function: `Promise<{ key: type; ... }>`.
+  const keysOf = (name) => {
+    const type = new RegExp(
+      `export async function ${name}\\([^)]*\\): Promise<\\{([^}]*)\\}>`,
+      'u'
+    ).exec(source)?.[1];
+    assert.ok(type, `${name} result type`);
+    return type
+      .split(';')
+      .map((part) => part.trim().split(':')[0])
+      .filter(Boolean)
+      .sort();
+  };
+  assert.deepEqual(keysOf('tenantStatus'), ['phase', 'readiness', 'tenantId']);
+  assert.deepEqual(keysOf('tenantEnable'), ['changed', 'phase', 'tenantId']);
+  // The same keys the setup side checks: a source that drifts fails here, not on a real build.
+  const setupSource = await readFile(
+    new URL('./setup-guided-maintenance.mjs', import.meta.url),
+    'utf8'
+  );
+  const accepted = (action) => {
+    const block = new RegExp(
+      `event: \\{ action: '${action}'[\\s\\S]*?exact\\(value, \\[([^\\]]*)\\]\\)`,
+      'u'
+    ).exec(setupSource)?.[1];
+    assert.ok(block, `${action} accepted keys`);
+    return [...block.matchAll(/'([A-Za-z]+)'/gu)].map((match) => match[1]).sort();
+  };
+  assert.deepEqual(accepted('tenant-status'), keysOf('tenantStatus'));
+  assert.deepEqual(accepted('tenant-enable'), keysOf('tenantEnable'));
 });
