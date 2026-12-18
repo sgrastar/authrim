@@ -893,3 +893,20 @@ test('the login static bucket admits only the distribution that serves the login
   const { conditions } = evaluator(parametersFor(LAYOUTS.allSeparate, false));
   assert.equal(conditions.HasLoginOrigin, false);
 });
+
+test('every deploy template is one CloudFormation accepts inline: no YAML anchors or aliases, at most 51,200 bytes', async () => {
+  const { readdir } = await import('node:fs/promises');
+  const directory = new URL('../deploy/', import.meta.url);
+  const names = (await readdir(directory)).filter((name) => /\.ya?ml$/u.test(name));
+  assert.ok(names.includes('public-host-edge.yaml'));
+  for (const name of names) {
+    const body = await readFile(new URL(name, directory));
+    // CloudFormation refuses them ("YAML aliases are not allowed in CloudFormation templates").
+    const marks = body
+      .toString()
+      .split('\n')
+      .filter((line) => /(?:^|[:-] )[&*][A-Za-z0-9_-]+\s*$/u.test(line));
+    assert.deepEqual(marks, [], name);
+    assert.ok(body.length <= 51_200, `${name} is ${body.length} bytes`);
+  }
+});
