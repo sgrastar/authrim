@@ -27,6 +27,8 @@
     "MAX_ACTIVE_TENANTS": "75",
     "MAX_STARTS_PER_IP_PER_DAY": "10",
     "TENANT_TTL_HOURS": "72",
+    // When the whole environment was last rebuilt (ISO 8601). The start page says so, in UTC.
+    "ENVIRONMENT_REBUILT_AT": "2026-12-18T07:04:00Z",
     "ENVIRONMENT": "production",
   },
   // Authrim API through the router Worker (see README.md, "Service binding"). Remove for a plain fetch.

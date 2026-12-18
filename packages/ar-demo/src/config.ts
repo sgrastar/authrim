@@ -10,6 +10,8 @@ export interface Config {
   maxActiveTenants: number;
   maxStartsPerIpPerDay: number;
   tenantTtlHours: number;
+  /** "YYYY-MM-DD HH:mm" in UTC, or null when the environment's rebuild time is not set. */
+  rebuiltAtUtc: string | null;
   development: boolean;
   machineClientId: string;
   machineKeyId: string;
@@ -25,6 +27,18 @@ const LIMITS = {
   MAX_STARTS_PER_IP_PER_DAY: { min: 1, max: 1000, fallback: 3 },
   TENANT_TTL_HOURS: { min: 1, max: 72, fallback: 72 },
 } as const;
+
+/**
+ * The rebuild instant as shown on the start page: minutes, UTC, no seconds. An absent, empty or
+ * unreadable value is simply "not set": a notice must never keep the portal from starting.
+ */
+export function formatRebuiltAt(value: string | undefined): string | null {
+  const text = value?.trim();
+  if (!text) return null;
+  const time = Date.parse(text);
+  if (!Number.isFinite(time)) return null;
+  return new Date(time).toISOString().slice(0, 16).replace('T', ' ');
+}
 
 function isLoopback(hostname: string): boolean {
   return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '[::1]';
@@ -129,6 +143,7 @@ export function loadConfig(env: Env): ConfigResult {
       maxActiveTenants,
       maxStartsPerIpPerDay,
       tenantTtlHours,
+      rebuiltAtUtc: formatRebuiltAt(env.ENVIRONMENT_REBUILT_AT),
       development,
       machineClientId,
       machineKeyId,
