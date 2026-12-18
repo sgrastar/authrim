@@ -12,6 +12,10 @@ vi.mock('@authrim/ar-lib-logging/iceberg/capabilities', async (original) => ({
   LOG_ARCHIVE_IMPLEMENTED_MODES: ['scheduled', 'pipeline'],
 }));
 const logReadRows = vi.hoisted(() => [] as Array<Record<string, string | number | null>>);
+const sessionStoreLastLogin = vi.hoisted(() => ({
+  byUser: new Map<string, number>(),
+  fail: false,
+}));
 const logReadError = vi.hoisted(() => ({ current: null as Error | null }));
 const readNewLogs = vi.hoisted(() => vi.fn());
 vi.mock('@authrim/ar-lib-core/services/log-iceberg-read', async (original) => ({
@@ -320,6 +324,12 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
   });
   return {
     ...actual,
+    getSessionRevocationStore: (_env: unknown, _tenantId: string, userId: string) => ({
+      getLastLoginAtRpc: async () => {
+        if (sessionStoreLastLogin.fail) throw new Error('session store unavailable');
+        return sessionStoreLastLogin.byUser.get(userId) ?? null;
+      },
+    }),
     // The lifecycle stage write (AccountLifecycleService over real SQL) has its own tests; these
     // handler tests run on a statement mock that cannot hold a Core snapshot.
     syncUserLifecycleState: vi.fn(async () => ({
@@ -2971,10 +2981,9 @@ describe('Admin API Handlers', () => {
       ]);
     });
 
-    it('uses the latest persisted session when a legacy user has no login timestamp', async () => {
-      const userId = 'user-with-session-only';
+    /** One active user whose account row holds `accountLastLoginAt`; returns the listed value. */
+    async function listedLastLogin(userId: string, accountLastLoginAt: number | null) {
       const createdAt = Date.UTC(2026, 6, 10, 10, 35, 4);
-      const lastLoginAt = createdAt + 90_000;
       canonicalRuntimeUsers.set(userId, {
         id: userId,
         tenant_id: 'default',
@@ -2986,28 +2995,50 @@ describe('Admin API Handlers', () => {
         phone_number_verified: 0,
         created_at: new Date(createdAt).toISOString(),
         updated_at: new Date(createdAt).toISOString(),
-        last_login_at: null,
+        last_login_at: accountLastLoginAt,
       });
       const c = createMockContext({
         query: { page: '1', limit: '20' },
         db: createSqlAwareMockDB((sql, _params, operation) => {
           if (operation !== 'all') return null;
-          if (sql.includes('FROM identity_accounts')) {
-            return [{ user_id: userId }];
-          }
-          if (sql.includes('FROM sessions')) {
-            return [{ user_id: userId, last_login_at: Math.floor(lastLoginAt / 1000) }];
-          }
+          if (sql.includes('FROM identity_accounts')) return [{ user_id: userId }];
           return [];
         }),
       });
+      try {
+        const response = await adminUsersListHandler(c);
+        const body = (await response.json()) as {
+          users: Array<{ last_login_at: number | null }>;
+        };
+        return body.users[0]?.last_login_at;
+      } finally {
+        sessionStoreLastLogin.byUser.clear();
+        sessionStoreLastLogin.fail = false;
+      }
+    }
 
-      const response = await adminUsersListHandler(c);
-      const body = (await response.json()) as {
-        users: Array<{ last_login_at: number | null }>;
-      };
+    it('shows a sign-in known only to the session state (an email code leaves the account row alone)', async () => {
+      const lastLoginAt = Date.UTC(2026, 6, 10, 10, 36, 34);
+      sessionStoreLastLogin.byUser.set('user-with-session-only', lastLoginAt);
+      expect(await listedLastLogin('user-with-session-only', null)).toBe(lastLoginAt);
+    });
 
-      expect(body.users[0]?.last_login_at).toBe(lastLoginAt);
+    it('shows the later of the account value and the session state', async () => {
+      const passkeyAt = Date.UTC(2026, 6, 10, 10, 0, 0);
+      const emailCodeAt = passkeyAt + 3_600_000;
+      sessionStoreLastLogin.byUser.set('user-both', emailCodeAt);
+      // The account row keeps seconds; the session state keeps milliseconds.
+      expect(await listedLastLogin('user-both', passkeyAt / 1000)).toBe(emailCodeAt);
+      sessionStoreLastLogin.byUser.set('user-both-older', passkeyAt - 60_000);
+      expect(await listedLastLogin('user-both-older', passkeyAt / 1000)).toBe(passkeyAt);
+    });
+
+    it('still lists the user when the session state cannot be read', async () => {
+      const passkeyAt = Date.UTC(2026, 6, 10, 10, 0, 0);
+      sessionStoreLastLogin.fail = true;
+      expect(await listedLastLogin('user-store-down', passkeyAt / 1000)).toBe(passkeyAt);
+      sessionStoreLastLogin.fail = true;
+      expect(await listedLastLogin('user-never', null)).toBeNull();
     });
 
     it('should support search filtering by email or name', async () => {

@@ -37,6 +37,7 @@ import {
   AR_ERROR_CODES,
   escapeLikePattern,
   getLogger,
+  getSessionRevocationStore,
   publishEvent,
   USER_EVENTS,
   type UserEventData,
@@ -403,6 +404,37 @@ export async function copiedCanonicalProfile(
   return user;
 }
 
+/**
+ * The user's last sign-in as their session state knows it (epoch ms; null when never or when it
+ * cannot be read). Every sign-in that starts a session raises it, also the ones that do not
+ * rewrite the account row (an email code on tenant storage, an external identity provider), so
+ * it is read together with the account's own value and the later of the two is shown.
+ */
+export async function sessionStoreLastLoginAt(
+  env: Env,
+  tenantId: string,
+  userId: string
+): Promise<number | null> {
+  try {
+    return await getSessionRevocationStore(env, tenantId, userId).getLastLoginAtRpc(
+      tenantId,
+      userId,
+      `account:${userId}`
+    );
+  } catch {
+    // A list or a detail page is still worth showing without it.
+    return null;
+  }
+}
+
+function laterTimestamp(first: number | null, second: number | null): number | null {
+  const a = toMilliseconds(first);
+  const b = toMilliseconds(second);
+  if (a === null) return b;
+  if (b === null) return a;
+  return Math.max(a, b);
+}
+
 async function formatCanonicalAdminUser(
   core: DatabaseAdapter,
   projection: CanonicalRuntimeUserProjection,
@@ -415,7 +447,7 @@ async function formatCanonicalAdminUser(
   const address = addressPartsFromProjection(projection);
   const createdAt = Date.parse(projection.created_at);
   const updatedAt = Date.parse(projection.updated_at);
-  const lastLoginAt = projection.last_login_at ?? sessionLastLoginAt;
+  const lastLoginAt = laterTimestamp(projection.last_login_at ?? null, sessionLastLoginAt);
   return {
     id: projection.id,
     tenant_id: projection.tenant_id,
@@ -521,6 +553,7 @@ async function projectCrossShardAdminUser(
   item: CrossShardAccountListItem
 ) {
   return projectRoutedAdminUser(
+    env,
     accountRouteAdapter(env, item.coreBindingRef, 'core'),
     accountRouteAdapter(env, item.piiBindingRef, 'pii'),
     tenantId,
@@ -530,6 +563,7 @@ async function projectCrossShardAdminUser(
 
 /** A routed account's admin user object, read from the account's own Core and PII stores. */
 async function projectRoutedAdminUser(
+  env: Env,
   core: DatabaseAdapter,
   pii: DatabaseAdapter,
   tenantId: string,
@@ -548,13 +582,11 @@ async function projectRoutedAdminUser(
   if (!ADMIN_VISIBLE_LIFECYCLE_STATES.has(projection.lifecycle_state)) {
     throw new Error('admin_user_route_projection_invalid');
   }
-  const latestSession = await core.queryOne<{ last_login_at: number | null }>(
-    `SELECT MAX(created_at) AS last_login_at
-       FROM sessions
-      WHERE tenant_id = ? AND user_id = ?`,
-    [tenantId, projection.id]
+  return formatCanonicalAdminUser(
+    core,
+    projection,
+    await sessionStoreLastLoginAt(env, tenantId, projection.id)
   );
-  return formatCanonicalAdminUser(core, projection, latestSession?.last_login_at ?? null);
 }
 
 async function crossShardAdminUsersList(
@@ -671,6 +703,7 @@ async function runtimeDirectoryAdminUsersList(
       entry,
       pii,
       user: await projectRoutedAdminUser(
+        c.env,
         ensureDatabaseAdapter(entry.coreDb, 'admin-user-core'),
         pii,
         input.tenantId,
@@ -1033,7 +1066,7 @@ export async function adminUsersListHandler(c: Context<{ Bindings: Env }>) {
       return createErrorResponse(c, AR_ERROR_CODES.INTERNAL_ERROR);
     }
 
-    const [accountRows, sessionRows] = await Promise.all([
+    const [accountRows] = await Promise.all([
       authCtx.coreAdapter.query<{ user_id: string }>(
         `SELECT user_id
            FROM identity_accounts
@@ -1043,24 +1076,7 @@ export async function adminUsersListHandler(c: Context<{ Bindings: Env }>) {
           ORDER BY created_at DESC`,
         [tenantId]
       ),
-      authCtx.coreAdapter.query<{ user_id: string; last_login_at: number | null }>(
-        `SELECT user_id, MAX(created_at) AS last_login_at
-           FROM sessions
-          WHERE tenant_id = ?
-          GROUP BY user_id`,
-        [tenantId]
-      ),
     ]);
-    const sessionLastLoginByUserId = new Map(
-      sessionRows
-        .filter(
-          (row) =>
-            typeof row.user_id === 'string' &&
-            row.user_id.length > 0 &&
-            typeof row.last_login_at === 'number'
-        )
-        .map((row) => [row.user_id, row.last_login_at] as const)
-    );
     const projections: CanonicalRuntimeUserProjection[] = [];
     for (const row of accountRows) {
       const projection = await projectionRepository.findByLegacyUserId(row.user_id);
@@ -1098,15 +1114,15 @@ export async function adminUsersListHandler(c: Context<{ Bindings: Env }>) {
 
     const total = filteredUsers.length;
     const totalPages = Math.ceil(total / limit);
-    const formattedUsers = await Promise.all(
-      filteredUsers
-        .slice(offset, offset + limit)
-        .map((projection) =>
-          formatCanonicalAdminUser(
-            authCtx.coreAdapter,
-            projection,
-            sessionLastLoginByUserId.get(projection.id) ?? null
-          )
+    // The session state is asked only for the rows of this page, a few at a time.
+    const formattedUsers = await mapAdminUsersConcurrent(
+      filteredUsers.slice(offset, offset + limit),
+      4,
+      async (projection) =>
+        formatCanonicalAdminUser(
+          authCtx.coreAdapter,
+          projection,
+          await sessionStoreLastLoginAt(c.env, tenantId, projection.id)
         )
     );
 
@@ -1271,12 +1287,7 @@ export async function adminUserGetHandler(c: Context<{ Bindings: Env }>) {
     const [passkeys, totpCredentials, latestSession] = await Promise.all([
       authCtx.repositories.passkey.findByUserId(userId),
       authCtx.repositories.totp.findByUserId(userId),
-      authCtx.coreAdapter.queryOne<{ last_login_at: number | null }>(
-        `SELECT MAX(created_at) AS last_login_at
-           FROM sessions
-          WHERE tenant_id = ? AND user_id = ?`,
-        [tenantId, userId]
-      ),
+      sessionStoreLastLoginAt(c.env, tenantId, userId),
     ]);
     const customClaimSources = tenantD1
       ? await resolveCustomClaimRuntimeSourcesFromHono(c, tenantId)
@@ -1308,7 +1319,7 @@ export async function adminUserGetHandler(c: Context<{ Bindings: Env }>) {
     const formattedUser = await formatCanonicalAdminUser(
       authCtx.coreAdapter,
       projection,
-      latestSession?.last_login_at ?? null
+      latestSession
     );
 
     const formattedPasskeys = passkeys.map((p) => ({
