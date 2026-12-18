@@ -17,6 +17,8 @@ import {
   pendingAccessObligations,
   pendingFamilyObligations,
   retainsCodeRow,
+  SETTLEMENT_RETRY_BASE_MS,
+  SETTLEMENT_RETRY_MAX_MS,
   type AccessObligation,
   type AccessSettlementResult,
   type FamilyObligation,
@@ -42,6 +44,12 @@ export const SYNC_SETTLEMENT_BUDGET_MS = 2_000;
 export const SWEEP_SETTLEMENT_BUDGET_MS = 10_000;
 const DEFAULT_SWEEP_LIMIT = 100;
 const MAX_SWEEP_LIMIT = 1_000;
+/**
+ * Pages one sweep pass reads past rows it could not handle. A page full of rows that fail (an
+ * unreadable row, a settlement that throws) does not stop the pass at the same rows every time;
+ * a page with no such row ends it.
+ */
+const MAX_SWEEP_PAGES = 5;
 
 /**
  * One acknowledged revocation write: `acknowledged` only when the store proved it keeps the
@@ -81,11 +89,17 @@ export interface AuthorizationCodeObligationSettler {
  * Settles one access obligation: the revocation must outlive the token, so its TTL is the token's
  * remaining life (settled by expiry at or below zero). Settlement needs the store's proof of
  * keeping the longer expiry and one further acknowledged write; anything else stays pending.
+ *
+ * `dbNow` is the database's time: the token's expiry and the expiry the revocation store answers
+ * are both database times, so comparing them with this process's clock would misjudge every
+ * settlement by the skew between the two (a process clock ahead of the database would never see
+ * one acknowledged).
  */
 async function settleAccess(
   settler: AuthorizationCodeObligationSettler,
   obligation: AccessObligation,
-  tenantId: string
+  tenantId: string,
+  dbNow: () => number
 ): Promise<AccessSettlementResult> {
   let monotonicProven = obligation.monotonicProven === true;
   let confirmingWriteDone = obligation.confirmingWriteDone === true;
@@ -99,7 +113,7 @@ async function settleAccess(
     failure,
   });
   while (!(monotonicProven && confirmingWriteDone)) {
-    const now = Date.now();
+    const now = dbNow();
     const ttlSeconds = Math.ceil((obligation.expiresAtMs - now) / 1000);
     if (ttlSeconds <= 0) {
       return {
@@ -171,6 +185,10 @@ export async function settleCodeObligations(
 ): Promise<'settled' | 'pending'> {
   const { record, nowMs } = await readCode(db, input.tenantId, input.hash);
   if (!record) return 'settled';
+  // The database's time from that read, advanced by the time elapsed here since: never later than
+  // the database's own clock, so a TTL from it is never shorter than the token's remaining life.
+  const readAt = performance.now();
+  const dbNow = () => nowMs + Math.floor(performance.now() - readAt);
   const isDue = (obligation: Obligation) => !input.dueOnly || obligation.nextAttemptAtMs <= nowMs;
   const access = pendingAccessObligations(record).filter(isDue);
   const families = pendingFamilyObligations(record).filter(isDue);
@@ -182,7 +200,10 @@ export async function settleCodeObligations(
   const familyResults = new Map<string, FamilySettlementResult>();
   const work = (async () => {
     for (const obligation of access) {
-      accessResults.set(obligation.jti, await settleAccess(settler, obligation, record.tenantId));
+      accessResults.set(
+        obligation.jti,
+        await settleAccess(settler, obligation, record.tenantId, dbNow)
+      );
     }
     for (const obligation of families) {
       // Tagged with the revision seen before the call: a registration that confirms the family
@@ -255,14 +276,77 @@ export interface AuthorizationCodeSweepResult {
 }
 
 /**
+ * Moves a code whose settlement threw out of the due set for a while: its next attempt becomes
+ * the database's time plus its age (so the delay doubles with each failure), at least
+ * SETTLEMENT_RETRY_BASE_MS and at most SETTLEMENT_RETRY_MAX_MS. Only while the row still holds
+ * the due time the sweep picked it at: a write that moved it meanwhile decides on its own. A
+ * failure here leaves the row due, as it was.
+ */
+async function deferFailedSettlement(
+  db: PostgresQueryClient,
+  row: { tenant_id: string; code_sha256: string; next_attempt_at_ms: string | number }
+): Promise<void> {
+  await runWrite(
+    db,
+    `UPDATE ${CODES_TABLE}
+        SET next_attempt_at_ms = ${DB_NOW_MS}
+              + LEAST(${SETTLEMENT_RETRY_MAX_MS}, GREATEST(${SETTLEMENT_RETRY_BASE_MS},
+                  ${DB_NOW_MS} - created_at_ms))
+      WHERE tenant_id = $1 AND code_sha256 = $2 AND next_attempt_at_ms = $3
+        AND next_attempt_at_ms <= ${DB_NOW_MS}
+      RETURNING tenant_id`,
+    [row.tenant_id, row.code_sha256, row.next_attempt_at_ms]
+  );
+}
+
+type SweepRow = { tenant_id: string; code_sha256: string; key_ms: string | number };
+
+/**
+ * Reads the rows of one sweep pass page by page, in `column` order with a keyset after the last
+ * row of the previous page, and hands each to `visit`, which answers whether the row failed. The
+ * pass ends after `limit` rows that did not fail, at a short page, at a page without a failing
+ * row, after MAX_SWEEP_PAGES pages, or when `stop` says so.
+ */
+async function sweepPages(
+  db: PostgresQueryClient,
+  column: 'next_attempt_at_ms' | 'delete_after_ms',
+  limit: number,
+  visit: (row: SweepRow) => Promise<'done' | 'failed' | 'stop'>
+): Promise<void> {
+  let after: SweepRow | null = null;
+  let handled = 0;
+  for (let page = 0; page < MAX_SWEEP_PAGES; page++) {
+    const rows: SweepRow[] = await runRead<SweepRow>(
+      db,
+      `SELECT tenant_id, code_sha256, ${column} AS key_ms FROM ${CODES_TABLE}
+        WHERE ${column} <= ${DB_NOW_MS}
+          ${after ? `AND (${column}, tenant_id, code_sha256) > ($2, $3, $4)` : ''}
+        ORDER BY ${column}, tenant_id, code_sha256 LIMIT $1`,
+      after ? [limit, after.key_ms, after.tenant_id, after.code_sha256] : [limit]
+    );
+    let failedOnPage = false;
+    for (const row of rows) {
+      const outcome = await visit(row);
+      if (outcome === 'stop') return;
+      if (outcome === 'failed') failedOnPage = true;
+      else if (++handled >= limit) return;
+    }
+    if (rows.length < limit || !failedOnPage) return;
+    after = rows[rows.length - 1] ?? null;
+  }
+}
+
+/**
  * One bounded maintenance pass over the authorization codes of every tenant: settles the due
  * obligations of up to `limit` codes (needs `settler`), deletes up to `limit` expired rows that
  * owe nothing, and up to `limit` admission rows whose codes have all expired. Safe to run
  * concurrently with requests and with itself: every change is a compare-and-swap.
  *
- * One code that fails is counted in `failed` and passed over, once, without a retry in this pass:
- * rows are picked in the same order every time, so a row that cannot be read would otherwise stop
- * every sweep at the same place. Only a failure to pick the rows at all ends the pass.
+ * A code that fails is counted in `failed` and passed over without a retry in this pass. A code
+ * whose settlement threw is also moved out of the due set for a while (deferFailedSettlement), and
+ * both passes read on past a page of failing rows (sweepPages), so rows that keep failing at the
+ * head of the order do not stop every sweep at the same place. Only a failure to pick the rows at
+ * all ends the pass.
  */
 export async function sweepAuthorizationCodes(
   db: PostgresQueryClient,
@@ -285,50 +369,38 @@ export async function sweepAuthorizationCodes(
     deletedAdmissions: 0,
   };
 
-  if (options.settler) {
-    const due = await runRead<{ tenant_id: string; code_sha256: string }>(
-      db,
-      `SELECT tenant_id, code_sha256 FROM ${CODES_TABLE}
-        WHERE next_attempt_at_ms <= ${DB_NOW_MS}
-        ORDER BY next_attempt_at_ms LIMIT $1`,
-      [limit]
-    );
-    for (const row of due) {
+  const settler = options.settler;
+  if (settler) {
+    await sweepPages(db, 'next_attempt_at_ms', limit, async (row) => {
       const remaining = deadline - Date.now();
-      if (remaining <= 0) break;
+      if (remaining <= 0) return 'stop';
       result.attempted += 1;
       let outcome: 'settled' | 'pending';
       try {
-        outcome = await settleCodeObligations(db, options.settler, {
+        outcome = await settleCodeObligations(db, settler, {
           tenantId: row.tenant_id,
           hash: row.code_sha256,
           dueOnly: true,
           budgetMs: remaining,
         });
       } catch {
-        // Its obligations stay as they were (still due): a later sweep tries again.
         result.failed += 1;
-        continue;
+        await deferFailedSettlement(db, { ...row, next_attempt_at_ms: row.key_ms });
+        return 'failed';
       }
       if (outcome === 'pending') result.pending += 1;
-    }
+      return 'done';
+    });
   }
 
-  const expired = await runRead<{ tenant_id: string; code_sha256: string }>(
-    db,
-    `SELECT tenant_id, code_sha256 FROM ${CODES_TABLE}
-      WHERE delete_after_ms <= ${DB_NOW_MS}
-      ORDER BY delete_after_ms LIMIT $1`,
-    [limit]
-  );
-  for (const row of expired) {
+  await sweepPages(db, 'delete_after_ms', limit, async (row) => {
     let read: Awaited<ReturnType<typeof readCode>>;
     try {
       read = await readCode(db, row.tenant_id, row.code_sha256);
     } catch {
       // Kept: a row that cannot be read is never judged removable.
       result.failed += 1;
-      continue;
+      return 'failed';
     }
     const { record, nowMs } = read;
     if (
@@ -337,7 +409,7 @@ export async function sweepAuthorizationCodes(
       retainsCodeRow(record, nowMs) ||
       awaitsCodeRegistration(record, nowMs)
     ) {
-      continue;
+      return 'done';
     }
     // Removed only at the revision judged: an obligation added meanwhile keeps the row.
     const removed = await runWrite(
@@ -346,10 +418,14 @@ export async function sweepAuthorizationCodes(
        RETURNING tenant_id`,
       [row.tenant_id, row.code_sha256, record.revision]
     );
-    if (removed.kind === 'done') result.deletedCodes += removed.rows.length;
+    if (removed.kind === 'done') {
+      result.deletedCodes += removed.rows.length;
+      return 'done';
+    }
     // A refused or unanswered removal leaves the row for a later sweep.
-    else result.failed += 1;
-  }
+    result.failed += 1;
+    return 'failed';
+  });
 
   const admissions = await runWrite<{ tenant_id: string }>(
     db,

@@ -1,18 +1,13 @@
 import type { Context } from 'hono';
-import type { Env, ClientMetadata } from '@authrim/ar-lib-core';
+import type { Env } from '@authrim/ar-lib-core';
 import {
-  validateClientId,
-  timingSafeEqual,
-  verifyClientSecretHash,
   deleteRefreshToken,
   getRefreshToken,
   resolveIssuedTokenAccount,
   revokeToken,
   parseToken,
   verifyToken,
-  createAuthContextFromHono,
   getTenantIdFromContext,
-  validateClientAssertion,
   resolveEffectiveSettings,
   createErrorResponse,
   AR_ERROR_CODES,
@@ -23,12 +18,16 @@ import {
   type TokenEventData,
   type BatchRevokeEventData,
   // Shared utilities
-  parseBasicAuth,
   getKeyByKid,
   createPhase1ErrorDetails,
+  RuntimePortUnavailableError,
 } from '@authrim/ar-lib-core';
 import { importJWK, decodeProtectedHeader, type CryptoKey } from 'jose';
 import { findRoutedDeviceSecret } from './device-secret-account';
+import {
+  authenticateTokenManagementClient,
+  portStoreUnavailable,
+} from './token-management-client-authentication';
 import { getRequestAwareIssuerUrl } from './request-issuer';
 import {
   evaluateDeviceSecretRevokePolicy,
@@ -108,32 +107,16 @@ export async function revokeHandler(c: Context<{ Bindings: Env }>) {
     return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_VALUE);
   }
 
+  // A runtime with ports revokes through its stores, with the token endpoint's client
+  // authentication (see revokeWithPorts).
+  if (c.env.AUTH_RUNTIME_PORTS) return revokeWithPorts(c, formData);
+
   const token = formData.token;
   const token_type_hint = formData.token_type_hint as
     | 'access_token'
     | 'refresh_token'
     | 'device_secret'
     | undefined;
-
-  // Extract client credentials from either form data or Authorization header
-  let client_id = formData.client_id;
-  let client_secret = formData.client_secret;
-
-  // P0: Extract client_assertion for private_key_jwt authentication (RFC 7523)
-  const client_assertion = formData.client_assertion;
-  const client_assertion_type = formData.client_assertion_type;
-
-  // Check for HTTP Basic authentication (client_secret_basic)
-  // RFC 7617: client_id and client_secret are URL-encoded before Base64 encoding
-  const authHeader = c.req.header('Authorization');
-  const basicAuth = parseBasicAuth(authHeader);
-  if (basicAuth.success) {
-    if (!client_id) client_id = basicAuth.credentials.username;
-    if (!client_secret) client_secret = basicAuth.credentials.password;
-  } else if (basicAuth.error !== 'missing_header' && basicAuth.error !== 'invalid_scheme') {
-    // Basic auth was attempted but malformed
-    return createErrorResponse(c, AR_ERROR_CODES.CLIENT_AUTH_FAILED);
-  }
 
   // Validate token parameter
   if (!token) {
@@ -142,76 +125,19 @@ export async function revokeHandler(c: Context<{ Bindings: Env }>) {
     });
   }
 
-  // Validate client_id (client authentication required for revocation)
-  const clientIdValidation = validateClientId(client_id);
-  if (!clientIdValidation.valid) {
-    return createErrorResponse(c, AR_ERROR_CODES.CLIENT_AUTH_FAILED);
-  }
-
-  // RFC 7009 Section 2.1: The authorization server first validates the client credentials
-  // Fetch client to verify client_secret via Repository
+  // RFC 7009 Section 2.1: the client is authenticated first, with its registered method (RFC 7009
+  // lets a public client revoke its own tokens).
+  const auth = await authenticateTokenManagementClient(c, {
+    form: formData,
+    endpointPath: '/revoke',
+    allowPublicClient: true,
+  });
+  if (!auth.ok) return auth.response;
+  const client_id = auth.clientId;
+  const clientMetadata = auth.client;
+  const isPublicClient = auth.isPublicClient;
   const tenantId = getTenantIdFromContext(c);
   const issuerUrl = getRequestAwareIssuerUrl(c, tenantId);
-  const authCtx = createAuthContextFromHono(c, tenantId);
-  const clientRecord = await authCtx.repositories.client.findByClientId(client_id);
-
-  if (!clientRecord) {
-    return createErrorResponse(c, AR_ERROR_CODES.CLIENT_AUTH_FAILED);
-  }
-
-  // Cast to ClientMetadata for type safety
-  const clientMetadata = clientRecord as unknown as ClientMetadata;
-  // A wallet client is authenticated by its attestation, which this endpoint does not verify: it
-  // is neither a public client nor one with a secret here.
-  if (clientMetadata.token_endpoint_auth_method === 'attest_jwt_client_auth') {
-    return createErrorResponse(c, AR_ERROR_CODES.CLIENT_AUTH_FAILED);
-  }
-
-  // =========================================================================
-  // Client Authentication (supports multiple methods)
-  // Priority: private_key_jwt > client_secret_basic/post > public client
-  // =========================================================================
-  let clientAuthenticated = false;
-
-  // P0: private_key_jwt authentication (RFC 7523)
-  if (
-    client_assertion &&
-    client_assertion_type === 'urn:ietf:params:oauth:client-assertion-type:jwt-bearer'
-  ) {
-    const assertionValidation = await validateClientAssertion(
-      client_assertion,
-      `${issuerUrl}/revoke`, // Revocation endpoint URL
-      clientMetadata,
-      { replayProtection: { env: c.env, tenantId } }
-    );
-
-    if (!assertionValidation.valid) {
-      return createErrorResponse(c, AR_ERROR_CODES.CLIENT_AUTH_FAILED);
-    }
-    clientAuthenticated = true;
-  }
-  // client_secret_basic or client_secret_post authentication
-  else if (clientMetadata.client_secret_hash && client_secret) {
-    // Verify client_secret against stored SHA-256 hash
-    if (await verifyClientSecretHash(client_secret, clientMetadata.client_secret_hash)) {
-      clientAuthenticated = true;
-    } else {
-      return createErrorResponse(c, AR_ERROR_CODES.CLIENT_AUTH_FAILED);
-    }
-  }
-  // P2: Public client - no client_secret_hash required
-  // RFC 7009: Public clients can revoke their own tokens
-  else if (!clientMetadata.client_secret_hash) {
-    // Public client - will verify token ownership later
-    clientAuthenticated = true;
-  }
-  // Confidential client without proper authentication
-  else {
-    return createErrorResponse(c, AR_ERROR_CODES.CLIENT_AUTH_FAILED);
-  }
-
-  // Track if this is a public client for token ownership verification
-  const isPublicClient = !clientMetadata.client_secret_hash;
   const log = getLogger(c).module('REVOKE');
 
   if (token_type_hint === 'device_secret') {
@@ -614,62 +540,29 @@ export async function batchRevokeHandler(c: Context<{ Bindings: Env }>) {
     }
   }
 
+  // A runtime with ports revokes through its stores (see batchRevokeWithPorts).
+  if (c.env.AUTH_RUNTIME_PORTS) return batchRevokeWithPorts(c, body.tokens);
+
   // =========================================================================
   // Client Authentication (same as single revoke)
   // =========================================================================
 
-  // Extract client credentials from Authorization header
-  let client_id: string | undefined;
-  let client_secret: string | undefined;
-
+  // The credentials are in the Authorization header (the body is JSON), and checked as the single
+  // revocation checks them. A bearer token is not client authentication.
   const authHeader = c.req.header('Authorization');
-  const basicAuth = parseBasicAuth(authHeader);
-  if (basicAuth.success) {
-    client_id = basicAuth.credentials.username;
-    client_secret = basicAuth.credentials.password;
-  } else if (basicAuth.error === 'malformed_credentials' || basicAuth.error === 'decode_error') {
-    // Basic auth was attempted but malformed
-    return createErrorResponse(c, AR_ERROR_CODES.CLIENT_AUTH_FAILED);
-  } else if (authHeader && authHeader.startsWith('Bearer ')) {
-    // Support Bearer token for admin API access (not RFC 7009 standard)
+  if (authHeader && authHeader.startsWith('Bearer ')) {
     return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_VALUE);
   }
-
-  // Validate client_id
-  if (!client_id) {
-    return createErrorResponse(c, AR_ERROR_CODES.CLIENT_AUTH_FAILED);
-  }
-
-  const clientIdValidation = validateClientId(client_id);
-  if (!clientIdValidation.valid) {
-    return createErrorResponse(c, AR_ERROR_CODES.CLIENT_AUTH_FAILED);
-  }
-
-  // Fetch and verify client
+  const auth = await authenticateTokenManagementClient(c, {
+    form: {},
+    endpointPath: '/revoke/batch',
+    allowPublicClient: false,
+  });
+  if (!auth.ok) return auth.response;
+  const client_id = auth.clientId;
+  const clientMetadata = auth.client;
   const tenantId = getTenantIdFromContext(c);
-  const authCtx = createAuthContextFromHono(c, tenantId);
   const issuerUrl = getRequestAwareIssuerUrl(c, tenantId);
-  const clientRecord = await authCtx.repositories.client.findByClientId(client_id);
-
-  if (!clientRecord) {
-    return createErrorResponse(c, AR_ERROR_CODES.CLIENT_AUTH_FAILED);
-  }
-
-  const clientMetadata = clientRecord as unknown as ClientMetadata;
-  // See the single revocation: an attestation client is not authenticated here.
-  if (clientMetadata.token_endpoint_auth_method === 'attest_jwt_client_auth') {
-    return createErrorResponse(c, AR_ERROR_CODES.CLIENT_AUTH_FAILED);
-  }
-
-  // Verify client_secret for confidential clients
-  if (clientMetadata.client_secret_hash) {
-    if (
-      !client_secret ||
-      !(await verifyClientSecretHash(client_secret, clientMetadata.client_secret_hash))
-    ) {
-      return createErrorResponse(c, AR_ERROR_CODES.CLIENT_AUTH_FAILED);
-    }
-  }
 
   // =========================================================================
   // Batch Revocation Processing
@@ -887,4 +780,322 @@ export async function batchRevokeHandler(c: Context<{ Bindings: Env }>) {
   // Revocation is idempotent, so a batch with failed items is answered 503: the client retries it
   // instead of treating tokens that may still be valid as done.
   return c.json(response, failedCount > 0 ? 503 : 200);
+}
+
+// =============================================================================
+// A runtime with ports
+// =============================================================================
+
+/** The name a runtime with ports refuses by when it has no refresh token family store. */
+const REFRESH_FAMILY_STORE = 'refresh_family_store';
+
+/**
+ * What a presented token is, judged from what the authorization server signed: its `token_use`
+ * claim when it has one (the advisory `token_type_hint` cannot turn an access token into a
+ * refresh token), else the hint. Null for a signed artifact that is neither (an ID token).
+ */
+function presentedTokenUse(
+  payload: Record<string, unknown>,
+  hint: string | undefined
+): 'access' | 'refresh' | null {
+  const use = payload.token_use;
+  if (use !== undefined) return use === 'access' || use === 'refresh' ? use : null;
+  return hint === 'refresh_token' ? 'refresh' : 'access';
+}
+
+type PresentedToken =
+  | { kind: 'verified'; payload: Record<string, unknown> }
+  /** Malformed, signed by a key the tenant does not hold, or by another issuer. */
+  | { kind: 'invalid' }
+  /** The tenant's verification keys could not be read. */
+  | { kind: 'unavailable' };
+
+/** The token's payload once its signature, issuer and audience are verified. */
+async function verifyPresentedToken(
+  c: Context<{ Bindings: Env }>,
+  tenantId: string,
+  issuerUrl: string,
+  token: string
+): Promise<PresentedToken> {
+  let payload: Record<string, unknown>;
+  let kid: string | undefined;
+  try {
+    payload = parseToken(token);
+    kid = decodeProtectedHeader(token).kid;
+  } catch {
+    return { kind: 'invalid' };
+  }
+  if (typeof payload !== 'object' || payload === null) return { kind: 'invalid' };
+  let jwk: Awaited<ReturnType<typeof getKeyByKid>>;
+  try {
+    jwk = await getKeyByKid(c.env, tenantId, kid);
+  } catch (error) {
+    getLogger(c)
+      .module('REVOKE')
+      .error('Signing keys are unavailable for revocation', { action: 'revoke' }, error as Error);
+    return { kind: 'unavailable' };
+  }
+  if (!jwk || !issuerUrl) return { kind: 'invalid' };
+  try {
+    const key = (await importJWK(jwk, 'RS256')) as CryptoKey;
+    await verifyToken(token, key, issuerUrl, { audience: payload.aud as string });
+  } catch {
+    return { kind: 'invalid' };
+  }
+  return { kind: 'verified', payload };
+}
+
+/**
+ * Revokes a verified token of the caller's own, durably, through the runtime's stores: a refresh
+ * token ends the family it belongs to (named by its `fid`, whether or not it is the family's
+ * latest token, so an older token of a live family revokes that family too) and its JWT ID is
+ * also entered in the revocation store; an access token is entered there. Answers what was
+ * revoked, or null for a token that is neither. Throws when a store could not record it: the
+ * caller must not answer success then.
+ */
+async function revokePresentedToken(
+  env: Env,
+  input: {
+    tenantId: string;
+    clientId: string;
+    jti: string;
+    payload: Record<string, unknown>;
+    hint: string | undefined;
+    expiresIn: number;
+  }
+): Promise<'access_token' | 'refresh_token' | null> {
+  const use = presentedTokenUse(input.payload, input.hint);
+  if (use === null) return null;
+  if (use === 'refresh') {
+    const families = env.AUTH_RUNTIME_PORTS?.refreshTokens;
+    if (!families) throw new RuntimePortUnavailableError(REFRESH_FAMILY_STORE);
+    const familyJti =
+      typeof input.payload.fid === 'string' && input.payload.fid.length > 0
+        ? input.payload.fid
+        : undefined;
+    // False (no live family matched) is not an error: the token is already unusable.
+    await families
+      .forFamily({ tenantId: input.tenantId, clientId: input.clientId, jti: input.jti })
+      .revokeByJtiRpc(input.jti, 'Token revocation requested', familyJti);
+  }
+  await revokeToken(env, input.jti, input.expiresIn, undefined, input.tenantId);
+  return use === 'refresh' ? 'refresh_token' : 'access_token';
+}
+
+/** The `device_secret` hint names a Native SSO secret, which a runtime with ports does not serve. */
+function unsupportedTokenType(c: Context<{ Bindings: Env }>): Response {
+  c.header('Cache-Control', 'no-store');
+  c.header('Pragma', 'no-cache');
+  return c.json(
+    {
+      error: 'unsupported_token_type',
+      error_description: 'device_secret revocation is not supported',
+    },
+    400
+  );
+}
+
+/**
+ * RFC 7009 revocation on a runtime with ports. As the handler above, except:
+ * - the client is authenticated as at the token endpoint (registered method, enabled client,
+ *   the runtime's unmounted methods refused by name);
+ * - a refresh token revokes the family it belongs to, current or not;
+ * - success (200) is answered only once the revocation is recorded; a store that cannot answer
+ *   gives 503, never 500 and never a 200 that did nothing. A token that is unknown, malformed,
+ *   not verifiable or another client's is answered 200 without any write (RFC 7009 2.2).
+ */
+async function revokeWithPorts(
+  c: Context<{ Bindings: Env }>,
+  formData: Record<string, string>
+): Promise<Response> {
+  const token = formData.token;
+  const hint = formData.token_type_hint as string | undefined;
+  if (!token) {
+    return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_REQUIRED_FIELD, {
+      variables: { field: 'token' },
+    });
+  }
+  const auth = await authenticateTokenManagementClient(c, {
+    form: formData,
+    endpointPath: '/revoke',
+    allowPublicClient: true,
+  });
+  if (!auth.ok) return auth.response;
+  if (hint === 'device_secret') return unsupportedTokenType(c);
+
+  const log = getLogger(c).module('REVOKE');
+  const tenantId = getTenantIdFromContext(c);
+  const issuerUrl = getRequestAwareIssuerUrl(c, tenantId);
+  const presented = await verifyPresentedToken(c, tenantId, issuerUrl, token);
+  if (presented.kind === 'unavailable') {
+    return portStoreUnavailable(c, 'Signing keys are unavailable');
+  }
+  if (presented.kind === 'invalid') {
+    log.warn('Unverifiable token presented for revocation', { action: 'revoke' });
+    return c.body(null, 200);
+  }
+  const payload = presented.payload;
+  const jti = typeof payload.jti === 'string' ? payload.jti : '';
+  if (!jti) return c.body(null, 200);
+  if (payload.client_id !== auth.clientId) {
+    log.warn('Client attempted to revoke token belonging to another client', {
+      action: 'revoke',
+      clientId: auth.clientId,
+    });
+    return c.body(null, 200);
+  }
+
+  const account = await resolveIssuedTokenAccount(c.env, tenantId, auth.clientId, payload, false);
+  if (!account.ok && account.reason === 'unavailable') {
+    return portStoreUnavailable(c, 'Account state is unavailable');
+  }
+  const userId = account.ok ? account.userId : undefined;
+
+  let revoked: 'access_token' | 'refresh_token' | null;
+  try {
+    const expiresIn = revocationLifetime(
+      payload,
+      await accessTokenLifetime(c.env, tenantId, auth.clientId)
+    );
+    revoked = await revokePresentedToken(c.env, {
+      tenantId,
+      clientId: auth.clientId,
+      jti,
+      payload,
+      hint,
+      expiresIn,
+    });
+  } catch (error) {
+    log.error('Token revocation could not be recorded', { action: 'revoke' }, error as Error);
+    return portStoreUnavailable(c, 'Token state is unavailable');
+  }
+  if (revoked === null) return c.body(null, 200);
+
+  const eventType =
+    revoked === 'refresh_token' ? TOKEN_EVENTS.REFRESH_REVOKED : TOKEN_EVENTS.ACCESS_REVOKED;
+  publishEvent(c, {
+    type: eventType,
+    tenantId,
+    data: {
+      jti,
+      clientId: auth.clientId,
+      userId,
+      grantType: 'revocation',
+    } satisfies TokenEventData,
+  }).catch((err: unknown) => {
+    log.error(
+      'Failed to publish token revocation event',
+      { action: 'publish_event', eventType },
+      err as Error
+    );
+  });
+  log.info('Token revoked', {
+    action: 'revoke',
+    jti,
+    type: revoked,
+    clientId: auth.clientId,
+    userId: userId ?? 'unknown',
+    isPublicClient: auth.isPublicClient,
+  });
+  return c.body(null, 200);
+}
+
+/**
+ * Batch revocation on a runtime with ports: the request is checked as above, the client must be
+ * a confidential one authenticated with its registered method in the Authorization header (the
+ * body is JSON, so no form credentials), and each token is revoked as `revokeWithPorts` revokes
+ * it. A token whose revocation could not be recorded is `failed` and the batch is answered 503.
+ */
+async function batchRevokeWithPorts(
+  c: Context<{ Bindings: Env }>,
+  items: BatchRevokeTokenItem[]
+): Promise<Response> {
+  if (items.some((item) => item.token_type_hint === 'device_secret')) {
+    return unsupportedTokenType(c);
+  }
+  const auth = await authenticateTokenManagementClient(c, {
+    form: {},
+    endpointPath: '/revoke/batch',
+    allowPublicClient: false,
+  });
+  if (!auth.ok) return auth.response;
+
+  const log = getLogger(c).module('REVOKE');
+  const tenantId = getTenantIdFromContext(c);
+  const issuerUrl = getRequestAwareIssuerUrl(c, tenantId);
+  let accessLifetime: number;
+  try {
+    accessLifetime = await accessTokenLifetime(c.env, tenantId, auth.clientId);
+  } catch (error) {
+    log.error('Token settings are unavailable', { action: 'batch_revoke' }, error as Error);
+    return portStoreUnavailable(c, 'Token settings are unavailable');
+  }
+
+  const results = await Promise.all(
+    items.map(async (item): Promise<BatchRevokeResultItem> => {
+      const tokenHint =
+        item.token.length > 16
+          ? `${item.token.substring(0, 8)}...${item.token.substring(item.token.length - 4)}`
+          : '***';
+      let payload: Record<string, unknown>;
+      try {
+        payload = parseToken(item.token);
+      } catch {
+        return { token_hint: tokenHint, status: 'invalid' };
+      }
+      if (typeof payload !== 'object' || payload === null) {
+        return { token_hint: tokenHint, status: 'invalid' };
+      }
+      const jti = typeof payload.jti === 'string' ? payload.jti : '';
+      if (!jti || payload.client_id !== auth.clientId) {
+        return { token_hint: tokenHint, status: 'invalid' };
+      }
+      const presented = await verifyPresentedToken(c, tenantId, issuerUrl, item.token);
+      if (presented.kind === 'unavailable') return { token_hint: tokenHint, status: 'failed' };
+      if (presented.kind === 'invalid') return { token_hint: tokenHint, status: 'invalid' };
+      try {
+        const revoked = await revokePresentedToken(c.env, {
+          tenantId,
+          clientId: auth.clientId,
+          jti,
+          payload: presented.payload,
+          hint: item.token_type_hint,
+          expiresIn: revocationLifetime(presented.payload, accessLifetime),
+        });
+        return { token_hint: tokenHint, status: revoked === null ? 'invalid' : 'revoked' };
+      } catch (error) {
+        log.error(
+          'Failed to process token in batch revocation',
+          { action: 'batch_revoke' },
+          error as Error
+        );
+        return { token_hint: tokenHint, status: 'failed' };
+      }
+    })
+  );
+
+  const summary = {
+    total: items.length,
+    revoked: results.filter((r) => r.status === 'revoked').length,
+    invalid: results.filter((r) => r.status === 'invalid').length,
+    failed: results.filter((r) => r.status === 'failed').length,
+  };
+  publishEvent(c, {
+    type: TOKEN_EVENTS.BATCH_REVOKED,
+    tenantId,
+    data: { clientId: auth.clientId, ...summary } satisfies BatchRevokeEventData,
+  }).catch((err: unknown) => {
+    log.error(
+      'Failed to publish batch revocation event',
+      { action: 'publish_event' },
+      err as Error
+    );
+  });
+  log.info('Batch revocation completed', {
+    action: 'batch_revoke',
+    clientId: auth.clientId,
+    ...summary,
+  });
+  const response: BatchRevokeResponse = { results, summary };
+  return c.json(response, summary.failed > 0 ? 503 : 200);
 }

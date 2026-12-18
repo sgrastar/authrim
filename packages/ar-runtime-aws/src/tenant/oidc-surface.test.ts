@@ -2,6 +2,7 @@
 // its endpoints exactly the routes the runtime serves for a tenant.
 import { describe, expect, it } from 'vitest';
 import { isAwsDiscoveryRoute } from '@authrim/ar-discovery/aws-discovery';
+import { isAwsTokenManagementRoute } from '@authrim/ar-management/aws-token-management';
 import { protocolSurface } from '@authrim/ar-lib-core/utils/protocol-surface';
 import { AWS_RUNTIME_STAGE, AWS_RUNTIME_STAGES } from '../stage';
 import {
@@ -93,10 +94,44 @@ describe('the AWS protocol surface', () => {
     expect(Object.isFrozen(surface.endpoints)).toBe(true);
   });
 
+  it('mounts the token lifecycle on top of code sign-in: refresh, revocation, introspection', () => {
+    const code = awsOidcSurface('C');
+    const surface = awsOidcSurface('D');
+    expect(protocolSurface({ OIDC_PROTOCOL_SURFACE: surface })).toBe(surface);
+    expect(Object.isFrozen(surface)).toBe(true);
+    expect(Object.isFrozen(surface.endpoints)).toBe(true);
+    expect([...surface.endpoints].sort()).toEqual(
+      [...code.endpoints, 'introspection', 'revocation'].sort()
+    );
+    // offline_access is honoured only where the refresh grant is mounted.
+    expect(surface.grantTypes).toEqual(['authorization_code', 'refresh_token']);
+    for (const member of [
+      'responseTypes',
+      'responseModes',
+      'subjectTypes',
+      'tokenEndpointAuthMethods',
+      'logout',
+      'features',
+    ] as const) {
+      expect(surface[member], member).toEqual(code[member]);
+    }
+    expect(surface.requestObjects).toEqual(code.requestObjects);
+    // The code sign-in row itself is unchanged.
+    expect(code.grantTypes).toEqual(['authorization_code']);
+    expect(code.endpoints).not.toContain('revocation');
+    expect(code.endpoints).not.toContain('introspection');
+    // The two new endpoints are the token management mount's routes (with the batch form).
+    for (const path of ['/revoke', '/revoke/batch', '/introspect'])
+      expect(isAwsTokenManagementRoute('POST', path), path).toBe(true);
+  });
+
   it('refuses a stage without a row', () => {
     for (const stage of AWS_RUNTIME_STAGES) {
       if (AWS_OIDC_SURFACE_BY_STAGE[stage]) continue;
       expect(() => awsOidcSurface(stage)).toThrow(OIDC_PROTOCOL_SURFACE_INVALID);
     }
+    // Every stage has one now; a value that is not a stage has none.
+    expect(AWS_RUNTIME_STAGES.every((stage) => AWS_OIDC_SURFACE_BY_STAGE[stage])).toBe(true);
+    expect(() => awsOidcSurface('E' as never)).toThrow(OIDC_PROTOCOL_SURFACE_INVALID);
   });
 });

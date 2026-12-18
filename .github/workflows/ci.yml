@@ -505,15 +505,21 @@ jobs:
             echo "AUTHRIM_TEST_DATABASE_URL_NO_SSLMODE=${url%%\?*}"
           } >> "$GITHUB_ENV"
 
-      # Every test file that reads one of the database variables, so a new gated test is picked up
-      # without editing this workflow and unrelated unit tests are not run twice. The files share
-      # one database, so they must not run in parallel. The replication initialization tests run
-      # separately below.
+      # Every test file that reads one of the database variables, plus every `*.postgres.test.ts`
+      # (some get the URL through a shared fixture and never name a variable themselves), so a new
+      # gated test is picked up without editing this workflow and unrelated unit tests are not run
+      # twice. The files share one database, so they must not run in parallel. The replication
+      # initialization tests run separately below.
       - name: Run the PostgreSQL-backed AWS runtime tests
         working-directory: packages/ar-runtime-aws
         run: |
           files=()
-          while IFS= read -r file; do files+=("$file"); done < <(grep -rlE 'AUTHRIM_(AWS_)?TEST_DATABASE_URL|AUTHRIM_TEST_DATABASE_CA|AUTHRIM_AWS_MAINTENANCE_TEST_DATABASE_URL' src --include='*.test.ts' | grep -v '^src/replication/initialize' | sort)
+          while IFS= read -r file; do files+=("$file"); done < <(
+            {
+              grep -rlE 'AUTHRIM_(AWS_)?TEST_DATABASE_URL|AUTHRIM_TEST_DATABASE_CA|AUTHRIM_AWS_MAINTENANCE_TEST_DATABASE_URL' src --include='*.test.ts'
+              find src -name '*.postgres.test.ts'
+            } | grep -v '^src/replication/initialize' | sort -u
+          )
           echo "Selected ${#files[@]} test files"
           pnpm exec vitest run --fileParallelism=false --reporter=default --reporter=json \
             --outputFile="$RUNNER_TEMP/pg-vitest.json" "${files[@]}"

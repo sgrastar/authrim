@@ -163,6 +163,7 @@ const TENANT_CODES = [
   'aws_end_user_grants_identity_mapping_reader_invalid',
   'aws_end_user_grants_identity_mapping_review_writer_invalid',
   'aws_settings_reader_grants_invalid',
+  'aws_refresh_token_lifetime_unsupported',
 ];
 
 /** Whether a code is one of the sign-in side's refusals (group `tenantNotReady`). */

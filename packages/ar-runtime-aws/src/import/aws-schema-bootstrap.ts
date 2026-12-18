@@ -13,6 +13,7 @@ export const AWS_RUNTIME_SCHEMA_FILES = [
   'restore-activation-schema.sql',
   'token-revocation-schema.sql',
   'session-client-schema.sql',
+  'refresh-family-schema.sql',
 ] as const;
 
 /**
@@ -56,6 +57,24 @@ export const AWS_RUNTIME_SCHEMA_REQUIRED_COLUMNS: Readonly<Record<string, readon
     'record_id',
     'oidc_sid',
     'expires_at_ms',
+  ],
+  authrim_aws_refresh_families: [
+    'tenant_id',
+    'family_id',
+    'client_id',
+    'user_id',
+    'version',
+    'last_jti',
+    'expires_at_ms',
+    'created_at_ms',
+    'revocation_bound_at_ms',
+    'bound_source',
+    'session_id',
+    'sid',
+    'revoked_at_ms',
+    'delete_after_ms',
+    'revision',
+    'last_write_id',
   ],
 };
 

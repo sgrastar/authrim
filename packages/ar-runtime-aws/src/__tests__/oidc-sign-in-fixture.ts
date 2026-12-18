@@ -1,8 +1,9 @@
 // An end user, an app and their sign-in state for a new environment's tenant: the account, its
 // registered passkey (a software authenticator), its Lookup rows and account state, an app
-// registered as a public client with PKCE and an exact redirect URI, and the state stores on a
-// throwaway PostgreSQL schema. Used by the sign-in tests; not a test file itself.
-import { randomUUID, webcrypto } from 'node:crypto';
+// registered as a public client with PKCE and an exact redirect URI, an app with a server (a
+// confidential client allowed refresh tokens), and the state stores on a throwaway PostgreSQL
+// schema that a test can stop. Used by the sign-in tests; not a test file itself.
+import { createHash, randomUUID, webcrypto } from 'node:crypto';
 import { Pool } from 'pg';
 import {
   arrayBufferToBase64Url,
@@ -121,12 +122,31 @@ export async function openStateSchema(databaseUrl: string) {
     max: 4,
     options: `-c search_path="${schema}"`,
   });
-  const db = pool as unknown as PostgresQueryClient;
+  // From the first query `outageFrom` matches until `restore`, every query fails as on a lost
+  // connection (no SQL state): the database has stopped.
+  let outageFrom: ((sql: string) => boolean) | null = null;
+  let down = false;
+  const db: PostgresQueryClient = {
+    query<Row extends Record<string, unknown>>(sql: string, values: unknown[]) {
+      if (!down && outageFrom?.(sql)) down = true;
+      if (down) return Promise.reject(new Error('Connection terminated unexpectedly'));
+      return pool.query<Row>(sql, values);
+    },
+  };
   await bootstrapFreshAwsRuntimeSchema(db);
   return {
     pool,
     db,
     stores: createAwsStateStores({ backend: 'postgresql', db }),
+    /** The database stops at the first query `from` matches, and stays stopped until restored. */
+    stopAt(from: (sql: string) => boolean) {
+      outageFrom = from;
+      down = false;
+    },
+    restore() {
+      outageFrom = null;
+      down = false;
+    },
     async close() {
       await pool.end();
       await owner.query(`DROP SCHEMA "${schema}" CASCADE`);
@@ -204,6 +224,38 @@ export function seedApp(databases: FreshTenantDatabases) {
     created_at: 1,
     updated_at: 1,
   });
+}
+
+export const SERVER_APP_ID = 'rp-server-app';
+export const SERVER_APP_REDIRECT = 'https://server.example.test/callback';
+
+/**
+ * An app with a server: a confidential client that authenticates with HTTP Basic, PKCE S256, one
+ * exact redirect URI, consent asked, refresh tokens allowed. Returns its secret (only its SHA-256
+ * is stored, as registration stores it).
+ */
+export function seedServerApp(databases: FreshTenantDatabases): string {
+  const secret = base64url(webcrypto.getRandomValues(new Uint8Array(32)));
+  insert(databases.coreDb, 'oauth_clients', {
+    client_id: SERVER_APP_ID,
+    tenant_id: TENANT,
+    client_name: 'Example Server App',
+    client_secret_hash: createHash('sha256').update(secret).digest('hex'),
+    redirect_uris: JSON.stringify([SERVER_APP_REDIRECT]),
+    grant_types: '["authorization_code","refresh_token"]',
+    scope: 'openid profile email offline_access',
+    response_types: '["code"]',
+    application_type: 'web',
+    allowed_channels: '["browser"]',
+    token_endpoint_auth_method: 'client_secret_basic',
+    require_pkce: 1,
+    default_resource: ISSUER,
+    is_trusted: 0,
+    enabled: 1,
+    created_at: 1,
+    updated_at: 1,
+  });
+  return secret;
 }
 
 /** The Lookup rows that name the account: its id, and its passkey for the relying party id. */

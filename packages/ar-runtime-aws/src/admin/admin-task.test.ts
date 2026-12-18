@@ -162,6 +162,10 @@ describe('the admin task handler', () => {
         })),
         revokedTokens: vi.fn(async () => 3),
         sessionClients: vi.fn(async () => 0),
+        refreshFamilies: vi.fn(async () => 1),
+        transientState: vi.fn(async () => 0),
+        rateLimitCounters: vi.fn(async () => 2),
+        replayRecords: vi.fn(async () => 0),
       };
       const tick = vi.fn();
       const handler = createAwsAdminTaskHandler({
@@ -175,7 +179,7 @@ describe('the admin task handler', () => {
       expect(outcome).toMatchObject({
         status: 'completed',
         result: {
-          'state-sweep': { units: 6, failed: 0 },
+          'state-sweep': { units: 9, failed: 0 },
           prune: { units: 0 },
           recovery: { units: 0 },
           routing: { units: 0 },
@@ -186,6 +190,13 @@ describe('the admin task handler', () => {
       expect(stateSweep.expiredCodes).toHaveBeenCalledTimes(1);
       expect(stateSweep.revokedTokens).toHaveBeenCalledTimes(1);
       expect(stateSweep.sessionClients).toHaveBeenCalledTimes(1);
+      for (const kind of [
+        stateSweep.refreshFamilies,
+        stateSweep.transientState,
+        stateSweep.rateLimitCounters,
+        stateSweep.replayRecords,
+      ])
+        expect(kind).toHaveBeenCalledTimes(1);
       // One unit record, for the sweep, cleared when it returned.
       expect(state.values.get('admin-task:admin_task_unit')?.[1]).toBe('');
       expect(close).toHaveBeenCalledTimes(1);
@@ -233,6 +244,10 @@ describe('the admin task handler', () => {
       expiredCodes: vi.fn(),
       revokedTokens: vi.fn(),
       sessionClients: vi.fn(),
+      refreshFamilies: vi.fn(),
+      transientState: vi.fn(),
+      rateLimitCounters: vi.fn(),
+      replayRecords: vi.fn(),
     };
     const tick = vi.fn(async () => ({ unfinished_repeats: 0 }));
     const handler = createAwsAdminTaskHandler({
@@ -257,6 +272,10 @@ describe('the admin task handler', () => {
     const sweep = createAwsAdminTaskStateSweep(db as never);
     await expect(sweep.revokedTokens(500)).resolves.toBe(0);
     await expect(sweep.sessionClients(500)).resolves.toBe(0);
+    await expect(sweep.refreshFamilies(500)).resolves.toBe(0);
+    await expect(sweep.transientState(500)).resolves.toBe(0);
+    await expect(sweep.rateLimitCounters(500)).resolves.toBe(0);
+    await expect(sweep.replayRecords(500)).resolves.toBe(0);
     await expect(sweep.expiredCodes({ limit: 5, budgetMs: 1_000 })).resolves.toEqual({
       attempted: 0,
       pending: 0,
@@ -264,10 +283,24 @@ describe('the admin task handler', () => {
       deletedCodes: 0,
       deletedAdmissions: 0,
     });
-    for (const text of sql.filter((statement) => statement.includes('DELETE')))
-      expect(text).toMatch(/expires_at_ms <= |latest_expires_at_ms <= /u);
+    const removals = sql.filter((statement) => statement.includes('DELETE'));
+    expect(removals).toHaveLength(7);
+    for (const text of removals) {
+      // The expiry is tested again on the row removed, not only where it was picked.
+      expect(text).toMatch(
+        /\) AND (?:expires_at_ms|delete_after_ms|reset_at_s) <= |latest_expires_at_ms <= .*IN \(/su
+      );
+      expect(text).not.toMatch(/ctid|FOR UPDATE|pg_advisory/u);
+    }
     // A limit past the stores' own bound is refused, not widened.
     await expect(sweep.revokedTokens(10_001)).rejects.toThrow();
+    for (const kind of [
+      sweep.refreshFamilies,
+      sweep.transientState,
+      sweep.rateLimitCounters,
+      sweep.replayRecords,
+    ])
+      await expect(kind(10_001)).rejects.toThrow();
     await expect(sweep.expiredCodes({ limit: 1_001, budgetMs: 1 })).rejects.toThrow(
       'aws_authorization_code_sweep_limit_invalid'
     );

@@ -29,7 +29,13 @@ import {
   createTokenRevocationObligationSettler,
 } from '../storage/postgres-token-revocation';
 import { PostgresSessionClientStore } from '../storage/postgres-session-clients';
-import type { PostgresQueryClient } from '../storage/postgres-transient-state';
+import { PostgresRefreshFamilyStore } from '../storage/postgres-refresh-families';
+import { PostgresRateLimitStore } from '../storage/postgres-rate-limit';
+import { PostgresReplayGuardStore } from '../storage/postgres-replay-guard';
+import {
+  PostgresTransientStateStore,
+  type PostgresQueryClient,
+} from '../storage/postgres-transient-state';
 
 /** The value of `AUTHRIM_AWS_TASK_FUNCTION` on the task function. */
 export const AWS_ADMIN_TASK_FUNCTION = 'admin-task';
@@ -85,22 +91,35 @@ export interface AwsAdminTaskStateSweep {
   }>;
   revokedTokens(limit: number): Promise<number>;
   sessionClients(limit: number): Promise<number>;
+  refreshFamilies(limit: number): Promise<number>;
+  transientState(limit: number): Promise<number>;
+  rateLimitCounters(limit: number): Promise<number>;
+  replayRecords(limit: number): Promise<number>;
 }
 
 /**
  * The state database's sweep over the PostgreSQL stores the tenant runtime writes: a replayed
- * code's revocations are settled into the same revocation store the token endpoints read, and
- * every removal re-checks the row's expiry, so it is safe beside requests and beside itself.
+ * code's revocations (access tokens and refresh families) are settled into the same stores the
+ * token endpoints read, and every removal re-checks the row's expiry, so it is safe beside
+ * requests and beside itself.
  */
 export function createAwsAdminTaskStateSweep(db: PostgresQueryClient): AwsAdminTaskStateSweep {
   const revocations = new PostgresTokenRevocationStore(db);
   const sessions = new PostgresSessionClientStore(db);
-  const settler = createTokenRevocationObligationSettler(revocations);
+  const families = new PostgresRefreshFamilyStore(db);
+  const transient = new PostgresTransientStateStore(db);
+  const counters = new PostgresRateLimitStore(db);
+  const replays = new PostgresReplayGuardStore(db);
+  const settler = createTokenRevocationObligationSettler(revocations, families);
   return {
     expiredCodes: ({ limit, budgetMs }) =>
       sweepAuthorizationCodes(db, { settler, limit, budgetMs }),
     revokedTokens: (limit) => revocations.pruneExpired(limit),
     sessionClients: (limit) => sessions.pruneExpired(limit),
+    refreshFamilies: (limit) => families.pruneExpired({ limit }),
+    transientState: (limit) => transient.pruneExpired(limit),
+    rateLimitCounters: (limit) => counters.pruneExpired(limit),
+    replayRecords: (limit) => replays.pruneExpired(limit),
   };
 }
 

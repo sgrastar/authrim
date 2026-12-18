@@ -10,6 +10,7 @@ import {
   postToken,
   codeRequest,
   expectOAuthError,
+  useTenantSettings,
 } from './helpers/mut-authcode-harness';
 import { describe, it, expect, beforeEach, vi, type Mock } from 'vitest';
 import { createAuthCodeData } from './helpers/fixtures';
@@ -225,6 +226,175 @@ describe('the code grant on a runtime with ports', () => {
     const { response, ctx } = await exchange(data);
     expect(response.status).toBe(200);
     expect(ctx.executionCtx.waitUntil).toHaveBeenCalled();
+  });
+});
+
+/** The refresh family port: only the family creation a code grant makes, anything else refused. */
+function withRefreshPort(createFamilyRpc: Mock) {
+  const family = new Proxy(
+    { createFamilyRpc },
+    {
+      get(target, property) {
+        if (typeof property === 'symbol' || property === 'then') return undefined;
+        if (!(property in target)) throw new Error(`unexpected call: family.${property}`);
+        return target[property as 'createFamilyRpc'];
+      },
+    }
+  );
+  const forFamily = vi.fn(() => family);
+  (
+    env as unknown as { AUTH_RUNTIME_PORTS: Record<string, unknown> }
+  ).AUTH_RUNTIME_PORTS.refreshTokens = {
+    forFamily,
+    revokeUserFamilies: vi.fn(),
+    pruneExpired: vi.fn(),
+  };
+  return { forFamily };
+}
+
+const created = (overrides: object = {}) => ({
+  version: 1,
+  newJti: 'x',
+  expiresIn: 86400,
+  allowedScope: 'openid offline_access',
+  bound: { kind: 'bound', ms: 5_001, source: 'supplied' },
+  ...overrides,
+});
+
+describe('the code grant on a runtime with a refresh family port', () => {
+  it('issues a refresh token for offline access into a family that keeps the session', async () => {
+    const data = code({
+      scope: 'openid offline_access',
+      sessionId: 'session-1',
+      sid: 'sid-1',
+    });
+    const { authority } = portRuntime(data);
+    const createFamilyRpc = vi.fn().mockResolvedValue(created());
+    const { forFamily } = withRefreshPort(createFamilyRpc);
+    const { response, body } = await exchange(data);
+    expect(response.status).toBe(200);
+    expect(body.refresh_token).toBe('mock-refresh-token');
+    const request = createFamilyRpc.mock.calls[0][0] as Record<string, unknown>;
+    expect(request).toMatchObject({
+      userId: 'user-001',
+      clientId: client.client_id,
+      tenantId: 'default',
+      sessionId: 'session-1',
+      sid: 'sid-1',
+      bound: { kind: 'bound', ms: 5_001 },
+    });
+    expect(request.jti).toMatch(/^v1_0_rt_/u);
+    expect(forFamily).toHaveBeenCalledWith({
+      tenantId: 'default',
+      clientId: client.client_id,
+      jti: request.jti,
+    });
+    // The token names the family it begins, and the code owes its family for a replay.
+    const [claims, , , , jti, version] = mocks.createRefreshToken.mock.calls[0] as [
+      Record<string, unknown>,
+      ...unknown[],
+    ];
+    expect(claims.fid).toBe(request.jti);
+    expect([jti, version]).toEqual([request.jti, 1]);
+    const registration = authority.registerIssuedTokensV2Rpc.mock.calls[0][0] as {
+      refresh?: { jti: string; owner: string; clientId: string };
+    };
+    expect(registration.refresh).toEqual({
+      jti: request.jti,
+      owner: 'user-001',
+      clientId: client.client_id,
+    });
+  });
+
+  it('issues none for an OpenID grant without offline access', async () => {
+    const data = code({ scope: 'openid' });
+    portRuntime(data);
+    const createFamilyRpc = vi.fn();
+    withRefreshPort(createFamilyRpc);
+    useTenantSettings(env, { oauth: { 'oauth.offline_access_required': true } });
+    const { response, body } = await exchange(data);
+    expect(response.status).toBe(200);
+    expect(body).not.toHaveProperty('refresh_token');
+    expect(createFamilyRpc).not.toHaveBeenCalled();
+  });
+
+  it('gives up the minted access token when the family cannot be created, without inviting a retry', async () => {
+    const data = code({ scope: 'openid offline_access' });
+    const { authority } = portRuntime(data);
+    withRefreshPort(vi.fn().mockRejectedValue(new Error('refresh_family_store_unavailable')));
+    const result = await exchange(data);
+    expectOAuthError(result, 500, 'server_error');
+    expect(mocks.createRefreshToken).not.toHaveBeenCalled();
+    expect(authority.registerIssuedTokensV2Rpc).not.toHaveBeenCalled();
+    expect(authority.abandonIssuedTokensRpc).toHaveBeenCalledTimes(1);
+    // The access token minted for the code is never returned, so it is revoked, not left valid.
+    expect(mocks.revokeToken).toHaveBeenCalledWith(
+      env,
+      'at-jti-001',
+      expect.any(Number),
+      'initialization_failed',
+      'default'
+    );
+  });
+
+  it('gives the family its lifetime model and issues nothing when the store could never rotate under it', async () => {
+    const data = code({ scope: 'openid offline_access' });
+    const { authority } = portRuntime(data);
+    // As the store answers: sliding with no absolute end could not be rotated.
+    const createFamilyRpc = vi.fn(async (request: { lifetime?: Record<string, unknown> }) => {
+      if (request.lifetime?.sliding === true && request.lifetime.absoluteTtl === null) {
+        throw new Error('refresh_family_lifetime_out_of_range');
+      }
+      return created();
+    });
+    withRefreshPort(createFamilyRpc);
+    useTenantSettings(env, {
+      oauth: {
+        'oauth.refresh_token_sliding_window_enabled': true,
+        'oauth.refresh_token_absolute_expiry_enabled': false,
+      },
+    });
+    const result = await exchange(data);
+    expect(createFamilyRpc.mock.calls[0][0].lifetime).toMatchObject({
+      sliding: true,
+      absoluteTtl: null,
+    });
+    expectOAuthError(result, 500, 'server_error', 'Failed to register refresh token');
+    expect(result.body).not.toHaveProperty('access_token');
+    expect(result.body).not.toHaveProperty('refresh_token');
+    expect(mocks.createRefreshToken).not.toHaveBeenCalled();
+    expect(authority.registerIssuedTokensV2Rpc).not.toHaveBeenCalled();
+    // The code is given up with the access token minted for it, which is revoked.
+    expect(authority.abandonIssuedTokensRpc).toHaveBeenCalledTimes(1);
+    expect(mocks.revokeToken).toHaveBeenCalledWith(
+      env,
+      'at-jti-001',
+      expect.any(Number),
+      'initialization_failed',
+      'default'
+    );
+  });
+
+  it('tries the registration once more with the same redemption, then answers without a retry', async () => {
+    const data = code({ scope: 'openid offline_access' });
+    const register = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('code store down'))
+      .mockResolvedValueOnce({ v: 1, result: 'registered' });
+    const { authority } = portRuntime(data, { registerIssuedTokensV2Rpc: register });
+    withRefreshPort(vi.fn().mockResolvedValue(created()));
+    const { response } = await exchange(data);
+    expect(response.status).toBe(200);
+    expect(register).toHaveBeenCalledTimes(2);
+    expect(register.mock.calls[1][0]).toEqual(register.mock.calls[0][0]);
+
+    register.mockReset().mockRejectedValue(new Error('code store down'));
+    authority.abandonIssuedTokensRpc.mockClear();
+    const failed = await exchange(data);
+    // The code is spent: the answer does not invite a retry with it.
+    expectOAuthError(failed, 500, 'server_error', 'Failed to finalize token issuance');
+    expect(register).toHaveBeenCalledTimes(2);
+    expect(authority.abandonIssuedTokensRpc).toHaveBeenCalledTimes(1);
   });
 });
 

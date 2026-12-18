@@ -1,4 +1,5 @@
 import {
+  clientBasicAuthorization,
   fetchJsonWithTimeout,
   isRecord,
   readGeneratedAdminApiSecret,
@@ -200,10 +201,6 @@ async function retryRateLimitedRequest(
   return result;
 }
 
-function encodeBasicAuth(clientId: string, clientSecret: string): string {
-  return Buffer.from(`${clientId}:${clientSecret}`).toString('base64');
-}
-
 const STRICT_VALIDATION_KEY = 'tokens.introspection_strict_validation';
 
 function introspectionSettingsTarget(input: {
@@ -224,7 +221,7 @@ function getProfileStages(
     accept: 'application/json',
     'X-Tenant-Id': context.tenantId,
   };
-  const basicAuthHeader = `Basic ${encodeBasicAuth(context.clientId, context.clientSecret)}`;
+  const basicAuthHeader = clientBasicAuthorization(context.clientId, context.clientSecret);
   const stageConfig =
     profile === 'medium'
       ? {
@@ -559,7 +556,7 @@ export async function runGeneratedLoadAbuse(
         const response = await fetchJsonWithTimeout(`${context.baseUrl}/introspect`, 10_000, {
           method: 'POST',
           headers: {
-            authorization: `Basic ${encodeBasicAuth(context.clientId, context.clientSecret)}`,
+            authorization: clientBasicAuthorization(context.clientId, context.clientSecret),
             accept: 'application/json',
             'content-type': 'application/x-www-form-urlencoded',
           },

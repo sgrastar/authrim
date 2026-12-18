@@ -12,6 +12,7 @@ import type {
   CreateFamilyRequestV3,
   CreateFamilyResult,
   RefreshTokenAuthContext,
+  RefreshTokenLifetimePolicy,
   RotateTokenRequestV2,
   RotateTokenResponseV2,
   TokenFamilyV2,
@@ -24,6 +25,7 @@ import type {
   SettleFamilyObligationResponse,
 } from '../durable-objects/refresh-family-bound';
 import { classifyDoCallFailure, provesDoCapability } from '../utils/do-capability';
+import type { RefreshFamilyRpc, RefreshTokenFamiliesPort } from '../types/auth-runtime-ports';
 import {
   listRefreshTokenFamiliesByUser,
   markRefreshTokenFamiliesRevoked,
@@ -81,6 +83,15 @@ export interface CreateRefreshTokenFamilyInput {
    * (`store_assigned`, or `store_unbounded` when its epoch read fails).
    */
   bound?: FamilyBoundInput;
+  /** The browser session the grant came from, kept by the family. */
+  sessionId?: string;
+  /** The RP-facing `sid` the grant's ID token carried, so a refreshed ID token carries it too. */
+  sid?: string;
+  /**
+   * The lifetime model the family will be rotated under. Only a refresh port receives it (it
+   * refuses a model it could not rotate under); the rotator's request does not carry it.
+   */
+  lifetime?: RefreshTokenLifetimePolicy;
 }
 
 export interface CreateRefreshTokenFamilyResult {
@@ -88,6 +99,19 @@ export interface CreateRefreshTokenFamilyResult {
   /** The rotator's answer; its `bound` echo is absent from a rotator that predates A0. */
   family: CreateFamilyResult;
   resolution: RefreshTokenRotatorResolution;
+}
+
+/** The runtime's refresh family port, when it has one (it then replaces the rotator binding). */
+function refreshFamiliesPort(env: Env): RefreshTokenFamiliesPort | undefined {
+  return env.AUTH_RUNTIME_PORTS?.refreshTokens;
+}
+
+function normalizedTenant(tenantId: string): string {
+  const normalized = tenantId.trim();
+  if (!normalized) {
+    throw new Error('Refresh token rotator lookup requires tenantId');
+  }
+  return normalized;
 }
 
 function ensureRefreshTokenRotator(env: Env): Env['REFRESH_TOKEN_ROTATOR'] {
@@ -134,10 +158,86 @@ export function getRefreshTokenRotatorStubByJti(
   };
 }
 
+/**
+ * The operations on the refresh family a JWT ID belongs to: through the runtime's refresh port when
+ * it has one, else on the rotator instance the JWT ID routes to. Both answer the rotator's RPC
+ * names, requests and answers. A missing binding throws, as the rotator lookup does.
+ */
+export function refreshFamilyRpcByJti(
+  env: Env,
+  clientId: string,
+  jti: string,
+  tenantId: string
+): RefreshFamilyRpc {
+  const port = refreshFamiliesPort(env);
+  if (port) {
+    return port.forFamily({ tenantId: normalizedTenant(tenantId), clientId, jti });
+  }
+  return getRefreshTokenRotatorStubByJti(env, clientId, jti, tenantId)
+    .stub as unknown as RefreshFamilyRpc;
+}
+
+/** The fields of a new family the caller supplied, as the rotator's request names them. */
+function familyRequestFields(input: CreateRefreshTokenFamilyInput) {
+  return {
+    userId: input.userId,
+    clientId: input.clientId,
+    scope: input.scope,
+    ttl: input.ttl,
+    tenantId: input.tenantId,
+    ...(input.resourceAudience && { resourceAudience: input.resourceAudience }),
+    ...(input.authContext && { authContext: input.authContext }),
+    ...(input.consentGeneration !== undefined && { consentGeneration: input.consentGeneration }),
+    ...(input.releaseApproval !== undefined && { releaseApproval: input.releaseApproval }),
+    ...(input.issuedSubject !== undefined && { issuedSubject: input.issuedSubject }),
+    ...(input.bound !== undefined && { bound: input.bound }),
+    ...(input.sessionId !== undefined && { sessionId: input.sessionId }),
+    ...(input.sid !== undefined && { sid: input.sid }),
+  };
+}
+
+/**
+ * The port keeps a tenant's families by client and user, not by rotator instance: a new family's
+ * JWT ID uses one fixed generation and shard, which only keeps the format every JWT ID parser
+ * expects. No shard configuration is read.
+ */
+const PORT_FAMILY_GENERATION = 1;
+const PORT_FAMILY_SHARD_INDEX = 0;
+
+async function createRefreshTokenFamilyOnPort(
+  port: RefreshTokenFamiliesPort,
+  input: CreateRefreshTokenFamilyInput
+): Promise<CreateRefreshTokenFamilyResult> {
+  const tenantId = normalizedTenant(input.tenantId);
+  const jti = createRefreshTokenJti(
+    PORT_FAMILY_GENERATION,
+    PORT_FAMILY_SHARD_INDEX,
+    generateRefreshTokenRandomPart()
+  );
+  const family = await port.forFamily({ tenantId, clientId: input.clientId, jti }).createFamilyRpc({
+    jti,
+    ...familyRequestFields({ ...input, tenantId }),
+    ...(input.lifetime !== undefined && { lifetime: input.lifetime }),
+  });
+  return {
+    jti,
+    family,
+    resolution: {
+      instanceName: '',
+      generation: PORT_FAMILY_GENERATION,
+      shardIndex: PORT_FAMILY_SHARD_INDEX,
+      tenantId,
+      jti,
+    },
+  };
+}
+
 export async function createRefreshTokenFamily(
   env: Env,
   input: CreateRefreshTokenFamilyInput
 ): Promise<CreateRefreshTokenFamilyResult> {
+  const port = refreshFamiliesPort(env);
+  if (port) return createRefreshTokenFamilyOnPort(port, input);
   const namespace = ensureRefreshTokenRotator(env);
   const shardConfig = await getRefreshTokenShardConfig(env, input.clientId, input.tenantId);
   const shardIndex = await getRefreshTokenShardIndex(
@@ -160,17 +260,7 @@ export async function createRefreshTokenFamily(
   const stub = namespace.get(id) as unknown as RefreshTokenRotatorRpcStub;
   const family = await stub.createFamilyRpc({
     jti,
-    userId: input.userId,
-    clientId: input.clientId,
-    scope: input.scope,
-    ttl: input.ttl,
-    tenantId: input.tenantId,
-    ...(input.resourceAudience && { resourceAudience: input.resourceAudience }),
-    ...(input.authContext && { authContext: input.authContext }),
-    ...(input.consentGeneration !== undefined && { consentGeneration: input.consentGeneration }),
-    ...(input.releaseApproval !== undefined && { releaseApproval: input.releaseApproval }),
-    ...(input.issuedSubject !== undefined && { issuedSubject: input.issuedSubject }),
-    ...(input.bound !== undefined && { bound: input.bound }),
+    ...familyRequestFields(input),
     generation: shardConfig.currentGeneration,
     shardIndex,
   });
@@ -200,6 +290,9 @@ export async function createRefreshTokenFamily(
  * one revocation per distinct instance. Only the listed rows are marked revoked, so a family
  * issued meanwhile stays findable. A failure throws before the index is touched, so a retry can
  * complete the revocation.
+ *
+ * With a refresh port the port holds the user's families itself (no index is written for them):
+ * it revokes every live one, and `db` is not read. Both counts are then its count of families.
  */
 export async function revokeUserRefreshTokenFamilies(
   env: Env,
@@ -211,6 +304,16 @@ export async function revokeUserRefreshTokenFamilies(
     reason: string;
   }
 ): Promise<{ familyCount: number; instanceCount: number }> {
+  const port = refreshFamiliesPort(env);
+  if (port) {
+    const { revoked } = await port.revokeUserFamilies({
+      tenantId: normalizedTenant(input.tenantId),
+      userId: input.userId,
+      ...(input.clientId ? { clientId: input.clientId } : {}),
+      reason: input.reason,
+    });
+    return { familyCount: revoked, instanceCount: revoked };
+  }
   const families = await listRefreshTokenFamiliesByUser(db, {
     tenantId: input.tenantId,
     userId: input.userId,
@@ -252,12 +355,7 @@ export async function settleFamilyObligation(
 ): Promise<FamilyObligationSettlement> {
   let response: unknown;
   try {
-    const { stub } = getRefreshTokenRotatorStubByJti(
-      env,
-      input.clientId,
-      input.firstJti,
-      input.tenantId
-    );
+    const stub = refreshFamilyRpcByJti(env, input.clientId, input.firstJti, input.tenantId);
     response = await stub.settleFamilyObligationRpc({
       firstJti: input.firstJti,
       ...(input.ownerHint !== undefined ? { ownerHint: input.ownerHint } : {}),
@@ -280,7 +378,8 @@ export async function settleFamilyObligation(
 /**
  * Revokes the user's family only while the presented token is its current one. An old rotator
  * (method missing, or an unversioned answer) falls back to revoking the user's family on that
- * rotator; any other error is thrown (the caller answers 503).
+ * rotator; any other error is thrown (the caller answers 503). A refresh port has no older form:
+ * an answer it does not version is an invalid answer, never a by-user revocation.
  */
 export async function revokeRefreshTokenFamilyIfCurrent(
   env: Env,
@@ -293,12 +392,10 @@ export async function revokeRefreshTokenFamilyIfCurrent(
     reason: string;
   }
 ): Promise<RevokeFamilyIfCurrentResponse['outcome'] | 'revoked_by_user_fallback'> {
-  const { stub } = getRefreshTokenRotatorStubByJti(
-    env,
-    input.clientId,
-    input.lastJti,
-    input.tenantId
-  );
+  const port = refreshFamiliesPort(env);
+  const stub: Pick<RefreshTokenRotatorRpcStub, 'revokeFamilyIfCurrentRpc'> = port
+    ? refreshFamilyRpcByJti(env, input.clientId, input.lastJti, input.tenantId)
+    : getRefreshTokenRotatorStubByJti(env, input.clientId, input.lastJti, input.tenantId).stub;
   let response: unknown;
   try {
     response = await stub.revokeFamilyIfCurrentRpc(
@@ -308,7 +405,7 @@ export async function revokeRefreshTokenFamilyIfCurrent(
       input.reason
     );
   } catch (error) {
-    if (classifyDoCallFailure(error) === 'failure') throw error;
+    if (port || classifyDoCallFailure(error) === 'failure') throw error;
     response = undefined;
   }
   if (provesDoCapability(response, 'v', 1)) {
@@ -316,6 +413,7 @@ export async function revokeRefreshTokenFamilyIfCurrent(
     if (outcome === 'revoked' || outcome === 'absent' || outcome === 'not_current') return outcome;
     throw new Error('refresh_token_family_revocation_invalid_response');
   }
-  await stub.revokeFamilyRpc(input.userId, input.reason);
+  if (port) throw new Error('refresh_token_family_revocation_invalid_response');
+  await (stub as RefreshTokenRotatorRpcStub).revokeFamilyRpc(input.userId, input.reason);
   return 'revoked_by_user_fallback';
 }

@@ -82,6 +82,10 @@ export interface AwsAdminTaskStateSweep {
   }>;
   revokedTokens(limit: number): Promise<number>;
   sessionClients(limit: number): Promise<number>;
+  refreshFamilies(limit: number): Promise<number>;
+  transientState(limit: number): Promise<number>;
+  rateLimitCounters(limit: number): Promise<number>;
+  replayRecords(limit: number): Promise<number>;
 }
 
 export interface AwsAdminTaskTickInput {

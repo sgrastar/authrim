@@ -23,7 +23,7 @@ import {
   findCanonicalAccountAuthenticationState,
   registerSessionClientInStore,
   createRefreshTokenFamily,
-  getRefreshTokenRotatorStubByJti,
+  refreshFamilyRpcByJti,
   parseRefreshTokenJti,
   resolveAppSecurityRequirements,
   // Logging
@@ -43,6 +43,7 @@ import {
   authorizationCodeAuthorityPort,
   reportedEffect,
   requiredEffect,
+  RefreshFamilyOutcomeUnknownError,
   RuntimePortUnavailableError,
   DisclosedServerClaimsUnavailableError,
   getShardCount,
@@ -1123,12 +1124,12 @@ async function confirmFamilyConsentGeneration(
   }
   if (outcome === 'confirmed') return outcome;
   try {
-    await getRefreshTokenRotatorStubByJti(
+    await refreshFamilyRpcByJti(
       c.env,
       input.clientId,
       input.familyJti,
       input.tenantId
-    ).stub.revokeFamilyIfFirstJtiRpc(input.userId, input.familyJti, 'consent_revoked');
+    ).revokeFamilyIfFirstJtiRpc(input.userId, input.familyJti, 'consent_revoked');
   } catch (error) {
     // Its recorded generation keeps the family refused; revoking it only ends it sooner.
     log.warn('Failed to revoke a refresh token family of a withdrawn consent', {
@@ -4529,6 +4530,11 @@ async function handleAuthorizationCodeGrant(
 
         if (hasRefreshStore(c.env)) {
           try {
+            // A refresh port refuses a family whose lifetime model it could never rotate under,
+            // so the grant fails here rather than return a refresh token every refresh refuses.
+            const refreshFamilyLifetime = c.env.AUTH_RUNTIME_PORTS?.refreshTokens
+              ? await lifetimes.refreshLifetime()
+              : undefined;
             familyResult = await timeTokenRequestDiagnosticOperation(
               c,
               'token_refresh_family',
@@ -4582,11 +4588,21 @@ async function handleAuthorizationCodeGrant(
                   ...(codePlan.kind === 'admit' && codeAdmission.decision.kind === 'bound'
                     ? { bound: { kind: 'bound' as const, ms: codeAdmission.decision.ms } }
                     : {}),
+                  // The browser session of the grant, so a refreshed ID token names it (sid) and
+                  // logout can find the client again.
+                  ...(authCodeData.sessionId ? { sessionId: authCodeData.sessionId } : {}),
+                  ...(authCodeData.sid ? { sid: authCodeData.sid } : {}),
+                  ...(refreshFamilyLifetime ? { lifetime: refreshFamilyLifetime } : {}),
                 })
             );
             refreshTokenJti = familyResult.jti;
           } catch (error) {
             log.error('Failed to register refresh token family', {}, error as Error);
+            if (c.env.AUTH_RUNTIME_PORTS) {
+              // The code is consumed: the access token minted for it is never returned, so it is
+              // revoked and given up at the code authority rather than left valid.
+              await abandonIssued('initialization_failed', { revokeAccess: true });
+            }
             return c.json(
               {
                 error: 'server_error',
@@ -4650,6 +4666,7 @@ async function handleAuthorizationCodeGrant(
           // Keep issuance non-blocking while extending the Worker event until the index write settles.
           c.executionCtx.waitUntil(
             recordTokenFamilyIndex(
+              c.env,
               authCtx.coreAdapter,
               getTenantIdFromContext(c),
               refreshTokenJti,
@@ -4663,10 +4680,11 @@ async function handleAuthorizationCodeGrant(
           refreshTokenJti = `rt_${crypto.randomUUID()}`;
         }
 
-        // Create JWT with rtv (Refresh Token Version) claim
+        // Create JWT with rtv (Refresh Token Version) claim; its family is the one it begins.
+        const familyJti = refreshTokenJti;
         const result = await timeTokenRequestDiagnosticOperation(c, 'token_refresh_create', () =>
           createRefreshToken(
-            refreshTokenClaims,
+            { ...refreshTokenClaims, fid: familyJti },
             privateKey,
             keyId,
             refreshTokenTtl,
@@ -4744,9 +4762,17 @@ async function handleAuthorizationCodeGrant(
       }
     }
 
-    const registration = await timeTokenRequestDiagnosticOperation(c, 'token_code_register', () =>
+    let registration = await timeTokenRequestDiagnosticOperation(c, 'token_code_register', () =>
       registerCodeTokens(authCodeStore, codeAuthorityMode, codeObligations())
     );
+    if (registration === 'unavailable' && c.env.AUTH_RUNTIME_PORTS) {
+      // The code is spent: a client retrying with it would only get invalid_grant. The registration
+      // is idempotent for this redemption id, so it is tried once more here instead; if that fails
+      // too, the answer below does not invite a retry.
+      registration = await timeTokenRequestDiagnosticOperation(c, 'token_code_register', () =>
+        registerCodeTokens(authCodeStore, codeAuthorityMode, codeObligations())
+      );
+    }
     if (registration !== 'registered') {
       if (registration === 'replayed' || registration === 'invalid') {
         // A replay raced the issuance. Authority mode: a replayed store already holds the obligations
@@ -4765,7 +4791,8 @@ async function handleAuthorizationCodeGrant(
       });
       await revokeMintedTokens('Authorization code token registration failed');
       await abandonIssued('registration_failed', { revokeAccess: false });
-      return registration === 'unavailable'
+      // With ports the code is spent and was already tried twice: not answered as retryable.
+      return registration === 'unavailable' && !c.env.AUTH_RUNTIME_PORTS
         ? oauthError(c, 'temporarily_unavailable', 'Authorization code store is unavailable', 503)
         : oauthError(c, 'server_error', 'Failed to finalize token issuance', 500);
     }
@@ -5208,6 +5235,13 @@ async function handleRefreshTokenGrant(
   }
   const userId = presentedSubject.userId;
   const version = typeof refreshTokenPayload.rtv === 'number' ? refreshTokenPayload.rtv : 1;
+  // The runtime's refresh port (none on Cloudflare, where the rotator binding is used), and the
+  // presented token's family (its `fid`; absent from tokens issued before it was signed in).
+  const refreshPort = c.env.AUTH_RUNTIME_PORTS?.refreshTokens;
+  const presentedFamilyJti =
+    typeof refreshTokenPayload.fid === 'string' && refreshTokenPayload.fid.length > 0
+      ? refreshTokenPayload.fid
+      : undefined;
 
   // Retrieve refresh token metadata from RefreshTokenRotator DO (V2) only after verification.
   let refreshTokenData: Awaited<ReturnType<typeof getRefreshToken>>;
@@ -5225,6 +5259,29 @@ async function handleRefreshTokenGrant(
     return oauthError(c, 'temporarily_unavailable', 'Refresh token store is unavailable', 503);
   }
   if (!refreshTokenData) {
+    if (refreshPort && presentedFamilyJti) {
+      // Not the latest token of a live family. When its family is still the user's current one
+      // for this client, it is a replayed (possibly stolen) token: the family ends, so neither
+      // holder can go on. A token of a family a newer grant replaced matches no current family
+      // and revokes nothing. Unknown whether the revocation happened: retryable.
+      try {
+        const revoked = await refreshFamilyRpcByJti(
+          c.env,
+          client_id,
+          jti,
+          getTenantIdFromContext(c)
+        ).revokeFamilyIfFirstJtiRpc(userId, presentedFamilyJti, 'refresh_token_replay');
+        if (revoked) {
+          log.error('SECURITY: Refresh token replay detected and family revoked', {
+            clientId: client_id,
+            action: 'Security',
+          });
+        }
+      } catch (error) {
+        log.error('Failed to revoke the family of a replayed refresh token', {}, error as Error);
+        return oauthError(c, 'temporarily_unavailable', 'Refresh token store is unavailable', 503);
+      }
+    }
     return oauthError(c, 'invalid_grant', 'Refresh token is invalid or expired', 400);
   }
 
@@ -5721,6 +5778,9 @@ async function handleRefreshTokenGrant(
         sub: refreshTokenData.sub,
         aud: client_id,
         at_hash: atHash,
+        // The session the family was granted in, as the first ID token named it, so the refreshed
+        // one can serve as a logout hint (absent for a family recorded before it was kept).
+        ...(refreshTokenData.family_sid ? { sid: refreshTokenData.family_sid } : {}),
         // Phase 2 RBAC: Add RBAC claims to ID token
         ...idTokenRBACClaims,
         // With assurance on: the original authentication as the first ID token had it (OIDC Core
@@ -5860,6 +5920,37 @@ async function handleRefreshTokenGrant(
     return oauthError(c, 'invalid_grant', 'Refresh token is invalid or expired', 400);
   }
 
+  // With ports the client is recorded again for the family's session (and its sid alias), as the
+  // code exchange did, so a logout started with a refreshed ID token reaches it. Done before the
+  // family is rotated: a failure leaves the presented token usable for a retry.
+  if (
+    c.env.AUTH_RUNTIME_PORTS &&
+    refreshTokenData.family_session_id &&
+    refreshTokenData.family_sid
+  ) {
+    const sessionId = refreshTokenData.family_session_id;
+    const oidcSid = refreshTokenData.family_sid;
+    try {
+      await requiredEffect(c.env, 'oidc_sid_alias', () =>
+        registerSessionClientInStore(c.env, tenantId, {
+          session_id: sessionId,
+          client_id: client_id,
+          oidc_sid: oidcSid,
+          oidc_sub: issuedSub,
+        })
+      );
+    } catch (error) {
+      const code =
+        error instanceof RuntimePortUnavailableError ? error.code : 'oidc_sid_alias_unavailable';
+      log.error('Failed to register the session client before refresh', {
+        code,
+        action: 'Logout',
+      });
+      await revokeMintedAccessToken('Session client registration failed');
+      return oauthError(c, 'temporarily_unavailable', code, 503);
+    }
+  }
+
   let newRefreshToken: string;
   // The refresh token's remaining lifetime: from the family after a rotation (it may slide), else
   // whichever ends first of the presented token and its family (a token that is not rotated
@@ -5874,16 +5965,11 @@ async function handleRefreshTokenGrant(
 
   if (rotationEnabled) {
     // V2: Implement refresh token rotation with version-based theft detection
-    if (!c.env.REFRESH_TOKEN_ROTATOR) {
+    if (!hasRefreshStore(c.env)) {
       return oauthError(c, 'server_error', 'Refresh token rotation unavailable', 500);
     }
 
-    const { stub: rotator } = getRefreshTokenRotatorStubByJti(
-      c.env,
-      client_id,
-      jti,
-      getTenantIdFromContext(c)
-    );
+    const rotator = refreshFamilyRpcByJti(c.env, client_id, jti, getTenantIdFromContext(c));
     const tenantId = getTenantIdFromContext(c);
 
     // V2: Get incoming version from JWT (default to 1 for legacy tokens without rtv)
@@ -5892,6 +5978,8 @@ async function handleRefreshTokenGrant(
 
     let newRefreshTokenJti: string;
     let newVersion: number;
+    // Once the family has rotated the presented token is spent: nothing after that is retryable.
+    let rotated = false;
 
     try {
       // Use RPC for token rotation (V2/V3)
@@ -5903,7 +5991,10 @@ async function handleRefreshTokenGrant(
         tenantId,
         requestedScope: scope || undefined, // Pass requested scope for validation
         lifetime: await lifetimes.refreshLifetime(),
+        // The port tells a token of a replaced family (refused, nothing revoked) from a replay.
+        ...(refreshPort && presentedFamilyJti ? { familyJti: presentedFamilyJti } : {}),
       });
+      rotated = true;
 
       // V3: DO now returns full JTIs with generation/shard prefix
       // No wrapping needed - use the JTI directly from DO
@@ -5913,7 +6004,7 @@ async function handleRefreshTokenGrant(
       // The family's expiry may have moved: keep its index row (user-wide revocation) in step.
       if (rotateResult.familyJti) {
         c.executionCtx.waitUntil(
-          updateTokenFamilyIndexExpiry(authCtx.coreAdapter, {
+          updateTokenFamilyIndexExpiry(c.env, authCtx.coreAdapter, {
             tenantId,
             jti: rotateResult.familyJti,
             userId: refreshTokenData.sub,
@@ -5924,7 +6015,9 @@ async function handleRefreshTokenGrant(
         );
       }
 
-      // Create JWT with new version (rtv claim)
+      // Create JWT with new version (rtv claim) and the family it continues (fid).
+      const familyJti =
+        rotateResult.familyJti ?? refreshTokenData.family_first_jti ?? presentedFamilyJti;
       const refreshTokenClaims = {
         iss: getRequestIssuer(c),
         ...refreshedTokenSubject.claims,
@@ -5937,6 +6030,7 @@ async function handleRefreshTokenGrant(
           : refreshMTLSThumbprint
             ? { cnf: { 'x5t#S256': refreshMTLSThumbprint } }
             : {}),
+        ...(familyJti ? { fid: familyJti } : {}),
       };
 
       // V2: Include rtv (Refresh Token Version) for theft detection
@@ -5956,6 +6050,32 @@ async function handleRefreshTokenGrant(
       await revokeMintedAccessToken('Refresh token rotation failed');
       c.header('Cache-Control', 'no-store');
       c.header('Pragma', 'no-cache');
+
+      // A rotation the store may have applied without being able to read back whether it did:
+      // the presented token may already be spent, and presenting it again would then be taken
+      // for a replay and end the family. Not answered as retryable.
+      if (refreshPort && !rotated && error instanceof RefreshFamilyOutcomeUnknownError) {
+        return oauthError(
+          c,
+          'server_error',
+          'Refresh token rotation could not be confirmed; the refresh token may no longer be usable',
+          500
+        );
+      }
+      // A refresh store that could not answer before the rotation: the family is as it was (or the
+      // store settles its own write), so the same token may be presented again.
+      if (refreshPort && !rotated && error instanceof RuntimePortUnavailableError) {
+        return oauthError(c, 'temporarily_unavailable', 'Refresh token store is unavailable', 503);
+      }
+      // A refresh lifetime the store cannot keep is a configuration fault: a retry fails the same.
+      if (
+        refreshPort &&
+        !rotated &&
+        error instanceof Error &&
+        error.message === REFRESH_FAMILY_LIFETIME_OUT_OF_RANGE
+      ) {
+        return oauthError(c, 'server_error', 'Refresh token lifetime is not supported', 500);
+      }
 
       const errorMessage = error instanceof Error ? error.message : 'Unknown error';
 
@@ -7067,6 +7187,7 @@ async function handleDeviceCodeGrant(
         if (familyWithdrawn) return familyWithdrawn;
         c.executionCtx.waitUntil(
           recordTokenFamilyIndex(
+            c.env,
             authCtx.coreAdapter,
             getTenantIdFromContext(c),
             refreshJti,
@@ -7105,7 +7226,8 @@ async function handleDeviceCodeGrant(
           : {}),
       };
       const result = await createRefreshToken(
-        refreshTokenClaims,
+        // The first token of its family: the family is named by this JWT ID.
+        { ...refreshTokenClaims, fid: refreshJti },
         privateKey,
         keyId,
         refreshTokenExpiry,
@@ -7859,6 +7981,7 @@ async function handleCIBAGrant(c: Context<{ Bindings: Env }>, formData: Record<s
       if (familyWithdrawn) return familyWithdrawn;
       c.executionCtx.waitUntil(
         recordTokenFamilyIndex(
+          c.env,
           authCtx.coreAdapter,
           getTenantIdFromContext(c),
           refreshTokenJti,
@@ -7891,7 +8014,8 @@ async function handleCIBAGrant(c: Context<{ Bindings: Env }>, formData: Record<s
     };
 
     ({ token: refreshToken } = await createRefreshToken(
-      refreshTokenClaims,
+      // The first token of its family: the family is named by this JWT ID.
+      { ...refreshTokenClaims, fid: refreshTokenJti },
       privateKey,
       kid,
       refreshExpiresIn,
@@ -8008,7 +8132,16 @@ async function handleCIBAGrant(c: Context<{ Bindings: Env }>, formData: Record<s
  * Failure does not affect
  * token issuance, but may impact user-wide revocation functionality.
  */
+/**
+ * Whether the relational family index is written: not with a refresh port, which holds each user's
+ * families itself (user-wide revocation reads them there).
+ */
+function familyIndexedInCore(env: Pick<Env, 'AUTH_RUNTIME_PORTS'>): boolean {
+  return !env.AUTH_RUNTIME_PORTS?.refreshTokens;
+}
+
 async function recordTokenFamilyIndex(
+  env: Pick<Env, 'AUTH_RUNTIME_PORTS'>,
   db: DatabaseSource | null | undefined,
   tenantId: string,
   jti: string,
@@ -8017,7 +8150,7 @@ async function recordTokenFamilyIndex(
   generation: number,
   ttlSeconds: number
 ): Promise<void> {
-  if (!db) {
+  if (!db || !familyIndexedInCore(env)) {
     return;
   }
 
@@ -8041,16 +8174,20 @@ async function recordTokenFamilyIndex(
 
 /** Keep a family's index expiry in step with a rotation; like the record, failure is logged only. */
 async function updateTokenFamilyIndexExpiry(
+  env: Pick<Env, 'AUTH_RUNTIME_PORTS'>,
   db: DatabaseSource | null | undefined,
   input: Parameters<typeof updateRefreshTokenFamilyIndexExpiry>[1]
 ): Promise<void> {
-  if (!db) return;
+  if (!db || !familyIndexedInCore(env)) return;
   try {
     await updateRefreshTokenFamilyIndexExpiry(db, input);
   } catch (error) {
     moduleLogger.error('Failed to update token family expiry in index', {}, error as Error);
   }
 }
+
+/** The refresh family store's refusal of a lifetime it cannot keep (over its 400-day ceiling). */
+const REFRESH_FAMILY_LIFETIME_OUT_OF_RANGE = 'refresh_family_lifetime_out_of_range';
 
 // =============================================================================
 // RFC 8693: OAuth 2.0 Token Exchange
@@ -10682,6 +10819,7 @@ async function handleNativeSSOTokenExchange(
         }
         c.executionCtx.waitUntil(
           recordTokenFamilyIndex(
+            c.env,
             authCtx.coreAdapter,
             tenantId,
             refreshTokenJti,
@@ -10696,7 +10834,8 @@ async function handleNativeSSOTokenExchange(
       }
 
       const result = await createRefreshToken(
-        refreshTokenClaims,
+        // The first token of its family: the family is named by this JWT ID.
+        { ...refreshTokenClaims, fid: refreshTokenJti },
         privateKey,
         keyId,
         refreshTokenExpiresIn,

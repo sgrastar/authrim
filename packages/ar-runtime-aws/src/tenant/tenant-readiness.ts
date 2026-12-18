@@ -14,6 +14,7 @@
 import { resolveEffectiveSettings, type Env } from '@authrim/ar-lib-core';
 import type { DatabaseAdapter } from '@authrim/ar-lib-core/db/adapter';
 import { readTenantRuntimeBootstrapPhase } from '@authrim/ar-lib-core/services/tenant-runtime-bootstrap';
+import { TOKEN_REVOCATION_MAX_TTL_SECONDS } from '@authrim/ar-lib-core/types/auth-runtime-ports';
 import { protocolSurface } from '@authrim/ar-lib-core/utils/protocol-surface';
 import { getRegionShardConfig } from '@authrim/ar-lib-core/utils/region-sharding';
 import { tokenFamilyIds } from '@authrim/ar-lib-core/utils/token-family';
@@ -50,11 +51,18 @@ export const AWS_LOGIN_UI_CLIENT_ID = 'login-ui';
 export const AWS_TENANT_DEPLOYMENT_MISMATCH = 'aws_tenant_deployment_mismatch';
 
 /**
- * The Env lacks a port sign-in needs: the authorization code store, the token revocation store or
- * the session client store of the auth state ports, or the identity mapping or named profile
- * ports.
+ * The Env lacks a port sign-in needs: the authorization code store, the token revocation store,
+ * the session client store or the refresh family store of the auth state ports, or the identity
+ * mapping or named profile ports.
  */
 export const AWS_TENANT_RUNTIME_PORTS_UNAVAILABLE = 'aws_tenant_runtime_ports_unavailable';
+/**
+ * The tenant's refresh token lifetime (its settings, or the environment's default) is one the
+ * refresh family store cannot keep: a refresh token living longer than the revocation store's
+ * ceiling (400 days), or a family that every rotation renews with no absolute end (or an end past
+ * that ceiling), which nothing could ever clean up.
+ */
+export const AWS_REFRESH_TOKEN_LIFETIME_UNSUPPORTED = 'aws_refresh_token_lifetime_unsupported';
 /**
  * A secret sign-in reads from the tenant's key state (the consent IP salt, the default identifier
  * salt, the mapping hash secret, the subject reference secret) does not exist or cannot be read.
@@ -141,6 +149,29 @@ function isTrue(value: unknown): boolean {
   return value === true || value === 'true';
 }
 
+/**
+ * Whether the refresh family store can keep the refresh tokens these `oauth` settings issue, read
+ * as the token endpoint reads them: a token lives `refresh_token_expiry`; with rotation and the
+ * sliding window on, every rotation renews the family, which then ends only at the absolute
+ * expiry (when it is on and positive).
+ */
+export function refreshTokenLifetimeSupported(values: Record<string, unknown>): boolean {
+  const within = (seconds: number) =>
+    Number.isSafeInteger(seconds) && seconds >= 1 && seconds <= TOKEN_REVOCATION_MAX_TTL_SECONDS;
+  const ttl = Number(values['oauth.refresh_token_expiry']);
+  if (!within(ttl)) return false;
+  const absolute = Number(values['oauth.refresh_token_absolute_expiry']);
+  const hasAbsolute =
+    values['oauth.refresh_token_absolute_expiry_enabled'] !== false &&
+    Number.isFinite(absolute) &&
+    absolute > 0;
+  const renews =
+    values['oauth.refresh_token_rotation'] !== false &&
+    values['oauth.refresh_token_sliding_window_enabled'] !== false;
+  if (!renews) return true;
+  return hasAbsolute && within(absolute);
+}
+
 /** Every readiness condition in order; throws the first failure as a TenantReadinessError. */
 export async function assertAwsFreshTenantReady(input: AwsTenantReadinessInput): Promise<void> {
   const { env, tenantId } = input;
@@ -171,14 +202,16 @@ export async function assertAwsFreshTenantReady(input: AwsTenantReadinessInput):
   );
   // The ports sign-in runs through: the token endpoint redeems codes against the code store and
   // writes what a replay owes to the revocation store, a session's clients are kept for its
-  // logout, and the release reads its mapping through the mapping ports. Only the PostgreSQL state
-  // backend has the revocation and session client stores.
+  // logout, refresh tokens are issued, rotated and revoked in the family store, and the release
+  // reads its mapping through the mapping ports. Only the PostgreSQL state backend has the
+  // revocation, session client and family stores.
   await step(AWS_TENANT_RUNTIME_PORTS_UNAVAILABLE, [], () => {
     const auth = env.AUTH_RUNTIME_PORTS;
     if (
       !auth?.authorizationCodes ||
       !auth.tokenRevocation ||
       !auth.sessionClients ||
+      !auth.refreshTokens ||
       !env.IDENTITY_MAPPING_READ_PORTS ||
       !env.IDENTITY_MAPPING_REVIEW_WRITE_PORTS ||
       !env.NAMED_PROFILE_READ_PORTS
@@ -253,11 +286,17 @@ export async function assertAwsFreshTenantReady(input: AwsTenantReadinessInput):
     if (values['login-ui.lite_mode'] !== 'off')
       throw new Error('aws_login_ui_lite_mode_unsupported');
   });
-  await step(SETTINGS_UNAVAILABLE, ['aws_registration_unsupported'], async () => {
-    const values = await resolveEffectiveSettings(env, 'oauth', { tenantId, fresh: true });
-    if (isTrue(values['oauth.prompt_create_enabled']))
-      throw new Error('aws_registration_unsupported');
-  });
+  await step(
+    SETTINGS_UNAVAILABLE,
+    ['aws_registration_unsupported', AWS_REFRESH_TOKEN_LIFETIME_UNSUPPORTED],
+    async () => {
+      const values = await resolveEffectiveSettings(env, 'oauth', { tenantId, fresh: true });
+      if (isTrue(values['oauth.prompt_create_enabled']))
+        throw new Error('aws_registration_unsupported');
+      if (!refreshTokenLifetimeSupported(values))
+        throw new Error(AWS_REFRESH_TOKEN_LIFETIME_UNSUPPORTED);
+    }
+  );
   await step(SETTINGS_UNAVAILABLE, ['aws_par_required_policy_unsupported'], async () => {
     const values = await resolveEffectiveSettings(env, 'security', { tenantId, fresh: true });
     if (isTrue(values['security.fapi_enabled']) || isTrue(values['security.par_required']))

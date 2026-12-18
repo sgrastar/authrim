@@ -1,10 +1,13 @@
 import { strict as assert } from 'node:assert';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import {
   ALLOWED,
+  ENTRIES,
+  NARROWED,
+  REPO,
   bindingReferences,
   classify,
   reachableFiles,
@@ -27,12 +30,15 @@ test('each allowance gives its reason', () => {
     for (const reason of Object.values(bindings)) assert.ok(reason.length > 10, reason);
 });
 
-test('reads the three mounts and the shared library behind them', () => {
+test('reads the four mounts and the shared library behind them', () => {
   const files = reachableFiles();
   for (const entry of [
     'packages/ar-auth/src/aws-oidc-end-user.ts',
     'packages/ar-token/src/aws-token.ts',
     'packages/ar-userinfo/src/aws-userinfo.ts',
+    'packages/ar-management/src/aws-token-management.ts',
+    'packages/ar-management/src/revoke.ts',
+    'packages/ar-management/src/introspect.ts',
     'packages/ar-lib-core/src/index.ts',
   ])
     assert.ok(
@@ -40,6 +46,39 @@ test('reads the three mounts and the shared library behind them', () => {
       entry
     );
   assert.ok(!files.some((file) => /\.test\.ts$/u.test(file)));
+});
+
+test('narrows a module only where its mount reaches it, for the routes it serves there', () => {
+  for (const [file, narrowing] of Object.entries(NARROWED)) {
+    assert.ok(narrowing.reason.length > 10, file);
+    assert.ok(ENTRIES.includes(narrowing.mount), file);
+    // Without its mount, nothing reaches the narrowed module.
+    const others = reachableFiles(ENTRIES.filter((entry) => entry !== narrowing.mount));
+    assert.ok(!others.some((reached) => reached.endsWith(file)), file);
+    // The mount's routes are registered in it with handlers imported from the modules followed.
+    const source = readFileSync(join(REPO, file), 'utf8');
+    const imported = new Map();
+    for (const match of source.matchAll(/import\s*\{([^}]*)\}\s*from\s*'(\.[^']+)'/gu))
+      for (const name of match[1].split(',')) imported.set(name.trim(), match[2]);
+    for (const route of narrowing.routes) {
+      const registered = [
+        ...source.matchAll(new RegExp(String.raw`app\.post\('${route}',\s*(\w+)\)`, 'gu')),
+      ];
+      assert.equal(registered.length, 1, route);
+      assert.ok(narrowing.follow.includes(imported.get(registered[0][1])), route);
+    }
+    // No other handler is registered on these routes (any method).
+    for (const route of narrowing.routes)
+      assert.equal(
+        [
+          ...source.matchAll(
+            new RegExp(String.raw`app\.(?:get|put|patch|delete|all|on)\('${route}'`, 'gu')
+          ),
+        ].length,
+        0,
+        route
+      );
+  }
 });
 
 test('follows runtime imports only', () => {

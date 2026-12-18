@@ -72,16 +72,22 @@ export class PostgresRateLimitStore {
     };
   }
 
+  /**
+   * Removes up to `limit` counters whose window has passed (a bounded maintenance job). The outer
+   * window test is evaluated again on a row a concurrent check has just restarted (READ COMMITTED
+   * re-checks updated rows), so a counter in use is never removed.
+   */
   async pruneExpired(limit = 1000): Promise<number> {
     assertPositiveInteger(limit, 'rate limit prune limit', 10_000);
     const result = await this.db.query<{ key_hash: string }>(
       `/* aws-rate-limit:prune */
        DELETE FROM ${TABLE}
-       WHERE ctid IN (
-         SELECT ctid FROM ${TABLE}
+       WHERE (scope_kind, scope_id, key_hash) IN (
+         SELECT scope_kind, scope_id, key_hash FROM ${TABLE}
          WHERE reset_at_s <= ${DB_NOW_S}
          ORDER BY reset_at_s LIMIT $1
-       ) RETURNING key_hash`,
+       ) AND reset_at_s <= ${DB_NOW_S}
+       RETURNING key_hash`,
       [limit]
     );
     return result.rowCount ?? result.rows.length;

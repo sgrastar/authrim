@@ -27,7 +27,12 @@ vi.mock('jose', () => ({
 
 // Mock ar-lib-core functions
 vi.mock('@authrim/ar-lib-core', async () => {
-  const actual = await vi.importActual('@authrim/ar-lib-core');
+  const actual =
+    await vi.importActual<typeof import('@authrim/ar-lib-core')>('@authrim/ar-lib-core');
+  // The caller is authenticated as the token endpoint authenticates it: a registered method, and
+  // a secret that matches its stored hash (a record without a secret no longer passes with any
+  // Basic password).
+  const secretHash = await actual.hashClientSecret('test-secret');
   return {
     ...actual,
     validateClientId: vi.fn().mockReturnValue({ valid: true }),
@@ -37,7 +42,8 @@ vi.mock('@authrim/ar-lib-core', async () => {
         client: {
           findByClientId: vi.fn().mockResolvedValue({
             client_id: 'test-client-id',
-            client_secret: 'test-secret',
+            token_endpoint_auth_method: 'client_secret_basic',
+            client_secret_hash: secretHash,
           }),
         },
       },

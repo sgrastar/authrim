@@ -7,6 +7,7 @@ import type {
 } from '@authrim/ar-lib-core';
 import type { StoreCodeRequest } from '@authrim/ar-lib-core/durable-objects/AuthorizationCodeStore';
 import type {
+  RefreshTokenFamiliesPort,
   SessionClientsPort,
   TokenRevocationPort,
 } from '@authrim/ar-lib-core/types/auth-runtime-ports';
@@ -241,4 +242,6 @@ export interface AwsStateStores {
   tokenRevocation?: TokenRevocationPort;
   /** A session's relying parties and its `sid` aliases (PostgreSQL only). */
   sessionClients?: SessionClientsPort;
+  /** Refresh token families (PostgreSQL only; a runtime without it issues no refresh token). */
+  refreshFamilies?: RefreshTokenFamiliesPort;
 }

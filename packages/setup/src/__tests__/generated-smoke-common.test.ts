@@ -4,6 +4,7 @@ import {
   addPass,
   addWarn,
   cleanupGeneratedValidationMachineAccess,
+  clientBasicAuthorization,
   createTemporaryInitialAccessToken,
   deleteTemporarySmokeClient,
   ensureTemporaryDcrEnabled,
@@ -35,6 +36,17 @@ function response(status: number, payload: unknown, contentType = 'application/j
 }
 
 describe('generated smoke common contracts', () => {
+  it('encodes the client id and secret before Base64 (RFC 6749 2.3.1)', () => {
+    const header = clientBasicAuthorization('client:1', 'secret%41/+ é');
+    expect(header).toMatch(/^Basic [A-Za-z0-9+/]+=*$/u);
+    const decoded = Buffer.from(header.slice('Basic '.length), 'base64').toString('utf8');
+    expect(decoded).toBe('client%3A1:secret%2541%2F%2B%20%C3%A9');
+    // Split at the first colon and URL-decoded, as the server reads it.
+    const colon = decoded.indexOf(':');
+    expect(decodeURIComponent(decoded.slice(0, colon))).toBe('client:1');
+    expect(decodeURIComponent(decoded.slice(colon + 1))).toBe('secret%41/+ é');
+  });
+
   afterEach(() => vi.restoreAllMocks());
 
   it('maintains smoke check severity and success semantics', () => {

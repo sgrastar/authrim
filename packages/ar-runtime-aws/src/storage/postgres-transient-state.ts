@@ -673,7 +673,11 @@ export class PostgresTransientStateStore {
     return result.rows.length === 1;
   }
 
-  /** Call from a bounded maintenance job; normal reads still enforce expiry. */
+  /**
+   * Removes up to `limit` expired records (a bounded maintenance job; normal reads still enforce
+   * expiry). The outer expiry test is evaluated again on a row a concurrent write has just renewed
+   * (READ COMMITTED re-checks updated rows), so a record renewed meanwhile is never removed.
+   */
   async pruneExpired(limit = 1000): Promise<number> {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 10_000) {
       throw new Error('Invalid prune limit');
@@ -681,11 +685,12 @@ export class PostgresTransientStateStore {
     const result = await this.db.query<{ id: string }>(
       `/* aws-transient:prune-expired */
        DELETE FROM ${TABLE}
-       WHERE ctid IN (
-         SELECT ctid FROM ${TABLE}
+       WHERE (tenant_id, kind, id) IN (
+         SELECT tenant_id, kind, id FROM ${TABLE}
          WHERE expires_at_ms <= ${DB_NOW_MS}
          ORDER BY expires_at_ms LIMIT $1
-       ) RETURNING id`,
+       ) AND expires_at_ms <= ${DB_NOW_MS}
+       RETURNING id`,
       [limit]
     );
     return result.rowCount ?? result.rows.length;

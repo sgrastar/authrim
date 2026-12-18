@@ -495,24 +495,45 @@ export async function filterOidcClaimsByDestinationConsent(input: {
 }
 
 /**
+ * Reads the Resource Server profile an authenticated client owns, as
+ * `loadResourceServerDestinationProfileDescriptor` reads it from the Admin database, for a runtime
+ * that reads it elsewhere. Throws when it cannot be read; never answers null in place of an error.
+ */
+export interface ResourceServerProfileReader {
+  loadResourceServerProfile(
+    tenantId: string,
+    resourceServerId: string,
+    profileId?: string
+  ): Promise<DestinationProfileConsentDescriptor | null>;
+}
+
+/**
  * Apply the active profile owned by the authenticated Resource Server.
  * Protocol envelope fields stay available; any mapped extension claim is fail-closed
  * unless the client has an active profile that explicitly lists it.
  */
 export async function filterIntrospectionClaimsByResourceServerProfile(input: {
-  adminAdapter: DatabaseAdapter;
+  /** Where the profile is read: the Admin database, or a reader in its place. One is required. */
+  adminAdapter?: DatabaseAdapter;
+  profileReader?: ResourceServerProfileReader;
   tenantId: string;
   resourceServerId: string;
   profileId?: string;
   grantedScopes: string[];
   claims: Record<string, unknown>;
 }): Promise<Record<string, unknown>> {
-  const descriptor = await loadResourceServerDestinationProfileDescriptor(
-    input.adminAdapter,
-    input.tenantId,
-    input.resourceServerId,
-    input.profileId
-  );
+  const descriptor = input.profileReader
+    ? await input.profileReader.loadResourceServerProfile(
+        input.tenantId,
+        input.resourceServerId,
+        input.profileId
+      )
+    : await loadResourceServerDestinationProfileDescriptor(
+        requiredAdminAdapter(input.adminAdapter),
+        input.tenantId,
+        input.resourceServerId,
+        input.profileId
+      );
   const envelope = filterIntrospectionProtocolEnvelopeClaims(input.claims);
   if (!descriptor) return envelope;
 

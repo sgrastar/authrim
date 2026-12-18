@@ -2,6 +2,7 @@ import {
   addFail,
   addPass,
   addWarn,
+  clientBasicAuthorization,
   fetchJsonWithTimeout,
   finalizeCheck,
   isRecord,
@@ -31,6 +32,15 @@ export interface GeneratedAuthFlowSmokeResult {
   configPath: string;
   clientId?: string;
   checks: SmokeCheck[];
+}
+
+/**
+ * The HTTP Basic header of a client registered as `client_secret_basic`. The token, revocation and
+ * introspection endpoints accept only the method a client registered, so its credentials never go
+ * in the body.
+ */
+function smokeClientAuthorization(client: SmokeClient): string {
+  return clientBasicAuthorization(client.clientId, client.clientSecret);
 }
 
 interface SmokeClient {
@@ -282,11 +292,10 @@ export async function runGeneratedAuthFlowSmoke(
         headers: {
           'content-type': 'application/x-www-form-urlencoded',
           accept: 'application/json',
+          authorization: smokeClientAuthorization(temporaryClient),
         },
         body: new URLSearchParams({
           grant_type: 'client_credentials',
-          client_id: temporaryClient.clientId,
-          client_secret: temporaryClient.clientSecret,
           scope: 'openid',
         }).toString(),
       });
@@ -333,12 +342,11 @@ export async function runGeneratedAuthFlowSmoke(
           headers: {
             'content-type': 'application/x-www-form-urlencoded',
             accept: 'application/json',
+            authorization: smokeClientAuthorization(temporaryClient),
           },
           body: new URLSearchParams({
             token: accessToken,
             token_type_hint: 'access_token',
-            client_id: temporaryClient.clientId,
-            client_secret: temporaryClient.clientSecret,
           }).toString(),
           validate: (payload, check) => {
             if (!validateJsonObject(check, payload, 'introspect response')) {
@@ -364,12 +372,11 @@ export async function runGeneratedAuthFlowSmoke(
           headers: {
             'content-type': 'application/x-www-form-urlencoded',
             accept: 'application/json',
+            authorization: smokeClientAuthorization(temporaryClient),
           },
           body: new URLSearchParams({
             token: accessToken,
             token_type_hint: 'access_token',
-            client_id: temporaryClient.clientId,
-            client_secret: temporaryClient.clientSecret,
           }).toString(),
         });
         checks.push(finalizeCheck(revokeCheck, 'token revocation verified'));
@@ -387,12 +394,11 @@ export async function runGeneratedAuthFlowSmoke(
           headers: {
             'content-type': 'application/x-www-form-urlencoded',
             accept: 'application/json',
+            authorization: smokeClientAuthorization(temporaryClient),
           },
           body: new URLSearchParams({
             token: accessToken,
             token_type_hint: 'access_token',
-            client_id: temporaryClient.clientId,
-            client_secret: temporaryClient.clientSecret,
           }).toString(),
           validate: (payload, check) => {
             if (!validateJsonObject(check, payload, 'post-revoke introspect response')) {

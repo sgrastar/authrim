@@ -73,6 +73,18 @@ const CODE_SIGN_IN = frozen({
   features: ['dpop', 'resource_indicators'],
 });
 
+/**
+ * Code sign-in with the token lifecycle: everything code sign-in mounts, plus the refresh token
+ * grant (a code granted with `offline_access` issues a refresh token, rotated at each refresh),
+ * token revocation (`/revoke`, and its batch form) and token introspection (`/introspect`). The
+ * same features stay unmounted; a refresh never fetches anything either.
+ */
+const TOKEN_LIFECYCLE = frozen({
+  ...CODE_SIGN_IN,
+  endpoints: [...CODE_SIGN_IN.endpoints, 'revocation', 'introspection'],
+  grantTypes: ['authorization_code', 'refresh_token'],
+});
+
 export const AWS_OIDC_SURFACE_BY_STAGE: Readonly<
   Partial<Record<AwsRuntimeStage, OidcProtocolSurface>>
 > = Object.freeze({
@@ -83,6 +95,7 @@ export const AWS_OIDC_SURFACE_BY_STAGE: Readonly<
   // Passkey enrolment through an administrator's link is not a protocol endpoint either.
   B2: METADATA_ONLY,
   C: CODE_SIGN_IN,
+  D: TOKEN_LIFECYCLE,
 });
 
 /** The surface of `stage` (default: the stage this build serves); throws when it has none. */

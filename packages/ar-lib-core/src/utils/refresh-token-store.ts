@@ -1,5 +1,6 @@
 import type { Env } from '../types/env';
 import type { RefreshTokenData } from '../types/oidc';
+import type { RefreshFamilyRecord, RefreshFamilyRpc } from '../types/auth-runtime-ports';
 import { resolveEffectiveSettings } from '../services/effective-settings';
 import { createLogger } from './logger';
 import {
@@ -9,11 +10,38 @@ import {
 
 const log = createLogger().module('REFRESH_TOKEN_STORE');
 
+/** A refresh token's data with the session its family was granted in (absent for older families). */
+export type RefreshTokenFamilyData = RefreshTokenData & {
+  /** The browser session the family's grant came from. */
+  family_session_id?: string;
+  /** The RP-facing `sid` the grant's ID token carried. */
+  family_sid?: string;
+};
+
 /** 90 days, the `oauth.refresh_token_expiry` default. */
 const DEFAULT_REFRESH_TOKEN_TTL_SECONDS = 7776000;
 
 /**
- * Store refresh token metadata using RefreshTokenRotator DO.
+ * The runtime's refresh port for the family of `jti`, or null on a runtime that uses the rotator
+ * binding. The port keeps families by tenant, client and user: no shard is derived from the JWT ID.
+ */
+function refreshFamilyPort(
+  env: Env,
+  clientId: string,
+  jti: string,
+  tenantId: string
+): RefreshFamilyRpc | null {
+  const port = env.AUTH_RUNTIME_PORTS?.refreshTokens;
+  if (!port) return null;
+  const normalizedTenantId = tenantId.trim();
+  if (!normalizedTenantId) {
+    throw new Error('Refresh token family lookup requires tenantId');
+  }
+  return port.forFamily({ tenantId: normalizedTenantId, clientId, jti });
+}
+
+/**
+ * Store refresh token metadata using RefreshTokenRotator DO (or the runtime's refresh port).
  *
  * Canonical path for refresh token family creation in the current sharded model.
  */
@@ -25,10 +53,42 @@ export async function storeRefreshToken(
   /** The family's grant bound (A0); without it the rotator assigns the Tier-2 bound itself. */
   options: { bound?: FamilyBoundInput } = {}
 ): Promise<void> {
-  if (!env.REFRESH_TOKEN_ROTATOR) {
+  const port = refreshFamilyPort(env, data.client_id, jti, tenantId);
+  if (!port && !env.REFRESH_TOKEN_ROTATOR) {
     throw new Error('REFRESH_TOKEN_ROTATOR Durable Object not available');
   }
 
+  // The refresh token lifetime for the client, as the Settings API resolves it.
+  const refreshTokenTTL = async () => {
+    const configuredTTL = (
+      await resolveEffectiveSettings(env, 'oauth', {
+        tenantId,
+        clientId: data.client_id,
+      })
+    )['oauth.refresh_token_expiry'];
+    return typeof configuredTTL === 'number' &&
+      Number.isSafeInteger(configuredTTL) &&
+      configuredTTL > 0
+      ? configuredTTL
+      : DEFAULT_REFRESH_TOKEN_TTL_SECONDS;
+  };
+
+  if (port) {
+    await port.createFamilyRpc({
+      jti,
+      userId: data.sub,
+      clientId: data.client_id,
+      scope: data.scope || '',
+      ttl: await refreshTokenTTL(),
+      tenantId: tenantId.trim(),
+      ...(data.resource_aud && { resourceAudience: data.resource_aud }),
+      ...(data.auth_context && { authContext: data.auth_context }),
+      ...(options.bound !== undefined && { bound: options.bound }),
+    });
+    return;
+  }
+
+  const rotator = env.REFRESH_TOKEN_ROTATOR;
   const { parseRefreshTokenJti, buildRefreshTokenRotatorInstanceName } =
     await import('./refresh-token-sharding');
   const parsedJti = parseRefreshTokenJti(jti);
@@ -39,27 +99,15 @@ export async function storeRefreshToken(
     tenantId
   );
 
-  const id = env.REFRESH_TOKEN_ROTATOR.idFromName(instanceName);
-  const stub = env.REFRESH_TOKEN_ROTATOR.get(id);
-
-  // The refresh token lifetime for the client, as the Settings API resolves it.
-  const configuredTTL = (
-    await resolveEffectiveSettings(env, 'oauth', {
-      tenantId,
-      clientId: data.client_id,
-    })
-  )['oauth.refresh_token_expiry'];
-  const refreshTokenTTL =
-    typeof configuredTTL === 'number' && Number.isSafeInteger(configuredTTL) && configuredTTL > 0
-      ? configuredTTL
-      : DEFAULT_REFRESH_TOKEN_TTL_SECONDS;
+  const id = rotator.idFromName(instanceName);
+  const stub = rotator.get(id);
 
   await stub.createFamilyRpc({
     jti,
     userId: data.sub,
     clientId: data.client_id,
     scope: data.scope || '',
-    ttl: refreshTokenTTL,
+    ttl: await refreshTokenTTL(),
     tenantId,
     ...(data.resource_aud && { resourceAudience: data.resource_aud }),
     ...(data.auth_context && { authContext: data.auth_context }),
@@ -73,7 +121,7 @@ export async function storeRefreshToken(
 }
 
 /**
- * Retrieve refresh token metadata through RefreshTokenRotator DO.
+ * Retrieve refresh token metadata through RefreshTokenRotator DO (or the runtime's refresh port).
  *
  * Note: current model validates by userId/version/clientId/jti, not by a flat KV key.
  *
@@ -86,28 +134,36 @@ export async function getRefreshToken(
   clientId: string,
   jti: string,
   tenantId: string
-): Promise<RefreshTokenData | null> {
-  if (!env.REFRESH_TOKEN_ROTATOR) {
+): Promise<RefreshTokenFamilyData | null> {
+  const port = refreshFamilyPort(env, clientId, jti, tenantId);
+  const rotator = env.REFRESH_TOKEN_ROTATOR;
+  if (!port && !rotator) {
     throw new Error('REFRESH_TOKEN_ROTATOR Durable Object not available');
   }
 
-  const { parseRefreshTokenJti, buildRefreshTokenRotatorInstanceName } =
-    await import('./refresh-token-sharding');
-  const parsedJti = parseRefreshTokenJti(jti);
-  const instanceName = buildRefreshTokenRotatorInstanceName(
-    clientId,
-    parsedJti.generation,
-    parsedJti.shardIndex,
-    tenantId
-  );
+  let validate: () => Promise<{ valid: boolean; family?: RefreshFamilyRecord }>;
+  if (port) {
+    validate = () => port.validateRpc(userId, version, clientId, jti);
+  } else {
+    const { parseRefreshTokenJti, buildRefreshTokenRotatorInstanceName } =
+      await import('./refresh-token-sharding');
+    const parsedJti = parseRefreshTokenJti(jti);
+    const instanceName = buildRefreshTokenRotatorInstanceName(
+      clientId,
+      parsedJti.generation,
+      parsedJti.shardIndex,
+      tenantId
+    );
 
-  const id = env.REFRESH_TOKEN_ROTATOR.idFromName(instanceName);
-  const stub = env.REFRESH_TOKEN_ROTATOR.get(id);
+    const id = rotator.idFromName(instanceName);
+    const stub = rotator.get(id);
+    validate = () => stub.validateRpc(userId, version, clientId, jti);
+  }
 
   try {
     // Only the family's latest token: one from a family made earlier for the same user and client
     // must not read the current family (its evidence and authentication).
-    const result = await stub.validateRpc(userId, version, clientId, jti);
+    const result = await validate();
 
     if (!result.valid || !result.family) {
       return null;
@@ -144,6 +200,10 @@ export async function getRefreshToken(
         family_bound_source: familyBound.boundSource,
       }),
       family_revocation_bound_at_ms: familyBound.revocationBoundAtMs,
+      ...(typeof result.family.session_id === 'string' && {
+        family_session_id: result.family.session_id,
+      }),
+      ...(typeof result.family.sid === 'string' && { family_sid: result.family.sid }),
       iat: Math.floor(Date.now() / 1000),
       exp: Math.floor((result.family.expires_at || Date.now()) / 1000),
       familyId: `${userId}:${clientId}`,
@@ -158,14 +218,33 @@ export async function getRefreshToken(
 }
 
 /**
- * Delete refresh token by revoking the family through RefreshTokenRotator DO.
+ * Delete refresh token by revoking the family through RefreshTokenRotator DO (or the runtime's
+ * refresh port).
+ *
+ * `familyJti` is the presented token's `fid` (its family's first JWT ID). The refresh port then
+ * revokes that family whether or not the token is its latest (RFC 7009: the token's grant ends);
+ * the rotator binding revokes only the family whose latest token is `jti`, as it always has.
  */
 export async function deleteRefreshToken(
   env: Env,
   jti: string,
   client_id: string,
-  tenantId: string
+  tenantId: string,
+  familyJti?: string
 ): Promise<void> {
+  const port = refreshFamilyPort(env, client_id, jti, tenantId);
+  // An already-revoked or unknown jti is not an error (revokeByJti resolves to false), so any
+  // exception here is a real failure (DO/transport/storage) and must reach the caller: swallowing
+  // it would report success while the token stays valid.
+  if (port) {
+    await port.revokeByJtiRpc(
+      jti,
+      'Token revocation requested',
+      ...(familyJti !== undefined ? [familyJti] : [])
+    );
+    return;
+  }
+
   if (!env.REFRESH_TOKEN_ROTATOR) {
     throw new Error('REFRESH_TOKEN_ROTATOR Durable Object not available');
   }
@@ -183,8 +262,5 @@ export async function deleteRefreshToken(
   const id = env.REFRESH_TOKEN_ROTATOR.idFromName(instanceName);
   const stub = env.REFRESH_TOKEN_ROTATOR.get(id);
 
-  // An already-revoked or unknown jti is not an error (revokeByJti resolves to false), so any
-  // exception here is a real failure (DO/transport/storage) and must reach the caller: swallowing
-  // it would report success while the token stays valid.
   await stub.revokeByJtiRpc(jti, 'Token revocation requested');
 }

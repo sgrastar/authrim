@@ -7,7 +7,8 @@
  * Types only, and no database type in any surface: an implementation may sit on any store, as
  * long as each read answers what the `DB_ADMIN` reader answers for the same rows. Every operation
  * carries the tenant it is for. A read that cannot be made throws; it never answers "none" in
- * place of an error.
+ * place of an error. Introspection reads its Resource Server profile and mapping through the last
+ * two members.
  */
 import type { DestinationProfileConsentDescriptor } from '../services/destination-profile-consent';
 import type { RuntimeIdentityMappingBinding } from '../services/identity-mapping-runtime-resolver';
@@ -65,6 +66,29 @@ export interface IdentityMappingReadPorts {
     accountId: string;
     audience: string;
   }): Promise<IdentifierException>;
+  /**
+   * The active Resource Server profile the authenticated client `resourceServerId` owns in the
+   * tenant (narrowed to `profileId` when given), as `loadResourceServerDestinationProfileDescriptor`
+   * reads it: null when there is none, `DestinationProfileReleaseValidationError`
+   * (`destination_profile_ambiguous`) when more than one matches. Absent on a runtime that cannot
+   * read it: introspection's extended claims are then unavailable, never left out silently.
+   */
+  loadResourceServerProfile?(input: {
+    tenantId: string;
+    resourceServerId: string;
+    profileId?: string;
+  }): Promise<DestinationProfileConsentDescriptor | null>;
+  /**
+   * The introspection Mapping Set active for the Resource Server (protocol `introspection`, role
+   * `authorization_server`) whose mapping releases into `destinationProfileId`, as
+   * `resolveRuntimeIdentityMappingBinding` finds it among the tenant's own activations; null when
+   * none is active. Absent: as for `loadResourceServerProfile`.
+   */
+  loadIntrospectionBinding?(input: {
+    tenantId: string;
+    resourceServerId: string;
+    destinationProfileId: string;
+  }): Promise<RuntimeIdentityMappingBinding | null>;
 }
 
 export interface IdentityMappingReviewWritePorts {

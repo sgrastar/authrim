@@ -5893,6 +5893,22 @@ export async function directLogoutHandler(c: Context<{ Bindings: Env }>) {
               });
             }
           }
+          // With a refresh port the user's refresh families end before the session does: a
+          // failure keeps the session (503) so the caller can retry the whole logout, instead of
+          // ending the session and leaving the tokens it asked to revoke usable.
+          const refreshFamilies = c.env.AUTH_RUNTIME_PORTS?.refreshTokens;
+          if (revoke_tokens && refreshFamilies && session?.userId) {
+            const { revoked } = await refreshFamilies.revokeUserFamilies({
+              tenantId: getTenantIdFromContext(c),
+              userId: session.userId,
+              reason: 'direct_auth_revoke_tokens',
+            });
+            log.info('Revoked refresh tokens on logout', {
+              action: 'revoke_refresh_tokens',
+              userId: session.userId,
+              familyCount: revoked,
+            });
+          }
           await sessionStore.invalidateSessionRpc(sessionId);
         } catch (error) {
           log.warn('Failed to revoke session during logout', {

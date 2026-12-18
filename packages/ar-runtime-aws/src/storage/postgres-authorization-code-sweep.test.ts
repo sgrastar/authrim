@@ -108,21 +108,38 @@ function codeRow(overrides: Row = {}): Row {
   };
 }
 
-/** A database holding `rows` by code hash; `due` and `expired` are what the sweep selects. */
+/**
+ * A database holding `rows` by code hash; `due` and `expired` are what the sweep selects, in that
+ * order, a page of at most the statement's limit after the keyset it names (the hashes sort in the
+ * order given; every row has the same key time).
+ */
 function sweepDb(input: { rows: Record<string, Row>; due?: string[]; expired: string[] }) {
   const deleted: string[] = [];
+  const deferred: unknown[][] = [];
+  const page = (hashes: string[], sql: string, params: unknown[]) => {
+    const limit = params[0] as number;
+    const keyset = sql.includes('> ($2, $3, $4)');
+    if (keyset && (params[1] !== String(NOW - 5) || params[2] !== 'tenant-a'))
+      throw new Error('keyset_not_the_last_row');
+    const start = keyset ? hashes.indexOf(params[3] as string) + 1 : 0;
+    return {
+      rows: hashes.slice(start, start + limit).map((hash) => ({
+        tenant_id: 'tenant-a',
+        code_sha256: hash,
+        key_ms: String(NOW - 5),
+      })),
+    };
+  };
   const query = vi.fn(async (sql: string, params: unknown[] = []) => {
     if (sql.includes('LEFT JOIN authrim_aws_authorization_codes')) {
       const row = input.rows[params[1] as string];
       return { rows: [{ now_ms: String(NOW), ...(row ?? { tenant_id: null }) }] };
     }
-    if (sql.includes('WHERE next_attempt_at_ms <=')) {
-      return {
-        rows: (input.due ?? []).map((hash) => ({ tenant_id: 'tenant-a', code_sha256: hash })),
-      };
-    }
-    if (sql.includes('WHERE delete_after_ms <=')) {
-      return { rows: input.expired.map((hash) => ({ tenant_id: 'tenant-a', code_sha256: hash })) };
+    if (sql.includes('WHERE next_attempt_at_ms <=')) return page(input.due ?? [], sql, params);
+    if (sql.includes('WHERE delete_after_ms <=')) return page(input.expired, sql, params);
+    if (sql.includes('SET next_attempt_at_ms =')) {
+      deferred.push(params);
+      return { rows: [{ tenant_id: 'tenant-a' }] };
     }
     if (sql.includes('DELETE FROM authrim_aws_authorization_codes ')) {
       deleted.push(params[1] as string);
@@ -133,7 +150,7 @@ function sweepDb(input: { rows: Record<string, Row>; due?: string[]; expired: st
     }
     throw new Error(`unexpected statement: ${sql}`);
   });
-  return { db: { query } as unknown as PostgresQueryClient, deleted, query };
+  return { db: { query } as unknown as PostgresQueryClient, deleted, deferred, query };
 }
 
 const settler = { revokeAccessToken: vi.fn() };
@@ -180,6 +197,51 @@ describe('the authorization code sweep', () => {
       ([sql, params]) => String(sql).includes('LEFT JOIN') && params?.[1] === 'corrupt'
     );
     expect(corruptReads).toHaveLength(2);
+  });
+
+  it('moves a code whose settlement failed out of the due set, at the due time it read', async () => {
+    const { db, deferred, query } = sweepDb({
+      rows: { corrupt: codeRow({ grant_state: 'unknown_state' }) },
+      due: ['corrupt'],
+      expired: [],
+    });
+    const result = await sweepAuthorizationCodes(db, { settler });
+    expect(result).toMatchObject({ attempted: 1, failed: 1 });
+    expect(deferred).toEqual([['tenant-a', 'corrupt', String(NOW - 5)]]);
+    const update = query.mock.calls.find(([sql]) => String(sql).includes('SET next_attempt_at_ms'));
+    // The delay is the code's age on the database clock, between 30 s and 15 min, and only while
+    // the row is still due at the time read.
+    expect(String(update?.[0])).toMatch(/LEAST\(900000, GREATEST\(30000,/u);
+    expect(String(update?.[0])).toMatch(/next_attempt_at_ms = \$3/u);
+    expect(String(update?.[0])).not.toMatch(/FOR UPDATE|ctid/u);
+  });
+
+  it('reads past a full page of rows it cannot handle to the rows behind them', async () => {
+    const corrupt = codeRow({ grant_state: 'unknown_state' });
+    const { db, deleted } = sweepDb({
+      rows: { bad1: corrupt, bad2: corrupt, good1: codeRow(), good2: codeRow(), good3: codeRow() },
+      due: ['bad1', 'bad2', 'good1'],
+      expired: ['bad1', 'bad2', 'good1', 'good2', 'good3'],
+    });
+    const settle = { revokeAccessToken: vi.fn() };
+    const result = await sweepAuthorizationCodes(db, { settler: settle, limit: 2 });
+    // Two healthy removals fill the pass's limit; the third waits for the next pass.
+    expect(deleted).toEqual(['good1', 'good2']);
+    expect(result).toMatchObject({ attempted: 3, failed: 4, deletedCodes: 2 });
+  });
+
+  it('stops paging after a bounded number of pages that only fail', async () => {
+    const corrupt = codeRow({ grant_state: 'unknown_state' });
+    const hashes = Array.from({ length: 20 }, (_, i) => `bad${String(i).padStart(2, '0')}`);
+    const { db, query } = sweepDb({
+      rows: Object.fromEntries(hashes.map((hash) => [hash, corrupt])),
+      expired: hashes,
+    });
+    const result = await sweepAuthorizationCodes(db, { limit: 2 });
+    expect(result.failed).toBe(10);
+    expect(
+      query.mock.calls.filter(([sql]) => String(sql).includes('WHERE delete_after_ms <='))
+    ).toHaveLength(5);
   });
 
   it('counts a removal the server refused as failed and keeps going', async () => {

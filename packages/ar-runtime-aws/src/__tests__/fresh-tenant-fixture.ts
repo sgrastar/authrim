@@ -128,14 +128,21 @@ export function stubStateStores() {
     rateLimit,
     replayGuard: {},
     persistentNameIDs: {},
-    // Only the PostgreSQL backend has these two, and the tenant runtime refuses to start without
-    // them; no call is expected from the tests that use this stub.
+    // Only the PostgreSQL backend has these three, and the tenant runtime refuses to start
+    // without them; no call is expected from the tests that use this stub.
     tokenRevocation: { revoke: unexpected(), isRevoked: unexpected() },
     sessionClients: {
       register: unexpected(),
       list: unexpected(),
       resolveOidcSid: unexpected(),
       purgeEndedSessions: unexpected(),
+    },
+    refreshFamilies: {
+      forFamily: vi.fn(() => {
+        throw new Error('state_store_not_expected');
+      }),
+      revokeUserFamilies: unexpected(),
+      pruneExpired: unexpected(),
     },
   } as unknown as AwsStateStores & { rateLimit: typeof rateLimit };
 }

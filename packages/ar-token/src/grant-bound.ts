@@ -10,11 +10,11 @@ import {
   admitGrant,
   clampBound,
   classifyDoCallFailure,
-  getRefreshTokenRotatorStubByJti,
   grantBoundMs,
   parseStoredCodeBound,
   provesDoCapability,
   isNonAccountFamilyOwner,
+  refreshFamilyRpcByJti,
   tier2BoundMs,
   type ClampLegacyFamilyBoundResponse,
   type Env,
@@ -156,12 +156,8 @@ export async function revokeExactRefreshFamily(
     reason: string;
   }
 ): Promise<'revoked' | 'not_current' | 'absent' | 'skipped'> {
-  const { stub } = getRefreshTokenRotatorStubByJti(
-    env,
-    input.clientId,
-    input.locatorJti,
-    input.tenantId
-  );
+  // Inside this async function a store that cannot be located rejects like any other failure.
+  const stub = refreshFamilyRpcByJti(env, input.clientId, input.locatorJti, input.tenantId);
   if (input.current) {
     const ifCurrent = await callRpc(stub, 'revokeFamilyIfCurrentRpc', [
       input.userId,
@@ -448,12 +444,7 @@ export async function persistLegacyFamilyClamp(
 > {
   let stub: unknown;
   try {
-    ({ stub } = getRefreshTokenRotatorStubByJti(
-      env,
-      input.clientId,
-      input.lastJti,
-      input.tenantId
-    ));
+    stub = refreshFamilyRpcByJti(env, input.clientId, input.lastJti, input.tenantId);
   } catch {
     return { kind: 'unavailable' };
   }

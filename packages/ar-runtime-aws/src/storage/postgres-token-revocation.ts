@@ -9,10 +9,14 @@
  */
 import {
   TOKEN_REVOCATION_MAX_TTL_SECONDS,
+  type RefreshTokenFamiliesPort,
   type TokenRevocationPort,
 } from '@authrim/ar-lib-core/types/auth-runtime-ports';
 import type { PostgresQueryClient } from './postgres-transient-state';
-import type { AuthorizationCodeObligationSettler } from './postgres-authorization-code-settlement';
+import type {
+  AuthorizationCodeObligationSettler,
+  FamilySettlementAnswer,
+} from './postgres-authorization-code-settlement';
 
 const TABLE = 'authrim_aws_revoked_tokens';
 const DB_NOW_MS = 'floor(extract(epoch from clock_timestamp()) * 1000)::bigint';
@@ -141,13 +145,14 @@ export class PostgresTokenRevocationStore implements TokenRevocationPort {
 }
 
 /**
- * The settler of the revocations an authorization code replay owes, over the revocation store:
- * every write keeps the later expiry by construction, so each answer is the acknowledgement the
- * settlement needs, with the expiry the store holds. Refresh families are not settled here (this
- * runtime issues no refresh tokens from a code), so they stay pending.
+ * The settler of the revocations an authorization code replay owes: access tokens over the
+ * revocation store (every write keeps the later expiry by construction, so each answer is the
+ * acknowledgement the settlement needs, with the expiry the store holds), and refresh families
+ * over the family store when one is given (without it they stay pending).
  */
 export function createTokenRevocationObligationSettler(
-  revocation: Pick<TokenRevocationPort, 'revoke'>
+  revocation: Pick<TokenRevocationPort, 'revoke'>,
+  families?: Pick<RefreshTokenFamiliesPort, 'forFamily'>
 ): AuthorizationCodeObligationSettler {
   return {
     async revokeAccessToken(input) {
@@ -163,5 +168,46 @@ export function createTokenRevocationObligationSettler(
         return { kind: 'failure' };
       }
     },
+    ...(families
+      ? {
+          async settleFamily(input: {
+            tenantId: string;
+            clientId: string;
+            firstJti: string;
+            ownerHint?: string;
+          }): Promise<FamilySettlementAnswer> {
+            try {
+              const answer = await families
+                .forFamily({
+                  tenantId: input.tenantId,
+                  clientId: input.clientId,
+                  jti: input.firstJti,
+                })
+                .settleFamilyObligationRpc({
+                  firstJti: input.firstJti,
+                  ...(input.ownerHint !== undefined ? { ownerHint: input.ownerHint } : {}),
+                });
+              if (answer?.v !== 1) return { kind: 'pending', reason: 'failure' };
+              if (
+                answer.outcome === 'revoked' ||
+                answer.outcome === 'absent' ||
+                answer.outcome === 'replaced'
+              ) {
+                return {
+                  kind: 'proven',
+                  outcome: answer.outcome,
+                  ...(answer.owner !== undefined ? { owner: answer.owner } : {}),
+                };
+              }
+              return {
+                kind: 'pending',
+                reason: answer.outcome === 'unresolved' ? 'unresolved' : 'failure',
+              };
+            } catch {
+              return { kind: 'pending', reason: 'failure' };
+            }
+          },
+        }
+      : {}),
   };
 }

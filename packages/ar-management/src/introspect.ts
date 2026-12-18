@@ -1,8 +1,7 @@
 import type { Context } from 'hono';
-import type { Env, ClientMetadata } from '@authrim/ar-lib-core';
+import type { Env } from '@authrim/ar-lib-core';
 import type { IntrospectionResponse } from '@authrim/ar-lib-core';
 import {
-  validateClientId,
   getRefreshToken,
   isTokenRevoked,
   parseToken,
@@ -12,7 +11,6 @@ import {
   presentedAccountFromUserId,
   createAuthContextFromHono,
   getTenantIdFromContext,
-  validateClientAssertion,
   createErrorResponse,
   AR_ERROR_CODES,
   getLogger,
@@ -21,9 +19,7 @@ import {
   TOKEN_EVENTS,
   type TokenEventData,
   // Shared utilities
-  parseBasicAuth,
   getKeyByKid,
-  verifyClientSecretHash,
   applyIntrospectionIdentityMapping,
   AUTHORIZATION_SERVER_ASSURANCE_CLAIMS,
   filterIntrospectionProtocolEnvelopeClaims,
@@ -48,12 +44,19 @@ import {
   pairwiseTokenLacksReference,
   deriveIssuedSubject,
   getClientCached,
+  introspectionMappingReaderFromPorts,
+  DestinationProfileReleaseValidationError,
+  IntrospectionIdentityMappingRuntimeError,
+  RuntimeIdentityMappingOwnerError,
+  RuntimeIdentityMappingReleaseSafetyError,
+  RuntimePortUnavailableError,
   type DatabaseAdapter,
   type OAuthClientConsentRevocationState,
 } from '@authrim/ar-lib-core';
 import { importJWK, decodeProtectedHeader, type CryptoKey } from 'jose';
 import { getRequestAwareIssuerUrl } from './request-issuer';
 import { findRoutedDeviceSecret } from './device-secret-account';
+import { authenticateTokenManagementClient } from './token-management-client-authentication';
 import {
   evaluateDeviceSecretIntrospectionPolicy,
   type DeviceSecretPolicyErrorCode,
@@ -416,9 +419,77 @@ async function deviceSecretSubjectIsUserId(
   }
 }
 
+/**
+ * A refresh token's family on a runtime with ports: the token is live only while it is the latest
+ * token of its family (the version and JWT ID the store holds), and, when it names its family
+ * (`fid`), only while that family is the one stored (a newer grant replaces the family of a user
+ * and client). Null for a token that is not live. Throws when the store cannot answer, or the
+ * runtime has none: such a token is neither active nor inactive.
+ */
+async function readPortRefreshFamily(
+  env: Env,
+  input: {
+    tenantId: string;
+    clientId: string;
+    userId: string;
+    version: number;
+    jti: string;
+    familyJti: unknown;
+  }
+): Promise<{ family_consent_generation?: number; family_created_at?: number } | null> {
+  const families = env.AUTH_RUNTIME_PORTS?.refreshTokens;
+  if (!families) throw new RuntimePortUnavailableError('refresh_family_store');
+  const result = await families
+    .forFamily({ tenantId: input.tenantId, clientId: input.clientId, jti: input.jti })
+    .validateRpc(input.userId, input.version, input.clientId, input.jti);
+  const family = result.valid ? result.family : undefined;
+  if (!family) return null;
+  if (
+    typeof input.familyJti === 'string' &&
+    input.familyJti.length > 0 &&
+    family.first_jti !== input.familyJti
+  ) {
+    return null;
+  }
+  return {
+    ...(typeof family.consent_generation === 'number' && {
+      family_consent_generation: family.consent_generation,
+    }),
+    ...(typeof family.created_at === 'number' && { family_created_at: family.created_at }),
+  };
+}
+
+/**
+ * A 503 for a state that could not be read: refuse rather than answer active=true, or answer
+ * active=false for a token whose state is unknown. A runtime with ports names it
+ * `temporarily_unavailable` (the error its other endpoints answer a store failure with).
+ */
+function stateUnavailableResponse(c: Context<{ Bindings: Env }>, description: string): Response {
+  return c.json(
+    {
+      error: c.env.AUTH_RUNTIME_PORTS ? 'temporarily_unavailable' : 'server_error',
+      error_description: description,
+    },
+    503
+  );
+}
+
 /** The answer when the token's account cannot be read: refuse rather than answer active=true. */
 function accountStateUnavailableResponse(c: Context<{ Bindings: Env }>): Response {
-  return c.json({ error: 'server_error', error_description: 'Account state is unavailable' }, 503);
+  return stateUnavailableResponse(c, 'Account state is unavailable');
+}
+
+/**
+ * An error that says the Resource Server's profile or mapping is configured wrongly, as opposed
+ * to one that says it could not be read.
+ */
+function isMappingConfigurationError(error: unknown): boolean {
+  return (
+    error instanceof DestinationProfileReleaseValidationError ||
+    error instanceof IntrospectionIdentityMappingRuntimeError ||
+    error instanceof RuntimeIdentityMappingReleaseSafetyError ||
+    error instanceof RuntimeIdentityMappingOwnerError
+  );
 }
 
 /**
@@ -452,24 +523,40 @@ export async function introspectHandler(c: Context<{ Bindings: Env }>) {
     | 'device_secret'
     | undefined;
 
-  // Extract client credentials from either form data or Authorization header
-  let client_id = formData.client_id;
-  let client_secret = formData.client_secret;
-
-  // P0: Extract client_assertion for private_key_jwt authentication (RFC 7523)
-  const client_assertion = formData.client_assertion;
-  const client_assertion_type = formData.client_assertion_type;
-
-  // Check for HTTP Basic authentication (client_secret_basic)
-  // RFC 7617: client_id and client_secret are URL-encoded before Base64 encoding
-  const authHeader = c.req.header('Authorization');
-  const basicAuth = parseBasicAuth(authHeader);
-  if (basicAuth.success) {
-    if (!client_id) client_id = basicAuth.credentials.username;
-    if (!client_secret) client_secret = basicAuth.credentials.password;
-  } else if (basicAuth.error !== 'missing_header' && basicAuth.error !== 'invalid_scheme') {
-    // Basic auth was attempted but malformed
-    return createErrorResponse(c, AR_ERROR_CODES.CLIENT_AUTH_FAILED);
+  // A runtime with ports authenticates the caller as the token endpoint does (its registered
+  // method only; a disabled client, or one using a method the runtime does not mount, refused) and
+  // does not serve Native SSO device secrets.
+  if (c.env.AUTH_RUNTIME_PORTS) {
+    if (!token) {
+      return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_REQUIRED_FIELD, {
+        variables: { field: 'token' },
+      });
+    }
+    const auth = await authenticateTokenManagementClient(c, {
+      form: formData,
+      endpointPath: '/introspect',
+      allowPublicClient: false,
+    });
+    if (!auth.ok) return auth.response;
+    if (token_type_hint === 'device_secret') {
+      return c.json(
+        {
+          error: 'unsupported_token_type',
+          error_description: 'device_secret introspection is not supported',
+        },
+        400
+      );
+    }
+    const tenantId = getTenantIdFromContext(c);
+    return introspectForAuthenticatedCaller(c, {
+      token,
+      tokenTypeHint: token_type_hint,
+      clientId: auth.clientId,
+      tenantId,
+      issuerUrl: getRequestAwareIssuerUrl(c, tenantId),
+      authCtx: createAuthContextFromHono(c, tenantId),
+      ports: true,
+    });
   }
 
   // Validate token parameter
@@ -479,74 +566,19 @@ export async function introspectHandler(c: Context<{ Bindings: Env }>) {
     });
   }
 
-  // Validate client_id (client authentication required for introspection)
-  const clientIdValidation = validateClientId(client_id);
-  if (!clientIdValidation.valid) {
-    return createErrorResponse(c, AR_ERROR_CODES.CLIENT_AUTH_FAILED);
-  }
-
-  // RFC 7662 Section 2.1: The authorization server first validates the client credentials
-  // Fetch client to verify client_secret via Repository
+  // RFC 7662 Section 2.1: the client is authenticated first, with its registered method. A public
+  // client is identified only for a device secret, whose caller policy then refuses it.
+  const auth = await authenticateTokenManagementClient(c, {
+    form: formData,
+    endpointPath: '/introspect',
+    allowPublicClient: token_type_hint === 'device_secret',
+  });
+  if (!auth.ok) return auth.response;
+  const client_id = auth.clientId;
+  const clientMetadata = auth.client;
   const tenantId = getTenantIdFromContext(c);
   const issuerUrl = getRequestAwareIssuerUrl(c, tenantId);
   const authCtx = createAuthContextFromHono(c, tenantId);
-  const clientRecord = await authCtx.repositories.client.findByClientId(client_id);
-
-  if (!clientRecord || clientRecord.enabled === false) {
-    return createErrorResponse(c, AR_ERROR_CODES.CLIENT_AUTH_FAILED);
-  }
-
-  // Cast to ClientMetadata for type safety
-  const clientMetadata = clientRecord as unknown as ClientMetadata;
-  // A wallet client is authenticated by its attestation, which this endpoint does not verify: a
-  // secret recorded for it does not stand in for that.
-  if (clientMetadata.token_endpoint_auth_method === 'attest_jwt_client_auth') {
-    return createErrorResponse(c, AR_ERROR_CODES.CLIENT_AUTH_FAILED);
-  }
-
-  // =========================================================================
-  // Client Authentication (supports multiple methods)
-  // Priority: private_key_jwt > client_secret_basic/post
-  // RFC 7662: Client authentication is REQUIRED for introspection
-  // =========================================================================
-
-  // P0: private_key_jwt authentication (RFC 7523)
-  if (
-    client_assertion &&
-    client_assertion_type === 'urn:ietf:params:oauth:client-assertion-type:jwt-bearer'
-  ) {
-    const assertionValidation = await validateClientAssertion(
-      client_assertion,
-      `${issuerUrl}/introspect`, // Introspection endpoint URL
-      clientMetadata,
-      { replayProtection: { env: c.env, tenantId } }
-    );
-
-    if (!assertionValidation.valid) {
-      return createErrorResponse(c, AR_ERROR_CODES.CLIENT_AUTH_FAILED);
-    }
-    // Authentication successful via private_key_jwt
-  }
-  // client_secret_basic or client_secret_post authentication
-  else if (client_secret) {
-    // Verify client_secret using timing-safe hash comparison to prevent timing attacks
-    if (
-      !clientMetadata.client_secret_hash ||
-      !(await verifyClientSecretHash(client_secret, clientMetadata.client_secret_hash))
-    ) {
-      return createErrorResponse(c, AR_ERROR_CODES.CLIENT_AUTH_FAILED);
-    }
-    // Authentication successful via client_secret
-  }
-  // Public clients can be identified for device_secret policy evaluation, but
-  // the policy below denies public-client introspection before any token lookup.
-  else if (token_type_hint === 'device_secret' && !clientMetadata.client_secret_hash) {
-    // Continue to caller-class policy evaluation.
-  }
-  // No valid authentication method provided
-  else {
-    return createErrorResponse(c, AR_ERROR_CODES.CLIENT_AUTH_FAILED);
-  }
 
   if (token_type_hint === 'device_secret') {
     const preliminaryPolicy = evaluateDeviceSecretIntrospectionPolicy(clientMetadata, {
@@ -612,7 +644,7 @@ export async function introspectHandler(c: Context<{ Bindings: Env }>) {
 
     const targetClient =
       targetClientId === client_id
-        ? clientRecord
+        ? clientMetadata
         : await authCtx.repositories.client.findByClientId(targetClientId);
     if (!targetClient || targetClient.enabled === false)
       return c.json<IntrospectionResponse>({ active: false });
@@ -644,6 +676,38 @@ export async function introspectHandler(c: Context<{ Bindings: Env }>) {
       }),
     });
   }
+
+  return introspectForAuthenticatedCaller(c, {
+    token,
+    tokenTypeHint: token_type_hint,
+    clientId: client_id,
+    tenantId,
+    issuerUrl,
+    authCtx,
+    ports: false,
+  });
+}
+
+/**
+ * The introspection of `token` for the authenticated caller `clientId`. `ports`: the runtime
+ * reads its stores through ports, so a state that cannot be read is answered 503 (never 500,
+ * never active=false) and a refresh token is looked up in its family store.
+ */
+async function introspectForAuthenticatedCaller(
+  c: Context<{ Bindings: Env }>,
+  input: {
+    token: string;
+    tokenTypeHint: 'access_token' | 'refresh_token' | 'device_secret' | undefined;
+    clientId: string;
+    tenantId: string;
+    issuerUrl: string;
+    authCtx: ReturnType<typeof createAuthContextFromHono>;
+    ports: boolean;
+  }
+): Promise<Response> {
+  const { token, tenantId, issuerUrl, authCtx, ports } = input;
+  const token_type_hint = input.tokenTypeHint;
+  const client_id = input.clientId;
 
   // Parse token to extract claims (without verification yet)
   let tokenPayload;
@@ -715,10 +779,7 @@ export async function introspectHandler(c: Context<{ Bindings: Env }>) {
     matchingKey = await getKeyByKid(c.env, getTenantIdFromContext(c), tokenKid);
   } catch (err) {
     log.error('Signing keys are unavailable', { action: 'introspect' }, err as Error);
-    return c.json(
-      { error: 'server_error', error_description: 'Signing keys are unavailable' },
-      503
-    );
+    return stateUnavailableResponse(c, 'Signing keys are unavailable');
   }
   if (matchingKey) {
     try {
@@ -729,6 +790,8 @@ export async function introspectHandler(c: Context<{ Bindings: Env }>) {
     }
   } else {
     log.error('No matching key found for token verification', { action: 'introspect' });
+    // A token signed by a key the tenant does not hold is not one of its tokens (RFC 7662).
+    if (ports) return c.json<IntrospectionResponse>({ active: false });
     return createErrorResponse(c, AR_ERROR_CODES.INTERNAL_ERROR);
   }
 
@@ -788,10 +851,7 @@ export async function introspectHandler(c: Context<{ Bindings: Env }>) {
     validationSettings = await introspectionValidationSettings(c.env, getTenantIdFromContext(c));
   } catch {
     // Unknown settings must not relax validation: refuse instead of answering active=true.
-    return c.json(
-      { error: 'server_error', error_description: 'Introspection settings are unavailable' },
-      503
-    );
+    return stateUnavailableResponse(c, 'Introspection settings are unavailable');
   }
 
   if (validationSettings.strictValidation) {
@@ -808,7 +868,13 @@ export async function introspectHandler(c: Context<{ Bindings: Env }>) {
     // Optimization: Skip D1 query if tokenClientId matches the already-authenticated client_id
     // (client_id was already verified in the client authentication step above)
     if (typeof tokenClientId === 'string' && tokenClientId && tokenClientId !== client_id) {
-      const clientExists = await authCtx.repositories.client.findByClientId(tokenClientId);
+      let clientExists: Awaited<ReturnType<typeof authCtx.repositories.client.findByClientId>>;
+      try {
+        clientExists = await authCtx.repositories.client.findByClientId(tokenClientId);
+      } catch (error) {
+        if (!ports) throw error;
+        return stateUnavailableResponse(c, 'Client state is unavailable');
+      }
 
       if (!clientExists) {
         // Client ID in token does not exist in database
@@ -844,9 +910,15 @@ export async function introspectHandler(c: Context<{ Bindings: Env }>) {
 
   // An app that is given pairwise subjects: its user tokens carry the sealed account reference, and
   // one without (issued before they did) is not active.
-  const tokenClient = tokenClientId
-    ? await authCtx.repositories.client.findByClientId(tokenClientId)
-    : null;
+  let tokenClient: Awaited<ReturnType<typeof authCtx.repositories.client.findByClientId>>;
+  try {
+    tokenClient = tokenClientId
+      ? await authCtx.repositories.client.findByClientId(tokenClientId)
+      : null;
+  } catch (error) {
+    if (!ports) throw error;
+    return stateUnavailableResponse(c, 'Client state is unavailable');
+  }
   if (tokenClient?.enabled === false) return c.json<IntrospectionResponse>({ active: false });
   // A client that cannot be read (deleted) is not known to be given the user's id: judged as if pairwise.
   if (
@@ -878,16 +950,21 @@ export async function introspectHandler(c: Context<{ Bindings: Env }>) {
         ? accountStateUnavailableResponse(c)
         : c.json<IntrospectionResponse>({ active: false });
     }
-    let refreshTokenData: Awaited<ReturnType<typeof getRefreshToken>>;
+    let refreshTokenData: {
+      family_consent_generation?: number;
+      family_created_at?: number;
+    } | null;
     try {
-      refreshTokenData = await getRefreshToken(
-        c.env,
-        refreshAccount.userId,
-        rtv,
-        tokenClientId!,
-        jti,
-        tenantId
-      );
+      refreshTokenData = ports
+        ? await readPortRefreshFamily(c.env, {
+            tenantId,
+            clientId: tokenClientId!,
+            userId: refreshAccount.userId,
+            version: rtv,
+            jti,
+            familyJti: tokenPayload.fid,
+          })
+        : await getRefreshToken(c.env, refreshAccount.userId, rtv, tokenClientId!, jti, tenantId);
     } catch {
       // An unreadable family is not "inactive": refuse so the caller retries
       return accountStateUnavailableResponse(c);
@@ -902,7 +979,15 @@ export async function introspectHandler(c: Context<{ Bindings: Env }>) {
       createdAt: refreshTokenData.family_created_at,
     };
   } else {
-    const revoked = await isTokenRevoked(c.env, jti, tenantId);
+    let revoked: boolean;
+    try {
+      revoked = await isTokenRevoked(c.env, jti, tenantId);
+    } catch (error) {
+      if (!ports) throw error;
+      // A token whose revocation cannot be read is not answered either way.
+      log.error('Token revocation state is unavailable', { action: 'introspect' }, error as Error);
+      return stateUnavailableResponse(c, 'Token state is unavailable');
+    }
     if (revoked) {
       return c.json<IntrospectionResponse>({
         active: false,
@@ -1026,7 +1111,39 @@ export async function introspectHandler(c: Context<{ Bindings: Env }>) {
   // Where the tenant has not turned extended claims on, no profile or mapping is used at all.
   let introspectionProfileAdapter: ReturnType<typeof requireDedicatedAdminDatabaseAdapter> | null =
     null;
-  if (validationSettings.extendedClaims) {
+  if (validationSettings.extendedClaims && ports) {
+    // A runtime with ports reads the profile and the mapping through its identity mapping ports.
+    // One that cannot read them answers 503: leaving the extended claims out would answer a
+    // Resource Server that relies on them as if it had no profile.
+    try {
+      response = await applyIntrospectionIdentityMapping({
+        coreAdapter: authCtx.coreAdapter,
+        reader: introspectionMappingReaderFromPorts(c.env.IDENTITY_MAPPING_READ_PORTS),
+        env: c.env,
+        tenantId,
+        resourceServerId: client_id,
+        grantedScopes: scope ? scope.split(' ').filter(Boolean) : [],
+        claims: { ...tokenPayload, ...response },
+        subjectAccountId:
+          nonAccountSubject || accountState === 'active_without_account' ? null : accountUserId,
+      });
+    } catch (error) {
+      if (isMappingConfigurationError(error)) {
+        log.error(
+          'Resource Server destination profile rejected the introspection response',
+          { action: 'introspection_destination_profile', resourceServerId: client_id },
+          error as Error
+        );
+        return createErrorResponse(c, AR_ERROR_CODES.INTERNAL_ERROR);
+      }
+      log.error(
+        'Resource Server destination profile is unavailable',
+        { action: 'introspection_destination_profile', resourceServerId: client_id },
+        error as Error
+      );
+      return stateUnavailableResponse(c, 'Identity mapping is temporarily unavailable');
+    }
+  } else if (validationSettings.extendedClaims) {
     try {
       introspectionProfileAdapter = requireDedicatedAdminDatabaseAdapter(
         c.env,
@@ -1040,7 +1157,9 @@ export async function introspectHandler(c: Context<{ Bindings: Env }>) {
       );
     }
   }
-  if (introspectionProfileAdapter) {
+  if (ports && validationSettings.extendedClaims) {
+    // Applied above.
+  } else if (introspectionProfileAdapter) {
     try {
       response = await applyIntrospectionIdentityMapping({
         coreAdapter: authCtx.coreAdapter,

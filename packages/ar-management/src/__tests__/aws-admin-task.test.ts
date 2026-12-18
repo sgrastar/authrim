@@ -735,18 +735,41 @@ describe('the settlement stage loop', () => {
   });
 });
 
-/** A state database with `codes`, `tokens` and `sessions` expired rows; each call costs `ms`. */
-function stateSweep(input: {
-  codes: number;
-  tokens: number;
-  sessions: number;
-  /** Codes whose revocations stay pending however often they are tried. */
-  stuck?: number;
-  ms: number;
-  clock: { now: number };
-}) {
-  const left = { ...input, stuck: input.stuck ?? 0 };
+/** The sweep's kinds that remove rows, by the name the simulation records their calls under. */
+type RowKind = 'tokens' | 'sessions' | 'families' | 'transient' | 'counters' | 'replays';
+/** One round of pages when no kind has more: every kind asked once, in the sweep's order. */
+const ONE_ROUND = ['codes', 'tokens', 'sessions', 'families', 'transient', 'counters', 'replays'];
+
+/** A state database with expired rows of each kind; each call costs `ms`. */
+function stateSweep(
+  input: {
+    codes: number;
+    tokens: number;
+    sessions: number;
+    /** Codes whose revocations stay pending however often they are tried. */
+    stuck?: number;
+    ms: number;
+    clock: { now: number };
+  } & Partial<Record<Exclude<RowKind, 'tokens' | 'sessions'>, number>>
+) {
+  const left = {
+    families: 0,
+    transient: 0,
+    counters: 0,
+    replays: 0,
+    ...input,
+    stuck: input.stuck ?? 0,
+  };
   const calls: string[] = [];
+  const rowKind = (name: RowKind) =>
+    vi.fn(async (limit: number) => {
+      calls.push(name);
+      expect(limit).toBe(AWS_ADMIN_TASK_STATE_SWEEP_ROW_LIMIT);
+      input.clock.now += input.ms;
+      const removed = Math.min(limit, left[name]);
+      left[name] -= removed;
+      return removed;
+    });
   const sweep: AwsAdminTaskStateSweep = {
     expiredCodes: vi.fn(async ({ limit, budgetMs }: { limit: number; budgetMs: number }) => {
       calls.push('codes');
@@ -759,21 +782,12 @@ function stateSweep(input: {
       left.codes -= deletedCodes;
       return { attempted, pending: attempted, failed: 0, deletedCodes, deletedAdmissions: 0 };
     }),
-    revokedTokens: vi.fn(async (limit: number) => {
-      calls.push('tokens');
-      expect(limit).toBe(AWS_ADMIN_TASK_STATE_SWEEP_ROW_LIMIT);
-      input.clock.now += input.ms;
-      const removed = Math.min(limit, left.tokens);
-      left.tokens -= removed;
-      return removed;
-    }),
-    sessionClients: vi.fn(async (limit: number) => {
-      calls.push('sessions');
-      input.clock.now += input.ms;
-      const removed = Math.min(limit, left.sessions);
-      left.sessions -= removed;
-      return removed;
-    }),
+    revokedTokens: rowKind('tokens'),
+    sessionClients: rowKind('sessions'),
+    refreshFamilies: rowKind('families'),
+    transientState: rowKind('transient'),
+    rateLimitCounters: rowKind('counters'),
+    replayRecords: rowKind('replays'),
   };
   return { sweep, calls, left };
 }
@@ -789,16 +803,8 @@ describe('the state sweep', () => {
     });
     expect(sim.left).toMatchObject({ codes: 0, tokens: 0, sessions: 0 });
     expect(run).toEqual({ units: 12 + 1_200 + 3, failed: 0, more: false });
-    // Codes: 5, 5, 2; tokens: 500, 500, 200; sessions: 3 (short at once, not asked again).
-    expect(sim.calls).toEqual([
-      'codes',
-      'tokens',
-      'sessions',
-      'codes',
-      'tokens',
-      'codes',
-      'tokens',
-    ]);
+    // Codes: 5, 5, 2; tokens: 500, 500, 200; the others short at once, not asked again.
+    expect(sim.calls).toEqual([...ONE_ROUND, 'codes', 'tokens', 'codes', 'tokens']);
   });
 
   it('does not loop on codes whose revocations stay pending; counts them as failed', async () => {
@@ -809,7 +815,7 @@ describe('the state sweep', () => {
       deadlineMs: 1_000,
       clock: () => clock.now,
     });
-    expect(sim.calls).toEqual(['codes', 'tokens', 'sessions']);
+    expect(sim.calls).toEqual(ONE_ROUND);
     expect(run).toEqual({ units: 5, failed: 5, more: false });
   });
 
@@ -825,7 +831,7 @@ describe('the state sweep', () => {
       deadlineMs: 1_000,
       clock: () => clock.now,
     });
-    expect(sim.calls).toEqual(['codes', 'tokens', 'sessions']);
+    expect(sim.calls).toEqual(ONE_ROUND);
     expect(run).toEqual({ units: 5, failed: 5, more: false });
   });
 
@@ -841,8 +847,8 @@ describe('the state sweep', () => {
       deadlineMs: 1_000,
       clock: () => clock.now,
     });
-    // The failing kind is not asked again in this call; the other two finish.
-    expect(sim.calls).toEqual(['codes', 'tokens', 'sessions', 'tokens']);
+    // The failing kind is not asked again in this call; the others finish.
+    expect(sim.calls).toEqual([...ONE_ROUND, 'tokens']);
     expect(sim.left).toMatchObject({ tokens: 0, sessions: 0 });
     expect(run).toEqual({
       units: 700 + 3,
@@ -878,12 +884,55 @@ describe('the state sweep', () => {
     const sim = stateSweep({ codes: 1_000, tokens: 0, sessions: 0, ms: 10, clock });
     const run = await sweepExpiredStateUntil({
       sweep: sim.sweep,
-      deadlineMs: 35,
+      deadlineMs: 75,
       clock: () => clock.now,
     });
-    // Pages at 0, 10 (tokens), 20 (sessions), 30 (codes); none at 40.
-    expect(sim.calls).toEqual(['codes', 'tokens', 'sessions', 'codes']);
+    // One page of each kind at 0..60, codes again at 70; none at 80.
+    expect(sim.calls).toEqual([...ONE_ROUND, 'codes']);
     expect(run.more).toBe(true);
+  });
+
+  it('drains the refresh families, transient state, rate limit counters and one-time token records', async () => {
+    const clock = { now: 0 };
+    const sim = stateSweep({
+      codes: 0,
+      tokens: 0,
+      sessions: 0,
+      families: 600,
+      transient: 1_001,
+      counters: 2,
+      replays: 500,
+      ms: 1,
+      clock,
+    });
+    const run = await sweepExpiredStateUntil({
+      sweep: sim.sweep,
+      deadlineMs: 1_000,
+      clock: () => clock.now,
+    });
+    expect(sim.left).toMatchObject({ families: 0, transient: 0, counters: 0, replays: 0 });
+    expect(run).toEqual({ units: 600 + 1_001 + 2 + 500, failed: 0, more: false });
+    // A full page asks again (replays: 500, then an empty page); a short one ends its kind.
+    expect(sim.calls).toEqual([...ONE_ROUND, 'families', 'transient', 'replays', 'transient']);
+  });
+
+  it.each([
+    ['refreshFamilies', 'refresh_family_sweep_failed'],
+    ['transientState', 'transient_state_sweep_failed'],
+    ['rateLimitCounters', 'rate_limit_sweep_failed'],
+    ['replayRecords', 'replay_record_sweep_failed'],
+  ] as const)('names a failing %s page and runs the other kinds on', async (kind, code) => {
+    const clock = { now: 0 };
+    const sim = stateSweep({ codes: 7, tokens: 501, sessions: 0, ms: 1, clock });
+    vi.mocked(sim.sweep[kind]).mockRejectedValue(new Error('store down'));
+    const run = await sweepExpiredStateUntil({
+      sweep: sim.sweep,
+      deadlineMs: 1_000,
+      clock: () => clock.now,
+    });
+    expect(sim.left).toMatchObject({ codes: 0, tokens: 0 });
+    expect(sim.sweep[kind]).toHaveBeenCalledTimes(1);
+    expect(run).toEqual({ units: 7 + 501, failed: 1, more: false, error: code });
   });
 
   it('runs in leftover time, after leftover recovery and before leftover prune, within its bounds', async () => {

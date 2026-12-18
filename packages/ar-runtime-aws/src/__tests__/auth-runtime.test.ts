@@ -436,3 +436,54 @@ describe('token revocation and session-client ports', () => {
     expect(sessionClients.purgeEndedSessions).not.toHaveBeenCalled();
   });
 });
+
+describe('the refresh family port', () => {
+  function withFamilies() {
+    const family = { getFamilyRpc: vi.fn() };
+    const refreshTokens = {
+      forFamily: vi.fn(() => family),
+      revokeUserFamilies: vi.fn().mockResolvedValue({ revoked: 2 }),
+      pruneExpired: vi.fn().mockResolvedValue(3),
+    };
+    const ports = createAuthRuntimePorts({
+      state: {} as PostgresTransientStateStore,
+      accountAuthentication: {} as never,
+      authorizationCodes: {} as never,
+      rateLimit: { check: vi.fn() },
+      replayGuard: { record: vi.fn(), isRecorded: vi.fn() },
+      lifecycleCore: async () => ({}) as never,
+      refreshTokens: refreshTokens as never,
+    });
+    if (!ports.refreshTokens) throw new Error('port_not_offered');
+    return { port: ports.refreshTokens, refreshTokens, family };
+  }
+
+  it('is not offered unless given', () => {
+    expect(stores().ports.refreshTokens).toBeUndefined();
+  });
+
+  it('passes requests for a tenant through unchanged', async () => {
+    const { port, refreshTokens, family } = withFamilies();
+    const selector = { tenantId: 'tenant-a', clientId: 'rp', jti: 'rt-1' };
+    expect(port.forFamily(selector)).toBe(family);
+    expect(refreshTokens.forFamily).toHaveBeenCalledWith(selector);
+    const revoke = { tenantId: 'tenant-a', userId: 'user-a', reason: 'logout' };
+    await expect(port.revokeUserFamilies(revoke)).resolves.toEqual({ revoked: 2 });
+    expect(refreshTokens.revokeUserFamilies).toHaveBeenCalledWith(revoke);
+    await expect(port.pruneExpired({ limit: 10 })).resolves.toBe(3);
+    expect(refreshTokens.pruneExpired).toHaveBeenCalledWith({ limit: 10 });
+  });
+
+  it('refuses a tenant that is not a tenant identifier before the store is asked', async () => {
+    const { port, refreshTokens } = withFamilies();
+    const tenantId = 'Tenant A';
+    expect(() => port.forFamily({ tenantId, clientId: 'rp', jti: 'rt-1' })).toThrow(
+      'auth_runtime_tenant_invalid'
+    );
+    await expect(
+      port.revokeUserFamilies({ tenantId, userId: 'user-a', reason: 'logout' })
+    ).rejects.toThrow('auth_runtime_tenant_invalid');
+    expect(refreshTokens.forFamily).not.toHaveBeenCalled();
+    expect(refreshTokens.revokeUserFamilies).not.toHaveBeenCalled();
+  });
+});

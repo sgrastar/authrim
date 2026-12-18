@@ -1,4 +1,5 @@
 import {
+  clientBasicAuthorization,
   fetchJsonWithTimeout,
   isRecord,
   resolveGeneratedSmokeTarget,
@@ -79,10 +80,6 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function encodeBasicAuth(clientId: string, clientSecret: string): string {
-  return Buffer.from(`${clientId}:${clientSecret}`).toString('base64');
-}
-
 function extractError(response: { status: number; error?: string; bodyText?: string }): string {
   return `${response.status} ${response.error ?? response.bodyText ?? ''}`.trim();
 }
@@ -124,7 +121,7 @@ function createRequestFactory(input: {
   timeoutMs: number;
 }): (index: number) => Promise<RequestResult> {
   const { context, timeoutMs } = input;
-  const basicAuthHeader = `Basic ${encodeBasicAuth(context.clientId, context.clientSecret)}`;
+  const basicAuthHeader = clientBasicAuthorization(context.clientId, context.clientSecret);
 
   const requests: Record<
     Exclude<GeneratedLocalCapacityScenario, 'mixed'>,

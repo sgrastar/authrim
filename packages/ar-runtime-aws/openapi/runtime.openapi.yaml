@@ -49,6 +49,8 @@ info:
     session status, the sign-in Flow's interaction, the passkey sign-in, the browser session
     and the consent screen) wherever the login UI is. Browser POSTs among them are checked
     against the browser's own origin as the CloudFront ingress presents it.
+    The token endpoint also serves the refresh token grant, and token revocation (/revoke and
+    /revoke/batch) and token introspection (/introspect) are served on the issuer host.
 servers:
   - url: /
 security: []
@@ -59,6 +61,7 @@ tags:
   - name: Login UI public reads
   - name: Passkey enrolment link
   - name: Token endpoint
+  - name: Token revocation and introspection
   - name: UserInfo endpoint
   - name: Authorization code sign-in
 paths:
@@ -495,35 +498,55 @@ paths:
     post:
       operationId: postAwsToken
       tags: [Token endpoint]
-      summary: Redeem an authorization code for tokens
+      summary: Redeem an authorization code or a refresh token for tokens
       description: >-
         Served on the issuer host only, POST only (other methods return 404; the CORS preflight
-        is answered), under the same conditions as the other tenant routes. Only the
-        authorization code grant is served: a form with any other grant_type (or more than one)
-        is answered 400 `unsupported_grant_type` before the rate limit or any store is read. No
-        refresh token is issued, whatever scope the code was granted. The request and the other
-        answers are the ones the Token API describes for this route; every answer carries
-        Cache-Control no-store. 503 `temporarily_unavailable` is answered when a store the
-        grant needs (codes, token revocation, session clients, keys) is missing or cannot
-        answer; the code is then neither reported invalid nor spent by a request that was not
-        answered.
+        is answered), under the same conditions as the other tenant routes. The authorization
+        code and refresh token grants are served: a form with any other grant_type (or more than
+        one) is answered 400 `unsupported_grant_type` before the rate limit or any store is
+        read, and a body that is not `application/x-www-form-urlencoded` with 400
+        `invalid_request`. A code granted the `offline_access` scope (where the app may use the
+        refresh token grant) also returns a refresh token; a refresh token is rotated as the
+        tenant's refresh settings say, and a refresh token presented again after its rotation
+        revokes its whole family. The request and the other answers are the ones the Token API
+        describes for this route; every answer carries Cache-Control no-store. 503
+        `temporarily_unavailable` is answered when a store the grant needs (codes, token
+        revocation, session clients, refresh families, keys) is missing or cannot answer; the
+        code or refresh token is then neither reported invalid nor spent by a request that was
+        not answered (its `error_description` names a missing store, for example
+        `refresh_family_store_unavailable`). One exception: a redeemed code whose tokens could
+        not be recorded against it, after a second attempt, is answered 500 `server_error`, not
+        503, because the code is spent and a retry with it could only fail; the tokens minted
+        for it are revoked. Likewise a refresh whose rotation may have been recorded but could
+        not be confirmed is answered 500 `server_error`, without inviting the same refresh token
+        again, and the access token minted for it is revoked.
       requestBody:
         required: true
         content:
           application/x-www-form-urlencoded:
             schema:
               type: object
-              required: [grant_type, code, redirect_uri]
+              required: [grant_type]
               properties:
                 grant_type:
                   type: string
-                  enum: [authorization_code]
+                  enum: [authorization_code, refresh_token]
                 code:
                   type: string
+                  description: Required with the authorization code grant.
                 redirect_uri:
                   type: string
+                  description: Required with the authorization code grant.
                 code_verifier:
                   type: string
+                refresh_token:
+                  type: string
+                  description: Required with the refresh token grant.
+                scope:
+                  type: string
+                  description: >-
+                    Refresh token grant only: a scope no wider than the one the family was
+                    granted.
                 client_id:
                   type: string
               additionalProperties: true
@@ -538,10 +561,163 @@ paths:
           $ref: '#/components/responses/NotFound'
         '429':
           $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/SharedPublicRead'
         '503':
           $ref: '#/components/responses/SharedPublicRead'
         '403':
           $ref: '#/components/responses/UntrustedIngress'
+  /revoke:
+    post:
+      operationId: postAwsRevoke
+      tags: [Token revocation and introspection]
+      summary: Revoke an access token or a refresh token (RFC 7009)
+      description: >-
+        Served on the issuer host only, POST only (other methods return 404; the CORS preflight
+        is answered), under the same conditions as the other tenant routes. The body must be
+        `application/x-www-form-urlencoded` and at most 64 KiB (otherwise 400
+        `invalid_request`). The client authenticates with the method it registered (a public
+        client may revoke its own tokens); credentials sent another way are refused with 401
+        `invalid_client`. A refresh token is revoked with its whole family. The request and the
+        other answers are the ones the Management API describes for this route; every answer
+        carries Cache-Control no-store. `token_type_hint=device_secret` is refused with 400
+        `unsupported_token_type`, because this runtime issues no device secrets. 503
+        `temporarily_unavailable` is answered when a store the revocation needs (token
+        revocation, refresh families, the account's authentication state, keys, rate limits) is
+        missing or cannot answer; the token is then not reported revoked.
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              required: [token]
+              properties:
+                token:
+                  type: string
+                token_type_hint:
+                  type: string
+                  enum: [access_token, refresh_token]
+                client_id:
+                  type: string
+              additionalProperties: true
+      responses:
+        '200':
+          $ref: '#/components/responses/SharedPublicRead'
+        '400':
+          $ref: '#/components/responses/SharedPublicRead'
+        '401':
+          $ref: '#/components/responses/SharedPublicRead'
+        '403':
+          $ref: '#/components/responses/UntrustedIngress'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          $ref: '#/components/responses/SharedPublicRead'
+  /revoke/batch:
+    post:
+      operationId: postAwsRevokeBatch
+      tags: [Token revocation and introspection]
+      summary: Revoke several tokens of one confidential client
+      description: >-
+        Served on the issuer host only, POST only (other methods return 404; the CORS preflight
+        is answered), under the same conditions as the other tenant routes. The body must be
+        `application/json` and at most 1 MiB (otherwise 400 `invalid_request`). Only a
+        confidential client, authenticated with the method it registered, may call it. A batch
+        naming a `device_secret` token type is refused as a whole with 400
+        `unsupported_token_type`. Each token is answered on its own: one whose state could not be
+        read or written is reported `failed` (to be sent again) and never `revoked`. The request
+        and the other answers are the ones the Management API describes for this route; every
+        answer carries Cache-Control no-store. 503 `temporarily_unavailable` is answered when a
+        store the endpoint needs is missing.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [tokens]
+              properties:
+                tokens:
+                  type: array
+                  items:
+                    type: object
+                    required: [token]
+                    properties:
+                      token:
+                        type: string
+                      token_type_hint:
+                        type: string
+                        enum: [access_token, refresh_token]
+                    additionalProperties: false
+              additionalProperties: true
+      responses:
+        '200':
+          $ref: '#/components/responses/SharedPublicRead'
+        '400':
+          $ref: '#/components/responses/SharedPublicRead'
+        '401':
+          $ref: '#/components/responses/SharedPublicRead'
+        '403':
+          $ref: '#/components/responses/UntrustedIngress'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          $ref: '#/components/responses/SharedPublicRead'
+  /introspect:
+    post:
+      operationId: postAwsIntrospect
+      tags: [Token revocation and introspection]
+      summary: Introspect an access token or a refresh token (RFC 7662)
+      description: >-
+        Served on the issuer host only, POST only (other methods return 404; the CORS preflight
+        is answered), under the same conditions as the other tenant routes. The body must be
+        `application/x-www-form-urlencoded` and at most 64 KiB (otherwise 400
+        `invalid_request`). Only a confidential client, authenticated with the method it
+        registered, may introspect; any other caller is refused with 401 `invalid_client`.
+        A token that is revoked, expired, issued to another tenant or issued under a sign-in
+        that has since ended is answered `{"active": false}`. `token_type_hint=device_secret` is
+        refused with 400 `unsupported_token_type`, because this runtime issues no device
+        secrets. The request and the other answers are the ones the Management API describes
+        for this route; every answer carries Cache-Control no-store. 503
+        `temporarily_unavailable` is answered, never `active: false`, when a store the answer
+        needs (token revocation, refresh families, the account's state, the app's identity
+        mapping, keys, rate limits) is missing or cannot answer.
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              required: [token]
+              properties:
+                token:
+                  type: string
+                token_type_hint:
+                  type: string
+                  enum: [access_token, refresh_token]
+                client_id:
+                  type: string
+              additionalProperties: true
+      responses:
+        '200':
+          $ref: '#/components/responses/SharedPublicRead'
+        '400':
+          $ref: '#/components/responses/SharedPublicRead'
+        '401':
+          $ref: '#/components/responses/SharedPublicRead'
+        '403':
+          $ref: '#/components/responses/UntrustedIngress'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          $ref: '#/components/responses/SharedPublicRead'
   /userinfo:
     get:
       operationId: getAwsUserinfo
@@ -1139,9 +1315,10 @@ paths:
       description: >-
         Served where /api/auth/authentication-methods is (the issuer host, and a separate
         login host), under the same conditions. The request and answers are the ones the Auth
-        API describes for this route, except that revoke_tokens=true is refused with 400
-        invalid_request refresh_token_revocation_unavailable, with the session kept, because
-        this runtime issues no refresh tokens. Other methods return 404 and the CORS preflight
+        API describes for this route. With revoke_tokens=true the user's refresh token families
+        are revoked before the session ends; when they cannot be revoked the answer is 503 and
+        the session is kept, so the whole logout can be sent again. Other methods return 404 and
+        the CORS preflight
         is answered. A browser POST is checked against the browser's own origin as the
         CloudFront ingress presents it: only the tenant's login UI origin (or the origin of a
         registered app, where the Auth API allows one) is accepted, and a missing or other

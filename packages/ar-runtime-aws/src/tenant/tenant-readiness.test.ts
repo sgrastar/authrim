@@ -21,6 +21,7 @@ import { tenantSignInSecretRefs } from '../keys/tenant-secrets';
 import {
   assertAwsFreshTenantReady,
   createAwsTenantReadiness,
+  refreshTokenLifetimeSupported,
   TenantReadinessError,
   type AwsTenantReadinessInput,
 } from './tenant-readiness';
@@ -135,6 +136,7 @@ describe('tenant readiness', () => {
       { ...env, NAMED_PROFILE_READ_PORTS: undefined },
       { ...env, AUTH_RUNTIME_PORTS: { ...auth, tokenRevocation: undefined } },
       { ...env, AUTH_RUNTIME_PORTS: { ...auth, sessionClients: undefined } },
+      { ...env, AUTH_RUNTIME_PORTS: { ...auth, refreshTokens: undefined } },
       { ...env, AUTH_RUNTIME_PORTS: { ...auth, authorizationCodes: undefined } },
     ])
       expect(
@@ -144,7 +146,7 @@ describe('tenant readiness', () => {
 
   it('refuses to build a tenant runtime over state stores without the PostgreSQL stores', () => {
     const stores = fixture.stateStores as unknown as Record<string, unknown>;
-    for (const missing of ['tokenRevocation', 'sessionClients'])
+    for (const missing of ['tokenRevocation', 'sessionClients', 'refreshFamilies'])
       expect(() =>
         freshTenantRuntime(databases, {
           stateStores: { ...stores, [missing]: undefined } as never,
@@ -412,6 +414,85 @@ describe('tenant readiness', () => {
     expect(await codeOf(assertAwsFreshTenantReady(input()))).toBe(
       'aws_login_ui_lite_mode_unsupported'
     );
+  });
+
+  const DAY = 86_400;
+  // (A tenant setting cannot hold a refresh token past 365 days; the environment's can, below.)
+  it.each([
+    [
+      'a family every rotation renews with no absolute end',
+      { 'oauth.refresh_token_absolute_expiry_enabled': false },
+    ],
+    [
+      'a family every rotation renews until past 400 days',
+      { 'oauth.refresh_token_absolute_expiry': 730 * DAY },
+    ],
+  ])('refuses %s', async (_name, change) => {
+    await databases.saveSettings('oauth', change);
+    expect(await codeOf(assertAwsFreshTenantReady(input()))).toBe(
+      'aws_refresh_token_lifetime_unsupported'
+    );
+  });
+
+  it.each([
+    [
+      'no absolute end when rotation is off (a token keeps its expiry)',
+      {
+        'oauth.refresh_token_absolute_expiry_enabled': false,
+        'oauth.refresh_token_rotation': false,
+      },
+    ],
+    [
+      'a long absolute end without the sliding window (the family ends with its token)',
+      {
+        'oauth.refresh_token_absolute_expiry': 730 * DAY,
+        'oauth.refresh_token_sliding_window_enabled': false,
+      },
+    ],
+    ['a refresh token of 365 days', { 'oauth.refresh_token_expiry': 365 * DAY }],
+  ])('accepts %s', async (_name, change) => {
+    await databases.saveSettings('oauth', change);
+    await expect(assertAwsFreshTenantReady(input())).resolves.toBeUndefined();
+  });
+
+  it('accepts a refresh lifetime of 400 days the environment sets', async () => {
+    const exactly = {
+      ...fixture.runtime.env,
+      REFRESH_TOKEN_EXPIRY: String(400 * DAY),
+    };
+    await expect(assertAwsFreshTenantReady(input({ env: exactly }))).resolves.toBeUndefined();
+  });
+
+  it('refuses a refresh lifetime the environment sets past 400 days', async () => {
+    const env = {
+      ...fixture.runtime.env,
+      REFRESH_TOKEN_EXPIRY: String(400 * DAY + 1),
+    };
+    expect(await codeOf(assertAwsFreshTenantReady(input({ env })))).toBe(
+      'aws_refresh_token_lifetime_unsupported'
+    );
+  });
+
+  it('reads the lifetime as the token endpoint does, and refuses one it cannot read', () => {
+    const base = {
+      'oauth.refresh_token_expiry': 90 * DAY,
+      'oauth.refresh_token_absolute_expiry': 365 * DAY,
+    };
+    expect(refreshTokenLifetimeSupported(base)).toBe(true);
+    for (const ttl of [0, -1, 1.5, Number.NaN, undefined, 'unlimited'])
+      expect(
+        refreshTokenLifetimeSupported({ ...base, 'oauth.refresh_token_expiry': ttl }),
+        String(ttl)
+      ).toBe(false);
+    // An absolute end that is not positive is no end (the token endpoint ignores it).
+    for (const absolute of [0, -1, Number.NaN])
+      expect(
+        refreshTokenLifetimeSupported({
+          ...base,
+          'oauth.refresh_token_absolute_expiry': absolute,
+        }),
+        String(absolute)
+      ).toBe(false);
   });
 
   it('refuses registration through prompt=create', async () => {

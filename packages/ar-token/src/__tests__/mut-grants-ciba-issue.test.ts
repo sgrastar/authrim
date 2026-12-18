@@ -174,6 +174,8 @@ describe('CIBA grant: issuance', () => {
       client_id: CLIENT_ID,
       scope: SCOPE,
       resource_aud: RESOURCE,
+      // The family the token begins.
+      fid: 'v1_0_family-jti',
     });
     expect(mocks.createRefreshToken.mock.calls[0][4]).toBe('v1_0_family-jti');
     expect(mocks.storeRefreshToken).not.toHaveBeenCalled();

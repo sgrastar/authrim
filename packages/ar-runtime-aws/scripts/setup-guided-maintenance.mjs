@@ -58,7 +58,7 @@ export async function checkGuidedJobFunction(aws, config, state) {
  * the runtime can name against this pattern.
  */
 export const TENANT_READINESS_CODE =
-  /^(?:aws_(?:tenant|login|human_verification|par_required|event|registration|passkey|runtime_schema|region_shard|end_user_grants|settings_reader_grants)_[a-z0-9_]{1,60}|token_family_id_invalid|signing_keys_unavailable|oidc_protocol_surface_invalid|tenant_bootstrap_incomplete|tenant_phase_unavailable)$/u;
+  /^(?:aws_(?:tenant|login|human_verification|par_required|event|registration|refresh_token|passkey|runtime_schema|region_shard|end_user_grants|settings_reader_grants)_[a-z0-9_]{1,60}|token_family_id_invalid|signing_keys_unavailable|oidc_protocol_surface_invalid|tenant_bootstrap_incomplete|tenant_phase_unavailable)$/u;
 
 /** The stable name of a function error, or a generic code: no other response text. */
 export function maintenanceFailureCode(payload) {

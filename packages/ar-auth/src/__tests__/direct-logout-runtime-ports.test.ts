@@ -1,7 +1,9 @@
 /**
  * Direct Auth logout on a runtime with ports and no refresh store: `revoke_tokens` is refused
  * before anything changes (the session is kept), a plain logout ends the session through the
- * sessions port, and no Native SSO setting is read where the surface does not mount it.
+ * sessions port, and no Native SSO setting is read where the surface does not mount it. With a
+ * refresh family port, `revoke_tokens` ends the user's families before the session, and a failure
+ * keeps the session.
  */
 import { Hono } from 'hono';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -49,11 +51,19 @@ const sessionStore = {
   invalidateSessionRpc: vi.fn(),
 };
 
+const refreshTokens = {
+  forFamily: vi.fn(),
+  revokeUserFamilies: vi.fn(),
+  pruneExpired: vi.fn(),
+};
+let withRefreshPort = false;
+
 function env(): Env {
   return {
     ISSUER_URL: ISSUER,
     AUTH_RUNTIME_PORTS: {
       sessions: { newSessionId: vi.fn(), forSession: vi.fn(() => sessionStore) },
+      ...(withRefreshPort ? { refreshTokens } : {}),
     },
     OIDC_PROTOCOL_SURFACE: SURFACE,
   } as unknown as Env;
@@ -87,6 +97,8 @@ async function logout(body: Record<string, unknown>) {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  withRefreshPort = false;
+  refreshTokens.revokeUserFamilies.mockResolvedValue({ revoked: 2 });
   sessionStore.getSessionRpc.mockResolvedValue({
     id: SESSION,
     userId: 'user-1',
@@ -127,5 +139,44 @@ describe('Direct Auth logout on a runtime with ports', () => {
       expect(m.isNativeSSOEnabled).not.toHaveBeenCalled();
       expect(m.createAuditLog).toHaveBeenCalledTimes(1);
     }
+  });
+});
+
+describe('Direct Auth logout with a refresh family port', () => {
+  beforeEach(() => {
+    withRefreshPort = true;
+  });
+
+  it('revokes every family of the user before ending the session', async () => {
+    const response = await logout({ client_id: 'app-1', revoke_tokens: true });
+    expect(response.status).toBe(200);
+    expect(refreshTokens.revokeUserFamilies).toHaveBeenCalledWith({
+      tenantId: 'default',
+      userId: 'user-1',
+      reason: 'direct_auth_revoke_tokens',
+    });
+    expect(refreshTokens.revokeUserFamilies.mock.invocationCallOrder[0]).toBeLessThan(
+      sessionStore.invalidateSessionRpc.mock.invocationCallOrder[0]
+    );
+    expect(sessionStore.invalidateSessionRpc).toHaveBeenCalledWith(SESSION);
+    expect(refreshTokens.forFamily).not.toHaveBeenCalled();
+    expect(m.listRefreshTokenFamiliesByUser).not.toHaveBeenCalled();
+  });
+
+  it('keeps the session and answers 503 when the families cannot be revoked', async () => {
+    refreshTokens.revokeUserFamilies.mockRejectedValue(
+      new Error('refresh_family_store_unavailable')
+    );
+    const response = await logout({ client_id: 'app-1', revoke_tokens: true });
+    expect(response.status).toBe(503);
+    expect(await response.json()).toEqual({ error: 'logout_unavailable' });
+    expect(sessionStore.invalidateSessionRpc).not.toHaveBeenCalled();
+    expect(response.headers.getSetCookie()).toEqual([]);
+  });
+
+  it('revokes nothing on a logout that does not ask for it', async () => {
+    const response = await logout({ client_id: 'app-1' });
+    expect(response.status).toBe(200);
+    expect(refreshTokens.revokeUserFamilies).not.toHaveBeenCalled();
   });
 });

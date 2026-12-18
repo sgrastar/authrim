@@ -67,10 +67,13 @@ describe('hasSessionStore', () => {
 });
 
 describe('hasRefreshStore', () => {
-  it('is true only for the rotator binding', () => {
+  it('is true for the rotator binding or the refresh port', () => {
     expect(hasRefreshStore({ REFRESH_TOKEN_ROTATOR: {} } as Env)).toBe(true);
     expect(hasRefreshStore({} as Env)).toBe(false);
     expect(hasRefreshStore({ AUTH_RUNTIME_PORTS: { sessions: {} } } as unknown as Env)).toBe(false);
+    expect(
+      hasRefreshStore({ AUTH_RUNTIME_PORTS: { sessions: {}, refreshTokens: {} } } as unknown as Env)
+    ).toBe(true);
   });
 });
 
@@ -85,6 +88,11 @@ describe('issuesRefreshTokens', () => {
       issuesRefreshTokens({
         AUTH_RUNTIME_PORTS: { sessions: {} },
         REFRESH_TOKEN_ROTATOR: {},
+      } as unknown as Env)
+    ).toBe(true);
+    expect(
+      issuesRefreshTokens({
+        AUTH_RUNTIME_PORTS: { sessions: {}, refreshTokens: {} },
       } as unknown as Env)
     ).toBe(true);
   });

@@ -47,6 +47,7 @@ export const AWS_TENANT_READINESS_CODES = [
   'aws_login_flow_feature_disabled',
   'aws_login_ui_lite_mode_unsupported',
   'aws_registration_unsupported',
+  'aws_refresh_token_lifetime_unsupported',
   'aws_par_required_policy_unsupported',
   'aws_login_ui_profile_unsupported',
   'aws_login_flow_profile_unsupported',

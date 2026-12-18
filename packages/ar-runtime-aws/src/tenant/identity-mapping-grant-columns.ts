@@ -40,9 +40,12 @@ export const IDENTITY_MAPPING_READER_SELECT_COLUMNS = {
     'active_version_id',
     'id',
     'lifecycle_state',
+    'owner_scope_id',
+    'owner_scope_type',
     'profile_kind',
     'profile_type',
     'tenant_id',
+    'updated_at',
   ],
   mapping_profile_versions: [
     'id',

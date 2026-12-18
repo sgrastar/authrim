@@ -190,6 +190,30 @@ describe('JWT Utilities', () => {
 
       expect(parsed.token_use).toBe('refresh');
     });
+
+    it('signs the family a token belongs to beside its version', async () => {
+      const result = await createRefreshToken(
+        {
+          iss: issuer,
+          sub: 'user123',
+          aud: clientId,
+          scope: 'openid offline_access',
+          client_id: clientId,
+          fid: 'v1_0_rt_first',
+        },
+        privateKey as never,
+        kid,
+        3600,
+        'v1_0_rt_next',
+        2
+      );
+
+      expect(parseToken(result.token)).toMatchObject({
+        jti: 'v1_0_rt_next',
+        rtv: 2,
+        fid: 'v1_0_rt_first',
+      });
+    });
   });
 
   describe('verifyToken', () => {

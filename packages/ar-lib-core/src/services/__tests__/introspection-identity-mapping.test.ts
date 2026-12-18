@@ -37,7 +37,11 @@ vi.mock('../destination-profile-consent', async (importOriginal) => ({
   filterIntrospectionClaimsByResourceServerProfile: mocks.filterProfile,
 }));
 
-import { applyIntrospectionIdentityMapping } from '../introspection-identity-mapping';
+import {
+  applyIntrospectionIdentityMapping,
+  introspectionMappingReaderFromPorts,
+} from '../introspection-identity-mapping';
+import { RuntimePortUnavailableError } from '../../utils/runtime-ports';
 
 const input = {
   coreAdapter: {} as never,
@@ -439,5 +443,135 @@ describe('custom attributes for a pairwise subject', () => {
 
     expect(mocks.resolveSources).not.toHaveBeenCalled();
     expect(mocks.resolveFieldValues).not.toHaveBeenCalled();
+  });
+});
+
+describe('applyIntrospectionIdentityMapping through a reader', () => {
+  const binding = {
+    fieldMappingSetId: 'mapping_set_1',
+    fieldMappingVersionId: 'mapping_version_1',
+    fieldMappingSet: { id: 'mapping_set_1' },
+    catalog: { id: 'catalog_1', entries: [] },
+    edges: [],
+    transforms: [],
+    validationRules: [],
+    destinationNamespace: 'introspection.claim',
+    destinationProfileId: 'profile_rs',
+    destinationProfileIds: ['profile_rs'],
+  };
+  const descriptor = {
+    profileId: 'profile_rs',
+    profileVersionId: 'profile_version_1',
+    destinationType: 'resource_server',
+    fields: [],
+  };
+  /** An Admin database that fails the test if anything reaches it. */
+  const forbiddenAdmin = new Proxy(
+    {},
+    {
+      get() {
+        throw new Error('the Admin database must not be read');
+      },
+    }
+  ) as never;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mocks.filterProfile.mockImplementation(
+      async (input: { claims: Record<string, unknown> }) => input.claims
+    );
+    mocks.executeRuntimeMapping.mockReturnValue({ status: 'success', values: [] });
+  });
+
+  it('reads the profile and the binding from the reader, and filters through it', async () => {
+    const reader = {
+      loadResourceServerProfile: vi.fn().mockResolvedValue(descriptor),
+      loadIntrospectionBinding: vi.fn().mockResolvedValue(binding),
+    };
+    await applyIntrospectionIdentityMapping({
+      ...input,
+      adminAdapter: undefined,
+      reader,
+    });
+    expect(reader.loadResourceServerProfile).toHaveBeenCalledWith('tenant_a', 'payments-api');
+    expect(reader.loadIntrospectionBinding).toHaveBeenCalledWith(
+      'tenant_a',
+      'payments-api',
+      'profile_rs'
+    );
+    expect(mocks.loadDescriptor).not.toHaveBeenCalled();
+    expect(mocks.resolveBinding).not.toHaveBeenCalled();
+    const filtered = mocks.filterProfile.mock.calls[0][0] as Record<string, unknown>;
+    expect(filtered.profileReader).toBe(reader);
+    expect(filtered).not.toHaveProperty('adminAdapter');
+  });
+
+  it('prefers the reader when an Admin database is given too', async () => {
+    const reader = {
+      loadResourceServerProfile: vi.fn().mockResolvedValue(null),
+      loadIntrospectionBinding: vi.fn(),
+    };
+    const claims = await applyIntrospectionIdentityMapping({
+      ...input,
+      adminAdapter: forbiddenAdmin,
+      reader,
+    });
+    // No profile: the protocol envelope only, and no binding is looked for.
+    expect(claims).toEqual({ active: true, sub: 'user_1' });
+    expect(reader.loadIntrospectionBinding).not.toHaveBeenCalled();
+  });
+
+  it('passes a read failure on, never answering as if there were no profile', async () => {
+    const reader = {
+      loadResourceServerProfile: vi.fn().mockRejectedValue(new Error('the database is down')),
+      loadIntrospectionBinding: vi.fn(),
+    };
+    await expect(
+      applyIntrospectionIdentityMapping({ ...input, adminAdapter: undefined, reader })
+    ).rejects.toThrow('the database is down');
+  });
+
+  it('refuses to run with neither an Admin database nor a reader', async () => {
+    await expect(
+      applyIntrospectionIdentityMapping({ ...input, adminAdapter: undefined })
+    ).rejects.toThrow('DB_ADMIN is not configured');
+  });
+});
+
+describe('introspectionMappingReaderFromPorts', () => {
+  it('reads through the ports with the request it was given', async () => {
+    const ports = {
+      loadResourceServerProfile: vi.fn().mockResolvedValue(null),
+      loadIntrospectionBinding: vi.fn().mockResolvedValue(null),
+    };
+    const reader = introspectionMappingReaderFromPorts(ports);
+    await reader.loadResourceServerProfile('tenant_a', 'payments-api');
+    await reader.loadResourceServerProfile('tenant_a', 'payments-api', 'profile_rs');
+    await reader.loadIntrospectionBinding('tenant_a', 'payments-api', 'profile_rs');
+    expect(ports.loadResourceServerProfile.mock.calls).toEqual([
+      [{ tenantId: 'tenant_a', resourceServerId: 'payments-api' }],
+      [{ tenantId: 'tenant_a', resourceServerId: 'payments-api', profileId: 'profile_rs' }],
+    ]);
+    expect(ports.loadIntrospectionBinding).toHaveBeenCalledWith({
+      tenantId: 'tenant_a',
+      resourceServerId: 'payments-api',
+      destinationProfileId: 'profile_rs',
+    });
+  });
+
+  it.each([
+    ['no ports', undefined],
+    ['ports without the introspection reads', {}],
+  ])('refuses by name with %s', async (_label, ports) => {
+    const reader = introspectionMappingReaderFromPorts(ports);
+    for (const read of [
+      () => reader.loadResourceServerProfile('tenant_a', 'payments-api'),
+      () => reader.loadIntrospectionBinding('tenant_a', 'payments-api', 'profile_rs'),
+    ]) {
+      await expect(read()).rejects.toBeInstanceOf(RuntimePortUnavailableError);
+      await expect(read()).rejects.toMatchObject({
+        code: 'introspection_identity_mapping_unavailable',
+      });
+    }
   });
 });

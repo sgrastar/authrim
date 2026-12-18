@@ -169,6 +169,8 @@ describe('device code grant: issuance', () => {
       scope: 'openid profile offline_access',
       client_id: CLIENT_ID,
       cnf: { jkt: 'proof-jkt' },
+      // The family the token begins.
+      fid: 'v1_0_family-jti',
     });
     expect(refreshExpiry).toBe(86400 * 30);
     expect(refreshJti).toBe('v1_0_family-jti');

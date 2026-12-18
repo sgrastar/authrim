@@ -136,6 +136,16 @@ export function finalizeCheck(check: SmokeCheck, fallbackDetail: string): SmokeC
   return check;
 }
 
+/**
+ * The Authorization header value of a client authenticating with HTTP Basic. RFC 6749 2.3.1 has
+ * the id and the secret encoded before Base64, and the server decodes them, so a `%`, `:` or other
+ * reserved character in either reaches it unchanged.
+ */
+export function clientBasicAuthorization(clientId: string, clientSecret: string): string {
+  const credentials = `${encodeURIComponent(clientId)}:${encodeURIComponent(clientSecret)}`;
+  return `Basic ${Buffer.from(credentials).toString('base64')}`;
+}
+
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
