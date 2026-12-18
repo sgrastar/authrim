@@ -77,7 +77,7 @@ describe('login challenge metadata contract', () => {
     const { loginChallengeGetHandler } = await import('../login-challenge');
 
     const response = await loginChallengeGetHandler(createContext() as never);
-    const body = (await response.json()) as Record<string, unknown>;
+    const body = await response.json<Record<string, unknown>>();
 
     expect(response.status).toBe(200);
     expect(body).toMatchObject({
@@ -160,7 +160,7 @@ describe('login challenge metadata contract', () => {
       const { loginChallengeGetHandler } = await import('../login-challenge');
       const response = await loginChallengeGetHandler(createContext() as never);
       expect(response.status).toBe(200);
-      return (await response.json()) as Record<string, unknown>;
+      return await response.json<Record<string, unknown>>();
     }
 
     it('is present for the re-authentication of a PAR request', async () => {
@@ -203,7 +203,7 @@ describe('login challenge metadata contract', () => {
     const { loginChallengeGetHandler } = await import('../login-challenge');
 
     const response = await loginChallengeGetHandler(createContext() as never);
-    const body = (await response.json()) as Record<string, unknown>;
+    const body = await response.json<Record<string, unknown>>();
 
     expect(response.status).toBe(200);
     expect(body).toMatchObject({
@@ -255,7 +255,7 @@ describe('login challenge metadata contract', () => {
     const response = await loginChallengeGetHandler(
       createContext('challenge_123', { DB: {}, DEFAULT_TENANT_ID: 'default' }, 'tenant_a') as never
     );
-    const body = (await response.json()) as Record<string, unknown>;
+    const body = await response.json<Record<string, unknown>>();
 
     expect(response.status).toBe(200);
     expect(getWebOriginRegistry).toHaveBeenCalledWith(
@@ -294,7 +294,7 @@ describe('login challenge metadata contract', () => {
     const response = await loginChallengeGetHandler(
       createContext('challenge_123', { DB: {}, DEFAULT_TENANT_ID: 'default' }, 'tenant_a') as never
     );
-    const body = (await response.json()) as Record<string, unknown>;
+    const body = await response.json<Record<string, unknown>>();
 
     expect(response.status).toBe(400);
     expect(body).toMatchObject({
@@ -327,7 +327,7 @@ describe('login challenge metadata contract', () => {
       const { loginChallengeGetHandler } = await import('../login-challenge');
 
       const response = await loginChallengeGetHandler(createContext() as never);
-      const body = (await response.json()) as Record<string, unknown>;
+      const body = await response.json<Record<string, unknown>>();
 
       expect(response.status).toBe(200);
       expect(body).toEqual({
