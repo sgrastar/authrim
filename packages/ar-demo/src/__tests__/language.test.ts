@@ -700,3 +700,31 @@ describe('every language renders every page', () => {
     expect(SCENE_JS).toContain("loader.addEventListener('load', build)");
   });
 });
+
+describe('rebuild notice on the start page', () => {
+  async function configWith(rebuiltAt: string | undefined) {
+    const result = loadConfig(await makeEnv(testDb, { ENVIRONMENT_REBUILT_AT: rebuiltAt }));
+    if (!result.ok) throw new Error('config');
+    return result.config;
+  }
+
+  it('says when the environment was rebuilt, in UTC and in every language', async () => {
+    // an offset instant is shown as the UTC wall clock, minutes only
+    const config = await configWith('2026-12-18T14:35:59+09:00');
+    expect(config.rebuiltAtUtc).toBe('2026-12-18 05:35');
+    expect(plain(startPage('ja', config))).toContain(plain(COPY.ja.rebuilt('2026-12-18 05:35')));
+    for (const lang of LANGS) {
+      const html = startPage(lang, config);
+      expect(html).toContain('class="rebuilt"');
+      expect(plain(html)).toContain('2026-12-18 05:35 UTC');
+    }
+  });
+
+  it('says nothing when the time is absent or unreadable, and still starts', async () => {
+    for (const value of [undefined, '', '   ', 'yesterday', '2026-13-45']) {
+      const config = await configWith(value);
+      expect(config.rebuiltAtUtc).toBeNull();
+      expect(startPage('en', config)).not.toContain('class="rebuilt"');
+    }
+  });
+});

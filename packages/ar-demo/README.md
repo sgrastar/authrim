@@ -98,6 +98,7 @@ their tenant.
 | `MAX_ACTIVE_TENANTS`        | Rows not `deleted`.                                                                                                                      | 75, range 1..500 |
 | `MAX_STARTS_PER_IP_PER_DAY` | Rows per address hash in 24 hours.                                                                                                       | 3, range 1..1000 |
 | `TENANT_TTL_HOURS`          | `expires_at` of a row; also shown on the start page.                                                                                     | 72, range 1..72  |
+| `ENVIRONMENT_REBUILT_AT`    | Optional ISO 8601 instant. The start page says the environment was rebuilt then (UTC, minutes). Absent or unreadable: no line.           | not set          |
 | `ENVIRONMENT`               | `development` allows loopback http origins and a missing client address.                                                                 |                  |
 
 The default demo lifetime is 72 hours (3 days) from the start request. The start page's deletion

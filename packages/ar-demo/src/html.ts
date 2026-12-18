@@ -132,6 +132,10 @@ export function startPage(lang: Lang, config: Config, tally: Tally | null = null
   const finePrint = items(all.slice(4));
   // The admin console's own sign-in page, for a tenant that already exists. It takes no parameters.
   const adminHref = `${config.consoleOrigin}/admin/login`;
+  // Only when the operator set the rebuild time: the line says when everything before was removed.
+  const rebuilt = config.rebuiltAtUtc
+    ? `\n<p class="rebuilt">${esc(copy.rebuilt(config.rebuiltAtUtc))}</p>`
+    : '';
   return layout(
     lang,
     copy.title,
@@ -140,7 +144,7 @@ export function startPage(lang: Lang, config: Config, tally: Tally | null = null
     `<section class="hero">
 <h1 lang="en">Authrim <span>Demo</span></h1>
 <p class="intro">${esc(copy.intro1)}</p>
-<p class="intro">${esc(copy.intro2)}</p>
+<p class="intro">${esc(copy.intro2)}</p>${rebuilt}
 <div class="columns">
 <div class="notices">
 <h2>${esc(copy.noticeTitle)}</h2>
