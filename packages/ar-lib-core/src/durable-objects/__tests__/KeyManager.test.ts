@@ -1844,6 +1844,16 @@ describe('KeyManager Durable Object', () => {
         await expect(
           jwtVerify(signed.token, await importJWK(key.publicJWK, 'ES256'))
         ).resolves.toBeDefined();
+
+        // General HAIP VP response path (/vp/response/<id>, including sharded IDs with colons) with wallet_nonce is also accepted.
+        const vpSigned = await keyManager.signHaipLoginRequestRpc(
+          await loginPayload(chain, {
+            response_uri: `https://${HOST}/vp/response/g1:apac:0:vp_12345678-1234-1234-1234-1234567890ab`,
+            wallet_nonce: 'wallet-nonce-1234',
+          })
+        );
+        const vpVerified = await jwtVerify(vpSigned.token, await importJWK(key.publicJWK, 'ES256'));
+        expect(vpVerified.payload.wallet_nonce).toBe('wallet-nonce-1234');
       });
 
       it('refuses a client id that is not the hash of its own leaf, another response host and no chain', async () => {

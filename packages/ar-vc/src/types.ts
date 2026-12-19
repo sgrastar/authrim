@@ -138,6 +138,7 @@ export type ClientIdScheme =
   | 'entity_id'
   | 'did'
   | 'x509_san_dns'
+  | 'x509_hash'
   | 'x509_san_uri';
 
 // =============================================================================
@@ -186,6 +187,18 @@ export interface VPRequestState {
 
   /** Response mode */
   responseMode: 'direct_post' | 'direct_post.jwt';
+
+  /** Signed Request Object JWT (OID4VP 1.0 / HAIP 1.0 JAR) */
+  signedRequestObject?: string;
+
+  /** Base unsigned Request Object payload (for re-signing with wallet_nonce on POST request_uri) */
+  requestObjectPayload?: Record<string, unknown>;
+
+  /** Per-request ephemeral ECDH-ES private JWK for direct_post.jwt decryption */
+  encryptionPrivateJwk?: Record<string, unknown>;
+
+  /** Key ID of the ephemeral encryption key */
+  encryptionKeyId?: string;
 
   /** Request status */
   status: VPRequestStatus;

@@ -22,16 +22,53 @@ import {
 import { verifyVPToken } from '../services/vp-verifier';
 import { getVPRequestStoreById } from '../../utils/vp-request-sharding';
 import { sha256Base64url } from '../../utils/crypto';
+import { decryptHaipLoginResponse } from '../haip-login/haip-login-protocol';
 
 interface VPResponseRequest {
-  /** VP token (SD-JWT VC with KB-JWT) */
-  vp_token: string;
+  /** VP token (SD-JWT VC string or OID4VP 1.0 DCQL object mapping query ID to token(s)) */
+  vp_token?: unknown;
+
+  /** Encrypted JWE response for direct_post.jwt */
+  response?: string;
 
   /** State parameter (echoed from authorization request) */
   state?: string;
 
   /** Presentation submission */
   presentation_submission?: object;
+}
+
+/** Extract a single SD-JWT VC string from either a string vp_token or an OID4VP 1.0 DCQL map. */
+function extractSingleVpTokenString(
+  rawVpToken: unknown,
+  dcqlQuery?: VPRequestState['dcqlQuery']
+): string | null {
+  if (typeof rawVpToken === 'string') {
+    const trimmed = rawVpToken.trim();
+    return trimmed.length > 0 ? trimmed : null;
+  }
+  if (rawVpToken && typeof rawVpToken === 'object' && !Array.isArray(rawVpToken)) {
+    const map = rawVpToken as Record<string, unknown>;
+    const expectedId = (dcqlQuery as { credentials?: Array<{ id?: string }> } | undefined)
+      ?.credentials?.[0]?.id;
+    const entry = expectedId !== undefined ? map[expectedId] : Object.values(map)[0];
+    if (typeof entry === 'string' && entry.trim().length > 0) return entry.trim();
+    if (Array.isArray(entry) && entry.length === 1 && typeof entry[0] === 'string') {
+      const trimmed = entry[0].trim();
+      return trimmed.length > 0 ? trimmed : null;
+    }
+  }
+  return null;
+}
+
+/** Extract expected VCT values from the request's DCQL query, if any. */
+function extractExpectedVcts(dcqlQuery?: VPRequestState['dcqlQuery']): string[] | undefined {
+  const vcts = (
+    dcqlQuery as { credentials?: Array<{ meta?: { vct_values?: unknown } }> } | undefined
+  )?.credentials?.[0]?.meta?.vct_values;
+  if (!Array.isArray(vcts)) return undefined;
+  const strings = vcts.filter((v): v is string => typeof v === 'string' && v.length > 0);
+  return strings.length > 0 ? strings : undefined;
 }
 
 /**
@@ -65,33 +102,45 @@ export async function vpResponseRoute(c: Context<{ Bindings: Env }>): Promise<Re
         }
       }
 
+      let parsedVpToken: unknown = formData['vp_token'];
+      if (typeof parsedVpToken === 'string' && parsedVpToken.trim().startsWith('{')) {
+        try {
+          parsedVpToken = JSON.parse(parsedVpToken);
+        } catch {
+          // Keep raw string if not valid JSON
+        }
+      }
+
       body = {
-        vp_token: formData['vp_token'] as string,
-        state: formData['state'] as string | undefined,
+        vp_token: parsedVpToken,
+        response: typeof formData['response'] === 'string' ? formData['response'] : undefined,
+        state: typeof formData['state'] === 'string' ? formData['state'] : undefined,
         presentation_submission: presentationSubmission,
       };
     } else {
       body = await c.req.json<VPResponseRequest>();
     }
 
-    // Validate vp_token
-    // SECURITY: Only a non-blank string is a token (a number or an object is not one)
-    if (typeof body.vp_token !== 'string' || body.vp_token.trim() === '') {
-      return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_REQUIRED_FIELD, {
-        variables: { field: 'vp_token' },
-      });
+    const isEncryptedResponse =
+      typeof body.response === 'string' && body.response.trim().length > 0;
+    const pathRequestId = typeof c.req.param === 'function' ? c.req.param('id') : undefined;
+
+    if (!isEncryptedResponse) {
+      // Validate vp_token (non-empty string or non-empty DCQL map)
+      if (extractSingleVpTokenString(body.vp_token) === null) {
+        return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_REQUIRED_FIELD, {
+          variables: { field: 'vp_token' },
+        });
+      }
     }
 
-    // Look up the VP request by state (which contains the request ID)
-    if (!body.state) {
+    // Look up the VP request by path :id (direct_post.jwt) or state (direct_post)
+    const requestId = isEncryptedResponse ? pathRequestId : body.state;
+    if (!requestId) {
       return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_REQUIRED_FIELD, {
         variables: { field: 'state' },
       });
     }
-
-    // The state parameter contains the request ID (which embeds shard routing info)
-    // Format: g{gen}:{region}:{shard}:vp_{uuid}
-    const requestId = body.state;
 
     // Get the DO stub using region-aware sharding (self-routing from ID)
     const tenantId = getTenantIdFromContext(c);
@@ -99,6 +148,11 @@ export async function vpResponseRoute(c: Context<{ Bindings: Env }>): Promise<Re
     if (!(await isConfiguredShard(c.env, tenantId, resolution))) {
       return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_VALUE);
     }
+    const fingerprintSource = isEncryptedResponse
+      ? (body.response ?? '')
+      : typeof body.vp_token === 'string'
+        ? body.vp_token
+        : JSON.stringify(body.vp_token);
     const reserveResponse = await stub.fetch(
       new Request('https://internal/reserve', {
         method: 'POST',
@@ -106,7 +160,7 @@ export async function vpResponseRoute(c: Context<{ Bindings: Env }>): Promise<Re
         body: JSON.stringify({
           id: requestId,
           tenantId,
-          responseFingerprint: await sha256Base64url(body.vp_token),
+          responseFingerprint: await sha256Base64url(fingerprintSource),
           now: Date.now(),
         }),
       })
@@ -124,11 +178,75 @@ export async function vpResponseRoute(c: Context<{ Bindings: Env }>): Promise<Re
     const vpRequest = reserveResult.request;
     reservation = { stub, id: requestId, tenantId, reservationId: reserveResult.reservationId };
 
+    let rawVpToken: unknown = body.vp_token;
+    if (vpRequest.responseMode === 'direct_post.jwt') {
+      if (!isEncryptedResponse || !vpRequest.encryptionPrivateJwk || !vpRequest.encryptionKeyId) {
+        await stub.fetch(
+          new Request('https://internal/fail', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              id: requestId,
+              tenantId,
+              reservationId: reservation.reservationId,
+              errorCode: 'invalid_response',
+              errorDescription: 'Encrypted response is required for direct_post.jwt',
+            }),
+          })
+        );
+        reservation = undefined;
+        return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_VALUE);
+      }
+      try {
+        rawVpToken = await decryptHaipLoginResponse(
+          body.response,
+          JSON.stringify(vpRequest.encryptionPrivateJwk),
+          { state: vpRequest.id, encryptionKid: vpRequest.encryptionKeyId }
+        );
+      } catch (err) {
+        await stub.fetch(
+          new Request('https://internal/fail', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              id: requestId,
+              tenantId,
+              reservationId: reservation.reservationId,
+              errorCode: 'invalid_response',
+              errorDescription: err instanceof Error ? err.message : 'Decryption failed',
+            }),
+          })
+        );
+        reservation = undefined;
+        return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_VALUE);
+      }
+    }
+
+    const vpTokenString = extractSingleVpTokenString(rawVpToken, vpRequest.dcqlQuery);
+    if (!vpTokenString) {
+      await stub.fetch(
+        new Request('https://internal/fail', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            id: requestId,
+            tenantId,
+            reservationId: reservation.reservationId,
+            errorCode: 'invalid_vp_token',
+            errorDescription: 'VP token missing or unsupported format',
+          }),
+        })
+      );
+      reservation = undefined;
+      return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_VALUE);
+    }
+
     // Verify the VP token
-    const verificationResult = await verifyVPToken(c.env, body.vp_token, {
+    const verificationResult = await verifyVPToken(c.env, vpTokenString, {
       nonce: vpRequest.nonce,
       audience: vpRequest.clientId,
       tenantId: vpRequest.tenantId,
+      expectedVcts: extractExpectedVcts(vpRequest.dcqlQuery),
     });
 
     // Update the request with the result
@@ -150,6 +268,13 @@ export async function vpResponseRoute(c: Context<{ Bindings: Env }>): Promise<Re
         : false;
       if (!completed) throw new Error('vp_response_completion_failed');
       reservation = undefined;
+
+      if (vpRequest.responseMode === 'direct_post.jwt') {
+        const redirectOrigin = new URL(vpRequest.responseUri).origin;
+        return c.json({
+          redirect_uri: `${redirectOrigin}/vp/complete?request_id=${encodeURIComponent(requestId)}`,
+        });
+      }
 
       return c.json({
         success: true,

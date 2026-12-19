@@ -143,11 +143,13 @@ app.get('/.well-known/openid-credential-verifier', verifierMetadataRoute);
 // VP Authorization Request (initiates VP flow)
 app.post('/vp/authorize', vpAuthorizeRoute);
 
-// VP Response (receives vp_token via direct_post)
+// VP Response (receives vp_token via direct_post and direct_post.jwt)
 app.post('/vp/response', vpResponseRoute);
+app.post('/vp/response/:id', vpResponseRoute);
 
-// Wallet-facing authorization request referenced by request_uri
+// Wallet-facing authorization request referenced by request_uri (GET and POST per OID4VP 1.0 §5.10)
 app.get('/vp/request/:id', vpRequestObjectRoute);
+app.post('/vp/request/:id', vpRequestObjectRoute);
 
 // presentation_definition_uri target for requests whose definition is too large to inline
 app.get('/vp/pd/:id', vpPresentationDefinitionRoute);

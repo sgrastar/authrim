@@ -254,17 +254,20 @@ describe('PAR wallet attestation', () => {
     expect(mocks.storeRequestRpc).not.toHaveBeenCalled();
   });
 
-  it('requires PKCE S256, the code flow and a DPoP key binding from a wallet', async () => {
+  it('requires PKCE S256 and the code flow from a wallet, while allowing optional PAR DPoP binding', async () => {
     for (const extra of [
       { code_challenge: undefined },
       { code_challenge_method: 'plain' },
       { response_type: 'token' },
-      { dpop_jkt: undefined },
     ]) {
       const response = await push(walletBody('authrim_admin_credential', extra));
       expect(response.status, JSON.stringify(extra)).toBe(400);
     }
     expect(mocks.storeRequestRpc).not.toHaveBeenCalled();
+
+    const withoutDpop = await push(walletBody('authrim_admin_credential', { dpop_jkt: undefined }));
+    expect(withoutDpop.status).toBe(201);
+    expect(mocks.storeRequestRpc).toHaveBeenCalledTimes(1);
   });
 
   it('never lets an attestation authenticate an ordinary client', async () => {

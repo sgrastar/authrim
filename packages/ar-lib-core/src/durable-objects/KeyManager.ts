@@ -371,6 +371,7 @@ async function x509HashClientIdOf(chain: string[]): Promise<string> {
 }
 
 const HAIP_LOGIN_RESPONSE_PATH = '/vp/login/response';
+const HAIP_VP_RESPONSE_PATH = /^\/vp\/response\/[A-Za-z0-9_:-]{1,128}$/u;
 const HAIP_LOGIN_PAYLOAD_KEYS = new Set([
   'aud',
   'client_id',
@@ -378,6 +379,7 @@ const HAIP_LOGIN_PAYLOAD_KEYS = new Set([
   'response_mode',
   'response_uri',
   'nonce',
+  'wallet_nonce',
   'state',
   'iat',
   'exp',
@@ -450,6 +452,10 @@ export function haipLoginRequestShape(
     typeof payload.nonce === 'string' &&
     payload.nonce.length >= 16 &&
     payload.nonce.length <= 128 &&
+    (payload.wallet_nonce === undefined ||
+      (typeof payload.wallet_nonce === 'string' &&
+        payload.wallet_nonce.length >= 1 &&
+        payload.wallet_nonce.length <= 256)) &&
     typeof payload.state === 'string' &&
     payload.state.length >= 16 &&
     payload.state.length <= 128 &&
@@ -458,7 +464,8 @@ export function haipLoginRequestShape(
     typeof exp === 'number' &&
     exp > iat &&
     exp - iat <= 600 &&
-    responseUri.pathname === HAIP_LOGIN_RESPONSE_PATH &&
+    (responseUri.pathname === HAIP_LOGIN_RESPONSE_PATH ||
+      HAIP_VP_RESPONSE_PATH.test(responseUri.pathname)) &&
     responseUri.search === '' &&
     responseUri.hash === '' &&
     responseUri.username === '' &&

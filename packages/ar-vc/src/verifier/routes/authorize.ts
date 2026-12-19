@@ -11,6 +11,7 @@
  */
 
 import type { Context } from 'hono';
+import { exportJWK, generateKeyPair, type JWK, type JWTPayload } from 'jose';
 import type { Env, VPRequestState } from '../../types';
 import { generateSecureNonce, sha256Base64url } from '../../utils/crypto';
 import { getVPRequestStoreForNewRequest } from '../../utils/vp-request-sharding';
@@ -23,21 +24,38 @@ import {
   ClientRepository,
 } from '@authrim/ar-lib-core';
 import { getRequestIssuerUrl } from '../../request-identifiers';
+import { HAIP_LOGIN_RESPONSE_ENC_VALUES } from '../haip-login/haip-login-protocol';
 
-/** Supported client_id_scheme values per OID4VP */
-type ClientIdScheme = 'pre-registered';
+/** Supported client_id_scheme values per OID4VP 1.0 Final / HAIP 1.0 */
+type ClientIdScheme = 'pre-registered' | 'x509_hash';
 
-const SUPPORTED_CLIENT_ID_SCHEMES: ClientIdScheme[] = ['pre-registered'];
+const SUPPORTED_CLIENT_ID_SCHEMES: ClientIdScheme[] = ['pre-registered', 'x509_hash'];
+
+interface KeyManagerHaipVerifierStub {
+  getHaipLoginVerifierRpc(): Promise<{
+    clientId: string;
+    issuingCaAki: string;
+    issuerHost: string;
+    chainNotAfter: number;
+  } | null>;
+  signHaipLoginRequestRpc(payload: JWTPayload): Promise<{ token: string }>;
+}
 
 interface VPAuthorizeRequest {
   /** Tenant ID. If present, it must match the request context tenant. */
   tenant_id?: string;
 
-  /** Client ID (RP identifier) */
-  client_id: string;
+  /** Client ID (RP identifier; optional when client_id_scheme is 'x509_hash') */
+  client_id?: string;
 
-  /** Client ID scheme (OID4VP) */
+  /** Client ID scheme (OID4VP 1.0 / HAIP 1.0) */
   client_id_scheme?: ClientIdScheme;
+
+  /** Response mode (defaults to 'direct_post.jwt' for x509_hash, 'direct_post' otherwise) */
+  response_mode?: 'direct_post' | 'direct_post.jwt';
+
+  /** Optional request_uri_method hint for the openid4vp:// URI ('get' or 'post') */
+  request_uri_method?: 'get' | 'post';
 
   /** Inline presentation definition */
   presentation_definition?: object;
@@ -69,22 +87,33 @@ export async function vpAuthorizeRoute(c: Context<{ Bindings: Env }>): Promise<R
       return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_VALUE);
     }
 
-    if (!body.client_id) {
-      return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_REQUIRED_FIELD, {
-        variables: { field: 'client_id' },
-      });
-    }
-
     // Validate client_id_scheme if provided
-    if (body.client_id_scheme && !SUPPORTED_CLIENT_ID_SCHEMES.includes(body.client_id_scheme)) {
+    const clientIdScheme: ClientIdScheme = body.client_id_scheme ?? 'pre-registered';
+    if (!SUPPORTED_CLIENT_ID_SCHEMES.includes(clientIdScheme)) {
       return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_VALUE);
     }
 
-    if (!body.client_id_scheme || body.client_id_scheme === 'pre-registered') {
+    let resolvedClientId = body.client_id ?? '';
+    let keyManagerStub: KeyManagerHaipVerifierStub | undefined;
+    if (clientIdScheme === 'x509_hash') {
+      keyManagerStub = c.env.KEY_MANAGER.get(
+        c.env.KEY_MANAGER.idFromName(`${tenantId}-v3`)
+      ) as unknown as KeyManagerHaipVerifierStub;
+      const verifier = await keyManagerStub.getHaipLoginVerifierRpc();
+      if (!verifier?.clientId) {
+        return createErrorResponse(c, AR_ERROR_CODES.CLIENT_INVALID);
+      }
+      resolvedClientId = verifier.clientId;
+    } else {
+      if (!resolvedClientId) {
+        return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_REQUIRED_FIELD, {
+          variables: { field: 'client_id' },
+        });
+      }
       const adapter = await resolveAuthCorePersistenceAdapterFromEnv(c.env, 'vc-vp-authorize', {
         tenantId,
       });
-      const client = await new ClientRepository(adapter, tenantId).findByClientId(body.client_id);
+      const client = await new ClientRepository(adapter, tenantId).findByClientId(resolvedClientId);
       if (!client || client.enabled === false) {
         return createErrorResponse(c, AR_ERROR_CODES.CLIENT_INVALID);
       }
@@ -99,9 +128,15 @@ export async function vpAuthorizeRoute(c: Context<{ Bindings: Env }>): Promise<R
       return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_VALUE);
     }
 
-    // Generate UUID and nonce
+    const responseMode: 'direct_post' | 'direct_post.jwt' =
+      body.response_mode ?? (clientIdScheme === 'x509_hash' ? 'direct_post.jwt' : 'direct_post');
+    if (responseMode !== 'direct_post' && responseMode !== 'direct_post.jwt') {
+      return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_VALUE);
+    }
+
+    // Generate UUID and nonce (16 bytes = 32 hex chars, <= 43 chars for OID4VP/HAIP interop)
     const uuid = crypto.randomUUID();
-    const nonce = await generateSecureNonce();
+    const nonce = await generateSecureNonce(16);
     const statusToken = await generateSecureNonce(32);
 
     // Calculate expiry
@@ -109,23 +144,74 @@ export async function vpAuthorizeRoute(c: Context<{ Bindings: Env }>): Promise<R
     const now = Date.now();
     const expiresAt = now + expirySeconds * 1000;
 
-    // Build response URI
-    const baseUrl = getRequestIssuerUrl(c);
-    const responseUri = `${baseUrl}/vp/response`;
-
     // Get region-sharded DO stub and request ID
     const { stub, requestId } = await getVPRequestStoreForNewRequest(
       c.env,
       tenantId,
-      body.client_id,
+      resolvedClientId,
       uuid
     );
+
+    // Build response URI (direct_post.jwt embeds requestId in path because state is inside JWE)
+    const baseUrl = getRequestIssuerUrl(c);
+    const responseUri =
+      responseMode === 'direct_post.jwt'
+        ? `${baseUrl}/vp/response/${requestId}`
+        : `${baseUrl}/vp/response`;
+
+    let signedRequestObject: string | undefined;
+    let requestObjectPayload: Record<string, unknown> | undefined;
+    let encryptionPrivateJwk: Record<string, unknown> | undefined;
+    let encryptionKeyId: string | undefined;
+
+    if (clientIdScheme === 'x509_hash' && keyManagerStub) {
+      const pair = await generateKeyPair('ECDH-ES', { crv: 'P-256', extractable: true });
+      const kid = await generateSecureNonce(16);
+      const publicJwk: JWK = {
+        ...(await exportJWK(pair.publicKey)),
+        use: 'enc',
+        alg: 'ECDH-ES',
+        kid,
+      };
+      const privateJwk = (await exportJWK(pair.privateKey)) as Record<string, unknown>;
+      encryptionPrivateJwk = privateJwk;
+      encryptionKeyId = kid;
+
+      const payload: JWTPayload = {
+        aud: 'https://self-issued.me/v2',
+        client_id: resolvedClientId,
+        response_type: 'vp_token',
+        response_mode: responseMode,
+        response_uri: responseUri,
+        nonce,
+        state: requestId,
+        iat: Math.floor(now / 1000),
+        exp: Math.floor(expiresAt / 1000),
+        client_metadata: {
+          jwks: { keys: [publicJwk] },
+          encrypted_response_enc_values_supported: [...HAIP_LOGIN_RESPONSE_ENC_VALUES],
+          vp_formats_supported: {
+            'dc+sd-jwt': {
+              'sd-jwt_alg_values': ['ES256', 'ES384', 'ES512'],
+              'kb-jwt_alg_values': ['ES256', 'ES384', 'ES512'],
+            },
+          },
+        },
+        ...(body.dcql_query ? { dcql_query: body.dcql_query } : {}),
+        ...(body.presentation_definition
+          ? { presentation_definition: body.presentation_definition }
+          : {}),
+      };
+      requestObjectPayload = payload;
+      const signed = await keyManagerStub.signHaipLoginRequestRpc(payload);
+      signedRequestObject = signed.token;
+    }
 
     // Create VP request state
     const vpRequest: VPRequestState = {
       id: requestId,
       tenantId,
-      clientId: body.client_id,
+      clientId: resolvedClientId,
       nonce,
       state: requestId,
       statusTokenHash: await sha256Base64url(statusToken),
@@ -133,7 +219,11 @@ export async function vpAuthorizeRoute(c: Context<{ Bindings: Env }>): Promise<R
         body.presentation_definition as VPRequestState['presentationDefinition'],
       dcqlQuery: body.dcql_query as VPRequestState['dcqlQuery'],
       responseUri,
-      responseMode: 'direct_post',
+      responseMode,
+      signedRequestObject,
+      requestObjectPayload,
+      encryptionPrivateJwk,
+      encryptionKeyId,
       status: 'pending',
       createdAt: now,
       expiresAt,
@@ -149,13 +239,21 @@ export async function vpAuthorizeRoute(c: Context<{ Bindings: Env }>): Promise<R
     );
     if (!storeResponse.ok) throw new Error('vp_request_create_failed');
 
-    // Build authorization request URL
-    // This is the URL the wallet will use to initiate the flow
+    const requestUri = `${baseUrl}/vp/request/${requestId}`;
+    const openid4vpParams = new URLSearchParams({
+      client_id: resolvedClientId,
+      request_uri: requestUri,
+    });
+    if (body.request_uri_method === 'post' || body.request_uri_method === 'get') {
+      openid4vpParams.set('request_uri_method', body.request_uri_method);
+    }
+
+    // Build authorization request summary
     const authorizationRequest = {
       response_type: 'vp_token',
-      client_id: body.client_id,
-      client_id_scheme: body.client_id_scheme || 'pre-registered',
-      response_mode: 'direct_post',
+      client_id: resolvedClientId,
+      client_id_scheme: clientIdScheme,
+      response_mode: responseMode,
       response_uri: responseUri,
       nonce,
       state: requestId,
@@ -168,7 +266,8 @@ export async function vpAuthorizeRoute(c: Context<{ Bindings: Env }>): Promise<R
     return c.json({
       request_id: requestId,
       status_token: statusToken,
-      request_uri: `${baseUrl}/vp/request/${requestId}`,
+      request_uri: requestUri,
+      openid4vp_uri: `openid4vp://?${openid4vpParams.toString()}`,
       nonce,
       expires_in: expirySeconds,
       authorization_request: authorizationRequest,

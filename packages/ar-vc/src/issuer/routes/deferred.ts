@@ -39,6 +39,7 @@ interface DeferredCredentialRequest {
  * here: never identity or administrator, and a new configuration is never added implicitly.
  */
 const LEGACY_DEFERRED_CONFIGURATION_BY_VCT: Readonly<Record<string, string>> = Object.freeze({
+  'urn:authrim:credentials:age-verification:v1': 'AuthrimAgeVerification',
   'https://authrim.com/credentials/age-verification/v1': 'AuthrimAgeVerification',
 });
 

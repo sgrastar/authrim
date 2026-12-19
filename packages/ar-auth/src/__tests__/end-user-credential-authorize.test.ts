@@ -224,7 +224,6 @@ describe('refusals before anything is prepared', () => {
     ['a form_post response mode', { responseMode: 'form_post' }],
     ['plain PKCE', { codeChallengeMethod: 'plain' }],
     ['no code challenge', { codeChallenge: undefined }],
-    ['no wallet key', { dpopJkt: undefined }],
     ['another resource', { resource: 'https://other.example.com' }],
     ['another scope', { scope: `${SCOPE} openid` }],
   ])('redirects %s to the wallet as invalid_request', async (_label, overrides) => {

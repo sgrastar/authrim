@@ -176,6 +176,7 @@ class MemoryVpSql {
           if (Number(row.expires_at) <= Number(p[0])) row.status = 'expired';
       return cursor([{ id: 'changed' }], 1) as never;
     }
+    if (q.startsWith('ALTER TABLE')) return cursor() as never;
     if (q.startsWith('DELETE')) return cursor() as never;
     throw new Error(`Unhandled SQL: ${q}`);
   }

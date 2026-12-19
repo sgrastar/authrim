@@ -213,13 +213,12 @@ describe('administrator credential /authorize', () => {
     expect(mocks.storeCode).not.toHaveBeenCalled();
   });
 
-  it('refuses anything that is not a PKCE, DPoP-bound code request', async () => {
+  it('refuses anything that is not a PKCE S256 code request', async () => {
     for (const overrides of [
       { responseType: 'token' },
       { responseMode: 'fragment' },
       { codeChallenge: undefined },
       { codeChallengeMethod: 'plain' },
-      { dpopJkt: undefined },
     ] as Partial<typeof input>[]) {
       expect((await run(overrides)).status, JSON.stringify(overrides)).toBe(400);
     }

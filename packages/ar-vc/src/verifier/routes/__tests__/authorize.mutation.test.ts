@@ -203,6 +203,8 @@ describe('vpAuthorizeRoute: the request', () => {
       request_id: 'g1:apac:1:vp_1',
       status_token: 'status-token',
       request_uri: 'https://verifier.example.com/vp/request/g1:apac:1:vp_1',
+      openid4vp_uri:
+        'openid4vp://?client_id=client-1&request_uri=https%3A%2F%2Fverifier.example.com%2Fvp%2Frequest%2Fg1%3Aapac%3A1%3Avp_1',
       nonce: 'nonce-1',
       expires_in: 300,
       authorization_request: {

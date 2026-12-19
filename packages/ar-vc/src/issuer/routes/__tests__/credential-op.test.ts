@@ -1471,7 +1471,6 @@ describe('end-user identity credential issuance (1C C6)', () => {
     const order = [
       first(core.checkGrant), // early check
       first(harness.nonceReserve),
-      first(core.recordReplayJti), // token burn
       first(core.reserveCredentialStatusSlot),
       last(core.checkGrant), // late check
       first(harness.signSDJWTIssuerRpc),
@@ -1758,7 +1757,7 @@ describe('end-user identity credential issuance (1C C6)', () => {
       }
     );
 
-    it('the token is spent once the slot was reserved: a retry with it is refused, and a new token is needed', async () => {
+    it('allows a subsequent request with the same short-lived end-user token after a transient check refusal (OID4VCI 1.0 / FAPI 2.0)', async () => {
       const { env } = setup();
       const token = await identityToken();
       core.checkGrant.mockResolvedValueOnce(match()).mockResolvedValueOnce({
@@ -1768,10 +1767,7 @@ describe('end-user identity credential issuance (1C C6)', () => {
       expect((await issue(env, { token })).status).toBe(400);
       core.checkGrant.mockResolvedValue(match());
       const again = await issue(env, { token });
-      expect(again.status).toBe(400);
-      // Lost at the token's single-use record, not at a check.
-      expect(await again.json()).toEqual({ error: 'invalid_credential_request' });
-      expect((await issue(env)).status).toBe(200);
+      expect(again.status).toBe(200);
     });
 
     it('a signing failure leaves the previous credential untouched (nothing is activated) and releases the slot', async () => {
@@ -1823,13 +1819,13 @@ describe('end-user identity credential issuance (1C C6)', () => {
     });
   });
 
-  it('a second credential request with the same token gets no second credential', async () => {
+  it('allows an additional credential request with the same end-user token when given a fresh nonce and DPoP proof (OID4VCI 1.0)', async () => {
     const { env } = setup();
     const token = await identityToken();
     expect((await issue(env, { token })).status).toBe(200);
     const again = await issue(env, { token });
-    expect(again.status).toBe(400);
-    expect(core.activate).toHaveBeenCalledTimes(1);
+    expect(again.status).toBe(200);
+    expect(core.activate).toHaveBeenCalledTimes(2);
   });
 
   it('records no custom claims or ids even when the claim set holds only some of the four', async () => {

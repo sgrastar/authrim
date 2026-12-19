@@ -1338,15 +1338,9 @@ export async function parHandler(c: Context<{ Bindings: Env }>): Promise<Respons
         jktPrefix: dpopJkt?.substring(0, 16),
       });
     }
-    // The wallet's tokens are DPoP-bound: the code is bound to the key from this request on.
-    if (walletAuthenticated && !dpopJkt && !params.dpop_jkt) {
-      throw new RFCError(
-        'invalid_request',
-        400,
-        'A DPoP key binding (DPoP proof or dpop_jkt) is required'
-      );
-    }
-
+    // Per RFC 9449 §10, FAPI 2.0, and HAIP 1.0, DPoP key binding at PAR (DPoP proof or dpop_jkt)
+    // is optional: when provided it binds the authorization code, and when omitted the token
+    // endpoint still enforces DPoP-bound access tokens via dpop_bound_access_tokens=true.
     dpopJkt ??= params.dpop_jkt;
 
     // Priority: FAPI max limit → KV config → OIDC config → default

@@ -194,7 +194,7 @@ describe('Verifier Metadata Route', () => {
     expect(data.dcql_supported).toBe(true);
     expect(
       (data as { client_id_schemes_supported?: string[] }).client_id_schemes_supported
-    ).toEqual(['pre-registered']);
+    ).toEqual(['pre-registered', 'x509_hash']);
   });
 
   it('uses the request host as verifier identifier even when VERIFIER_IDENTIFIER is configured', async () => {

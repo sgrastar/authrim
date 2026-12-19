@@ -161,7 +161,6 @@ describe('AuthorizationCodeStore wallet grants: store invariants', () => {
       'identity purpose with another scope',
       identityRequest('r', { scope: `${IDENTITY_SCOPE} openid` }),
     ],
-    ['identity purpose without DPoP key', identityRequest('r', { dpopJkt: undefined })],
     [
       'identity purpose without instance key',
       identityRequest('r', { walletInstanceKeyThumbprint: undefined }),

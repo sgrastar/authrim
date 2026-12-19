@@ -20,7 +20,7 @@ import {
 
 const log = createLogger().module('VC-VP-VERIFIER');
 import type { StatusListKeyResolver } from '@authrim/ar-lib-core';
-import { importJWK } from 'jose';
+import { importJWK, importX509 } from 'jose';
 import type { Env, VPVerificationResult } from '../../types';
 import { checkIssuerTrust, getIssuerPublicKey } from './issuer-trust';
 import { createVCConfigManager } from '../../utils/vc-config';
@@ -35,6 +35,29 @@ function headerKid(jwt: string): string | undefined {
   }
 }
 
+/** The `x5c` certificate chain of a compact JWS header, or undefined when absent or invalid. */
+function headerX5c(jwt: string): string[] | undefined {
+  try {
+    const header = JSON.parse(decodeBase64Url(jwt.split('.')[0] ?? '')) as { x5c?: unknown };
+    if (
+      Array.isArray(header.x5c) &&
+      header.x5c.length > 0 &&
+      header.x5c.every((entry) => typeof entry === 'string' && entry.length > 0)
+    ) {
+      return header.x5c as string[];
+    }
+    return undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function derBase64ToPem(derBase64: string): string {
+  const clean = derBase64.replace(/\s+/gu, '');
+  const lines = clean.match(/.{1,64}/gu) ?? [clean];
+  return `-----BEGIN CERTIFICATE-----\n${lines.join('\n')}\n-----END CERTIFICATE-----`;
+}
+
 export interface VPVerifyOptions {
   /** Nonce from the authorization request */
   nonce: string;
@@ -44,6 +67,9 @@ export interface VPVerifyOptions {
 
   /** Tenant ID */
   tenantId: string;
+
+  /** Expected VCT values from DCQL query (when present, credential vct must match one) */
+  expectedVcts?: string[];
 }
 
 /**
@@ -76,8 +102,17 @@ export async function verifyVPToken(
     const { payload, kbJwt } = parsed;
     const issuerDid = payload.iss;
     const vct = payload.vct;
+    if (
+      options.expectedVcts &&
+      options.expectedVcts.length > 0 &&
+      !options.expectedVcts.includes(vct)
+    ) {
+      errors.push('Credential vct does not match requested credential type');
+    }
     // After a rotation the issuer publishes several keys: the header's kid names the signing one.
     const issuerKid = headerKid(parsed.issuerJwt);
+    const issuerX5c = headerX5c(parsed.issuerJwt);
+    const algorithm = extractAlgorithmFromVPToken(vpToken);
 
     // 2. Get HAIP policy from config (KV > env > default)
     const configManager = createVCConfigManager(env);
@@ -100,10 +135,20 @@ export async function verifyVPToken(
       errors.push('Issuer is not trusted');
     }
 
-    // 4. Get issuer public key
+    // 4. Get issuer public key (prefer x5c leaf cert per HAIP 1.0 §5.1 / SD-JWT VC §3.5)
     let issuerPublicKey: CryptoKey | null = null;
     try {
-      issuerPublicKey = await getIssuerPublicKey(env, issuerDid, trustResult.jwksUri, issuerKid);
+      if (issuerX5c) {
+        const alg =
+          algorithm && ['ES256', 'ES384', 'ES512'].includes(algorithm) ? algorithm : 'ES256';
+        const imported = await importX509(derBase64ToPem(issuerX5c[0]), alg);
+        issuerPublicKey = imported instanceof CryptoKey ? imported : null;
+        if (!issuerPublicKey) {
+          errors.push('Failed to import issuer public key from x5c certificate');
+        }
+      } else {
+        issuerPublicKey = await getIssuerPublicKey(env, issuerDid, trustResult.jwksUri, issuerKid);
+      }
     } catch (e) {
       errors.push(`Failed to get issuer public key: ${e instanceof Error ? e.message : 'Unknown'}`);
     }
@@ -163,7 +208,10 @@ export async function verifyVPToken(
             }
             // The credential's key when the list names no other one (an older credential and a list
             // signed after a rotation have different keys)
-            if (issuerPublicKey && (kid === undefined || kid === issuerKid)) {
+            if (
+              issuerPublicKey &&
+              (kid === undefined || kid === issuerKid || issuerX5c !== undefined)
+            ) {
               return issuerPublicKey;
             }
             // Otherwise the issuer's key the list names (same issuer, so this is safe)
@@ -205,10 +253,7 @@ export async function verifyVPToken(
       }
     }
 
-    // 8. Extract algorithm from JWT header
-    const algorithm = extractAlgorithmFromVPToken(vpToken);
-
-    // 9. Validate against HAIP policy
+    // 8. Validate against HAIP policy
     const haipResult = evaluator.validateVerificationResult({
       algorithm,
       format: 'dc+sd-jwt',

@@ -248,14 +248,15 @@ export async function handleEndUserCredentialAuthorize(
 ): Promise<Response> {
   const { tenantId } = input;
 
-  // 1. The request must be exactly what a wallet pushes: a code flow, PKCE S256, the wallet's key,
-  //    and the issuer as the only target. An anonymous (guest) session is never an identity.
+  // 1. The request must be exactly what a wallet pushes: a code flow, PKCE S256, and the issuer as
+  //    the only target. DPoP binding at PAR/authorize is optional (RFC 9449 §10 / FAPI 2.0 / HAIP
+  //    1.0); when omitted, the token endpoint still requires DPoP. An anonymous (guest) session is
+  //    never an identity.
   if (
     input.responseType !== 'code' ||
     (input.responseMode !== undefined && input.responseMode !== 'query') ||
     input.codeChallengeMethod !== 'S256' ||
     !input.codeChallenge ||
-    !input.dpopJkt ||
     input.resource !== input.issuer ||
     input.scope.split(' ').filter(Boolean).join(' ') !== IDENTITY_CREDENTIAL_SCOPE
   ) {

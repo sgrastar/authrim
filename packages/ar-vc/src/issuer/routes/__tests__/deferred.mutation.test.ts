@@ -60,8 +60,8 @@ vi.mock('../../pre-authorized-gate', async () =>
 );
 
 const NOW_MS = 1_800_000_000_000;
-const AGE_VCT = 'https://authrim.com/credentials/age-verification/v1';
-const ADMIN_VCT = 'https://authrim.com/credentials/admin/v1';
+const AGE_VCT = 'urn:authrim:credentials:age-verification:v1';
+const ADMIN_VCT = 'urn:authrim:credentials:admin:v1';
 let env: Env;
 let sign: ReturnType<typeof vi.fn>;
 let keyManagerGet: ReturnType<typeof vi.fn>;
@@ -342,7 +342,7 @@ describe('vciNonceRoute', () => {
 });
 
 describe('deferredCredentialRoute: configuration and gate', () => {
-  const IDENTITY_VCT = 'https://authrim.com/credentials/identity/v1';
+  const IDENTITY_VCT = 'urn:authrim:credentials:identity:v1';
   const refused = { status: 400, body: { error: 'invalid_transaction_id' } };
 
   it('looks a row that records its configuration up by that id, and requires the token to match', async () => {
