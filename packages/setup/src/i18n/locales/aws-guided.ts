@@ -197,7 +197,9 @@ export const awsGuidedEn = {
   'awsGuided.blocked.timeout':
     'The setup waited too long for AWS (two hours). Check the AWS console, then run the same command.',
   'awsGuided.blocked.inputs':
-    'The saved plan no longer matches the settings or the source files. Use the same answers and the same source as before, or choose a new environment name.',
+    'The saved plan no longer matches the settings or the source files. Use the same answers and the same source as before, or choose a new environment name. If the only change is a fix to a setup script or to a template that was not deployed yet, run "node packages/ar-runtime-aws/scripts/setup-guided.mjs adopt-source --name <name>", then run the same command.',
+  'awsGuided.blocked.adoptionRefused':
+    'The source change cannot be taken into this environment: it touches more than the setup scripts and the templates that were not deployed yet (the differences are listed in the answer). Restore those files, or start with a new environment name.',
   'awsGuided.blocked.consoleBuild':
     'The console is not built. Run "pnpm --filter @authrim/ar-admin-console run build:node", then run the same command.',
   'awsGuided.blocked.loginUiBuild':
@@ -729,7 +731,9 @@ export const awsGuidedJa: Record<AwsGuidedKey, string> = {
   'awsGuided.blocked.timeout':
     'AWSの処理を待つ時間（2時間）を超えました。AWSの画面で状況を確かめてから、同じコマンドを実行してください。',
   'awsGuided.blocked.inputs':
-    '保存した計画が、今の設定またはソースと合いません。前と同じ答えと同じソースで実行するか、新しい環境名にしてください。',
+    '保存した計画が、今の設定またはソースと合いません。前と同じ答えと同じソースで実行するか、新しい環境名にしてください。変えたのが、セットアップのスクリプトか、まだ配備していないテンプレートの修正だけなら、「node packages/ar-runtime-aws/scripts/setup-guided.mjs adopt-source --name <環境名>」を実行してから、同じコマンドを実行してください。',
+  'awsGuided.blocked.adoptionRefused':
+    'このソースの変更は、この環境には取り込めません。セットアップのスクリプトと、まだ配備していないテンプレート以外にも差があります（差のある場所は、応答に並んでいます）。そのファイルを元に戻すか、新しい環境名で始めてください。',
   'awsGuided.blocked.consoleBuild':
     'コンソールがビルドされていません。「pnpm --filter @authrim/ar-admin-console run build:node」を実行してから、同じコマンドを実行してください。',
   'awsGuided.blocked.loginUiBuild':

@@ -115,7 +115,15 @@ export async function runWithSignals(run, { host = process, graceMs = INTERRUPT_
     // A local step killed by the same Ctrl+C (the terminal signals the whole process group) is
     // the interruption too; an ambiguous AWS outcome keeps its own code.
     if (interruption.requested && !error?.ambiguous) code = INTERRUPTED;
-    host.stdout.write(`${JSON.stringify({ status: 'blocked', code })}\n`);
+    // A refusal that names what differs (key paths only, never values) says so on the same line.
+    const differences =
+      code !== INTERRUPTED &&
+      error instanceof AwsSetupError &&
+      Array.isArray(error.differences) &&
+      error.differences.every((item) => typeof item === 'string')
+        ? { differences: error.differences }
+        : {};
+    host.stdout.write(`${JSON.stringify({ status: 'blocked', code, ...differences })}\n`);
     host.exitCode = 2;
   } finally {
     clearTimeout(timer);

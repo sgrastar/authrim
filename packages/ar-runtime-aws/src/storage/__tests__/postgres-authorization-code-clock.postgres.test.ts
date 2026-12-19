@@ -101,10 +101,12 @@ describe.skipIf(!databaseUrl)('a code whose settlement fails', () => {
         await abandonedCode(tables, tokenExpiresAtMs, 'at-one'),
         await abandonedCode(tables, tokenExpiresAtMs, 'at-two'),
       ];
-      // Both are due at the same time; the sweep takes them in hash order.
+      // Both are due at the same time; the sweep takes them in hash order. One value for the
+      // whole statement: clock_timestamp() moves between rows, and a millisecond apart the sweep
+      // would take them in that order instead.
       await tables.first.query(
         `UPDATE authrim_aws_authorization_codes
-            SET next_attempt_at_ms = floor(extract(epoch from clock_timestamp()) * 1000)::bigint - 1000`
+            SET next_attempt_at_ms = floor(extract(epoch from statement_timestamp()) * 1000)::bigint - 1000`
       );
       const [failing, healthy] = codes
         .map((code) => ({ code, hash: codeHash(code) }))

@@ -8,6 +8,7 @@ import { AwsSetupError, createAwsSetupCli } from './setup-aws-cli.mjs';
 import {
   assertSetupIdentity,
   executeSetupStack,
+  STACK_RETRY_LIMIT,
   validateSetupChanges,
 } from './setup-cloudformation.mjs';
 import {
@@ -395,6 +396,18 @@ test('lost create response adopts the same change set; failed stacks never auto 
       stack.StackStatus = 'CREATE_FAILED';
       return {};
     }
+    // The template's own failure: never sent again.
+    if (action === 'list-stack-resources')
+      return {
+        StackResourceSummaries: [
+          {
+            LogicalResourceId: 'Function',
+            ResourceStatus: 'CREATE_FAILED',
+            ResourceStatusReason:
+              'Resource handler returned message: "The role cannot be assumed" (HandlerErrorCode: InvalidRequest)',
+          },
+        ],
+      };
     throw new Error(`unexpected ${action}`);
   };
   const run = () =>
@@ -1292,6 +1305,197 @@ for (const [authBackend, adminProfile, adminConsole, engine] of [
       )
     );
   });
+
+function failingStack({ reasons, replacement = 'True' }) {
+  const calls = [];
+  const changes = new Map();
+  let stack;
+  let executions = 0;
+  const failed = () =>
+    Object.entries(reasons[Math.min(executions, reasons.length) - 1] ?? {}).map(
+      ([LogicalResourceId, ResourceStatusReason]) => ({
+        LogicalResourceId,
+        ResourceStatus: 'CREATE_FAILED',
+        ResourceStatusReason,
+      })
+    );
+  const aws = async (_service, action, input) => {
+    calls.push(action);
+    if (action === 'describe-stacks') {
+      if (!stack) throw new AwsSetupError('aws_setup_not_found');
+      return { Stacks: [stack] };
+    }
+    if (action === 'describe-change-set') {
+      const change = changes.get(input.ChangeSetName);
+      if (!change) throw new AwsSetupError('aws_setup_not_found');
+      return change;
+    }
+    if (action === 'validate-template') return {};
+    if (action === 'create-change-set') {
+      const update = input.ChangeSetType === 'UPDATE';
+      assert.equal(update, Boolean(stack));
+      stack ??= { StackId: 'stack-id', StackStatus: 'REVIEW_IN_PROGRESS' };
+      const id = `change-${changes.size + 1}`;
+      changes.set(input.ChangeSetName, {
+        ...input,
+        StackId: 'stack-id',
+        ChangeSetId: id,
+        Status: 'CREATE_COMPLETE',
+        ExecutionStatus: 'AVAILABLE',
+        Changes: [
+          update
+            ? {
+                ...addition,
+                ResourceChange: {
+                  ...addition.ResourceChange,
+                  Action: 'Modify',
+                  Replacement: replacement,
+                },
+              }
+            : addition,
+        ],
+      });
+      changes.set(id, changes.get(input.ChangeSetName));
+      return { StackId: 'stack-id', Id: id };
+    }
+    if (action === 'get-template') return { TemplateBody: body };
+    if (action === 'execute-change-set') {
+      executions += 1;
+      const change = changes.get(input.ChangeSetName);
+      const fails = executions <= reasons.length;
+      change.ExecutionStatus = fails ? 'EXECUTE_FAILED' : 'EXECUTE_COMPLETE';
+      stack.StackStatus = fails
+        ? executions === 1
+          ? 'CREATE_FAILED'
+          : 'UPDATE_FAILED'
+        : 'UPDATE_COMPLETE';
+      return {};
+    }
+    if (action === 'list-stack-resources') return { StackResourceSummaries: failed() };
+    throw new Error(`unexpected ${action}`);
+  };
+  const state = { operationId: uuid, stages: {} };
+  const run = () =>
+    executeSetupStack({
+      aws,
+      state,
+      stage: 'workload',
+      save: async () => {},
+      spec: { name: 'example-workload', disposition: 'create' },
+      body,
+      parameters: {},
+    });
+  const settle = async () => {
+    for (let turn = 0; turn < 30; turn += 1) {
+      const result = await run();
+      if (result.status !== 'inProgress') return result;
+    }
+    throw new Error('did not settle');
+  };
+  return { calls, state, settle, executions: () => executions, changes };
+}
+const SERVICE_FAILURE =
+  'Resource handler returned message: "Internal error reported from downstream service during operation \'The request has failed due to a temporary failure of the server. (Service: CloudFront, Status Code: 503, Request ID: null)\'." (RequestToken: example, HandlerErrorCode: ServiceInternalError)';
+
+test('a stack AWS failed on its own side is sent again with the same template, and completes', async () => {
+  const fake = failingStack({ reasons: [{ Function: SERVICE_FAILURE }] });
+  const result = await fake.settle();
+  assert.equal(result.status, 'complete');
+  assert.equal(fake.executions(), 2);
+  const record = fake.state.stages.workload;
+  assert.equal(record.retries, 1);
+  assert.equal(record.changeSetType, 'UPDATE');
+  assert.deepEqual(record.replaceable, ['Function']);
+  // Two change sets with different names and tokens; the second is an update of the same stack.
+  const sets = [...new Set(fake.changes.values())];
+  assert.equal(sets.length, 2);
+  assert.notEqual(sets[0].ChangeSetName, sets[1].ChangeSetName);
+  assert.notEqual(sets[0].ClientToken, sets[1].ClientToken);
+  assert.deepEqual(
+    sets.map((item) => item.ChangeSetType),
+    ['CREATE', 'UPDATE']
+  );
+  assert.equal(sets[1].TemplateBody, body);
+  assert.ok(fake.calls.every((action) => !/delete|rollback/u.test(action)));
+});
+
+test('retries of a failed stack are bounded, and only a transient failure is retried', async () => {
+  // Fails every time: the first send plus STACK_RETRY_LIMIT retries, then a person decides.
+  const always = failingStack({
+    reasons: Array.from({ length: 10 }, () => ({ Function: SERVICE_FAILURE })),
+  });
+  await assert.rejects(always.settle(), /change_set_execution_failed/u);
+  assert.equal(always.executions(), 1 + STACK_RETRY_LIMIT);
+  assert.equal(always.state.stages.workload.retries, STACK_RETRY_LIMIT);
+  await assert.rejects(always.settle(), /change_set_execution_failed/u);
+  assert.equal(always.executions(), 1 + STACK_RETRY_LIMIT);
+
+  // The template's own failure, alone or beside a transient one: not sent again.
+  for (const reasons of [
+    [
+      {
+        Function:
+          'Resource handler returned message: "Invalid request" (HandlerErrorCode: InvalidRequest)',
+      },
+    ],
+    [{ Function: SERVICE_FAILURE, Other: 'Value at Runtime failed to satisfy constraint' }],
+    // Only cancelled resources, with nothing that names a transient failure.
+    [{ Function: 'Resource creation cancelled' }],
+    [{}],
+  ]) {
+    const fake = failingStack({ reasons });
+    await assert.rejects(fake.settle(), /change_set_execution_failed/u);
+    assert.equal(fake.executions(), 1);
+    assert.equal(fake.state.stages.workload.retries, undefined);
+  }
+
+  // A cancelled neighbour of a transient failure is retried with it.
+  const cancelled = failingStack({
+    reasons: [{ Function: SERVICE_FAILURE, Other: 'Resource creation cancelled' }],
+  });
+  await cancelled.settle().catch(() => {});
+  assert.deepEqual(cancelled.state.stages.workload.replaceable, ['Function', 'Other']);
+
+  // On the retry, replacement is accepted only as CloudFormation words re-creating a failed
+  // resource; a conditional replacement is still refused.
+  const conditional = failingStack({
+    reasons: [{ Function: SERVICE_FAILURE }],
+    replacement: 'Conditional',
+  });
+  await assert.rejects(conditional.settle(), /destructive_or_unknown_change/u);
+  assert.equal(conditional.executions(), 1);
+});
+
+test('a retrying record is never restarted with new inputs', async () => {
+  const aws = async () => {
+    throw new AwsSetupError('aws_setup_not_found');
+  };
+  await assert.rejects(
+    executeSetupStack({
+      aws,
+      state: {
+        operationId: uuid,
+        stages: {
+          workload: {
+            status: 'preparing',
+            inputHash: 'f'.repeat(64),
+            changeSetName: 'authrim-workload-old',
+            requestId: 'old',
+            changeSetType: 'UPDATE',
+            stackId: 'stack-id',
+            retries: 1,
+          },
+        },
+      },
+      stage: 'workload',
+      save: async () => {},
+      spec: { name: 'example-workload', disposition: 'create' },
+      body,
+      parameters: {},
+    }),
+    /stage_inputs_changed/u
+  );
+});
 
 test('a stage that was refused before any change set existed restarts with new inputs', async () => {
   const created = [];

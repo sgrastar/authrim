@@ -35,6 +35,13 @@
  *                 (default clients; users only in a new environment, and never narrowed after)
  *   status        --name <n>                                   where the environment is (and
  *                                                              `adminEmail` once a link is issued)
+ *   adopt-source  --name <n>                                   local only, no AWS request: pins
+ *                                                              the checkout's source in the plans
+ *                                                              when only the source digest and
+ *                                                              templates no stage used changed;
+ *                                                              any other difference is refused
+ *                                                              with `differences` (key paths,
+ *                                                              setup-guided-adopt-source.mjs)
  *
  * The public hosts (console, issuer, login: setup-guided-hosts.mjs) are chosen once at configure
  * and are permanent: a re-run with other hosts is refused, and an environment configured before
@@ -88,6 +95,7 @@ import {
   normalizeGuidedAnswers,
 } from './setup-guided-environment.mjs';
 import { createOperatorSession } from './setup-operator-session.mjs';
+import { adoptGuidedSource } from './setup-guided-adopt-source.mjs';
 import { interruptibleDependencies, runWithSignals } from './setup-guided-interrupt.mjs';
 import {
   aliasRecords,
@@ -163,6 +171,7 @@ const COMMANDS = {
   'close-admin': ['name', ...MFA],
   finalize: ['name', 'writes', ...MFA],
   status: ['name', ...MFA],
+  'adopt-source': ['name'],
 };
 
 function parseArguments(args) {
@@ -1056,6 +1065,15 @@ const commands = {
         : {}),
       ...(remote ? { remote } : {}),
     };
+  },
+
+  async 'adopt-source'({ options, root, home, dependencies }) {
+    const { paths } = await loadEnvironment(home, options.name);
+    return withGuidedLock(paths, dependencies, async () => ({
+      status: 'adopt-source',
+      name: options.name,
+      ...(await adoptGuidedSource({ paths, root, dependencies })),
+    }));
   },
 };
 
