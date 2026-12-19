@@ -290,10 +290,16 @@ describe('credentialRoute: token and request parameters', () => {
 
   it.each([
     [
-      'a credential identifier',
+      'a credential identifier combined with credential_configuration_id',
       { ...defaultBody, credential_identifier: 'x' },
       'invalid_credential_request',
-      'credential_identifier is not supported; use credential_configuration_id',
+      'credential_identifier is invalid or combined with credential_configuration_id',
+    ],
+    [
+      'an unknown credential identifier',
+      { credential_identifier: 'x', proofs: defaultBody.proofs },
+      'unknown_credential_identifier',
+      undefined,
     ],
     [
       'no configuration id',

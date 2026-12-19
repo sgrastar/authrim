@@ -133,6 +133,9 @@ export const HAIP_DRAFT_06: HaipPolicy = {
  */
 export const HAIP_FINAL_1_0: HaipPolicy = {
   ...HAIP_DRAFT_06,
+  // HAIP 1.0 Final permits credentials without a status claim; when a status claim is present,
+  // the verifier still unconditionally fetches and validates it.
+  requireStatusCheck: false,
   allowedClientIdSchemes: ['x509_hash'],
   requireTrustChain: true,
 };

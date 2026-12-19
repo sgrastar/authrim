@@ -5,7 +5,7 @@ import type { HaipLoginRequest } from '../haip-login-protocol';
 
 export const ISSUER = 'https://idp.example.com';
 export const HOST = 'idp.example.com';
-export const VCT = 'https://authrim.com/credentials/admin/v1';
+export const VCT = 'urn:authrim:credentials:admin:v1';
 export const NOW = 1_800_000_000;
 export const NOW_MS = NOW * 1000;
 

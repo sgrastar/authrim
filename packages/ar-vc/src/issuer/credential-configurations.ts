@@ -56,7 +56,7 @@ const DAY_SECONDS = 86_400;
 const CONFIGURATIONS: readonly CredentialConfigurationDefinition[] = [
   {
     id: 'AuthrimIdentityCredential',
-    vct: 'https://authrim.com/credentials/identity/v1',
+    vct: 'urn:authrim:credentials:identity:v1',
     scope: 'authrim_identity_credential',
     subjectKind: 'end_user',
     // The default level only: the tenant's `minimumKeyStorage` decides what is accepted
@@ -107,7 +107,7 @@ const CONFIGURATIONS: readonly CredentialConfigurationDefinition[] = [
   },
   {
     id: 'AuthrimAgeVerification',
-    vct: 'https://authrim.com/credentials/age-verification/v1',
+    vct: 'urn:authrim:credentials:age-verification:v1',
     scope: 'authrim_age_verification',
     subjectKind: 'end_user',
     selectivelyDisclosableClaims: ['age_over_18', 'age_over_21'],
@@ -131,7 +131,7 @@ const CONFIGURATIONS: readonly CredentialConfigurationDefinition[] = [
   },
   {
     id: ADMIN_CREDENTIAL_CONFIGURATION_ID,
-    vct: 'https://authrim.com/credentials/admin/v1',
+    vct: 'urn:authrim:credentials:admin:v1',
     scope: 'authrim_admin_credential',
     subjectKind: 'admin',
     haipKeyAttestation: { requiredKeyStorage: 'iso_18045_high' },

@@ -177,13 +177,13 @@ export async function handleAdminCredentialAuthorize(
 ): Promise<Response> {
   const { tenantId } = input;
 
-  // The request must be exactly what a wallet pushes: a code flow, PKCE S256, the wallet's key.
+  // The request must be what a wallet pushes: a code flow and PKCE S256 (DPoP binding at PAR is
+  // optional per RFC 9449 §10 / FAPI 2.0 / HAIP 1.0; the token endpoint still enforces DPoP).
   if (
     input.responseType !== 'code' ||
     (input.responseMode !== undefined && input.responseMode !== 'query') ||
     input.codeChallengeMethod !== 'S256' ||
     !input.codeChallenge ||
-    !input.dpopJkt ||
     !input.resource
   ) {
     return deny(c, input, 'invalid_request');

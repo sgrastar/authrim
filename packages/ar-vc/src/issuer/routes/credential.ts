@@ -203,13 +203,14 @@ export async function credentialRoute(c: Context<{ Bindings: Env }>): Promise<Re
     // Verify access token: a Bearer token of the pre-authorized Authorization Server, or a
     // DPoP-bound token of the Authrim OP (HAIP). The two never satisfy each other's path.
     const authHeader = c.req.header('Authorization');
-    const isOpPath = authHeader?.startsWith('DPoP ') === true;
+    // RFC 9110 §11.1 / RFC 9449 §7.1: HTTP auth scheme names (DPoP) are case-insensitive.
+    const dpopToken = authHeader?.match(/^DPoP (.+)$/iu)?.[1] ?? null;
+    const isOpPath = dpopToken !== null;
     const bearerToken = extractBearerToken(authHeader);
-    if (bearerToken === null && !isOpPath) {
+    const accessToken = dpopToken ?? bearerToken;
+    if (accessToken === null) {
       return invalidTokenError(c);
     }
-
-    const accessToken = isOpPath ? authHeader!.substring(5) : bearerToken!;
 
     let opToken: Extract<OpTokenResult, { valid: true }> | undefined;
     let tokenResult: TokenValidationResult;
@@ -304,13 +305,22 @@ export async function credentialRoute(c: Context<{ Bindings: Env }>): Promise<Re
     }
 
     // No credential_identifiers are issued (the token response carries no authorization_details).
+    // Per OID4VCI 1.0 §8.3.1.2, an unrecognized credential_identifier returns
+    // `unknown_credential_identifier` (mutually exclusive with credential_configuration_id).
     if (body.credential_identifier !== undefined) {
-      return vciError(
-        c,
-        400,
-        'invalid_credential_request',
-        'credential_identifier is not supported; use credential_configuration_id'
-      );
+      if (
+        body.credential_configuration_id !== undefined ||
+        typeof body.credential_identifier !== 'string' ||
+        body.credential_identifier.trim() === ''
+      ) {
+        return vciError(
+          c,
+          400,
+          'invalid_credential_request',
+          'credential_identifier is invalid or combined with credential_configuration_id'
+        );
+      }
+      return vciError(c, 400, 'unknown_credential_identifier');
     }
     if (typeof body.credential_configuration_id !== 'string') {
       return vciError(
@@ -569,9 +579,11 @@ export async function credentialRoute(c: Context<{ Bindings: Env }>): Promise<Re
         return refuse(() => vciError(c, 400, 'invalid_credential_request'));
       }
       issuance = { stub: offerStore, offerId, tenantId, accessTokenJti: tokenResult.jti };
-    } else if (opToken) {
-      // Kept until the token expires; a failed issuance burns the token, and the wallet signs in
-      // again for a new one.
+    } else if (opToken && isAdminCredential) {
+      // Kept until the token expires; a failed issuance burns the admin token, and the wallet signs
+      // in again for a new one. End-user identity credential grants allow additional requests on
+      // the same short-lived DPoP-bound token (OID4VCI 1.0 / FAPI 2.0), with single-use c_nonce,
+      // single-use DPoP proof jti, and live eligibility/claims checks enforced on every call.
       const outcome = await recordReplayJti(c.env as unknown as CoreEnv, {
         tenantId,
         shardKey: opToken.jti,

@@ -271,7 +271,7 @@ describe('credentialRoute: success', () => {
       {
         tenantId: 'tenant-1',
         userId: 'user-1',
-        credentialType: 'https://authrim.com/credentials/age-verification/v1',
+        credentialType: 'urn:authrim:credentials:age-verification:v1',
         format: 'dc+sd-jwt',
         holderBinding: HOLDER,
         expiresAt: NOW + 365 * 86400,
@@ -293,7 +293,7 @@ describe('credentialRoute: success', () => {
     expect(claims).toEqual({ age_over_18: true });
     expect(issuer).toBe(ISSUER);
     expect(options).toEqual({
-      vct: 'https://authrim.com/credentials/age-verification/v1',
+      vct: 'urn:authrim:credentials:age-verification:v1',
       selectiveDisclosureClaims: ['age_over_18', 'age_over_21'],
       holderBinding: HOLDER,
       expiresAt: NOW + 365 * 86400,

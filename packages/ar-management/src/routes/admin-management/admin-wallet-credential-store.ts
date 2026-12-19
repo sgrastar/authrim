@@ -8,7 +8,7 @@
 import type { CredentialStatus, DatabaseAdapter } from '@authrim/ar-lib-core';
 import { AdminSecondFactorRepository, transitionCredentialStatus } from '@authrim/ar-lib-core';
 
-export const ADMIN_CREDENTIAL_TYPE = 'https://authrim.com/credentials/admin/v1';
+export const ADMIN_CREDENTIAL_TYPE = 'urn:authrim:credentials:admin:v1';
 
 /** Statuses a revocation may start from. */
 export const REVOCABLE_STATUSES: CredentialStatus[] = ['pending', 'active', 'suspended'];

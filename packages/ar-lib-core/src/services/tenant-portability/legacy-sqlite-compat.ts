@@ -78,7 +78,7 @@ export const SQLITE_COLUMNS_ADDED_LATER: readonly AddedColumnGroup[] = [
 ];
 
 /** Administrator credentials are what migrations 010 and 011 mark a status list for. */
-export const ADMIN_CREDENTIAL_TYPE = 'https://authrim.com/credentials/admin/v1';
+export const ADMIN_CREDENTIAL_TYPE = 'urn:authrim:credentials:admin:v1';
 
 export type LegacySchemaEra = 'legacy' | 'current' | 'partial';
 

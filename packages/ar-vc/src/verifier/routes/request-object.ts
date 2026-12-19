@@ -38,6 +38,35 @@ export async function vpRequestObjectRoute(c: Context<{ Bindings: Env }>): Promi
 
     c.header('Cache-Control', 'no-store');
     c.header('Pragma', 'no-cache');
+
+    if (request.signedRequestObject) {
+      let token = request.signedRequestObject;
+      // OID4VP 1.0 §5.10: POST request_uri_method may supply wallet_nonce, which must be echoed
+      // inside the signed Request Object JWT.
+      if (c.req.method === 'POST' && request.requestObjectPayload) {
+        const formData: Record<string, unknown> = await c.req.parseBody().catch(() => ({}));
+        const walletNonce =
+          typeof formData['wallet_nonce'] === 'string' && formData['wallet_nonce'].length > 0
+            ? formData['wallet_nonce']
+            : undefined;
+        if (walletNonce) {
+          const km = c.env.KEY_MANAGER.get(
+            c.env.KEY_MANAGER.idFromName(`${tenantId}-v3`)
+          ) as unknown as {
+            signHaipLoginRequestRpc(payload: Record<string, unknown>): Promise<{ token: string }>;
+          };
+          const reSigned = await km.signHaipLoginRequestRpc({
+            ...request.requestObjectPayload,
+            wallet_nonce: walletNonce,
+          });
+          token = reSigned.token;
+        }
+      }
+      return c.text(token, 200, {
+        'Content-Type': 'application/oauth-authz-req+jwt',
+      });
+    }
+
     return c.json({
       response_type: 'vp_token',
       client_id: request.clientId,

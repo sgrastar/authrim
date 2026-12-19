@@ -66,7 +66,7 @@ describe('credential status transitions', () => {
     'refuses to %s an admin credential, which has its own routes',
     async (action) => {
       mocks.queryOne.mockResolvedValueOnce({
-        credential_type: 'https://authrim.com/credentials/admin/v1',
+        credential_type: 'urn:authrim:credentials:admin:v1',
       });
 
       const response = await call(action);

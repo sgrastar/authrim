@@ -2546,6 +2546,23 @@ async function handleAuthorizationCodeGrant(
     return oauthError(c, 'invalid_client', 'Invalid Authorization header format', 401);
   }
 
+  // Extract client_id from OAuth-Client-Attestation header (draft-ietf-oauth-attestation-based-client-auth)
+  // when client_id is omitted from the form body. Full signature, x5c, allowlist, and PoP
+  // verification happens in authenticateTokenWallet() below.
+  if (!client_id) {
+    const clientAttestationHeader = c.req.header('OAuth-Client-Attestation');
+    if (clientAttestationHeader) {
+      try {
+        const attestationPayload = parseToken(clientAttestationHeader);
+        if (typeof attestationPayload.sub === 'string' && attestationPayload.sub.length > 0) {
+          client_id = attestationPayload.sub;
+        }
+      } catch {
+        return oauthError(c, 'invalid_client', 'Client authentication failed', 401);
+      }
+    }
+  }
+
   // Validate grant_type
   const grantTypeValidation = validateGrantType(grant_type);
   if (!grantTypeValidation.valid) {
@@ -3232,7 +3249,7 @@ async function handleAuthorizationCodeGrant(
   if (
     walletClient &&
     (redirect_uri === DIRECT_AUTH_GRANT_REDIRECT_URI ||
-      !authCodeData.dpopJkt ||
+      !dpopJkt ||
       !walletScopeAllowed(authCodeData.scope) ||
       !acceptedWalletGrant)
   ) {
@@ -3331,7 +3348,7 @@ async function handleAuthorizationCodeGrant(
       code: {
         userId: authCodeData.sub,
         scope: authCodeData.scope,
-        dpopJkt: authCodeData.dpopJkt,
+        dpopJkt: authCodeData.dpopJkt ?? dpopJkt,
       },
       privateKey: grantKeyResult.value.privateKey,
       keyId: grantKeyResult.value.kid,
@@ -5031,6 +5048,23 @@ async function handleRefreshTokenGrant(
   } else if (basicAuth.error === 'malformed_credentials' || basicAuth.error === 'decode_error') {
     // Basic auth was attempted but malformed
     return oauthError(c, 'invalid_client', 'Invalid Authorization header format', 401);
+  }
+
+  // Extract client_id from OAuth-Client-Attestation header (draft-ietf-oauth-attestation-based-client-auth)
+  // when client_id is omitted from the form body. Full signature, x5c, allowlist, and PoP
+  // verification happens in authenticateTokenWallet() below.
+  if (!client_id) {
+    const clientAttestationHeader = c.req.header('OAuth-Client-Attestation');
+    if (clientAttestationHeader) {
+      try {
+        const attestationPayload = parseToken(clientAttestationHeader);
+        if (typeof attestationPayload.sub === 'string' && attestationPayload.sub.length > 0) {
+          client_id = attestationPayload.sub;
+        }
+      } catch {
+        return oauthError(c, 'invalid_client', 'Client authentication failed', 401);
+      }
+    }
   }
 
   // Validate refresh_token parameter
@@ -8470,6 +8504,23 @@ async function handleTokenExchangeGrant(
     return oauthError(c, 'invalid_client', 'Invalid Authorization header format', 401);
   }
 
+  // Extract client_id from OAuth-Client-Attestation header (draft-ietf-oauth-attestation-based-client-auth)
+  // when client_id is omitted from the form body. Full signature, x5c, allowlist, and PoP
+  // verification happens in authenticateTokenWallet() below.
+  if (!client_id) {
+    const clientAttestationHeader = c.req.header('OAuth-Client-Attestation');
+    if (clientAttestationHeader) {
+      try {
+        const attestationPayload = parseToken(clientAttestationHeader);
+        if (typeof attestationPayload.sub === 'string' && attestationPayload.sub.length > 0) {
+          client_id = attestationPayload.sub;
+        }
+      } catch {
+        return oauthError(c, 'invalid_client', 'Client authentication failed', 401);
+      }
+    }
+  }
+
   // Validate client_id
   const clientIdValidation = validateClientId(client_id);
   if (!clientIdValidation.valid) {
@@ -11079,6 +11130,23 @@ async function handleClientCredentialsGrant(
   } else if (basicAuth.error === 'malformed_credentials' || basicAuth.error === 'decode_error') {
     // Basic auth was attempted but malformed
     return oauthError(c, 'invalid_client', 'Invalid Authorization header format', 401);
+  }
+
+  // Extract client_id from OAuth-Client-Attestation header (draft-ietf-oauth-attestation-based-client-auth)
+  // when client_id is omitted from the form body. Full signature, x5c, allowlist, and PoP
+  // verification happens in authenticateTokenWallet() below.
+  if (!client_id) {
+    const clientAttestationHeader = c.req.header('OAuth-Client-Attestation');
+    if (clientAttestationHeader) {
+      try {
+        const attestationPayload = parseToken(clientAttestationHeader);
+        if (typeof attestationPayload.sub === 'string' && attestationPayload.sub.length > 0) {
+          client_id = attestationPayload.sub;
+        }
+      } catch {
+        return oauthError(c, 'invalid_client', 'Client authentication failed', 401);
+      }
+    }
   }
 
   // Validate client_id

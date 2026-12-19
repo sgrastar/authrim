@@ -21,6 +21,7 @@ export type VciTokenErrorCode =
 export type VciCredentialErrorCode =
   | 'invalid_credential_request'
   | 'unknown_credential_configuration'
+  | 'unknown_credential_identifier'
   | 'invalid_proof'
   | 'invalid_nonce'
   | 'server_error';

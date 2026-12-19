@@ -56,6 +56,10 @@ interface VPRequestRow {
   error_description: string | null;
   created_at: number;
   expires_at: number;
+  signed_request_object: string | null;
+  request_object_payload_json: string | null;
+  encryption_private_jwk_json: string | null;
+  encryption_key_id: string | null;
 }
 
 export type ReserveVPResponseResult =
@@ -90,6 +94,14 @@ function requestFromRow(row: VPRequestRow): VPRequestState {
     dcqlQuery: parseJsonObject(row.dcql_query_json) as VPRequestState['dcqlQuery'],
     responseUri: row.response_uri,
     responseMode: row.response_mode,
+    signedRequestObject: row.signed_request_object ?? undefined,
+    requestObjectPayload: parseJsonObject(row.request_object_payload_json ?? null) as
+      | Record<string, unknown>
+      | undefined,
+    encryptionPrivateJwk: parseJsonObject(row.encryption_private_jwk_json ?? null) as
+      | Record<string, unknown>
+      | undefined,
+    encryptionKeyId: row.encryption_key_id ?? undefined,
     status: row.status,
     verifiedClaimNames: row.verified_claim_names_json
       ? (JSON.parse(row.verified_claim_names_json) as string[])
@@ -162,8 +174,29 @@ export class VPRequestStoreV2 extends DurableObject<Env> {
     initializeCredentialStoreSchema(this.ctx.storage, VP_INITIAL_SCHEMA, VP_PRIMARY_KEY_MIGRATION, [
       'vp_requests',
     ]);
+    this.ensureHaipColumns();
     this.admin.initialize();
     this.haipLogin.initialize();
+  }
+
+  private ensureHaipColumns(): void {
+    const existing = new Set(
+      this.ctx.storage.sql
+        .exec<{ name: string }>('PRAGMA table_info(vp_requests)')
+        .toArray()
+        .map((col) => col.name)
+    );
+    const additions: Array<[string, string]> = [
+      ['signed_request_object', 'TEXT'],
+      ['request_object_payload_json', 'TEXT'],
+      ['encryption_private_jwk_json', 'TEXT'],
+      ['encryption_key_id', 'TEXT'],
+    ];
+    for (const [name, type] of additions) {
+      if (!existing.has(name)) {
+        this.ctx.storage.sql.exec(`ALTER TABLE vp_requests ADD COLUMN ${name} ${type}`);
+      }
+    }
   }
 
   // ---- Administrator presentations (second factor of an admin step-up) ----
@@ -367,8 +400,9 @@ export class VPRequestStoreV2 extends DurableObject<Env> {
         verification_flow_version_id,
         verification_mapping_version_id, verification_mapping_snapshot_hash,
         maximum_attribute_age_seconds, nonce, status_token_hash, presentation_definition_json,
-        dcql_query_json, response_uri, response_mode, status, created_at, expires_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
+        dcql_query_json, response_uri, response_mode, status, created_at, expires_at,
+        signed_request_object, request_object_payload_json, encryption_private_jwk_json, encryption_key_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?)`,
       id,
       tenantId,
       required(input.clientId, 'client_id'),
@@ -386,7 +420,11 @@ export class VPRequestStoreV2 extends DurableObject<Env> {
       required(input.responseUri, 'response_uri'),
       input.responseMode,
       input.createdAt,
-      input.expiresAt
+      input.expiresAt,
+      input.signedRequestObject ?? null,
+      input.requestObjectPayload ? JSON.stringify(input.requestObjectPayload) : null,
+      input.encryptionPrivateJwk ? JSON.stringify(input.encryptionPrivateJwk) : null,
+      input.encryptionKeyId ?? null
     );
     this.scheduleAlarm(input.expiresAt);
     return this.getRequestRequired(id, tenantId);
