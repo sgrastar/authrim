@@ -1136,6 +1136,7 @@ components:
       type: object
       required:
         - client_id_scheme
+        - dcql_query
       properties:
         tenant_id:
           type: string

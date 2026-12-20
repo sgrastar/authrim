@@ -364,10 +364,10 @@ export async function buildIssuerCrlDer(
   const loadedCa = await loadIssuingCa(env, now);
   if (!loadedCa || 'error' in loadedCa) return null;
   const { ca } = loadedCa;
-  // Deterministic 1-hour publication window and strictly monotonic CRL number (RFC 5280 §5.2.3).
+  // Deterministic 1-hour publication window (clamped to CA notBefore) and strictly monotonic CRL number (RFC 5280 §5.2.3).
   const windowMs = 3_600_000;
   const windowIndex = Math.floor(now / windowMs);
-  const thisUpdateMs = windowIndex * windowMs;
+  const thisUpdateMs = Math.max(windowIndex * windowMs, ca.certificate.notBefore.getTime());
   return buildEmptyCrl(
     {
       issuerNameDer: ca.certificate.subjectName,

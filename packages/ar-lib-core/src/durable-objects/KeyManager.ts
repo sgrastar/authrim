@@ -459,6 +459,30 @@ function isHaipLoginDcqlQuery(value: unknown): boolean {
       }
     }
   }
+  if (credential.format === 'mso_mdoc' && Array.isArray(claims)) {
+    const elemNamespaces = new Map<string, Set<string>>();
+    const pairs: Array<[string, string]> = [];
+    for (const c of claims) {
+      const path = (c as { path: [string, string] }).path;
+      pairs.push([path[0], path[1]]);
+      let nsSet = elemNamespaces.get(path[1]);
+      if (!nsSet) {
+        nsSet = new Set<string>();
+        elemNamespaces.set(path[1], nsSet);
+      }
+      nsSet.add(path[0]);
+    }
+    const flattenedKeys = new Set<string>();
+    const seenPairs = new Set<string>();
+    for (const [ns, elem] of pairs) {
+      const pairKey = `${ns}\0${elem}`;
+      if (seenPairs.has(pairKey)) continue;
+      seenPairs.add(pairKey);
+      const flatKey = (elemNamespaces.get(elem)?.size ?? 0) > 1 ? `${ns}.${elem}` : elem;
+      if (flattenedKeys.has(flatKey)) return false;
+      flattenedKeys.add(flatKey);
+    }
+  }
   if (claimSets !== undefined) {
     // Only mso_mdoc verifies claim_sets in verifyVPToken; reject claim_sets for other formats.
     if (credential.format !== 'mso_mdoc') return false;

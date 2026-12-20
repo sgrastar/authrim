@@ -875,7 +875,23 @@ async function verifyMdocPresentation(
     errors.push('Status check required by HAIP policy but credential has no status claim');
   }
 
-  const haipResult = evaluator.validateVerificationResult({
+  // Core credential policy checks (affect `verified`)
+  const corePolicyResult = evaluator.validateVerificationResult({
+    algorithm: 'ES256',
+    format: 'mso_mdoc',
+    holderBindingVerified: true,
+    issuerTrusted,
+    statusValid,
+    trustChainVerified,
+  });
+  if (!corePolicyResult.valid) {
+    for (const err of corePolicyResult.errors) {
+      if (!errors.includes(err)) errors.push(err);
+    }
+  }
+
+  // Full HAIP flow compliance (also checks signed request object and client_id_scheme)
+  const fullHaipResult = evaluator.validateVerificationResult({
     algorithm: 'ES256',
     format: 'mso_mdoc',
     holderBindingVerified: true,
@@ -887,11 +903,6 @@ async function verifyMdocPresentation(
       : {}),
     ...(options.clientIdScheme !== undefined ? { clientIdScheme: options.clientIdScheme } : {}),
   });
-  if (!haipResult.valid) {
-    for (const err of haipResult.errors) {
-      if (!errors.includes(err)) errors.push(err);
-    }
-  }
 
   return {
     verified: statusValid && errors.length === 0,
@@ -901,7 +912,7 @@ async function verifyMdocPresentation(
     format: 'mso_mdoc',
     disclosedClaims: reportedClaims,
     errors,
-    warnings: haipResult.warnings,
-    haipCompliant: haipResult.haipCompliant && errors.length === 0,
+    warnings: fullHaipResult.warnings,
+    haipCompliant: fullHaipResult.haipCompliant && errors.length === 0,
   };
 }

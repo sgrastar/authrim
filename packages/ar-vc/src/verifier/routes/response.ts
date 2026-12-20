@@ -88,6 +88,12 @@ export function extractRequestedMdocClaims(
   if (!dcqlQuery || typeof dcqlQuery !== 'object') return { ok: true };
   const creds = dcqlQuery.credentials;
   if (!Array.isArray(creds)) return { ok: true };
+  // Reject unsupported claim_sets on non-mdoc credentials consistently across pre-registered and x509_hash.
+  for (const c of creds) {
+    if (c && typeof c === 'object' && c.format !== 'mso_mdoc' && c.claim_sets !== undefined) {
+      return { ok: false, error: 'DCQL claim_sets is only supported for mso_mdoc credentials' };
+    }
+  }
   const hasMdoc = creds.some((c) => c && typeof c === 'object' && c.format === 'mso_mdoc');
   if (!hasMdoc) return { ok: true };
   if (creds.length !== 1) {
@@ -167,6 +173,31 @@ export function extractRequestedMdocClaims(
       elementIdentifier: claim.path[1],
       ...(claim.values !== undefined ? { values: claim.values } : {}),
     });
+  }
+  // Reject queries whose flattened claim names collide (e.g. ['a','x'], ['b','x'], ['c','a.x']).
+  const elemNamespaces = new Map<string, Set<string>>();
+  for (const c of claims) {
+    let nsSet = elemNamespaces.get(c.elementIdentifier);
+    if (!nsSet) {
+      nsSet = new Set<string>();
+      elemNamespaces.set(c.elementIdentifier, nsSet);
+    }
+    nsSet.add(c.namespace);
+  }
+  const flattenedKeys = new Set<string>();
+  const seenPairs = new Set<string>();
+  for (const c of claims) {
+    const pairKey = `${c.namespace}\0${c.elementIdentifier}`;
+    if (seenPairs.has(pairKey)) continue;
+    seenPairs.add(pairKey);
+    const flatKey =
+      (elemNamespaces.get(c.elementIdentifier)?.size ?? 0) > 1
+        ? `${c.namespace}.${c.elementIdentifier}`
+        : c.elementIdentifier;
+    if (flattenedKeys.has(flatKey)) {
+      return { ok: false, error: 'Ambiguous mso_mdoc DCQL claim names after namespace flattening' };
+    }
+    flattenedKeys.add(flatKey);
   }
   let claimSets: string[][] | undefined;
   if (cred.claim_sets !== undefined) {
