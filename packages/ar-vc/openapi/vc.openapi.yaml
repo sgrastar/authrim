@@ -1036,122 +1036,130 @@ components:
             - ES384
             - ES512
     VPAuthorizeRequest:
+      description: >-
+        VP authorization initiation request. Supports either `pre-registered` with `direct_post`
+        (requiring `client_id`) or HAIP `x509_hash` with `direct_post.jwt` (signed JAR request
+        object with an ephemeral encryption key).
+      oneOf:
+        - $ref: '#/components/schemas/VPAuthorizePreRegisteredRequest'
+        - $ref: '#/components/schemas/VPAuthorizeX509HashRequest'
+    VPAuthorizeDCQLQuery:
       type: object
+      description: >-
+        Digital Credentials Query Language (OpenID4VP 1.0) query. Currently supports a single
+        credential query (`credentials` maxItems: 1). For `mso_mdoc`, `meta.doctype_value` is
+        required, `claims` entries use `[namespace, elementIdentifier]` paths with optional `id`
+        and scalar `values` arrays, and `claim_sets` is an array of claim-ID arrays (`string[][]`).
+      required:
+        - credentials
+      properties:
+        credentials:
+          type: array
+          minItems: 1
+          maxItems: 1
+          items:
+            type: object
+            required:
+              - id
+              - format
+            properties:
+              id:
+                type: string
+              format:
+                type: string
+                enum:
+                  - dc+sd-jwt
+                  - mso_mdoc
+              meta:
+                type: object
+              claims:
+                type: array
+                minItems: 1
+                items:
+                  type: object
+                  required:
+                    - path
+                  properties:
+                    id:
+                      type: string
+                    path:
+                      type: array
+                      minItems: 1
+                      items:
+                        type: string
+                    values:
+                      type: array
+                      minItems: 1
+                      items:
+                        oneOf:
+                          - type: string
+                          - type: number
+                          - type: boolean
+              claim_sets:
+                type: array
+                minItems: 1
+                items:
+                  type: array
+                  minItems: 1
+                  items:
+                    type: string
+    VPAuthorizePreRegisteredRequest:
+      type: object
+      required:
+        - client_id
       properties:
         tenant_id:
           type: string
           example: tenant_123
         client_id:
           type: string
-          description: RP client identifier. Required for `pre-registered`; omitted or derived for `x509_hash`.
           example: client_123
         client_id_scheme:
           type: string
           enum:
             - pre-registered
-            - x509_hash
           default: pre-registered
-          example: x509_hash
         response_mode:
           type: string
           enum:
             - direct_post
+          default: direct_post
+        presentation_definition:
+          type: object
+          description: Presentation Exchange definition requested from the wallet.
+        dcql_query:
+          $ref: '#/components/schemas/VPAuthorizeDCQLQuery'
+        user_id:
+          type: string
+          example: user_123
+    VPAuthorizeX509HashRequest:
+      type: object
+      required:
+        - client_id_scheme
+      properties:
+        tenant_id:
+          type: string
+          example: tenant_123
+        client_id_scheme:
+          type: string
+          enum:
+            - x509_hash
+        response_mode:
+          type: string
+          enum:
             - direct_post.jwt
-          description: Defaults to `direct_post.jwt` for `x509_hash`, `direct_post` otherwise.
-          example: direct_post.jwt
+          default: direct_post.jwt
         request_uri_method:
           type: string
           enum:
             - get
             - post
           description: Optional OpenID4VP 1.0 `request_uri_method` hint for the wallet URI.
-          example: post
-        presentation_definition:
-          type: object
-          description: Presentation Exchange definition requested from the wallet.
         dcql_query:
-          type: object
-          description: >-
-            Digital Credentials Query Language (OpenID4VP 1.0) query. For `mso_mdoc`,
-            `credentials[].claims` entries use `[namespace, elementIdentifier]` paths with optional
-            `id` and scalar `values` arrays, and `credentials[].claim_sets` is an array of claim-ID
-            arrays (`string[][]`).
-          properties:
-            credentials:
-              type: array
-              minItems: 1
-              items:
-                type: object
-                required:
-                  - id
-                  - format
-                properties:
-                  id:
-                    type: string
-                  format:
-                    type: string
-                    enum:
-                      - dc+sd-jwt
-                      - mso_mdoc
-                  meta:
-                    type: object
-                  claims:
-                    type: array
-                    minItems: 1
-                    items:
-                      type: object
-                      required:
-                        - path
-                      properties:
-                        id:
-                          type: string
-                        path:
-                          type: array
-                          minItems: 1
-                          items:
-                            type: string
-                        values:
-                          type: array
-                          minItems: 1
-                          items:
-                            oneOf:
-                              - type: string
-                              - type: number
-                              - type: boolean
-                  claim_sets:
-                    type: array
-                    minItems: 1
-                    items:
-                      type: array
-                      minItems: 1
-                      items:
-                        type: string
+          $ref: '#/components/schemas/VPAuthorizeDCQLQuery'
         user_id:
           type: string
           example: user_123
-      example:
-        client_id_scheme: x509_hash
-        response_mode: direct_post.jwt
-        dcql_query:
-          credentials:
-            - id: mdl
-              format: mso_mdoc
-              meta:
-                doctype_value: org.iso.18013.5.1.mDL
-              claims:
-                - id: c_family
-                  path:
-                    - org.iso.18013.5.1
-                    - family_name
-                - id: c_age
-                  path:
-                    - org.iso.18013.5.1
-                    - age_over_18
-                  values:
-                    - true
-              claim_sets:
-                - - c_family
-                - - c_age
     VPAuthorizationRequestObject:
       type: object
       required:

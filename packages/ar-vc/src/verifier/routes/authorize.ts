@@ -140,7 +140,10 @@ export async function vpAuthorizeRoute(c: Context<{ Bindings: Env }>): Promise<R
 
     const responseMode: 'direct_post' | 'direct_post.jwt' =
       body.response_mode ?? (clientIdScheme === 'x509_hash' ? 'direct_post.jwt' : 'direct_post');
-    if (responseMode !== 'direct_post' && responseMode !== 'direct_post.jwt') {
+    if (
+      (clientIdScheme === 'x509_hash' && responseMode !== 'direct_post.jwt') ||
+      (clientIdScheme === 'pre-registered' && responseMode !== 'direct_post')
+    ) {
       return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_VALUE);
     }
 

@@ -16,6 +16,7 @@ import {
   base64ToBytes,
   HaipPolicyEvaluator,
   getHaipPolicy,
+  type HaipClientIdScheme,
   getCredentialStatusValue,
   TSL_STATUS_SUSPENDED,
   resolveAuthCorePersistenceAdapterFromEnv,
@@ -96,6 +97,12 @@ export interface VPVerifyOptions {
 
   /** Optional DCQL claim_sets alternatives for mso_mdoc */
   requestedMdocClaimSets?: string[][];
+
+  /** Whether the authorization request was sent as a signed JAR request object */
+  usedRequestObject?: boolean;
+
+  /** OpenID4VP client_id_scheme used for the authorization request */
+  clientIdScheme?: HaipClientIdScheme;
 }
 
 /**
@@ -775,6 +782,20 @@ async function verifyMdocPresentation(
       return true;
     };
 
+    const elementNamespaces = new Map<string, Set<string>>();
+    for (const req of options.requestedMdocClaims) {
+      let nsSet = elementNamespaces.get(req.elementIdentifier);
+      if (!nsSet) {
+        nsSet = new Set<string>();
+        elementNamespaces.set(req.elementIdentifier, nsSet);
+      }
+      nsSet.add(req.namespace);
+    }
+    const claimKey = (req: { namespace: string; elementIdentifier: string }): string =>
+      (elementNamespaces.get(req.elementIdentifier)?.size ?? 0) > 1
+        ? `${req.namespace}.${req.elementIdentifier}`
+        : req.elementIdentifier;
+
     const satisfiedClaims: Record<string, unknown> = {};
     if (options.requestedMdocClaimSets && options.requestedMdocClaimSets.length > 0) {
       const byId = new Map<
@@ -797,8 +818,7 @@ async function verifyMdocPresentation(
         for (const id of matchedSet) {
           const req = byId.get(id);
           if (req) {
-            satisfiedClaims[req.elementIdentifier] =
-              doc.namespaces[req.namespace]?.[req.elementIdentifier];
+            satisfiedClaims[claimKey(req)] = doc.namespaces[req.namespace]?.[req.elementIdentifier];
           }
         }
       }
@@ -809,8 +829,7 @@ async function verifyMdocPresentation(
             `Missing or mismatched requested mdoc claim: ${req.namespace}.${req.elementIdentifier}`
           );
         } else {
-          satisfiedClaims[req.elementIdentifier] =
-            doc.namespaces[req.namespace]?.[req.elementIdentifier];
+          satisfiedClaims[claimKey(req)] = doc.namespaces[req.namespace]?.[req.elementIdentifier];
         }
       }
     }
@@ -863,6 +882,10 @@ async function verifyMdocPresentation(
     issuerTrusted,
     statusValid,
     trustChainVerified,
+    ...(options.usedRequestObject !== undefined
+      ? { usedRequestObject: options.usedRequestObject }
+      : {}),
+    ...(options.clientIdScheme !== undefined ? { clientIdScheme: options.clientIdScheme } : {}),
   });
   if (!haipResult.valid) {
     for (const err of haipResult.errors) {

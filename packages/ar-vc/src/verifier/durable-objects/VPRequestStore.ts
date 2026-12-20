@@ -125,8 +125,31 @@ export function extractRequestedClaimNames(row: VPRequestRow): Set<string> {
     | undefined;
   for (const credential of dcql?.credentials ?? []) {
     const isMdoc = credential.format === 'mso_mdoc';
-    for (const claim of credential.claims ?? []) {
-      add(isMdoc ? claim.path?.[1] : claim.path?.[0]);
+    if (isMdoc) {
+      const elementNamespaces = new Map<string, Set<string>>();
+      for (const claim of credential.claims ?? []) {
+        const ns = claim.path?.[0];
+        const elem = claim.path?.[1];
+        if (typeof ns === 'string' && typeof elem === 'string') {
+          let nsSet = elementNamespaces.get(elem);
+          if (!nsSet) {
+            nsSet = new Set<string>();
+            elementNamespaces.set(elem, nsSet);
+          }
+          nsSet.add(ns);
+        }
+      }
+      for (const claim of credential.claims ?? []) {
+        const ns = claim.path?.[0];
+        const elem = claim.path?.[1];
+        if (typeof ns === 'string' && typeof elem === 'string') {
+          add((elementNamespaces.get(elem)?.size ?? 0) > 1 ? `${ns}.${elem}` : elem);
+        }
+      }
+    } else {
+      for (const claim of credential.claims ?? []) {
+        add(claim.path?.[0]);
+      }
     }
   }
   const definition = parseJsonObject(row.presentation_definition_json) as
