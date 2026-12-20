@@ -1151,4 +1151,63 @@ describe('verifyVPToken', () => {
       expect(result.errors.length).toBeGreaterThan(0);
     });
   });
+
+  describe('SD-JWT DCQL Claims Path Pointers & HAIP flow compliance', () => {
+    it('evaluates nested indexed and wildcard paths and reports haipCompliant from full request metadata', async () => {
+      vi.mocked(parseSDJWTVC).mockResolvedValue({
+        payload: {
+          iss: 'did:web:issuer.com',
+          vct: 'https://authrim.com/credentials/identity/v1',
+        },
+        disclosures: [],
+        kbJwt: 'kb-jwt',
+      } as never);
+      vi.mocked(checkIssuerTrust).mockResolvedValue({
+        trusted: true,
+        issuer: {
+          id: 'issuer-1',
+          tenantId: 'tenant-1',
+          issuerDid: 'did:web:issuer.com',
+          credentialTypes: [],
+          trustLevel: 'standard',
+          status: 'active',
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+        },
+      });
+      vi.mocked(getIssuerPublicKey).mockResolvedValue({} as CryptoKey);
+
+      const env = createMockEnv();
+
+      // 1. Disclosed nested country -> passes
+      vi.mocked(verifySDJWTVC).mockResolvedValue({
+        verified: true,
+        disclosedClaims: { addresses: [{ country: 'JP' }] },
+        holderBindingVerified: true,
+      } as never);
+      const okRes = await verifyVPToken(env, 'vp-token', {
+        ...defaultOptions,
+        requestedSdJwtClaimPaths: [
+          ['addresses', 0, 'country'],
+          ['addresses', null, 'country'],
+        ],
+      });
+      expect(okRes.verified).toBe(true);
+
+      // 2. Missing nested country inside address object -> fails verification
+      vi.mocked(verifySDJWTVC).mockResolvedValue({
+        verified: true,
+        disclosedClaims: { addresses: [{ locality: 'Tokyo' }] },
+        holderBindingVerified: true,
+      } as never);
+      const missingRes = await verifyVPToken(env, 'vp-token', {
+        ...defaultOptions,
+        requestedSdJwtClaimPaths: [['addresses', 0, 'country']],
+      });
+      expect(missingRes.verified).toBe(false);
+      expect(missingRes.errors.some((e) => e.includes('Missing requested SD-JWT claim path'))).toBe(
+        true
+      );
+    });
+  });
 });

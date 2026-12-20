@@ -751,19 +751,33 @@ export function reconstructArrayFromDisclosures(
   const disclosureMap = disclosures instanceof Map ? disclosures : buildDisclosureMap(disclosures);
 
   for (const element of arr) {
+    let resolved: unknown;
+    let hasElement = true;
     if (isArrayDisclosureMarker(element)) {
       const hash = element['...'];
       const matchingDisclosure = disclosureMap.get(hash);
 
       if (matchingDisclosure) {
-        result.push(matchingDisclosure.claimValue);
+        resolved = matchingDisclosure.claimValue;
       } else {
         // Element not disclosed - skip it
         undisclosedCount++;
+        hasElement = false;
       }
     } else {
-      result.push(element);
+      resolved = element;
     }
+    if (!hasElement) continue;
+    if (resolved && typeof resolved === 'object' && !Array.isArray(resolved)) {
+      const nested = processNestedDisclosures(resolved as Record<string, unknown>, disclosureMap);
+      resolved = nested.result;
+      undisclosedCount += nested.undisclosedCount;
+    } else if (Array.isArray(resolved)) {
+      const nested = reconstructArrayFromDisclosures(resolved, disclosureMap);
+      resolved = nested.result;
+      undisclosedCount += nested.undisclosedCount;
+    }
+    result.push(resolved);
   }
 
   return { result, undisclosedCount };

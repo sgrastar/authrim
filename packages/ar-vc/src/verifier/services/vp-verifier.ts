@@ -304,8 +304,8 @@ export async function verifyVPToken(
       }
     }
 
-    // 8. Validate against HAIP policy
-    const haipResult = evaluator.validateVerificationResult({
+    // 8. Validate against HAIP policy (core checks affect `verified`; full-flow checks set `haipCompliant`)
+    const corePolicyResult = evaluator.validateVerificationResult({
       algorithm,
       format: 'dc+sd-jwt',
       holderBindingVerified,
@@ -313,10 +313,23 @@ export async function verifyVPToken(
       statusValid,
     });
 
-    if (!haipResult.valid) {
-      errors.push(...haipResult.errors);
+    if (!corePolicyResult.valid) {
+      errors.push(...corePolicyResult.errors);
     }
-    warnings.push(...haipResult.warnings);
+    warnings.push(...corePolicyResult.warnings);
+
+    const fullHaipResult =
+      options.usedRequestObject !== undefined || options.clientIdScheme !== undefined
+        ? evaluator.validateVerificationResult({
+            algorithm,
+            format: 'dc+sd-jwt',
+            holderBindingVerified,
+            issuerTrusted,
+            statusValid,
+            usedRequestObject: options.usedRequestObject,
+            clientIdScheme: options.clientIdScheme,
+          })
+        : corePolicyResult;
 
     // 10. Build result
     const verified = signatureValid && errors.length === 0;
@@ -336,7 +349,7 @@ export async function verifyVPToken(
       statusFreshUntil: statusInfo ? statusCheckedAt + 5 * 60 * 1000 : statusCheckedAt,
       errors,
       warnings,
-      haipCompliant: haipResult.haipCompliant,
+      haipCompliant: fullHaipResult.haipCompliant && errors.length === 0,
     };
   } catch (error) {
     log.error('VP token verification failed', {}, error as Error);

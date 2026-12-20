@@ -179,12 +179,16 @@ export function extractRequestedMdocClaims(
         if (
           !Array.isArray(cl.path) ||
           cl.path.length === 0 ||
-          !cl.path.every(
-            (seg) =>
-              (typeof seg === 'string' && seg.length > 0) ||
-              (typeof seg === 'number' && Number.isSafeInteger(seg) && seg >= 0) ||
-              seg === null
-          )
+          typeof cl.path[0] !== 'string' ||
+          cl.path[0].length === 0 ||
+          !cl.path
+            .slice(1)
+            .every(
+              (seg) =>
+                (typeof seg === 'string' && seg.length > 0) ||
+                (typeof seg === 'number' && Number.isSafeInteger(seg) && seg >= 0) ||
+                seg === null
+            )
         ) {
           return { ok: false, error: 'Malformed dc+sd-jwt DCQL claim path' };
         }

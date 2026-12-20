@@ -426,11 +426,13 @@ describe('CBOR + COSE + ISO 18013-5 mso_mdoc', () => {
       return derTag(0x30, tbs, sigAlg, derBitString(derSig));
     };
 
-    const dsPair = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, [
+    const dsPair = (await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, [
       'sign',
       'verify',
-    ]);
-    const dsSpki = new Uint8Array(await crypto.subtle.exportKey('spki', dsPair.publicKey));
+    ])) as CryptoKeyPair;
+    const dsSpki = new Uint8Array(
+      (await crypto.subtle.exportKey('spki', dsPair.publicKey)) as ArrayBuffer
+    );
 
     for (const cfg of [
       {
@@ -446,12 +448,14 @@ describe('CBOR + COSE + ISO 18013-5 mso_mdoc', () => {
         coordBytes: 66,
       },
     ]) {
-      const caPair = await crypto.subtle.generateKey(
+      const caPair = (await crypto.subtle.generateKey(
         { name: 'ECDSA', namedCurve: cfg.curve },
         true,
         ['sign', 'verify']
+      )) as CryptoKeyPair;
+      const caSpki = new Uint8Array(
+        (await crypto.subtle.exportKey('spki', caPair.publicKey)) as ArrayBuffer
       );
-      const caSpki = new Uint8Array(await crypto.subtle.exportKey('spki', caPair.publicKey));
       const caDer = await buildMixedCert({
         subjectCn: `${cfg.curve} IACA`,
         issuerCn: `${cfg.curve} IACA`,
@@ -555,7 +559,7 @@ describe('CWT Status List & Identifier List verification', () => {
         ]),
       ],
     ]);
-    const protectedHeaders = new Map<unknown, unknown>([[COSE_HEADER_ALG, COSE_ALG_ES256]]);
+    const protectedHeaders = new Map<number, unknown>([[COSE_HEADER_ALG, COSE_ALG_ES256]]);
     if (includeX5chain) {
       protectedHeaders.set(COSE_HEADER_X5CHAIN, signer.certDer);
     }
@@ -645,7 +649,7 @@ describe('CWT Status List & Identifier List verification', () => {
       claims: Map<unknown, unknown>,
       signer: typeof credSigner
     ): Promise<Uint8Array> => {
-      const protectedHeaders = new Map<unknown, unknown>([
+      const protectedHeaders = new Map<number, unknown>([
         [COSE_HEADER_ALG, COSE_ALG_ES256],
         [COSE_HEADER_X5CHAIN, signer.certDer],
       ]);

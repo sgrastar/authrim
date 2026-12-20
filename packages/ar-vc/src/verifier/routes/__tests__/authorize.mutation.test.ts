@@ -175,6 +175,8 @@ describe('vpAuthorizeRoute: the request', () => {
       { credentials: [{ id: 'bad id!', format: 'dc+sd-jwt' }] },
       { credentials: [{ id: 'pid', format: 'dc+sd-jwt', claims: {} }] },
       { credentials: [{ id: 'pid', format: 'dc+sd-jwt', claims: [] }] },
+      { credentials: [{ id: 'pid', format: 'dc+sd-jwt', claims: [{ path: [0, 'country'] }] }] },
+      { credentials: [{ id: 'pid', format: 'dc+sd-jwt', claims: [{ path: [null] }] }] },
       {
         credentials: [
           {
