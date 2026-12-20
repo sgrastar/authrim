@@ -599,8 +599,7 @@ async function verifyMdocPresentation(
     };
     if (chainDer.length === 0) return empty;
     try {
-      const certs = chainDer.map((der) => parseCertificate(der, { profile: 'mdoc' }));
-      const leaf = certs[0]!;
+      const leaf = parseCertificate(chainDer[0]!, { profile: 'mdoc' });
       // Leaf Document Signer must be an end-entity signing certificate; when EKU is present,
       // it must authorize ISO 18013-5 mDL Document Signing (1.0.18013.5.1.2).
       if (leaf.isCA || !leaf.digitalSignature) {
@@ -612,28 +611,8 @@ async function verifyMdocPresentation(
       ) {
         return empty;
       }
-
-      for (let i = 0; i < certs.length; i++) {
-        const cert = certs[i]!;
-        if (now < cert.notBefore || now > cert.notAfter) {
-          return empty;
-        }
-        const parent = certs[i + 1];
-        if (parent) {
-          if (!parent.isCA || !parent.keyCertSign) {
-            return empty;
-          }
-          if (!bytesEqual(cert.issuerName, parent.subjectName)) {
-            return empty;
-          }
-          // `i` is the count of intermediate CA certs strictly below `parent` (certs[1..i]).
-          if (parent.pathLength !== undefined && i > parent.pathLength) {
-            return empty;
-          }
-          if (!(await verifyCertificateSignature(cert, parent.publicPoint))) {
-            return empty;
-          }
-        }
+      if (now < leaf.notBefore || now > leaf.notAfter) {
+        return empty;
       }
 
       const leafHosts = new Set<string>([
@@ -642,10 +621,10 @@ async function verifyMdocPresentation(
       ]);
       const matchedAnchors = new Set<string>();
 
-      // Collect ALL valid anchor matches at any position in the validated chain (so e.g.
-      // `[DS, issuingCA, rootCA]` still matches a pinned `issuingCA` at index 1).
-      for (let k = 0; k < certs.length; k++) {
-        const certAtK = certs[k]!;
+      const checkAnchorsAt = async (
+        certAtK: ReturnType<typeof parseCertificate>,
+        k: number
+      ): Promise<void> => {
         for (const { cert: anchor, fingerprint } of pinnedAnchorCerts) {
           if (now < anchor.notBefore || now > anchor.notAfter) continue;
           if (bytesEqual(certAtK.der, anchor.der)) {
@@ -670,6 +649,27 @@ async function verifyMdocPresentation(
             matchedAnchors.add(caFp);
           }
         }
+      };
+
+      // Validate incrementally from leaf upwards so an already-matched pinned anchor is not
+      // invalidated by an expired or unsupported certificate higher up in the supplied chain.
+      await checkAnchorsAt(leaf, 0);
+      let prevCert = leaf;
+      for (let k = 1; k < chainDer.length; k++) {
+        let certAtK: ReturnType<typeof parseCertificate>;
+        try {
+          certAtK = parseCertificate(chainDer[k]!, { profile: 'mdoc' });
+        } catch {
+          break;
+        }
+        if (now < certAtK.notBefore || now > certAtK.notAfter) break;
+        if (!certAtK.isCA || !certAtK.keyCertSign) break;
+        if (!bytesEqual(prevCert.issuerName, certAtK.subjectName)) break;
+        // `k - 1` is the count of intermediate CA certs strictly below `certAtK` (certs[1..k-1]).
+        if (certAtK.pathLength !== undefined && k - 1 > certAtK.pathLength) break;
+        if (!(await verifyCertificateSignature(prevCert, certAtK.publicPoint))) break;
+        await checkAnchorsAt(certAtK, k);
+        prevCert = certAtK;
       }
 
       if (matchedAnchors.size > 0) {

@@ -106,8 +106,12 @@ export function extractRequestedMdocClaims(
   if (!cred || typeof cred !== 'object') {
     return { ok: false, error: 'Malformed mso_mdoc DCQL credential query' };
   }
-  if (typeof cred.id !== 'string' || cred.id.length === 0) {
-    return { ok: false, error: 'mso_mdoc DCQL credential query requires a non-empty id' };
+  const dcqlIdPattern = /^[A-Za-z0-9_-]+$/u;
+  if (typeof cred.id !== 'string' || !dcqlIdPattern.test(cred.id)) {
+    return {
+      ok: false,
+      error: 'mso_mdoc DCQL credential query requires a valid id ([A-Za-z0-9_-]+)',
+    };
   }
   if (typeof cred.meta?.doctype_value !== 'string' || cred.meta.doctype_value.length === 0) {
     return { ok: false, error: 'mso_mdoc DCQL credential query requires meta.doctype_value' };
@@ -131,7 +135,7 @@ export function extractRequestedMdocClaims(
   let allClaimsHaveIds = true;
   const isPermittedDcqlScalar = (v: unknown): boolean =>
     typeof v === 'string' ||
-    (typeof v === 'number' && Number.isFinite(v)) ||
+    (typeof v === 'number' && Number.isInteger(v)) ||
     typeof v === 'boolean';
   for (const claim of cred.claims) {
     if (!claim || typeof claim !== 'object') {
@@ -151,7 +155,7 @@ export function extractRequestedMdocClaims(
       };
     }
     if (claim.id !== undefined) {
-      if (typeof claim.id !== 'string' || claim.id.length === 0) {
+      if (typeof claim.id !== 'string' || !dcqlIdPattern.test(claim.id)) {
         return { ok: false, error: 'Malformed DCQL claim ID for mso_mdoc' };
       }
       if (claimIds.has(claim.id)) {

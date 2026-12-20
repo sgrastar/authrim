@@ -419,9 +419,10 @@ function isHaipLoginDcqlQuery(value: unknown): boolean {
   const claims = credential.claims;
   const claimSets = credential.claim_sets;
   if (claims !== undefined && (!Array.isArray(claims) || claims.length === 0)) return false;
+  const dcqlIdPattern = /^[A-Za-z0-9_-]+$/u;
   const isPermittedDcqlScalar = (v: unknown): boolean =>
     typeof v === 'string' ||
-    (typeof v === 'number' && Number.isFinite(v)) ||
+    (typeof v === 'number' && Number.isInteger(v)) ||
     typeof v === 'boolean';
   const claimIds = new Set<string>();
   let allClaimsHaveIds = true;
@@ -430,7 +431,7 @@ function isHaipLoginDcqlQuery(value: unknown): boolean {
       if (typeof c !== 'object' || c === null) return false;
       const claimObj = c as { id?: unknown; path?: unknown; values?: unknown };
       if (claimObj.id !== undefined) {
-        if (typeof claimObj.id !== 'string' || claimObj.id.length === 0) return false;
+        if (typeof claimObj.id !== 'string' || !dcqlIdPattern.test(claimObj.id)) return false;
         if (claimIds.has(claimObj.id)) return false;
         claimIds.add(claimObj.id);
       } else {
@@ -511,7 +512,7 @@ function isHaipLoginDcqlQuery(value: unknown): boolean {
       meta.doctype_value.length > 0);
   return (
     typeof credential.id === 'string' &&
-    credential.id.length > 0 &&
+    dcqlIdPattern.test(credential.id) &&
     formatValid &&
     (authorities === undefined ||
       (Array.isArray(authorities) &&
