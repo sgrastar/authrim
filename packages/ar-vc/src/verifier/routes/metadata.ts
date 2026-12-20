@@ -30,8 +30,8 @@ export async function verifierMetadataRoute(c: Context<{ Bindings: Env }>): Prom
       },
     },
 
-    // Supported client ID schemes
-    client_id_schemes_supported: ['pre-registered'],
+    // Supported client ID schemes (OID4VP 1.0 Final / HAIP 1.0)
+    client_id_schemes_supported: ['pre-registered', 'x509_hash'],
 
     // Response types
     response_types_supported: ['vp_token'],

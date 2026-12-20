@@ -199,7 +199,7 @@ async function seal() {
     );
 }
 
-const ADMIN = 'https://authrim.com/credentials/admin/v1';
+const ADMIN = 'urn:authrim:credentials:admin:v1';
 const text = (value: string) => ['text', value];
 const listPolicy: SqliteDatasetInspectionPolicy = {
   dataset: { ...policy.dataset, id: 'core.status_lists', module: 'credentials' },

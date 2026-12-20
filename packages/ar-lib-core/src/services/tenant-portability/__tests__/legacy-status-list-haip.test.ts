@@ -85,7 +85,7 @@ const oldCredential = (id: string, list: string, type: string) =>
     status_list_internal_id: text('i-' + list),
     credential_type: text(type),
   });
-const ADMIN = 'https://authrim.com/credentials/admin/v1';
+const ADMIN = 'urn:authrim:credentials:admin:v1';
 const lists = () =>
   db.prepare('SELECT id, haip_signing_required AS haip FROM status_lists ORDER BY id').all();
 

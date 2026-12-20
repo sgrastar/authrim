@@ -218,7 +218,6 @@ function assertValidWalletGrantFields(request: StoreCodeRequest): void {
       subjectType !== 'end_user' ||
       authorizationServer !== 'default' ||
       request.scope !== IDENTITY_CREDENTIAL_SCOPE ||
-      !isNonEmptyString(request.dpopJkt) ||
       !isNonEmptyString(request.walletInstanceKeyThumbprint) ||
       !isNonEmptyString(request.claimsDigest) ||
       !Number.isSafeInteger(request.claimsDigestKeyGeneration) ||

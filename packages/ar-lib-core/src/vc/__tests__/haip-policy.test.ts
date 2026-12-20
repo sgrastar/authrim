@@ -57,6 +57,7 @@ describe('HAIP Policy', () => {
 
       expect(policy.allowedClientIdSchemes).toEqual(['x509_hash']);
       expect(policy.requireTrustChain).toBe(true);
+      expect(policy.requireStatusCheck).toBe(false);
       expect(policy.requireDirectPost).toBe(true);
       expect(policy.requireRequestObject).toBe(true);
       // The rest is the draft's baseline.
@@ -64,10 +65,12 @@ describe('HAIP Policy', () => {
         ...policy,
         allowedClientIdSchemes: undefined,
         requireTrustChain: undefined,
+        requireStatusCheck: undefined,
       }).toEqual({
         ...HAIP_DRAFT_06,
         allowedClientIdSchemes: undefined,
         requireTrustChain: undefined,
+        requireStatusCheck: undefined,
       });
       // The draft is unchanged.
       expect(HAIP_DRAFT_06.allowedClientIdSchemes).toContain('did');

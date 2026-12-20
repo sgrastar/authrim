@@ -324,7 +324,7 @@ describe('Issuer Metadata Route', () => {
     }
 
     const ageCred = data.credential_configurations_supported.AuthrimAgeVerification;
-    expect(ageCred.vct).toBe('https://authrim.com/credentials/age-verification/v1');
+    expect(ageCred.vct).toBe('urn:authrim:credentials:age-verification:v1');
     expect(ageCred.credential_metadata.claims).toContainEqual(
       expect.objectContaining({ path: ['age_over_18'], mandatory: true })
     );
@@ -701,7 +701,7 @@ describe('Credential Route', () => {
         header: vi.fn().mockReturnValue('Bearer invalid-token'),
         json: vi.fn().mockResolvedValue({
           format: 'dc+sd-jwt',
-          vct: 'https://authrim.com/credentials/age-verification/v1',
+          vct: 'urn:authrim:credentials:age-verification:v1',
         }),
       },
     });
@@ -725,7 +725,7 @@ describe('Credential Route', () => {
     [
       'a credential_identifier (none are issued)',
       { credential_identifier: 'credential-1', proofs: { jwt: ['proof.jwt'] } },
-      'invalid_credential_request',
+      'unknown_credential_identifier',
     ],
     [
       'a missing credential_configuration_id',
@@ -952,7 +952,7 @@ describe('Credential Route', () => {
       expect.objectContaining({
         tenantId: 'tenant-1',
         userId: 'user-123',
-        credentialType: 'https://authrim.com/credentials/age-verification/v1',
+        credentialType: 'urn:authrim:credentials:age-verification:v1',
         format: 'dc+sd-jwt',
         holderBinding: { kty: 'EC', crv: 'P-256', x: 'holder-x', y: 'holder-y' },
       })
@@ -987,7 +987,7 @@ describe('Deferred Credential Route', () => {
       userId: 'user-123',
       tenantId: 'tenant-1',
       credentialConfigurationId: 'AuthrimAgeVerification',
-      vct: 'https://authrim.com/credentials/age-verification/v1',
+      vct: 'urn:authrim:credentials:age-verification:v1',
       claims: {},
     });
   });
@@ -1073,7 +1073,7 @@ describe('Deferred Credential Route', () => {
       id: 'tx-123',
       tenant_id: 'tenant-1',
       user_id: 'user-123',
-      credential_type: 'https://authrim.com/credentials/age-verification/v1',
+      credential_type: 'urn:authrim:credentials:age-verification:v1',
       format: 'dc+sd-jwt',
       claims: 'pending', // Not valid JSON = not ready
       status: 'deferred',
@@ -1102,7 +1102,7 @@ describe('Deferred Credential Route', () => {
       id: 'tx-123',
       tenant_id: 'tenant-1',
       user_id: 'user-123',
-      credential_type: 'https://authrim.com/credentials/age-verification/v1',
+      credential_type: 'urn:authrim:credentials:age-verification:v1',
       format: 'dc+sd-jwt',
       claims: JSON.stringify({
         given_name: 'John',

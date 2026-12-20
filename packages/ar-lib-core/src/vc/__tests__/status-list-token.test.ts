@@ -134,11 +134,22 @@ describe('Token Status List reading', () => {
     ['a missing status_list', { payload: { status_list: undefined } }, 'status_list'],
     ['a non-string lst', { payload: { status_list: { bits: 2, lst: 1 } } }, 'status_list'],
     ['a different issuer', { payload: { iss: 'https://evil.example.net' } }, 'issuer'],
-    ['a missing issuer', { payload: { iss: undefined } }, 'issuer'],
+    ['an empty issuer', { payload: { iss: '' } }, 'issuer'],
     ['an expired token', { payload: { exp: NOW_S - 10 } }, 'expired'],
   ])('rejects %s', async (_label, overrides, message) => {
     serve(await token(overrides));
     await expect(getCredentialStatusValue(URI, 0, options)).rejects.toThrow(message);
+  });
+
+  it('accepts a status list token omitting optional iss when expectedIssuer matches sub origin', async () => {
+    serve(await token({ payload: { iss: undefined } }));
+    await expect(getCredentialStatusValue(URI, 0, options)).resolves.toBe(0);
+  });
+
+  it('rejects a status list token omitting iss when expectedIssuer is not provided', async () => {
+    serve(await token({ payload: { iss: undefined } }));
+    const { expectedIssuer: _unused, ...withoutExpectedIssuer } = options;
+    await expect(getCredentialStatusValue(URI, 0, withoutExpectedIssuer)).rejects.toThrow('issuer');
   });
 
   it('rejects a gzip-compressed list (unknown compression for this format)', async () => {

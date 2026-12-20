@@ -534,22 +534,46 @@ async function parseTokenStatusListJWT(
   ) {
     throw new Error('Status List token status_list is malformed');
   }
-  if (typeof payload.iss !== 'string' || payload.iss.length === 0) {
+  let effectiveIssuer: string;
+  if (payload.iss !== undefined) {
+    if (typeof payload.iss !== 'string' || payload.iss.length === 0) {
+      throw new Error('Status List token missing issuer');
+    }
+    if (expectedIssuer !== undefined && payload.iss !== expectedIssuer) {
+      throw new Error('Status List token issuer does not match the credential issuer');
+    }
+    effectiveIssuer = payload.iss;
+  } else if (expectedIssuer !== undefined) {
+    // draft-ietf-oauth-status-list §5.1: `iss` is optional in statuslist+jwt;
+    // when omitted, bind the status list URI (`sub`) to the credential issuer's origin
+    // and verify the signature with the credential issuer's key.
+    if (expectedIssuer.startsWith('https://')) {
+      let subUrl: URL;
+      let issuerUrl: URL;
+      try {
+        subUrl = new URL(payload.sub);
+        issuerUrl = new URL(expectedIssuer);
+      } catch {
+        throw new Error('Status List token subject does not match the credential issuer origin');
+      }
+      if (subUrl.origin !== issuerUrl.origin) {
+        throw new Error('Status List token subject does not match the credential issuer origin');
+      }
+    }
+    effectiveIssuer = expectedIssuer;
+  } else {
     throw new Error('Status List token missing issuer');
-  }
-  if (expectedIssuer !== undefined && payload.iss !== expectedIssuer) {
-    throw new Error('Status List token issuer does not match the credential issuer');
   }
 
   if (verifySignature) {
-    await verifyStatusListJWTSignature(jwt, payload.iss, header.kid, header.alg, keyResolver);
+    await verifyStatusListJWTSignature(jwt, effectiveIssuer, header.kid, header.alg, keyResolver);
   }
 
   return {
     bitstring: await decodeStatusListBytes(statusList.lst, IETF_TSL_FORMAT),
     bits: statusList.bits,
     format: IETF_TSL_FORMAT,
-    issuer: payload.iss,
+    issuer: effectiveIssuer,
     subject: payload.sub,
     expiresAtMs: typeof payload.exp === 'number' ? payload.exp * 1000 : undefined,
     ttlMs: typeof payload.ttl === 'number' ? payload.ttl * 1000 : undefined,
