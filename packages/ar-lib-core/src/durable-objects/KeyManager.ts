@@ -508,6 +508,7 @@ function isHaipLoginDcqlQuery(value: unknown): boolean {
   const formatValid =
     (credential.format === 'dc+sd-jwt' &&
       meta !== undefined &&
+      meta !== null &&
       typeof meta === 'object' &&
       !Array.isArray(meta) &&
       Object.keys(meta).every((k) => k === 'vct_values') &&
@@ -517,6 +518,7 @@ function isHaipLoginDcqlQuery(value: unknown): boolean {
       meta.vct_values[0].length > 0) ||
     (credential.format === 'mso_mdoc' &&
       meta !== undefined &&
+      meta !== null &&
       typeof meta === 'object' &&
       !Array.isArray(meta) &&
       Object.keys(meta).every((k) => k === 'doctype_value') &&

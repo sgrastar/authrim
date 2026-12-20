@@ -316,24 +316,57 @@ export async function verifyVPToken(
       }
     }
 
-    // 7.6. Verify requested DCQL trusted_authorities AKI filter for dc+sd-jwt
+    // 7.6. Verify requested DCQL trusted_authorities AKI filter for dc+sd-jwt against
+    // the cryptographically validated x5c certificate path only.
+    let sdJwtTrustChainVerified: boolean | undefined;
     if (options.expectedAuthorityKeyIds && options.expectedAuthorityKeyIds.length > 0) {
       const allowedAkis = new Set(options.expectedAuthorityKeyIds);
       let akiMatched = false;
+      sdJwtTrustChainVerified = false;
       if (issuerX5c && issuerX5c.length > 0) {
-        for (const b64 of issuerX5c) {
-          try {
-            const parsedCert = parseCertificate(base64ToBytes(b64), { profile: 'mdoc' });
-            if (
-              parsedCert.authorityKeyIdentifier &&
-              allowedAkis.has(bytesToBase64Url(parsedCert.authorityKeyIdentifier))
-            ) {
-              akiMatched = true;
-              break;
+        const nowDate = new Date();
+        try {
+          const leafCert = parseCertificate(base64ToBytes(issuerX5c[0]), { profile: 'mdoc' });
+          if (nowDate >= leafCert.notBefore && nowDate <= leafCert.notAfter) {
+            const verifiedChainCerts = [leafCert];
+            let prevCert = leafCert;
+            let allLinksValid = true;
+            for (let k = 1; k < issuerX5c.length; k++) {
+              let parentCert: ReturnType<typeof parseCertificate>;
+              try {
+                parentCert = parseCertificate(base64ToBytes(issuerX5c[k]), { profile: 'mdoc' });
+              } catch {
+                allLinksValid = false;
+                break;
+              }
+              if (
+                nowDate < parentCert.notBefore ||
+                nowDate > parentCert.notAfter ||
+                !parentCert.isCA ||
+                !parentCert.keyCertSign ||
+                !bytesEqual(prevCert.issuerName, parentCert.subjectName) ||
+                (parentCert.pathLength !== undefined && k - 1 > parentCert.pathLength) ||
+                !(await verifyCertificateSignature(prevCert, parentCert.publicPoint))
+              ) {
+                allLinksValid = false;
+                break;
+              }
+              verifiedChainCerts.push(parentCert);
+              prevCert = parentCert;
             }
-          } catch {
-            // Skip unparseable certificate
+            sdJwtTrustChainVerified = allLinksValid && verifiedChainCerts.length >= 2;
+            for (const cert of verifiedChainCerts) {
+              if (
+                cert.authorityKeyIdentifier &&
+                allowedAkis.has(bytesToBase64Url(cert.authorityKeyIdentifier))
+              ) {
+                akiMatched = true;
+                break;
+              }
+            }
           }
+        } catch {
+          // Invalid leaf certificate
         }
       }
       if (!akiMatched) {
@@ -350,6 +383,9 @@ export async function verifyVPToken(
       holderBindingVerified,
       issuerTrusted,
       statusValid,
+      ...(sdJwtTrustChainVerified !== undefined
+        ? { trustChainVerified: sdJwtTrustChainVerified }
+        : {}),
     });
 
     if (!corePolicyResult.valid) {
@@ -365,6 +401,9 @@ export async function verifyVPToken(
             holderBindingVerified,
             issuerTrusted,
             statusValid,
+            ...(sdJwtTrustChainVerified !== undefined
+              ? { trustChainVerified: sdJwtTrustChainVerified }
+              : {}),
             usedRequestObject: options.usedRequestObject,
             clientIdScheme: options.clientIdScheme,
           })
@@ -697,6 +736,7 @@ async function verifyMdocPresentation(
     trusted: boolean;
     trustChainVerified: boolean;
     anchorFingerprints: Set<string>;
+    validatedAuthorityKeyIds: Set<string>;
     leafIssuerName?: Uint8Array;
     leafHosts?: Set<string>;
   }
@@ -706,6 +746,7 @@ async function verifyMdocPresentation(
       trusted: false,
       trustChainVerified: false,
       anchorFingerprints: new Set(),
+      validatedAuthorityKeyIds: new Set(),
     };
     if (chainDer.length === 0) return empty;
     try {
@@ -763,7 +804,10 @@ async function verifyMdocPresentation(
 
       // Validate incrementally from leaf upwards so an already-matched pinned anchor is not
       // invalidated by an expired or unsupported certificate higher up in the supplied chain.
+      const verifiedPathCerts: Array<ReturnType<typeof parseCertificate>> = [leaf];
+      let matchedDepth = 0;
       await checkAnchorsAt(leaf, 0);
+      if (matchedAnchors.size > 0) matchedDepth = 1;
       let prevCert = leaf;
       for (let k = 1; k < chainDer.length; k++) {
         let certAtK: ReturnType<typeof parseCertificate>;
@@ -778,15 +822,24 @@ async function verifyMdocPresentation(
         // `k - 1` is the count of intermediate CA certs strictly below `certAtK` (certs[1..k-1]).
         if (certAtK.pathLength !== undefined && k - 1 > certAtK.pathLength) break;
         if (!(await verifyCertificateSignature(prevCert, certAtK.publicPoint))) break;
+        verifiedPathCerts.push(certAtK);
+        const before = matchedAnchors.size;
         await checkAnchorsAt(certAtK, k);
+        if (matchedAnchors.size > before) matchedDepth = verifiedPathCerts.length;
         prevCert = certAtK;
       }
 
       if (matchedAnchors.size > 0) {
+        const validatedAuthorityKeyIds = new Set<string>();
+        for (let i = 0; i < matchedDepth; i++) {
+          const aki = verifiedPathCerts[i].authorityKeyIdentifier;
+          if (aki) validatedAuthorityKeyIds.add(bytesToBase64Url(aki));
+        }
         return {
           trusted: true,
           trustChainVerified: true,
           anchorFingerprints: matchedAnchors,
+          validatedAuthorityKeyIds,
           leafIssuerName: leaf.issuerName,
           leafHosts,
         };
@@ -802,6 +855,7 @@ async function verifyMdocPresentation(
   let issuerTrusted = false;
   let trustChainVerified = false;
   let verifiedCredentialAnchorFingerprints = new Set<string>();
+  let verifiedCredentialAuthorityKeyIds = new Set<string>();
   let verifiedCredentialLeafIssuerName: Uint8Array | undefined;
   let verifiedCredentialLeafHosts: Set<string> | undefined;
 
@@ -859,6 +913,7 @@ async function verifyMdocPresentation(
       issuerTrusted = chainRes.trusted;
       trustChainVerified = chainRes.trustChainVerified;
       verifiedCredentialAnchorFingerprints = chainRes.anchorFingerprints;
+      verifiedCredentialAuthorityKeyIds = chainRes.validatedAuthorityKeyIds;
       verifiedCredentialLeafIssuerName = chainRes.leafIssuerName;
       verifiedCredentialLeafHosts = chainRes.leafHosts;
       if (policy.requireTrustChain && !trustChainVerified) return false;
@@ -886,24 +941,10 @@ async function verifyMdocPresentation(
     errors.push('Issuer is not trusted');
   }
 
-  // Verify requested DCQL trusted_authorities AKI filter against the verified mdoc certificate chain
+  // Verify requested DCQL trusted_authorities AKI filter against the cryptographically verified chain only
   if (options.expectedAuthorityKeyIds && options.expectedAuthorityKeyIds.length > 0) {
     const allowedAkis = new Set(options.expectedAuthorityKeyIds);
-    let akiMatched = false;
-    for (const certDer of doc.x5chainDer) {
-      try {
-        const parsedCert = parseCertificate(certDer, { profile: 'mdoc' });
-        if (
-          parsedCert.authorityKeyIdentifier &&
-          allowedAkis.has(bytesToBase64Url(parsedCert.authorityKeyIdentifier))
-        ) {
-          akiMatched = true;
-          break;
-        }
-      } catch {
-        // Ignore unparseable cert
-      }
-    }
+    const akiMatched = [...verifiedCredentialAuthorityKeyIds].some((aki) => allowedAkis.has(aki));
     if (!akiMatched) {
       errors.push(
         'Presentation certificate chain does not match requested trusted_authorities AKI'

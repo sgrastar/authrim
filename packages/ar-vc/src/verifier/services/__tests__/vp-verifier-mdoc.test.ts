@@ -64,6 +64,7 @@ async function buildMdocFixture(options?: {
   customLeafEkuOid?: string;
   leafIsCA?: boolean;
   useIntermediateWithRootPathLen0?: boolean;
+  extraTrailingCerts?: Uint8Array[];
   statusList?: { uri: string; idx: number };
 }) {
   const iaca = await generateEs256Pair();
@@ -150,7 +151,7 @@ async function buildMdocFixture(options?: {
     docType,
     namespaces: { [docType]: claims },
     devicePublicJwk: device.publicJwk,
-    issuerCertChainDer: [dsCertDer, ...extraChainCerts],
+    issuerCertChainDer: [dsCertDer, ...extraChainCerts, ...(options?.extraTrailingCerts ?? [])],
     signedAt: notBefore,
     validFrom: notBefore,
     validUntil: notAfter,
@@ -875,5 +876,78 @@ describe('verifyVPToken (mso_mdoc)', () => {
     } finally {
       globalThis.fetch = originalFetch;
     }
+  });
+
+  it('matches expectedAuthorityKeyIds only against the cryptographically verified mdoc chain', async () => {
+    // Build an unrelated certificate whose AKI we will request
+    const unrelatedCa = await generateEs256Pair();
+    const unrelatedLeaf = await generateEs256Pair();
+    const now = new Date();
+    const notBefore = new Date(now.getTime() - 60_000);
+    const notAfter = new Date(now.getTime() + 86_400_000);
+    const unrelatedCaDer = await buildCertificate(
+      {
+        subject: { commonName: 'Unrelated CA', organization: 'Other' },
+        issuer: { commonName: 'Unrelated CA', organization: 'Other' },
+        subjectPublicKey: unrelatedCa.publicJwk,
+        issuerPublicKey: unrelatedCa.publicJwk,
+        isCA: true,
+        pathLength: 0,
+        notBefore,
+        notAfter,
+      },
+      (tbs) => signEs256Raw(unrelatedCa.privateKey, tbs)
+    );
+    const parsedUnrelatedCa = parseCertificate(unrelatedCaDer);
+    const unrelatedLeafDer = await buildCertificate(
+      {
+        subject: { commonName: 'other.example.com' },
+        issuerNameDer: parsedUnrelatedCa.subjectName,
+        subjectPublicKey: unrelatedLeaf.publicJwk,
+        issuerPublicKey: unrelatedCa.publicJwk,
+        isCA: false,
+        dnsNames: ['other.example.com'],
+        notBefore,
+        notAfter,
+      },
+      (tbs) => signEs256Raw(unrelatedCa.privateKey, tbs)
+    );
+    const unrelatedAki = parseCertificate(unrelatedLeafDer).authorityKeyIdentifier;
+    expect(unrelatedAki).toBeDefined();
+    const unrelatedAkiB64u = bytesToBase64Url(unrelatedAki!);
+
+    // Supply unrelatedLeafDer as an unvalidated trailing cert in x5chain
+    const fx = await buildMdocFixture({
+      includeCriticalMdlEku: true,
+      extraTrailingCerts: [unrelatedLeafDer],
+    });
+    const adapter = createFakeAdapter([], []);
+    const env = createBaseEnv(adapter, {
+      haipPolicyVersion: 'final-1.0',
+      vcMdocTrustAnchors: fx.iacaPem,
+    });
+
+    // Requesting the unrelated trailing cert's AKI must fail
+    const rejected = await verifyVPToken(env, fx.vpToken, {
+      tenantId: 'tenant-1',
+      audience: fx.clientId,
+      nonce: fx.nonce,
+      expectedDocType: fx.docType,
+      responseUri: fx.responseUri,
+      expectedAuthorityKeyIds: [unrelatedAkiB64u],
+    });
+    expect(rejected.verified).toBe(false);
+
+    // Requesting the verified DS cert's actual AKI succeeds
+    const validAki = parseCertificate(fx.dsCertDer, { profile: 'mdoc' }).authorityKeyIdentifier!;
+    const accepted = await verifyVPToken(env, fx.vpToken, {
+      tenantId: 'tenant-1',
+      audience: fx.clientId,
+      nonce: fx.nonce,
+      expectedDocType: fx.docType,
+      responseUri: fx.responseUri,
+      expectedAuthorityKeyIds: [bytesToBase64Url(validAki)],
+    });
+    expect(accepted.verified).toBe(true);
   });
 });
