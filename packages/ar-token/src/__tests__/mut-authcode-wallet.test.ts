@@ -107,9 +107,12 @@ describe('wallet client at the token endpoint', () => {
     expect((await postToken(env, request(), attestation)).response.status).toBe(503);
   });
 
-  it('refuses a code without a key binding, one from Direct Auth, and a scope beyond credentials', async () => {
+  it('accepts a code without PAR dpop_jkt when /token presents DPoP, and refuses Direct Auth or non-credential scopes', async () => {
+    useCodeStore(env, code({ dpopJkt: undefined }));
+    const okResult = await postToken(env, request(), attestation);
+    expect(okResult.response.status).toBe(200);
+
     for (const data of [
-      code({ dpopJkt: undefined }),
       code({ redirectUri: DIRECT_AUTH_REDIRECT_URI }),
       code({ scope: 'openid authrim_admin_credential' }),
       code({ scope: 'openid' }),

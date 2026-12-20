@@ -285,7 +285,7 @@ describe('GET /step-up/:id', () => {
       'home-tenant',
       'cred-1',
       'admin-1',
-      'https://authrim.com/credentials/admin/v1',
+      'urn:authrim:credentials:admin:v1',
     ]);
     expect(mocks.recordSecondFactorVerification).not.toHaveBeenCalled();
   });

@@ -119,7 +119,7 @@ describe('POST /api/admin/admins/:id/wallet-credentials/revoke', () => {
     });
     const [sql, params] = mocks.coreQuery.mock.calls[0] as [string, unknown[]];
     expect(sql).toContain("status IN ('pending', 'active', 'suspended')");
-    expect(params).toEqual(['tenant-a', target.userId, 'https://authrim.com/credentials/admin/v1']);
+    expect(params).toEqual(['tenant-a', target.userId, 'urn:authrim:credentials:admin:v1']);
     expect(mocks.transition).toHaveBeenCalledWith(
       expect.anything(),
       expect.objectContaining({

@@ -471,7 +471,7 @@ describe('second-factor recovery', () => {
           'default',
           'vc-1',
           'admin-1',
-          'https://authrim.com/credentials/admin/v1',
+          'urn:authrim:credentials:admin:v1',
         ]);
         expect(mocks.revokeByAdmin).not.toHaveBeenCalled();
         expect(mocks.writeAdminAuditLog.mock.calls[0]?.[1]).toMatchObject({

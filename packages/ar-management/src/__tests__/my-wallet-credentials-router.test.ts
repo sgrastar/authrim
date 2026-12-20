@@ -354,7 +354,7 @@ describe('my wallet credential offers', () => {
       expect(sql).toContain('ORDER BY created_at DESC');
       expect(sql).toContain('LIMIT 50');
       expect(sql).not.toContain("'pending'");
-      expect(params).toEqual(['tenant-1', 'admin-1', 'https://authrim.com/credentials/admin/v1']);
+      expect(params).toEqual(['tenant-1', 'admin-1', 'urn:authrim:credentials:admin:v1']);
     });
 
     it('marks the credential whose key is an active second factor', async () => {
@@ -430,7 +430,7 @@ describe('my wallet credential offers', () => {
         'tenant-1',
         'cred-1',
         'admin-1',
-        'https://authrim.com/credentials/admin/v1',
+        'urn:authrim:credentials:admin:v1',
       ]);
       expect(mocks.transition).toHaveBeenCalledWith(
         expect.anything(),
