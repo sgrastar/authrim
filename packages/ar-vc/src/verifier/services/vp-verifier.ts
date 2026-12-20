@@ -599,7 +599,7 @@ async function verifyMdocPresentation(
     };
     if (chainDer.length === 0) return empty;
     try {
-      const leaf = parseCertificate(chainDer[0]!, { profile: 'mdoc' });
+      const leaf = parseCertificate(chainDer[0], { profile: 'mdoc' });
       // Leaf Document Signer must be an end-entity signing certificate; when EKU is present,
       // it must authorize ISO 18013-5 mDL Document Signing (1.0.18013.5.1.2).
       if (leaf.isCA || !leaf.digitalSignature) {
@@ -658,7 +658,7 @@ async function verifyMdocPresentation(
       for (let k = 1; k < chainDer.length; k++) {
         let certAtK: ReturnType<typeof parseCertificate>;
         try {
-          certAtK = parseCertificate(chainDer[k]!, { profile: 'mdoc' });
+          certAtK = parseCertificate(chainDer[k], { profile: 'mdoc' });
         } catch {
           break;
         }

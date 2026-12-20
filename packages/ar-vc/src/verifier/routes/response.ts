@@ -88,20 +88,31 @@ export function extractRequestedMdocClaims(
   if (!dcqlQuery || typeof dcqlQuery !== 'object') return { ok: true };
   const creds = dcqlQuery.credentials;
   if (!Array.isArray(creds)) return { ok: true };
-  // Reject unsupported claim_sets on non-mdoc credentials consistently across pre-registered and x509_hash.
+  if (creds.length !== 1) {
+    return {
+      ok: false,
+      error: 'Only single-credential DCQL queries are supported',
+    };
+  }
+  // Reject unsupported claim_sets and values on non-mdoc credentials consistently across
+  // pre-registered and x509_hash until SD-JWT claim constraint evaluation is implemented.
   for (const c of creds) {
-    if (c && typeof c === 'object' && c.format !== 'mso_mdoc' && c.claim_sets !== undefined) {
-      return { ok: false, error: 'DCQL claim_sets is only supported for mso_mdoc credentials' };
+    if (c && typeof c === 'object' && c.format !== 'mso_mdoc') {
+      if (c.claim_sets !== undefined) {
+        return { ok: false, error: 'DCQL claim_sets is only supported for mso_mdoc credentials' };
+      }
+      if (
+        Array.isArray(c.claims) &&
+        c.claims.some(
+          (cl) => cl && typeof cl === 'object' && (cl as { values?: unknown }).values !== undefined
+        )
+      ) {
+        return { ok: false, error: 'DCQL claim values is only supported for mso_mdoc credentials' };
+      }
     }
   }
   const hasMdoc = creds.some((c) => c && typeof c === 'object' && c.format === 'mso_mdoc');
   if (!hasMdoc) return { ok: true };
-  if (creds.length !== 1) {
-    return {
-      ok: false,
-      error: 'Only single-credential mso_mdoc DCQL queries are supported',
-    };
-  }
   const cred = creds[0];
   if (!cred || typeof cred !== 'object') {
     return { ok: false, error: 'Malformed mso_mdoc DCQL credential query' };

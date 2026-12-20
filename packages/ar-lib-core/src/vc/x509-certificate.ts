@@ -28,7 +28,11 @@ const textDecoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 const OID_EC_PUBLIC_KEY = '1.2.840.10045.2.1';
 const OID_PRIME256V1 = '1.2.840.10045.3.1.7';
+const OID_SECP384R1 = '1.3.132.0.34';
+const OID_SECP521R1 = '1.3.132.0.35';
 const OID_ECDSA_SHA256 = '1.2.840.10045.4.3.2';
+const OID_ECDSA_SHA384 = '1.2.840.10045.4.3.3';
+const OID_ECDSA_SHA512 = '1.2.840.10045.4.3.4';
 const OID_COMMON_NAME = '2.5.4.3';
 const OID_ORGANIZATION = '2.5.4.10';
 const OID_SUBJECT_KEY_IDENTIFIER = '2.5.29.14';
@@ -199,15 +203,24 @@ export function ecdsaRawToDer(raw: Bytes): Bytes {
   return sequence(derInteger(raw.slice(0, 32)), derInteger(raw.slice(32)));
 }
 
-export function ecdsaDerToRaw(der: Bytes): Bytes {
+function integerToFixed(bytes: Bytes, size: number): Bytes {
+  if (bytes.length > size || bytes.every((byte) => byte === 0)) {
+    throw new Error('invalid_ecdsa_signature');
+  }
+  const out = new Uint8Array(size);
+  out.set(bytes, size - bytes.length);
+  return out;
+}
+
+export function ecdsaDerToRaw(der: Bytes, coordSize = 32): Bytes {
   try {
     const outer = expectTag(readTlv(der, 0), 0x30);
     if (outer.end !== der.length) throw new Error('invalid_der');
     const parts = readChildren(der, outer);
     if (parts.length !== 2) throw new Error('invalid_der');
-    const out = new Uint8Array(64);
-    out.set(integerTo32(unsignedInteger(der, parts[0])), 0);
-    out.set(integerTo32(unsignedInteger(der, parts[1])), 32);
+    const out = new Uint8Array(coordSize * 2);
+    out.set(integerToFixed(unsignedInteger(der, parts[0]), coordSize), 0);
+    out.set(integerToFixed(unsignedInteger(der, parts[1]), coordSize), coordSize);
     return out;
   } catch {
     throw new Error('invalid_ecdsa_signature');
@@ -532,14 +545,6 @@ function unsignedInteger(buffer: Bytes, tlv: Tlv): Bytes {
   return bytes.length > 1 && bytes[0] === 0 ? bytes.slice(1) : bytes;
 }
 
-function integerTo32(value: Bytes): Bytes {
-  if (value.length > 32 || value.every((byte) => byte === 0))
-    throw new Error('invalid_ecdsa_signature');
-  const out = new Uint8Array(32);
-  out.set(value, 32 - value.length);
-  return out;
-}
-
 function parseTime(tlv: Tlv, buffer: Bytes): Date {
   const text = asciiText(content(buffer, tlv));
   const match =
@@ -568,7 +573,35 @@ function parseTime(tlv: Tlv, buffer: Bytes): Date {
 }
 
 const ECDSA_SHA256_ALGORITHM = sequence(derOid(OID_ECDSA_SHA256));
+const ECDSA_SHA384_ALGORITHM = sequence(derOid(OID_ECDSA_SHA384));
+const ECDSA_SHA512_ALGORITHM = sequence(derOid(OID_ECDSA_SHA512));
 const EC_P256_KEY_ALGORITHM = sequence(derOid(OID_EC_PUBLIC_KEY), derOid(OID_PRIME256V1));
+const EC_P384_KEY_ALGORITHM = sequence(derOid(OID_EC_PUBLIC_KEY), derOid(OID_SECP384R1));
+const EC_P521_KEY_ALGORITHM = sequence(derOid(OID_EC_PUBLIC_KEY), derOid(OID_SECP521R1));
+
+function matchSignatureHash(
+  algBytes: Bytes,
+  isMdocProfile: boolean
+): 'SHA-256' | 'SHA-384' | 'SHA-512' | null {
+  if (equalBytes(algBytes, ECDSA_SHA256_ALGORITHM)) return 'SHA-256';
+  if (isMdocProfile) {
+    if (equalBytes(algBytes, ECDSA_SHA384_ALGORITHM)) return 'SHA-384';
+    if (equalBytes(algBytes, ECDSA_SHA512_ALGORITHM)) return 'SHA-512';
+  }
+  return null;
+}
+
+function matchEcKeyCurve(
+  algBytes: Bytes,
+  isMdocProfile: boolean
+): { curve: 'P-256' | 'P-384' | 'P-521'; pointLength: number } | null {
+  if (equalBytes(algBytes, EC_P256_KEY_ALGORITHM)) return { curve: 'P-256', pointLength: 65 };
+  if (isMdocProfile) {
+    if (equalBytes(algBytes, EC_P384_KEY_ALGORITHM)) return { curve: 'P-384', pointLength: 97 };
+    if (equalBytes(algBytes, EC_P521_KEY_ALGORITHM)) return { curve: 'P-521', pointLength: 133 };
+  }
+  return null;
+}
 
 export interface ParsedCertificate {
   der: Bytes;
@@ -589,8 +622,10 @@ export interface ParsedCertificate {
   subjectName: Bytes;
   notBefore: Date;
   notAfter: Date;
-  /** Uncompressed P-256 point `04 || X || Y`. */
+  /** Uncompressed EC point `04 || X || Y` (P-256 for authrim profile; P-256/P-384/P-521 for mdoc). */
   publicPoint: Bytes;
+  publicKeyCurve?: 'P-256' | 'P-384' | 'P-521';
+  signatureHash?: 'SHA-256' | 'SHA-384' | 'SHA-512';
   signatureDer: Bytes;
   isCA: boolean;
   pathLength?: number;
@@ -663,7 +698,9 @@ export function parseCertificate(der: Bytes, options?: ParseCertificateOptions):
   if (top.length !== 3) throw new Error('invalid_certificate');
   const [tbsTlv, algTlv, sigTlv] = top;
   expectTag(tbsTlv, 0x30);
-  if (!equalBytes(der.slice(algTlv.start, algTlv.end), ECDSA_SHA256_ALGORITHM)) {
+  const outerAlgBytes = der.slice(algTlv.start, algTlv.end);
+  const signatureHash = matchSignatureHash(outerAlgBytes, isMdocProfile);
+  if (!signatureHash) {
     throw new Error('unsupported_signature_algorithm');
   }
   expectTag(sigTlv, 0x03);
@@ -697,7 +734,7 @@ export function parseCertificate(der: Bytes, options?: ParseCertificateOptions):
     throw new Error('invalid_certificate');
   }
   const tbsAlg = next();
-  if (!equalBytes(der.slice(tbsAlg.start, tbsAlg.end), ECDSA_SHA256_ALGORITHM)) {
+  if (!equalBytes(der.slice(tbsAlg.start, tbsAlg.end), outerAlgBytes)) {
     throw new Error('signature_algorithm_mismatch');
   }
   const issuerTlv = expectTag(next(), 0x30);
@@ -712,13 +749,14 @@ export function parseCertificate(der: Bytes, options?: ParseCertificateOptions):
 
   const spki = readChildren(der, spkiTlv);
   if (spki.length !== 2) throw new Error('invalid_certificate');
-  if (!equalBytes(der.slice(spki[0].start, spki[0].end), EC_P256_KEY_ALGORITHM)) {
+  const curveMatch = matchEcKeyCurve(der.slice(spki[0].start, spki[0].end), isMdocProfile);
+  if (!curveMatch) {
     throw new Error('unsupported_public_key');
   }
   expectTag(spki[1], 0x03);
   if (der[spki[1].contentStart] !== 0) throw new Error('invalid_certificate');
   const publicPoint = der.slice(spki[1].contentStart + 1, spki[1].end);
-  if (publicPoint.length !== 65 || publicPoint[0] !== 0x04) {
+  if (publicPoint.length !== curveMatch.pointLength || publicPoint[0] !== 0x04) {
     throw new Error('unsupported_public_key');
   }
 
@@ -872,6 +910,8 @@ export function parseCertificate(der: Bytes, options?: ParseCertificateOptions):
     notBefore,
     notAfter,
     publicPoint,
+    publicKeyCurve: curveMatch.curve,
+    signatureHash,
     signatureDer,
     isCA,
     pathLength,
@@ -943,23 +983,33 @@ export async function buildEmptyCrl(input: BuildCrlInput, sign: TbsSigner): Prom
   return sequence(tbsCertList, signatureAlgorithm, bitString(signature));
 }
 
-/** Verifies the ECDSA P-256 / SHA-256 signature of `certificate` with the issuer's public point. */
+/** Verifies the ECDSA signature of `certificate` with the issuer's uncompressed public point. */
 export async function verifyCertificateSignature(
   certificate: ParsedCertificate,
   issuerPublicPoint: Bytes
 ): Promise<boolean> {
   try {
+    const namedCurve =
+      issuerPublicPoint.length === 65
+        ? 'P-256'
+        : issuerPublicPoint.length === 97
+          ? 'P-384'
+          : issuerPublicPoint.length === 133
+            ? 'P-521'
+            : null;
+    if (!namedCurve) return false;
+    const coordSize = namedCurve === 'P-256' ? 32 : namedCurve === 'P-384' ? 48 : 66;
     const key = await crypto.subtle.importKey(
       'raw',
       issuerPublicPoint,
-      { name: 'ECDSA', namedCurve: 'P-256' },
+      { name: 'ECDSA', namedCurve },
       false,
       ['verify']
     );
     return await crypto.subtle.verify(
-      { name: 'ECDSA', hash: 'SHA-256' },
+      { name: 'ECDSA', hash: certificate.signatureHash ?? 'SHA-256' },
       key,
-      ecdsaDerToRaw(certificate.signatureDer),
+      ecdsaDerToRaw(certificate.signatureDer, coordSize),
       certificate.tbs
     );
   } catch {

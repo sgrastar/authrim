@@ -1090,6 +1090,7 @@ components:
           minItems: 1
           items:
             type: object
+            additionalProperties: false
             required:
               - path
             properties:
@@ -1101,14 +1102,6 @@ components:
                 minItems: 1
                 items:
                   type: string
-              values:
-                type: array
-                minItems: 1
-                items:
-                  oneOf:
-                    - type: string
-                    - type: integer
-                    - type: boolean
         trusted_authorities:
           type: array
           minItems: 1

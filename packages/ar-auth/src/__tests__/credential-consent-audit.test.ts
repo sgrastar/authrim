@@ -22,7 +22,7 @@ describe('writeCredentialConsentAudit', () => {
     });
 
     expect(execute).toHaveBeenCalledTimes(1);
-    const [sql, params] = execute.mock.calls[0]!;
+    const [sql, params] = execute.mock.calls[0];
     expect(sql).toContain('INSERT INTO core_audit_events');
     expect(params?.[2]).toBe('credential.consent.granted');
     expect(params?.[3]).toBe('success');
@@ -45,7 +45,7 @@ describe('writeCredentialConsentAudit', () => {
       payload: { reason: 'user_denied' },
     });
 
-    const [, params] = execute.mock.calls[0]!;
+    const [, params] = execute.mock.calls[0];
     expect(params?.[2]).toBe('credential.consent.denied');
     expect(params?.[3]).toBe('denied');
     expect(params?.[8]).toBe(IDENTITY_CREDENTIAL_CONFIGURATION_ID);

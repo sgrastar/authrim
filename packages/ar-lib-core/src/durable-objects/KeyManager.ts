@@ -438,6 +438,8 @@ function isHaipLoginDcqlQuery(value: unknown): boolean {
         allClaimsHaveIds = false;
       }
       if (claimObj.values !== undefined) {
+        // Only mso_mdoc evaluates claim value constraints in verifyVPToken.
+        if (credential.format !== 'mso_mdoc') return false;
         if (
           !Array.isArray(claimObj.values) ||
           claimObj.values.length === 0 ||

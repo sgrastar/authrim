@@ -10,13 +10,13 @@
 import { describe, it, expect, vi } from 'vitest';
 import { exportJWK, generateKeyPair } from 'jose';
 
-const mockResolveAdapter = vi.fn();
+const mockResolveAdapter = vi.fn<() => Promise<DatabaseAdapter>>();
 
 vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@authrim/ar-lib-core')>();
   return {
     ...actual,
-    resolveAuthCorePersistenceAdapterFromEnv: (...args: unknown[]) => mockResolveAdapter(...args),
+    resolveAuthCorePersistenceAdapterFromEnv: () => mockResolveAdapter(),
   };
 });
 
