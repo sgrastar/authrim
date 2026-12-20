@@ -1043,6 +1043,32 @@ components:
       oneOf:
         - $ref: '#/components/schemas/VPAuthorizePreRegisteredRequest'
         - $ref: '#/components/schemas/VPAuthorizeX509HashRequest'
+    VPAuthorizeCanonicalBase64Url:
+      type: string
+      minLength: 2
+      pattern: '^(?:[A-Za-z0-9_-]{4})*(?:[A-Za-z0-9_-]{4}|[A-Za-z0-9_-][AQgw]|[A-Za-z0-9_-]{2}[AEIMQUYcgkosw048])$'
+      description: Canonical unpadded base64url-encoded byte string (RFC 4648 §5, zero unused trailing bits).
+    VPAuthorizeTrustedAuthorities:
+      type: array
+      minItems: 1
+      maxItems: 1
+      description: Optional authority key identifier filter (single `aki` entry with canonical base64url values).
+      items:
+        type: object
+        additionalProperties: false
+        required:
+          - type
+          - values
+        properties:
+          type:
+            type: string
+            enum:
+              - aki
+          values:
+            type: array
+            minItems: 1
+            items:
+              $ref: '#/components/schemas/VPAuthorizeCanonicalBase64Url'
     VPAuthorizePreRegisteredDCQLQuery:
       type: object
       additionalProperties: false
@@ -1128,28 +1154,7 @@ components:
                       maximum: 9007199254740991
                     - type: 'null'
         trusted_authorities:
-          type: array
-          minItems: 1
-          maxItems: 1
-          description: Optional authority key identifier filter.
-          items:
-            type: object
-            additionalProperties: false
-            required:
-              - type
-              - values
-            properties:
-              type:
-                type: string
-                enum:
-                  - aki
-              values:
-                type: array
-                minItems: 1
-                items:
-                  type: string
-                  minLength: 2
-                  pattern: '^[A-Za-z0-9_-]+$'
+          $ref: '#/components/schemas/VPAuthorizeTrustedAuthorities'
     VPAuthorizeX509HashSDJWTDCQLCredential:
       type: object
       additionalProperties: false
@@ -1205,28 +1210,7 @@ components:
                       maximum: 9007199254740991
                     - type: 'null'
         trusted_authorities:
-          type: array
-          minItems: 1
-          maxItems: 1
-          description: Optional authority key identifier filter (signed HAIP requests accept a single `aki` entry).
-          items:
-            type: object
-            additionalProperties: false
-            required:
-              - type
-              - values
-            properties:
-              type:
-                type: string
-                enum:
-                  - aki
-              values:
-                type: array
-                minItems: 1
-                items:
-                  type: string
-                  minLength: 2
-                  pattern: '^[A-Za-z0-9_-]+$'
+          $ref: '#/components/schemas/VPAuthorizeTrustedAuthorities'
     VPAuthorizeMdocDCQLCredential:
       type: object
       additionalProperties: false
@@ -1316,28 +1300,7 @@ components:
               type: string
               pattern: '^[A-Za-z0-9_-]+$'
         trusted_authorities:
-          type: array
-          minItems: 1
-          maxItems: 1
-          description: Optional authority key identifier filter (signed HAIP requests accept a single `aki` entry).
-          items:
-            type: object
-            additionalProperties: false
-            required:
-              - type
-              - values
-            properties:
-              type:
-                type: string
-                enum:
-                  - aki
-              values:
-                type: array
-                minItems: 1
-                items:
-                  type: string
-                  minLength: 2
-                  pattern: '^[A-Za-z0-9_-]+$'
+          $ref: '#/components/schemas/VPAuthorizeTrustedAuthorities'
     VPAuthorizePreRegisteredRequest:
       type: object
       required:

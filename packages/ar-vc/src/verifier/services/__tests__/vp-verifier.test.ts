@@ -80,7 +80,7 @@ import {
 // Create mock environment
 const createMockEnv = (): Env => ({
   DB: {} as D1Database,
-  AUTHRIM_CONFIG: {} as KVNamespace,
+  AUTHRIM_CONFIG: { get: vi.fn().mockResolvedValue(null) } as unknown as KVNamespace,
   VP_REQUEST_STORE: {} as DurableObjectNamespace,
   CREDENTIAL_OFFER_STORE: {} as DurableObjectNamespace,
   KEY_MANAGER: {} as DurableObjectNamespace,

@@ -161,9 +161,15 @@ export async function verifyVPToken(
     const issuerX5c = headerX5c(parsed.issuerJwt);
     const algorithm = extractAlgorithmFromVPToken(vpToken);
 
-    // 2. Get HAIP policy from config (KV > env > default)
+    // 2. Get HAIP policy from config strictly (KV > env > default) so transient KV failures
+    // propagate and allow vpResponseRoute to release the reservation for retry.
     const configManager = createVCConfigManager(env);
-    const haipVersion = await configManager.getHaipPolicyVersion();
+    let haipVersion: Awaited<ReturnType<typeof configManager.getHaipPolicyVersionStrict>>;
+    try {
+      haipVersion = await configManager.getHaipPolicyVersionStrict();
+    } catch (policyErr) {
+      throw new VerifierInfrastructureError('Failed to load HAIP policy version', policyErr);
+    }
     const policy = getHaipPolicy(haipVersion);
     const evaluator = new HaipPolicyEvaluator(policy);
 
@@ -333,7 +339,7 @@ export async function verifyVPToken(
         try {
           anchors = await loadPinnedTrustAnchors(env, options.tenantId);
         } catch (anchorErr) {
-          throw new TrustAnchorStoreError(anchorErr);
+          throw new VerifierInfrastructureError('Failed to load pinned trust anchors', anchorErr);
         }
         const x5cEval = await evaluateX5cCertChain(x5cChainDer, anchors, new Date(), {
           requireMdlEku: false,
@@ -406,7 +412,7 @@ export async function verifyVPToken(
       haipCompliant: fullHaipResult.haipCompliant && errors.length === 0,
     };
   } catch (error) {
-    if (error instanceof TrustAnchorStoreError) {
+    if (error instanceof VerifierInfrastructureError) {
       throw error;
     }
     log.error('VP token verification failed', {}, error as Error);
@@ -665,10 +671,10 @@ function parseTrustedCaFingerprints(raw: string | undefined): Set<string> | null
   return set;
 }
 
-class TrustAnchorStoreError extends Error {
-  constructor(cause: unknown) {
-    super('Failed to load pinned trust anchors');
-    this.name = 'TrustAnchorStoreError';
+class VerifierInfrastructureError extends Error {
+  constructor(message: string, cause: unknown) {
+    super(message);
+    this.name = 'VerifierInfrastructureError';
     this.cause = cause;
   }
 }
@@ -760,7 +766,8 @@ async function evaluateX5cCertChain(
 
     const checkAnchorsAt = async (
       certAtK: ReturnType<typeof parseCertificate>,
-      k: number
+      k: number,
+      nonSelfIssuedIntermediatesBelowAnchor: number
     ): Promise<boolean> => {
       let matchedAtThisDepth = false;
       for (const { cert: anchor, fingerprint } of anchors.pinnedAnchorCerts) {
@@ -774,7 +781,8 @@ async function evaluateX5cCertChain(
           anchor.isCA &&
           anchor.keyCertSign &&
           bytesEqual(certAtK.issuerName, anchor.subjectName) &&
-          (anchor.pathLength === undefined || k <= anchor.pathLength) &&
+          (anchor.pathLength === undefined ||
+            nonSelfIssuedIntermediatesBelowAnchor <= anchor.pathLength) &&
           (await verifyCertificateSignature(certAtK, anchor.publicPoint))
         ) {
           matchedAnchors.add(fingerprint);
@@ -795,9 +803,12 @@ async function evaluateX5cCertChain(
 
     // Validate incrementally from leaf upwards so an already-matched pinned anchor is not
     // invalidated by an expired or unsupported certificate higher up in the supplied chain.
+    // Per RFC 5280 §4.2.1.9 / §6.1.4(l), pathLenConstraint counts only non-self-issued
+    // intermediate CA certificates below the constraining CA.
     const verifiedPathCerts: Array<ReturnType<typeof parseCertificate>> = [leaf];
     let matchedDepth = 0;
-    if (await checkAnchorsAt(leaf, 0)) matchedDepth = 1;
+    let nonSelfIssuedIntermediateCount = 0;
+    if (await checkAnchorsAt(leaf, 0, 0)) matchedDepth = 1;
     let prevCert = leaf;
     for (let k = 1; k < chainDer.length; k++) {
       let certAtK: ReturnType<typeof parseCertificate>;
@@ -809,11 +820,17 @@ async function evaluateX5cCertChain(
       if (now < certAtK.notBefore || now > certAtK.notAfter) break;
       if (!certAtK.isCA || !certAtK.keyCertSign) break;
       if (!bytesEqual(prevCert.issuerName, certAtK.subjectName)) break;
-      // `k - 1` is the count of intermediate CA certs strictly below `certAtK` (certs[1..k-1]).
-      if (certAtK.pathLength !== undefined && k - 1 > certAtK.pathLength) break;
+      if (certAtK.pathLength !== undefined && nonSelfIssuedIntermediateCount > certAtK.pathLength) {
+        break;
+      }
       if (!(await verifyCertificateSignature(prevCert, certAtK.publicPoint))) break;
       verifiedPathCerts.push(certAtK);
-      if (await checkAnchorsAt(certAtK, k)) matchedDepth = verifiedPathCerts.length;
+      if (!bytesEqual(certAtK.subjectName, certAtK.issuerName)) {
+        nonSelfIssuedIntermediateCount += 1;
+      }
+      if (await checkAnchorsAt(certAtK, k, nonSelfIssuedIntermediateCount)) {
+        matchedDepth = verifiedPathCerts.length;
+      }
       prevCert = certAtK;
     }
 

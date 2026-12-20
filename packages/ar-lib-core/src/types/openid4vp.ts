@@ -157,6 +157,12 @@ export interface DCQLCredential {
   /** Claim sets for alternative claim combinations */
   claim_sets?: DCQLClaimSet[];
 
+  /** Trusted authorities filter (OpenID4VP 1.0 §6.1.1, e.g. `aki`) */
+  trusted_authorities?: Array<{
+    type: string;
+    values: string[];
+  }>;
+
   /** Trust frameworks */
   trust_frameworks?: string[];
 }
@@ -184,6 +190,9 @@ export interface DCQLClaimQuery {
 
   /** Expected values */
   values?: unknown[];
+
+  /** Whether the verifier intends to retain the claim value (ISO/IEC 18013-5 mdoc) */
+  intent_to_retain?: boolean;
 }
 
 /**

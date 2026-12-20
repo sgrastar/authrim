@@ -1209,6 +1209,7 @@ describe('verifyVPToken (mso_mdoc)', () => {
     );
 
     // SD-JWT without x5c under final-1.0 must also fail required trust-chain check
+    // (mocking local JWKS so signature verification succeeds offline and rejection is strictly due to missing chain)
     const noX5cIssuerJwt = await new SignJWT({
       iss: issuerDid,
       vct,
@@ -1217,7 +1218,7 @@ describe('verifyVPToken (mso_mdoc)', () => {
       cnf: { jwk: holder.publicJwk },
       given_name: 'Alice',
     })
-      .setProtectedHeader({ alg: 'ES256', typ: 'dc+sd-jwt' })
+      .setProtectedHeader({ alg: 'ES256', typ: 'dc+sd-jwt', kid: 'issuer-key-1' })
       .sign(leaf.privateKey);
     const noX5cWithoutKb = `${noX5cIssuerJwt}~`;
     const noX5cHashBuf = await crypto.subtle.digest(
@@ -1232,14 +1233,34 @@ describe('verifyVPToken (mso_mdoc)', () => {
     })
       .setProtectedHeader({ alg: 'ES256', typ: 'kb+jwt' })
       .sign(holder.privateKey);
-    const noX5cRes = await verifyVPToken(anchoredEnv, `${noX5cWithoutKb}${noX5cKbJwt}`, {
-      tenantId: 'tenant-1',
-      audience,
-      nonce,
-      expectedVcts: [vct],
+    const jwksTrustedRow = {
+      ...trustedRow,
+      jwks_uri: 'https://issuer.example.com/.well-known/jwks.json',
+    };
+    const jwksEnv = createBaseEnv(createFakeAdapter([jwksTrustedRow], []), {
+      haipPolicyVersion: 'final-1.0',
+      vcMdocTrustAnchors: derToPem(caDer),
     });
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({ keys: [{ ...leaf.publicJwk, kid: 'issuer-key-1' }] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    );
+    let noX5cRes: Awaited<ReturnType<typeof verifyVPToken>>;
+    try {
+      noX5cRes = await verifyVPToken(jwksEnv, `${noX5cWithoutKb}${noX5cKbJwt}`, {
+        tenantId: 'tenant-1',
+        audience,
+        nonce,
+        expectedVcts: [vct],
+      });
+    } finally {
+      fetchSpy.mockRestore();
+    }
     expect(noX5cRes.verified).toBe(false);
     expect(noX5cRes.haipCompliant).toBe(false);
+    expect(noX5cRes.errors.some((e) => e.includes('Failed to get issuer public key'))).toBe(false);
     expect(noX5cRes.errors.some((e) => e.includes('Trust chain'))).toBe(true);
 
     // Transient KV error while reading trust anchors for SD-JWT x5c must propagate for retry
@@ -1282,7 +1303,7 @@ describe('verifyVPToken (mso_mdoc)', () => {
             id: 'pid_cred',
             format: 'dc+sd-jwt',
             trusted_authorities: [{ type: 'aki', values: [badAki] }],
-          } as unknown as { id: string; format: 'dc+sd-jwt' },
+          },
         ],
       });
       expect(rejectedAki.ok).toBe(false);
@@ -1294,9 +1315,134 @@ describe('verifyVPToken (mso_mdoc)', () => {
           id: 'pid_cred',
           format: 'dc+sd-jwt',
           trusted_authorities: [{ type: 'aki', values: ['AA'] }],
-        } as unknown as { id: string; format: 'dc+sd-jwt' },
+        },
       ],
     });
     expect(validAki.ok).toBe(true);
+  });
+
+  it('excludes self-issued CA rollover certificates from RFC 5280 pathLenConstraint counts', async () => {
+    const oldRoot = await generateEs256Pair();
+    const newRoot = await generateEs256Pair();
+    const ds = await generateEs256Pair();
+    const holder = await generateEs256Pair();
+    const now = new Date();
+    const notBefore = new Date(now.getTime() - 60_000);
+    const notAfter = new Date(now.getTime() + 86_400_000);
+
+    // Old root CA with pathLength: 0
+    const oldRootDer = await buildCertificate(
+      {
+        subject: { commonName: 'Rollover IACA', organization: 'Test' },
+        issuer: { commonName: 'Rollover IACA', organization: 'Test' },
+        subjectPublicKey: oldRoot.publicJwk,
+        issuerPublicKey: oldRoot.publicJwk,
+        isCA: true,
+        pathLength: 0,
+        notBefore,
+        notAfter,
+      },
+      (tbs) => signEs256Raw(oldRoot.privateKey, tbs)
+    );
+    const parsedOldRoot = parseCertificate(oldRootDer);
+
+    // Self-issued rollover cert: same DN as oldRoot (subject === issuer), new key, signed by oldRoot
+    const rolloverCaDer = await buildCertificate(
+      {
+        subject: { commonName: 'Rollover IACA', organization: 'Test' },
+        issuerNameDer: parsedOldRoot.subjectName,
+        subjectPublicKey: newRoot.publicJwk,
+        issuerPublicKey: oldRoot.publicJwk,
+        isCA: true,
+        pathLength: 0,
+        notBefore,
+        notAfter,
+      },
+      (tbs) => signEs256Raw(oldRoot.privateKey, tbs)
+    );
+    const parsedRollover = parseCertificate(rolloverCaDer);
+
+    // Leaf DS cert signed by newRoot
+    const dsDer = await buildCertificate(
+      {
+        subject: { commonName: 'ds-rollover.example.com' },
+        issuerNameDer: parsedRollover.subjectName,
+        subjectPublicKey: ds.publicJwk,
+        issuerPublicKey: newRoot.publicJwk,
+        isCA: false,
+        dnsNames: ['ds-rollover.example.com'],
+        notBefore,
+        notAfter,
+      },
+      (tbs) => signEs256Raw(newRoot.privateKey, tbs)
+    );
+
+    const docType = 'org.iso.18013.5.1.mDL';
+    const issuerSigned = await createMdocIssuerSigned({
+      docType,
+      namespaces: { 'org.iso.18013.5.1': { family_name: 'Yamada' } },
+      devicePublicJwk: holder.publicJwk,
+      issuerCertChainDer: [dsDer, rolloverCaDer],
+      signSigStructure: (sigStructure) => signEs256Raw(ds.privateKey, sigStructure),
+      signedAt: now,
+      validFrom: notBefore,
+      validUntil: notAfter,
+    });
+    const clientId = 'x509_hash:test-verifier';
+    const nonce = 'rollover-pathlen-nonce';
+    const responseUri = 'https://verifier.example.com/vp/response';
+    const sessionTranscript = await buildOpenID4VPSessionTranscript({
+      clientId,
+      nonce,
+      jwkThumbprintBytes: null,
+      responseUri,
+    });
+    const deviceAuthPayload = cborEncode([
+      'DeviceAuthentication',
+      sessionTranscript,
+      docType,
+      new CborTag(24, cborEncode(new Map())),
+    ]);
+    const deviceSignature = await createCoseSign1({
+      protectedHeaders: new Map<number, unknown>([[COSE_HEADER_ALG, COSE_ALG_ES256]]),
+      payload: null,
+      detachedPayload: cborEncode(new CborTag(24, deviceAuthPayload)),
+      sign: (sigStructure) => signEs256Raw(holder.privateKey, sigStructure),
+    });
+    const deviceResponse = cborEncode(
+      new Map<string, unknown>([
+        ['version', '1.0'],
+        [
+          'documents',
+          [
+            new Map<string, unknown>([
+              ['docType', docType],
+              ['issuerSigned', cborDecode(issuerSigned.issuerSignedBytes)],
+              [
+                'deviceSigned',
+                new Map<string, unknown>([
+                  ['nameSpaces', new CborTag(24, cborEncode(new Map()))],
+                  ['deviceAuth', new Map<string, unknown>([['deviceSignature', deviceSignature]])],
+                ]),
+              ],
+            ]),
+          ],
+        ],
+        ['status', 0],
+      ])
+    );
+
+    const env = createBaseEnv(createFakeAdapter([], []), {
+      haipPolicyVersion: 'final-1.0',
+      vcMdocTrustAnchors: derToPem(oldRootDer),
+    });
+    const res = await verifyVPToken(env, bytesToBase64Url(deviceResponse), {
+      tenantId: 'tenant-1',
+      audience: clientId,
+      nonce,
+      expectedDocType: docType,
+      responseUri,
+    });
+    expect(res.verified).toBe(true);
   });
 });
