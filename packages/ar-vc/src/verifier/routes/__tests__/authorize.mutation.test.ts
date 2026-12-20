@@ -163,6 +163,10 @@ describe('vpAuthorizeRoute: validation', () => {
 describe('vpAuthorizeRoute: the request', () => {
   it('rejects an empty or malformed dcql_query without storing anything', async () => {
     for (const badDcql of [
+      null,
+      false,
+      0,
+      '',
       { credentials: [] },
       { credentials: {} },
       { credentials: [null] },

@@ -98,6 +98,9 @@ export interface VPVerifyOptions {
   /** Optional DCQL claim_sets alternatives for mso_mdoc */
   requestedMdocClaimSets?: string[][];
 
+  /** Requested OpenID4VP 1.0 §7.1 Claims Path Pointers for dc+sd-jwt DCQL queries */
+  requestedSdJwtClaimPaths?: Array<Array<string | number | null>>;
+
   /** Whether the authorization request was sent as a signed JAR request object */
   usedRequestObject?: boolean;
 
@@ -292,6 +295,15 @@ export async function verifyVPToken(
       }
     }
 
+    // 7.5. Verify requested SD-JWT DCQL Claims Path Pointers (OpenID4VP 1.0 §7.1)
+    if (options.requestedSdJwtClaimPaths && options.requestedSdJwtClaimPaths.length > 0) {
+      for (const path of options.requestedSdJwtClaimPaths) {
+        if (!matchesDcqlClaimPath(disclosedClaims, path)) {
+          errors.push(`Missing requested SD-JWT claim path: ${JSON.stringify(path)}`);
+        }
+      }
+    }
+
     // 8. Validate against HAIP policy
     const haipResult = evaluator.validateVerificationResult({
       algorithm,
@@ -346,6 +358,50 @@ const HOLDER_CURVE_ALGORITHMS: Record<string, string> = {
   'P-384': 'ES384',
   'P-521': 'ES512',
 };
+
+/**
+ * Evaluate an OpenID4VP 1.0 §7.1 Claims Path Pointer (`string | number | null` segments)
+ * against a disclosed JSON claims object.
+ */
+function matchesDcqlClaimPath(
+  current: unknown,
+  path: Array<string | number | null>,
+  index = 0
+): boolean {
+  if (index === path.length) {
+    return current !== undefined;
+  }
+  const segment = path[index];
+  if (typeof segment === 'string') {
+    if (
+      current === null ||
+      typeof current !== 'object' ||
+      Array.isArray(current) ||
+      !Object.prototype.hasOwnProperty.call(current, segment)
+    ) {
+      return false;
+    }
+    return matchesDcqlClaimPath((current as Record<string, unknown>)[segment], path, index + 1);
+  }
+  if (typeof segment === 'number') {
+    if (
+      !Array.isArray(current) ||
+      !Number.isSafeInteger(segment) ||
+      segment < 0 ||
+      segment >= current.length
+    ) {
+      return false;
+    }
+    return matchesDcqlClaimPath(current[segment], path, index + 1);
+  }
+  if (segment === null) {
+    if (!Array.isArray(current) || current.length === 0) {
+      return false;
+    }
+    return current.some((item) => matchesDcqlClaimPath(item, path, index + 1));
+  }
+  return false;
+}
 
 /**
  * The public EC holder key of `cnf.jwk`, or null when the credential binds none (or binds a key

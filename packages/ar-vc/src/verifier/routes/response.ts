@@ -366,6 +366,27 @@ function extractExpectedDocType(dcqlQuery?: VPRequestState['dcqlQuery']): string
   return typeof doctype === 'string' && doctype.length > 0 ? doctype : undefined;
 }
 
+function extractRequestedSdJwtClaimPaths(
+  dcqlQuery?: VPRequestState['dcqlQuery']
+): Array<Array<string | number | null>> | undefined {
+  const cred = dcqlQuery?.credentials?.[0];
+  if (
+    !cred ||
+    cred.format !== 'dc+sd-jwt' ||
+    !Array.isArray(cred.claims) ||
+    cred.claims.length === 0
+  ) {
+    return undefined;
+  }
+  const paths: Array<Array<string | number | null>> = [];
+  for (const cl of cred.claims) {
+    if (cl && typeof cl === 'object' && Array.isArray(cl.path) && cl.path.length > 0) {
+      paths.push(cl.path);
+    }
+  }
+  return paths.length > 0 ? paths : undefined;
+}
+
 async function computeEncryptionKeyThumbprintBytes(privateJwk?: JWK): Promise<Uint8Array | null> {
   if (!privateJwk) return null;
   try {
@@ -573,6 +594,9 @@ export async function vpResponseRoute(c: Context<{ Bindings: Env }>): Promise<Re
       return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_VALUE);
     }
     const requestedMdocClaims = extractedMdocClaims.value;
+    const requestedSdJwtClaimPaths = !expectedDocType
+      ? extractRequestedSdJwtClaimPaths(vpRequest.dcqlQuery)
+      : undefined;
     const jwkThumbprintBytes = expectedDocType
       ? await computeEncryptionKeyThumbprintBytes(vpRequest.encryptionPrivateJwk as JWK | undefined)
       : null;
@@ -581,6 +605,7 @@ export async function vpResponseRoute(c: Context<{ Bindings: Env }>): Promise<Re
       audience: vpRequest.clientId,
       tenantId: vpRequest.tenantId,
       expectedVcts: extractExpectedVcts(vpRequest.dcqlQuery),
+      ...(requestedSdJwtClaimPaths ? { requestedSdJwtClaimPaths } : {}),
       usedRequestObject: Boolean(vpRequest.signedRequestObject),
       clientIdScheme: vpRequest.clientId.startsWith('x509_hash:')
         ? 'x509_hash'

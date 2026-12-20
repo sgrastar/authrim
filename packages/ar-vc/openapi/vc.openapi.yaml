@@ -1061,6 +1061,7 @@ components:
               - $ref: '#/components/schemas/VPAuthorizeMdocDCQLCredential'
     VPAuthorizeX509HashDCQLQuery:
       type: object
+      additionalProperties: false
       description: >-
         Digital Credentials Query Language (OpenID4VP 1.0) query for HAIP signed `x509_hash`
         authorization requests. Supports a single credential query (`credentials` maxItems: 1).

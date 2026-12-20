@@ -19,7 +19,13 @@ import {
   fetchAndVerifyCwtStatusList,
   fetchAndVerifyCwtIdentifierList,
 } from '../index';
-import { buildCertificate, buildEmptyCrl, derOid, parseCertificate } from '../../x509-certificate';
+import {
+  buildCertificate,
+  buildEmptyCrl,
+  derOid,
+  parseCertificate,
+  verifyCertificateSignature,
+} from '../../x509-certificate';
 
 async function generateEs256Pair() {
   const { publicKey, privateKey } = await generateKeyPair('ES256', { extractable: true });
@@ -338,6 +344,147 @@ describe('CBOR + COSE + ISO 18013-5 mso_mdoc', () => {
     const parsedMdoc = parseCertificate(dsCert, { profile: 'mdoc' });
     expect(parsedMdoc.hasExtendedKeyUsage).toBe(true);
     expect(parsedMdoc.extendedKeyUsageOids).toEqual(['1.0.18013.5.1.2']);
+  });
+
+  it('parses and verifies mixed-curve mdoc certificate chains (P-384 and P-521 CA signing P-256 DS) while default profile rejects them', async () => {
+    const derLen = (n: number): Uint8Array => {
+      if (n < 0x80) return new Uint8Array([n]);
+      const bytes: number[] = [];
+      for (let v = n; v > 0; v >>= 8) bytes.unshift(v & 0xff);
+      return new Uint8Array([0x80 | bytes.length, ...bytes]);
+    };
+    const derTag = (tag: number, ...parts: Uint8Array[]): Uint8Array => {
+      const total = parts.reduce((acc, p) => acc + p.length, 0);
+      const len = derLen(total);
+      const out = new Uint8Array(1 + len.length + total);
+      out[0] = tag;
+      out.set(len, 1);
+      let off = 1 + len.length;
+      for (const p of parts) {
+        out.set(p, off);
+        off += p.length;
+      }
+      return out;
+    };
+    const derInt = (raw: Uint8Array): Uint8Array => {
+      let i = 0;
+      while (i < raw.length - 1 && raw[i] === 0) i++;
+      const trimmed = raw.subarray(i);
+      const padded = trimmed[0] >= 0x80 ? new Uint8Array([0, ...trimmed]) : trimmed;
+      return derTag(0x02, padded);
+    };
+    const derBitString = (bytes: Uint8Array): Uint8Array =>
+      derTag(0x03, new Uint8Array([0]), bytes);
+    const derCn = (cn: string): Uint8Array =>
+      derTag(
+        0x30,
+        derTag(0x31, derTag(0x30, derOid('2.5.4.3'), derTag(0x0c, new TextEncoder().encode(cn))))
+      );
+    const derUtc = (s: string): Uint8Array => derTag(0x17, new TextEncoder().encode(s));
+
+    const buildMixedCert = async (opts: {
+      subjectCn: string;
+      issuerCn: string;
+      subjectSpki: Uint8Array;
+      issuerPrivateKey: CryptoKey;
+      sigOid: string;
+      sigHash: 'SHA-384' | 'SHA-512';
+      coordBytes: number;
+      isCA: boolean;
+    }): Promise<Uint8Array> => {
+      const sigAlg = derTag(0x30, derOid(opts.sigOid));
+      const basicConstraints = derTag(
+        0x30,
+        derOid('2.5.29.19'),
+        new Uint8Array([0x01, 0x01, 0xff]),
+        derTag(0x04, opts.isCA ? derTag(0x30, new Uint8Array([0x01, 0x01, 0xff])) : derTag(0x30))
+      );
+      const keyUsageBits = opts.isCA ? new Uint8Array([0x01, 0x04]) : new Uint8Array([0x07, 0x80]);
+      const keyUsage = derTag(
+        0x30,
+        derOid('2.5.29.15'),
+        new Uint8Array([0x01, 0x01, 0xff]),
+        derTag(0x04, derTag(0x03, keyUsageBits))
+      );
+      const tbs = derTag(
+        0x30,
+        derTag(0xa0, derInt(new Uint8Array([2]))), // v3
+        derInt(new Uint8Array([1, 2, 3, 4])),
+        sigAlg,
+        derCn(opts.issuerCn),
+        derTag(0x30, derUtc('261201000000Z'), derUtc('271201000000Z')),
+        derCn(opts.subjectCn),
+        opts.subjectSpki,
+        derTag(0xa3, derTag(0x30, basicConstraints, keyUsage))
+      );
+      const rawSig = new Uint8Array(
+        await crypto.subtle.sign({ name: 'ECDSA', hash: opts.sigHash }, opts.issuerPrivateKey, tbs)
+      );
+      const r = rawSig.subarray(0, opts.coordBytes);
+      const s = rawSig.subarray(opts.coordBytes, opts.coordBytes * 2);
+      const derSig = derTag(0x30, derInt(r), derInt(s));
+      return derTag(0x30, tbs, sigAlg, derBitString(derSig));
+    };
+
+    const dsPair = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, [
+      'sign',
+      'verify',
+    ]);
+    const dsSpki = new Uint8Array(await crypto.subtle.exportKey('spki', dsPair.publicKey));
+
+    for (const cfg of [
+      {
+        curve: 'P-384' as const,
+        sigOid: '1.2.840.10045.4.3.3',
+        sigHash: 'SHA-384' as const,
+        coordBytes: 48,
+      },
+      {
+        curve: 'P-521' as const,
+        sigOid: '1.2.840.10045.4.3.4',
+        sigHash: 'SHA-512' as const,
+        coordBytes: 66,
+      },
+    ]) {
+      const caPair = await crypto.subtle.generateKey(
+        { name: 'ECDSA', namedCurve: cfg.curve },
+        true,
+        ['sign', 'verify']
+      );
+      const caSpki = new Uint8Array(await crypto.subtle.exportKey('spki', caPair.publicKey));
+      const caDer = await buildMixedCert({
+        subjectCn: `${cfg.curve} IACA`,
+        issuerCn: `${cfg.curve} IACA`,
+        subjectSpki: caSpki,
+        issuerPrivateKey: caPair.privateKey,
+        sigOid: cfg.sigOid,
+        sigHash: cfg.sigHash,
+        coordBytes: cfg.coordBytes,
+        isCA: true,
+      });
+      const dsDer = await buildMixedCert({
+        subjectCn: 'P-256 DS',
+        issuerCn: `${cfg.curve} IACA`,
+        subjectSpki: dsSpki,
+        issuerPrivateKey: caPair.privateKey,
+        sigOid: cfg.sigOid,
+        sigHash: cfg.sigHash,
+        coordBytes: cfg.coordBytes,
+        isCA: false,
+      });
+
+      // Default Authrim profile still rejects non-P-256 curves/algorithms
+      expect(() => parseCertificate(caDer)).toThrow();
+      expect(() => parseCertificate(dsDer)).toThrow();
+
+      // mdoc profile parses both and verifies the mixed-curve signature
+      const parsedCa = parseCertificate(caDer, { profile: 'mdoc' });
+      const parsedDs = parseCertificate(dsDer, { profile: 'mdoc' });
+      expect(parsedCa.publicKeyCurve).toBe(cfg.curve);
+      expect(parsedDs.publicKeyCurve).toBe('P-256');
+      expect(await verifyCertificateSignature(parsedCa, parsedCa.publicPoint)).toBe(true);
+      expect(await verifyCertificateSignature(parsedDs, parsedCa.publicPoint)).toBe(true);
+    }
   });
 });
 

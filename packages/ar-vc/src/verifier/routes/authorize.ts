@@ -129,9 +129,9 @@ export async function vpAuthorizeRoute(c: Context<{ Bindings: Env }>): Promise<R
     if (body.response_uri || body.state) {
       return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_VALUE);
     }
-    // Validate mdoc DCQL claim paths, IDs, values, and claim_sets at the authorization boundary
-    // so client errors return HTTP 400 before signing or storing a request.
-    if (body.dcql_query) {
+    // Validate DCQL claim paths, IDs, values, trusted_authorities, and claim_sets at the
+    // authorization boundary so client errors return HTTP 400 before signing or storing a request.
+    if (body.dcql_query !== undefined) {
       const mdocCheck = extractRequestedMdocClaims(body.dcql_query as VPRequestState['dcqlQuery']);
       if (!mdocCheck.ok) {
         return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_VALUE);
@@ -214,7 +214,7 @@ export async function vpAuthorizeRoute(c: Context<{ Bindings: Env }>): Promise<R
             },
           },
         },
-        ...(body.dcql_query ? { dcql_query: body.dcql_query } : {}),
+        ...(body.dcql_query !== undefined ? { dcql_query: body.dcql_query } : {}),
         ...(body.presentation_definition
           ? { presentation_definition: body.presentation_definition }
           : {}),
