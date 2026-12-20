@@ -581,6 +581,7 @@ async function verifyMdocPresentation(
     trustChainVerified: boolean;
     anchorFingerprint?: string;
     leafIssuerName?: Uint8Array;
+    leafHosts?: Set<string>;
   }
 
   const evaluateMdocChain = async (chainDer: Uint8Array[]): Promise<MdocChainEval> => {
@@ -623,6 +624,10 @@ async function verifyMdocPresentation(
         }
       }
 
+      const leafHosts = new Set<string>([
+        ...leaf.dnsNames.map((d) => d.toLowerCase()),
+        ...leaf.subjectCommonNames.map((cn) => cn.toLowerCase()),
+      ]);
       const top = certs[certs.length - 1]!;
       // 1. Check explicitly configured pinned X.509 trust anchors (KV, VC_MDOC_TRUST_ANCHORS,
       //    and allowlisted VC_ISSUING_CA_CERTIFICATE).
@@ -634,6 +639,7 @@ async function verifyMdocPresentation(
             trustChainVerified: true,
             anchorFingerprint: fingerprint,
             leafIssuerName: leaf.issuerName,
+            leafHosts,
           };
         }
         if (
@@ -648,6 +654,7 @@ async function verifyMdocPresentation(
             trustChainVerified: true,
             anchorFingerprint: fingerprint,
             leafIssuerName: leaf.issuerName,
+            leafHosts,
           };
         }
       }
@@ -662,6 +669,7 @@ async function verifyMdocPresentation(
             trustChainVerified: true,
             anchorFingerprint: topFp,
             leafIssuerName: leaf.issuerName,
+            leafHosts,
           };
         }
       }
@@ -677,19 +685,35 @@ async function verifyMdocPresentation(
   let trustChainVerified = false;
   let verifiedCredentialAnchorFingerprint: string | undefined;
   let verifiedCredentialLeafIssuerName: Uint8Array | undefined;
+  let verifiedCredentialLeafHosts: Set<string> | undefined;
 
   const verifyRotatedListSignerChain = async (chainDer: Uint8Array[]): Promise<boolean> => {
-    // Bind rotated status/identifier list signers to the exact same verified anchor AND
-    // issuing CA subject as the credential's Document Signer certificate.
+    // Bind rotated status/identifier list signers to the same verified issuer:
+    // either the exact same anchor + issuing CA subject, OR an explicitly authorized local
+    // issuing CA rollover (both anchors in `VC_X5C_ISSUING_CA_SHA256` and same issuer host).
     if (!verifiedCredentialAnchorFingerprint || !verifiedCredentialLeafIssuerName) return false;
     const res = await evaluateMdocChain(chainDer);
     if (!res.trusted || !res.trustChainVerified || !res.anchorFingerprint || !res.leafIssuerName) {
       return false;
     }
-    return (
+    if (
       res.anchorFingerprint === verifiedCredentialAnchorFingerprint &&
       bytesEqual(res.leafIssuerName, verifiedCredentialLeafIssuerName)
-    );
+    ) {
+      return true;
+    }
+    if (
+      localCaFingerprints &&
+      localCaFingerprints.has(verifiedCredentialAnchorFingerprint) &&
+      localCaFingerprints.has(res.anchorFingerprint) &&
+      verifiedCredentialLeafHosts &&
+      res.leafHosts
+    ) {
+      for (const host of verifiedCredentialLeafHosts) {
+        if (res.leafHosts.has(host)) return true;
+      }
+    }
+    return false;
   };
 
   const mdocResult = await verifyMdocDeviceResponse(vpToken, {
@@ -707,6 +731,7 @@ async function verifyMdocPresentation(
       trustChainVerified = chainRes.trustChainVerified;
       verifiedCredentialAnchorFingerprint = chainRes.anchorFingerprint;
       verifiedCredentialLeafIssuerName = chainRes.leafIssuerName;
+      verifiedCredentialLeafHosts = chainRes.leafHosts;
       if (policy.requireTrustChain && !trustChainVerified) return false;
       return policy.requireIssuerTrust ? issuerTrusted : true;
     },
@@ -733,6 +758,8 @@ async function verifyMdocPresentation(
   }
 
   // 2. Verify DCQL-requested claims (including claim_sets alternatives) against doc.namespaces
+  //    and record only the claims that satisfied the matched paths/values.
+  let reportedClaims: Record<string, unknown> = doc.claims;
   if (options.requestedMdocClaims && options.requestedMdocClaims.length > 0) {
     const checkClaim = (req: {
       namespace: string;
@@ -748,6 +775,7 @@ async function verifyMdocPresentation(
       return true;
     };
 
+    const satisfiedClaims: Record<string, unknown> = {};
     if (options.requestedMdocClaimSets && options.requestedMdocClaimSets.length > 0) {
       const byId = new Map<
         string,
@@ -756,15 +784,23 @@ async function verifyMdocPresentation(
       for (const req of options.requestedMdocClaims) {
         if (req.id) byId.set(req.id, req);
       }
-      const satisfied = options.requestedMdocClaimSets.some((setIds) => {
+      const matchedSet = options.requestedMdocClaimSets.find((setIds) => {
         if (setIds.length === 0) return false;
         return setIds.every((id) => {
           const req = byId.get(id);
           return req ? checkClaim(req) : false;
         });
       });
-      if (!satisfied) {
+      if (!matchedSet) {
         errors.push('Presentation does not satisfy any requested DCQL claim_set');
+      } else {
+        for (const id of matchedSet) {
+          const req = byId.get(id);
+          if (req) {
+            satisfiedClaims[req.elementIdentifier] =
+              doc.namespaces[req.namespace]?.[req.elementIdentifier];
+          }
+        }
       }
     } else {
       for (const req of options.requestedMdocClaims) {
@@ -772,9 +808,13 @@ async function verifyMdocPresentation(
           errors.push(
             `Missing or mismatched requested mdoc claim: ${req.namespace}.${req.elementIdentifier}`
           );
+        } else {
+          satisfiedClaims[req.elementIdentifier] =
+            doc.namespaces[req.namespace]?.[req.elementIdentifier];
         }
       }
     }
+    reportedClaims = satisfiedClaims;
   }
 
   if (doc.statusList) {
@@ -836,7 +876,7 @@ async function verifyMdocPresentation(
     issuerTrusted,
     statusValid,
     format: 'mso_mdoc',
-    disclosedClaims: doc.claims,
+    disclosedClaims: reportedClaims,
     errors,
     warnings: haipResult.warnings,
     haipCompliant: haipResult.haipCompliant && errors.length === 0,

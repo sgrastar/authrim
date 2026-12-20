@@ -22,9 +22,11 @@ import {
   getTenantIdFromContext,
   resolveAuthCorePersistenceAdapterFromEnv,
   ClientRepository,
+  haipLoginRequestShape,
 } from '@authrim/ar-lib-core';
 import { getRequestIssuerUrl } from '../../request-identifiers';
 import { HAIP_LOGIN_RESPONSE_ENC_VALUES } from '../haip-login/haip-login-protocol';
+import { extractRequestedMdocClaims } from './response';
 
 /** Supported client_id_scheme values per OID4VP 1.0 Final / HAIP 1.0 */
 type ClientIdScheme = 'pre-registered' | 'x509_hash';
@@ -127,6 +129,14 @@ export async function vpAuthorizeRoute(c: Context<{ Bindings: Env }>): Promise<R
     if (body.response_uri || body.state) {
       return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_VALUE);
     }
+    // Validate mdoc DCQL claim paths, IDs, values, and claim_sets at the authorization boundary
+    // so client errors return HTTP 400 before signing or storing a request.
+    if (body.dcql_query) {
+      const mdocCheck = extractRequestedMdocClaims(body.dcql_query as VPRequestState['dcqlQuery']);
+      if (!mdocCheck.ok) {
+        return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_VALUE);
+      }
+    }
 
     const responseMode: 'direct_post' | 'direct_post.jwt' =
       body.response_mode ?? (clientIdScheme === 'x509_hash' ? 'direct_post.jwt' : 'direct_post');
@@ -206,6 +216,9 @@ export async function vpAuthorizeRoute(c: Context<{ Bindings: Env }>): Promise<R
           ? { presentation_definition: body.presentation_definition }
           : {}),
       };
+      if (!haipLoginRequestShape(payload, Math.floor(now / 1000))) {
+        return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_VALUE);
+      }
       requestObjectPayload = payload;
       const signed = await keyManagerStub.signHaipLoginRequestRpc(payload);
       signedRequestObject = signed.token;

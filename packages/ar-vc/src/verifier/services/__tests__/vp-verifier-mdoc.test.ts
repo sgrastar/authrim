@@ -646,7 +646,7 @@ describe('verifyVPToken (mso_mdoc)', () => {
     };
     expect(haipLoginRequestShape(makeRequestPayload(sdJwtClaimSetsDcql), nowSec)).toBeNull();
 
-    // Presentation satisfies second claim_set ['c_age'] -> verified
+    // Presentation satisfies second claim_set ['c_age'] -> verified, and reports ONLY the matched claim
     const adapter = createFakeAdapter([], []);
     const env = createBaseEnv(adapter, {
       haipPolicyVersion: 'final-1.0',
@@ -660,11 +660,48 @@ describe('verifyVPToken (mso_mdoc)', () => {
       responseUri: fx.responseUri,
       requestedMdocClaims: [
         { id: 'c_family', namespace: fx.docType, elementIdentifier: 'family_name' },
-        { id: 'c_age', namespace: fx.docType, elementIdentifier: 'age_over_18' },
+        { id: 'c_age', namespace: fx.docType, elementIdentifier: 'age_over_18', values: [true] },
       ],
       requestedMdocClaimSets: [['c_family'], ['c_age']],
     });
     expect(okRes.verified).toBe(true);
+    expect(Object.keys(okRes.disclosedClaims ?? {})).toEqual(['age_over_18']);
+
+    // Empty `claims: []` or unnamed claim when `claim_sets` is present -> rejected by signing contract
+    expect(
+      haipLoginRequestShape(
+        makeRequestPayload({
+          credentials: [
+            {
+              id: 'mdl',
+              format: 'mso_mdoc',
+              meta: { doctype_value: fx.docType },
+              claims: [],
+            },
+          ],
+        }),
+        nowSec
+      )
+    ).toBeNull();
+    expect(
+      haipLoginRequestShape(
+        makeRequestPayload({
+          credentials: [
+            {
+              id: 'mdl',
+              format: 'mso_mdoc',
+              meta: { doctype_value: fx.docType },
+              claims: [
+                { id: 'c_age', path: [fx.docType, 'age_over_18'] },
+                { path: [fx.docType, 'family_name'] },
+              ],
+              claim_sets: [['c_age']],
+            },
+          ],
+        }),
+        nowSec
+      )
+    ).toBeNull();
 
     // Presentation satisfies neither claim_set -> rejected
     const failRes = await verifyVPToken(env, fx.vpToken, {
@@ -681,5 +718,37 @@ describe('verifyVPToken (mso_mdoc)', () => {
     });
     expect(failRes.verified).toBe(false);
     expect(failRes.errors).toContain('Presentation does not satisfy any requested DCQL claim_set');
+
+    // Discloses age_over_18=false (fails alt 1) and family_name='Yamada' (satisfies alt 2)
+    // -> verified, and disclosedClaims reports ONLY 'family_name' (never 'age_over_18')
+    const mixedFx = await buildMdocFixture({
+      discloseClaims: {
+        age_over_18: false,
+        family_name: 'Yamada',
+      },
+    });
+    const mixedEnv = createBaseEnv(adapter, {
+      haipPolicyVersion: 'final-1.0',
+      vcMdocTrustAnchors: mixedFx.iacaPem,
+    });
+    const mixedRes = await verifyVPToken(mixedEnv, mixedFx.vpToken, {
+      tenantId: 'tenant-1',
+      audience: mixedFx.clientId,
+      nonce: mixedFx.nonce,
+      expectedDocType: mixedFx.docType,
+      responseUri: mixedFx.responseUri,
+      requestedMdocClaims: [
+        {
+          id: 'c_age',
+          namespace: mixedFx.docType,
+          elementIdentifier: 'age_over_18',
+          values: [true],
+        },
+        { id: 'c_family', namespace: mixedFx.docType, elementIdentifier: 'family_name' },
+      ],
+      requestedMdocClaimSets: [['c_age'], ['c_family']],
+    });
+    expect(mixedRes.verified).toBe(true);
+    expect(Object.keys(mixedRes.disclosedClaims ?? {})).toEqual(['family_name']);
   });
 });

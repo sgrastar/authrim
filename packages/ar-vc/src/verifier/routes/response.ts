@@ -82,7 +82,7 @@ type ExtractedMdocClaimsResult =
  * Extract requested (namespace, elementIdentifier) claims and optional claim_sets from an
  * mso_mdoc DCQL query. Rejects malformed claim paths or claim_sets instead of silently dropping them.
  */
-function extractRequestedMdocClaims(
+export function extractRequestedMdocClaims(
   dcqlQuery?: VPRequestState['dcqlQuery']
 ): ExtractedMdocClaimsResult {
   if (!dcqlQuery || typeof dcqlQuery !== 'object') return { ok: true };
@@ -97,8 +97,8 @@ function extractRequestedMdocClaims(
       }
       return { ok: true };
     }
-    if (!Array.isArray(cred.claims)) {
-      return { ok: false, error: 'Malformed DCQL claims array for mso_mdoc' };
+    if (!Array.isArray(cred.claims) || cred.claims.length === 0) {
+      return { ok: false, error: 'Malformed or empty DCQL claims array for mso_mdoc' };
     }
     const claims: Array<{
       id?: string;
@@ -107,6 +107,7 @@ function extractRequestedMdocClaims(
       values?: unknown[];
     }> = [];
     const claimIds = new Set<string>();
+    let allClaimsHaveIds = true;
     const isPermittedDcqlScalar = (v: unknown): boolean =>
       typeof v === 'string' ||
       (typeof v === 'number' && Number.isFinite(v)) ||
@@ -136,6 +137,8 @@ function extractRequestedMdocClaims(
           return { ok: false, error: 'Duplicate DCQL claim ID for mso_mdoc' };
         }
         claimIds.add(claim.id);
+      } else {
+        allClaimsHaveIds = false;
       }
       if (claim.values !== undefined) {
         if (
@@ -155,6 +158,9 @@ function extractRequestedMdocClaims(
     }
     let claimSets: string[][] | undefined;
     if (cred.claim_sets !== undefined) {
+      if (!allClaimsHaveIds) {
+        return { ok: false, error: 'Every DCQL claim must have an id when claim_sets is present' };
+      }
       if (!Array.isArray(cred.claim_sets) || cred.claim_sets.length === 0) {
         return { ok: false, error: 'Malformed DCQL claim_sets for mso_mdoc' };
       }

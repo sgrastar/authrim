@@ -418,12 +418,13 @@ function isHaipLoginDcqlQuery(value: unknown): boolean {
   const authorities = credential.trusted_authorities;
   const claims = credential.claims;
   const claimSets = credential.claim_sets;
-  if (claims !== undefined && !Array.isArray(claims)) return false;
+  if (claims !== undefined && (!Array.isArray(claims) || claims.length === 0)) return false;
   const isPermittedDcqlScalar = (v: unknown): boolean =>
     typeof v === 'string' ||
     (typeof v === 'number' && Number.isFinite(v)) ||
     typeof v === 'boolean';
   const claimIds = new Set<string>();
+  let allClaimsHaveIds = true;
   if (Array.isArray(claims)) {
     for (const c of claims) {
       if (typeof c !== 'object' || c === null) return false;
@@ -432,6 +433,8 @@ function isHaipLoginDcqlQuery(value: unknown): boolean {
         if (typeof claimObj.id !== 'string' || claimObj.id.length === 0) return false;
         if (claimIds.has(claimObj.id)) return false;
         claimIds.add(claimObj.id);
+      } else {
+        allClaimsHaveIds = false;
       }
       if (claimObj.values !== undefined) {
         if (
@@ -459,7 +462,7 @@ function isHaipLoginDcqlQuery(value: unknown): boolean {
   if (claimSets !== undefined) {
     // Only mso_mdoc verifies claim_sets in verifyVPToken; reject claim_sets for other formats.
     if (credential.format !== 'mso_mdoc') return false;
-    if (!Array.isArray(claims) || claims.length === 0) return false;
+    if (!Array.isArray(claims) || claims.length === 0 || !allClaimsHaveIds) return false;
     if (
       !Array.isArray(claimSets) ||
       claimSets.length === 0 ||
