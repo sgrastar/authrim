@@ -26,6 +26,7 @@ import {
   parseCertificate,
   verifyCertificateSignature,
 } from '../../x509-certificate';
+import { createDisclosure, processNestedDisclosures } from '../../../utils/sd-jwt';
 
 async function generateEs256Pair() {
   const { publicKey, privateKey } = await generateKeyPair('ES256', { extractable: true });
@@ -489,6 +490,26 @@ describe('CBOR + COSE + ISO 18013-5 mso_mdoc', () => {
       expect(await verifyCertificateSignature(parsedCa, parsedCa.publicPoint)).toBe(true);
       expect(await verifyCertificateSignature(parsedDs, parsedCa.publicPoint)).toBe(true);
     }
+  });
+
+  it('reconstructs nested SD-JWT disclosures under ordinary objects and preserves Object.prototype claim names', async () => {
+    const countryDisclosure = await createDisclosure('country', 'JP');
+    const claims = {
+      profile: {
+        addresses: [
+          {
+            constructor: 'Smith',
+            _sd: [countryDisclosure.hash],
+          },
+        ],
+      },
+    };
+    const { result, undisclosedCount } = processNestedDisclosures(claims, [countryDisclosure]);
+    expect(undisclosedCount).toBe(0);
+    const addresses = (result.profile as { addresses: Array<Record<string, unknown>> }).addresses;
+    expect(addresses[0].country).toBe('JP');
+    expect(Object.prototype.hasOwnProperty.call(addresses[0], 'constructor')).toBe(true);
+    expect(addresses[0].constructor).toBe('Smith');
   });
 });
 

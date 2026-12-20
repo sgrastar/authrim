@@ -800,13 +800,21 @@ export function processNestedDisclosures(
   disclosures: SDJWTDisclosure[] | Map<string, SDJWTDisclosure>
 ): { result: Record<string, unknown>; undisclosedCount: number } {
   const result: Record<string, unknown> = {};
+  const setOwn = (target: Record<string, unknown>, key: string, val: unknown): void => {
+    Object.defineProperty(target, key, {
+      value: val,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  };
   let totalUndisclosed = 0;
 
   // Use Map for O(1) lookups if not already provided
   const disclosureMap = disclosures instanceof Map ? disclosures : buildDisclosureMap(disclosures);
 
   // Get _sd array at this level
-  const sdHashes = (claims._sd as string[]) || [];
+  const sdHashes = Array.isArray(claims._sd) ? (claims._sd as string[]) : [];
   const existingClaimNames = new Set(
     Object.keys(claims).filter((k) => k !== '_sd' && k !== '_sd_alg')
   );
@@ -819,9 +827,9 @@ export function processNestedDisclosures(
         // Add disclosed claim
         let value = matchingDisclosure.claimValue;
 
-        // Recursively process if value is an object with _sd
-        if (value && typeof value === 'object' && !Array.isArray(value) && '_sd' in value) {
-          const nested = processNestedDisclosures(value, disclosureMap);
+        // Recursively process nested plain objects (even when `_sd` lives deeper inside)
+        if (value && typeof value === 'object' && !Array.isArray(value)) {
+          const nested = processNestedDisclosures(value as Record<string, unknown>, disclosureMap);
           value = nested.result;
           totalUndisclosed += nested.undisclosedCount;
         }
@@ -833,7 +841,7 @@ export function processNestedDisclosures(
           totalUndisclosed += processed.undisclosedCount;
         }
 
-        result[matchingDisclosure.claimName] = value;
+        setOwn(result, matchingDisclosure.claimName, value);
       }
     } else {
       totalUndisclosed++;
@@ -846,20 +854,17 @@ export function processNestedDisclosures(
       continue; // Skip SD-JWT metadata
     }
 
-    if (key in result) {
+    if (Object.prototype.hasOwnProperty.call(result, key)) {
       continue; // Already added from disclosure
     }
 
     let processedValue = value;
 
-    // Recursively process nested objects with _sd
+    // Recursively process nested plain objects (even when `_sd` lives deeper inside)
     if (value && typeof value === 'object' && !Array.isArray(value)) {
-      const objValue = value as Record<string, unknown>;
-      if ('_sd' in objValue) {
-        const nested = processNestedDisclosures(objValue, disclosureMap);
-        processedValue = nested.result;
-        totalUndisclosed += nested.undisclosedCount;
-      }
+      const nested = processNestedDisclosures(value as Record<string, unknown>, disclosureMap);
+      processedValue = nested.result;
+      totalUndisclosed += nested.undisclosedCount;
     }
 
     // Process arrays with disclosure markers
@@ -869,7 +874,7 @@ export function processNestedDisclosures(
       totalUndisclosed += processed.undisclosedCount;
     }
 
-    result[key] = processedValue;
+    setOwn(result, key, processedValue);
   }
 
   return { result, undisclosedCount: totalUndisclosed };

@@ -1272,9 +1272,16 @@ components:
                 type: array
                 minItems: 2
                 maxItems: 2
+                description: >-
+                  Two-element `[namespace, elementIdentifier]` path. When the same
+                  `elementIdentifier` appears in multiple namespaces, it is flattened as
+                  `namespace.elementIdentifier`; every resulting flattened claim name must match
+                  `^[A-Za-z0-9_.:-]{1,128}$` and be unique (no collisions after flattening).
                 items:
                   type: string
                   minLength: 1
+                  maxLength: 128
+                  pattern: '^[A-Za-z0-9_.:-]{1,128}$'
               values:
                 type: array
                 minItems: 1

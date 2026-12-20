@@ -70,6 +70,7 @@ import { checkIssuerTrust, getIssuerPublicKey } from '../issuer-trust';
 import {
   getCredentialStatusValue,
   getHaipPolicy,
+  HaipPolicyEvaluator,
   parseSDJWTVC,
   verifySDJWTVC,
 } from '@authrim/ar-lib-core';
@@ -1178,36 +1179,68 @@ describe('verifyVPToken', () => {
       vi.mocked(getIssuerPublicKey).mockResolvedValue({} as CryptoKey);
 
       const env = createMockEnv();
+      const evalSpy = vi
+        .spyOn(HaipPolicyEvaluator.prototype, 'validateVerificationResult')
+        .mockImplementation((input: { usedRequestObject?: boolean; clientIdScheme?: string }) => {
+          const flowOk =
+            input.usedRequestObject !== false && input.clientIdScheme !== 'pre-registered';
+          return {
+            valid: flowOk,
+            haipCompliant: flowOk,
+            errors: flowOk ? [] : ['HAIP flow policy mismatch'],
+            warnings: [],
+          };
+        });
 
-      // 1. Disclosed nested country -> passes
-      vi.mocked(verifySDJWTVC).mockResolvedValue({
-        verified: true,
-        disclosedClaims: { addresses: [{ country: 'JP' }] },
-        holderBindingVerified: true,
-      } as never);
-      const okRes = await verifyVPToken(env, 'vp-token', {
-        ...defaultOptions,
-        requestedSdJwtClaimPaths: [
-          ['addresses', 0, 'country'],
-          ['addresses', null, 'country'],
-        ],
-      });
-      expect(okRes.verified).toBe(true);
+      try {
+        // 1. Disclosed nested country with signed x509_hash -> verified: true, haipCompliant: true
+        vi.mocked(verifySDJWTVC).mockResolvedValue({
+          verified: true,
+          disclosedClaims: { addresses: [{ country: 'JP' }] },
+          holderBindingVerified: true,
+        } as never);
+        const signedRes = await verifyVPToken(env, 'vp-token', {
+          ...defaultOptions,
+          usedRequestObject: true,
+          clientIdScheme: 'x509_hash',
+          requestedSdJwtClaimPaths: [
+            ['addresses', 0, 'country'],
+            ['addresses', null, 'country'],
+          ],
+        });
+        expect(signedRes.verified).toBe(true);
+        expect(signedRes.haipCompliant).toBe(true);
 
-      // 2. Missing nested country inside address object -> fails verification
-      vi.mocked(verifySDJWTVC).mockResolvedValue({
-        verified: true,
-        disclosedClaims: { addresses: [{ locality: 'Tokyo' }] },
-        holderBindingVerified: true,
-      } as never);
-      const missingRes = await verifyVPToken(env, 'vp-token', {
-        ...defaultOptions,
-        requestedSdJwtClaimPaths: [['addresses', 0, 'country']],
-      });
-      expect(missingRes.verified).toBe(false);
-      expect(missingRes.errors.some((e) => e.includes('Missing requested SD-JWT claim path'))).toBe(
-        true
-      );
+        // 2. Disclosed nested country with unsigned pre-registered -> verified: true, haipCompliant: false
+        const unsignedRes = await verifyVPToken(env, 'vp-token', {
+          ...defaultOptions,
+          usedRequestObject: false,
+          clientIdScheme: 'pre-registered',
+          requestedSdJwtClaimPaths: [['addresses', 0, 'country']],
+        });
+        expect(unsignedRes.verified).toBe(true);
+        expect(unsignedRes.haipCompliant).toBe(false);
+
+        // 3. Missing nested country inside address object -> fails verification
+        vi.mocked(verifySDJWTVC).mockResolvedValue({
+          verified: true,
+          disclosedClaims: { addresses: [{ locality: 'Tokyo' }] },
+          holderBindingVerified: true,
+        } as never);
+        const missingRes = await verifyVPToken(env, 'vp-token', {
+          ...defaultOptions,
+          usedRequestObject: true,
+          clientIdScheme: 'x509_hash',
+          requestedSdJwtClaimPaths: [['addresses', 0, 'country']],
+        });
+        expect(missingRes.verified).toBe(false);
+        expect(missingRes.haipCompliant).toBe(false);
+        expect(
+          missingRes.errors.some((e) => e.includes('Missing requested SD-JWT claim path'))
+        ).toBe(true);
+      } finally {
+        evalSpy.mockRestore();
+      }
     });
   });
 });
