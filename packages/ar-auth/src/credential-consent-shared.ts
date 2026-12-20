@@ -9,6 +9,7 @@
 
 import {
   IDENTITY_CREDENTIAL_CONFIGURATION_ID,
+  MDL_CREDENTIAL_CONFIGURATION_ID,
   createLogger,
   type ConsentCredentialClaim,
   type DatabaseAdapter,
@@ -68,8 +69,11 @@ function isPositiveSafeInteger(value: unknown): value is number {
 export function readCredentialConsentBlock(value: unknown): CredentialConsentBlock | null {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return null;
   const record = value as Record<string, unknown>;
+  const isKnownEndUserConfig =
+    record.configuration_id === IDENTITY_CREDENTIAL_CONFIGURATION_ID ||
+    record.configuration_id === MDL_CREDENTIAL_CONFIGURATION_ID;
   if (
-    record.configuration_id !== IDENTITY_CREDENTIAL_CONFIGURATION_ID ||
+    !isKnownEndUserConfig ||
     typeof record.wallet_client_id !== 'string' ||
     record.wallet_client_id === '' ||
     typeof record.wallet_label !== 'string' ||
@@ -79,7 +83,7 @@ export function readCredentialConsentBlock(value: unknown): CredentialConsentBlo
     return null;
   }
   const block: CredentialConsentBlock = {
-    configuration_id: IDENTITY_CREDENTIAL_CONFIGURATION_ID,
+    configuration_id: record.configuration_id as string,
     wallet_client_id: record.wallet_client_id,
     wallet_label: record.wallet_label,
     round: record.round,

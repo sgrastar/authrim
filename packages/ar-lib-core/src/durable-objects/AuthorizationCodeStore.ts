@@ -35,6 +35,7 @@ import { createLogger, type Logger } from '../utils/logger';
 import { isValidTenantIdentifier } from '../utils/tenant-request-policy';
 import {
   IDENTITY_CREDENTIAL_SCOPE,
+  MDL_CREDENTIAL_SCOPE,
   effectiveCodePurpose,
   walletGrantMatches,
   type ExpectedWalletGrant,
@@ -217,7 +218,7 @@ function assertValidWalletGrantFields(request: StoreCodeRequest): void {
     if (
       subjectType !== 'end_user' ||
       authorizationServer !== 'default' ||
-      request.scope !== IDENTITY_CREDENTIAL_SCOPE ||
+      (request.scope !== IDENTITY_CREDENTIAL_SCOPE && request.scope !== MDL_CREDENTIAL_SCOPE) ||
       !isNonEmptyString(request.walletInstanceKeyThumbprint) ||
       !isNonEmptyString(request.claimsDigest) ||
       !Number.isSafeInteger(request.claimsDigestKeyGeneration) ||

@@ -48,9 +48,9 @@ const CLASSIFICATION: Record<string, Entry> = {
   'ar-lib-core/src/services/backchannel-logout-sender.ts': { jose: 1, classes: ['T'] },
   'ar-lib-core/src/durable-objects/KeyManager.ts': {
     jose: 5,
-    subtle: 4,
+    subtle: 6,
     classes: ['T', 'not-JWS'],
-    note: 'five signing RPCs (T); HMAC derivation, key-check probe, identifier HMACs',
+    note: 'five JWS signing RPCs (T); two COSE/CBOR mdoc/status-list signing RPCs; HMAC derivation, key-check probe, identifier HMACs',
   },
   // ar-lib-core class S.
   'ar-lib-core/src/services/tenant-runtime-registry-snapshot.ts': {
@@ -185,7 +185,7 @@ const CLASSIFICATION: Record<string, Entry> = {
   'ar-saml/src/common/key-utils.ts': { subtle: 1, classes: ['not-JWS'] },
   'ar-saml/src/common/signature.ts': { subtle: 1, classes: ['not-JWS'] },
   'ar-vc/src/issuer/services/dpop-nonce.ts': { subtle: 1, classes: ['not-JWS'] },
-  'ar-vc/src/issuer/services/issuer-ca.ts': { subtle: 2, classes: ['not-JWS'] },
+  'ar-vc/src/issuer/services/issuer-ca.ts': { subtle: 3, classes: ['not-JWS'] },
   'ar-vc/src/utils/crypto.ts': { subtle: 1, classes: ['not-JWS'] },
   'ar-vc/src/verifier/routes/attribute-verify.ts': { subtle: 1, classes: ['not-JWS'] },
   'ar-wallet-provider/src/domain/challenge.ts': { subtle: 1, classes: ['not-JWS'] },
@@ -280,6 +280,8 @@ describe('signer coverage', () => {
     ).toEqual([
       'async signVCIAccessTokenRpc(',
       'async signSDJWTIssuerRpc(',
+      'async signMdocIssuerRpc(',
+      'async signStatusListCwtRpc(',
       'async signAdminVPRequestRpc(',
       'async signHaipLoginRequestRpc(',
       'async signStatusListCredentialRpc(',

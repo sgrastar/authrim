@@ -43,13 +43,14 @@ import { END_USER_HAIP_ISSUANCE_AVAILABLE } from '../credential-issuance-setting
 
 const ADMIN = ADMIN_CREDENTIAL_SCOPE;
 const IDENTITY = IDENTITY_CREDENTIAL_SCOPE;
+const MDL = 'authrim_mdl_credential';
 
 beforeEach(() => {
   availability.endUser = false;
 });
 
 describe('registry', () => {
-  it('has exactly the two combinations', () => {
+  it('has exactly the three combinations', () => {
     expect(ALL_WALLET_GRANTS).toEqual([
       {
         scope: 'authrim_admin_credential',
@@ -63,31 +64,37 @@ describe('registry', () => {
         purpose: 'end_user_identity_credential',
         configurationId: 'AuthrimIdentityCredential',
       },
+      {
+        scope: 'authrim_mdl_credential',
+        subjectType: 'end_user',
+        purpose: 'end_user_identity_credential',
+        configurationId: 'org.iso.18013.5.1.mDL',
+      },
     ]);
   });
 
-  it('has the constant on: both wallet grants are enabled in production', () => {
+  it('has the constant on: wallet grants are enabled in production', () => {
     expect(END_USER_HAIP_ISSUANCE_AVAILABLE).toBe(true);
   });
 
-  it('enables the administrator grant always and the identity grant only when available', () => {
+  it('enables the administrator grant always and end-user grants only when available', () => {
     expect(enabledWalletGrants().map((grant) => grant.scope)).toEqual([ADMIN]);
     availability.endUser = true;
-    expect(enabledWalletGrants().map((grant) => grant.scope)).toEqual([ADMIN, IDENTITY]);
+    expect(enabledWalletGrants().map((grant) => grant.scope)).toEqual([ADMIN, IDENTITY, MDL]);
     // An explicit option wins over the switch.
     expect(enabledWalletGrants({ endUserAvailable: false }).map((grant) => grant.scope)).toEqual([
       ADMIN,
     ]);
     availability.endUser = false;
-    expect(enabledWalletGrants({ endUserAvailable: true })).toHaveLength(2);
+    expect(enabledWalletGrants({ endUserAvailable: true })).toHaveLength(3);
   });
 
   it('lists every wallet scope however the switch is set, and the enabled ones apart', () => {
-    expect(allWalletOnlyScopes()).toEqual([ADMIN, IDENTITY]);
+    expect(allWalletOnlyScopes()).toEqual([ADMIN, IDENTITY, MDL]);
     expect(enabledWalletScopes()).toEqual([ADMIN]);
     availability.endUser = true;
-    expect(allWalletOnlyScopes()).toEqual([ADMIN, IDENTITY]);
-    expect(enabledWalletScopes()).toEqual([ADMIN, IDENTITY]);
+    expect(allWalletOnlyScopes()).toEqual([ADMIN, IDENTITY, MDL]);
+    expect(enabledWalletScopes()).toEqual([ADMIN, IDENTITY, MDL]);
   });
 
   it('does not let a caller change the table', () => {
@@ -159,7 +166,7 @@ describe('scope allowlist views', () => {
     expect(walletEntryToClient(entry, 't1', 1).scope).toBe(ADMIN);
     expect(WALLET_ONLY_SCOPE).toBe(ADMIN);
     availability.endUser = true;
-    expect(walletEntryToClient(entry, 't1', 1).scope).toBe(`${ADMIN} ${IDENTITY}`);
+    expect(walletEntryToClient(entry, 't1', 1).scope).toBe(`${ADMIN} ${IDENTITY} ${MDL}`);
   });
 
   it('lets a wallet ask only for enabled wallet scopes', () => {

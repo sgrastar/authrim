@@ -257,6 +257,11 @@ describe('administrator wallet chain (goldens)', () => {
           subjectType: 'end_user',
           purpose: 'end_user_identity_credential',
         },
+        {
+          scope: 'authrim_mdl_credential',
+          subjectType: 'end_user',
+          purpose: 'end_user_identity_credential',
+        },
       ],
       presentedWalletInstanceKeyThumbprint: PAR_INSTANCE_KEY,
       expectedResource: ISSUER,

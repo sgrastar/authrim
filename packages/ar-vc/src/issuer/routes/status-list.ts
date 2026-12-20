@@ -25,6 +25,9 @@ import {
   getTenantIdFromContext,
   resolveTenantMetadataContext,
   loadWalletAllowlist,
+  base64UrlToBytes,
+  bytesToBase64Url,
+  cborEncode,
   type Env as CoreEnv,
 } from '@authrim/ar-lib-core';
 import { getRequestIssuerUrl } from '../../request-identifiers';
@@ -165,6 +168,94 @@ async function generateTokenStatusListJWT(
 }
 
 /**
+ * Downsample a zlib-compressed status bitstring to 1-bit entries (ISO/IEC 18013-5 §12.3.6.5).
+ */
+async function convertStatusListTo1Bit(
+  compressed: Uint8Array,
+  sourceBits: number
+): Promise<Uint8Array> {
+  if (sourceBits === 1) return compressed;
+  const decompressed = new Uint8Array(
+    await new Response(
+      new Blob([new Uint8Array(compressed)])
+        .stream()
+        .pipeThrough(new DecompressionStream('deflate'))
+    ).arrayBuffer()
+  );
+  const entriesPerSourceByte = 8 / sourceBits;
+  const totalEntries = decompressed.length * entriesPerSourceByte;
+  const out = new Uint8Array(Math.ceil(totalEntries / 8));
+  const mask = (1 << sourceBits) - 1;
+  for (let i = 0; i < totalEntries; i++) {
+    const srcByte = decompressed[Math.floor(i / entriesPerSourceByte)]!;
+    const srcShift = (i % entriesPerSourceByte) * sourceBits;
+    const status = (srcByte >> srcShift) & mask;
+    if (status !== 0) {
+      out[Math.floor(i / 8)]! |= 1 << (i % 8);
+    }
+  }
+  return new Uint8Array(
+    await new Response(
+      new Blob([out]).stream().pipeThrough(new CompressionStream('deflate'))
+    ).arrayBuffer()
+  );
+}
+
+/**
+ * Generate an IETF Token Status List CWT (`application/statuslist+cwt`, draft-ietf-oauth-status-list §5.2).
+ * ISO/IEC 18013-5 §12.3.6.5 requires `bits: 1` for mdoc revocation lists.
+ */
+async function generateTokenStatusListCWT(
+  env: Env,
+  listData: StatusListData,
+  issuerUrl: string,
+  iat: number,
+  requireX5c: boolean
+): Promise<Uint8Array> {
+  const keyManagerId = env.KEY_MANAGER.idFromName(`${listData.tenant_id}-v3`);
+  const exp = iat + TOKEN_LIFETIME_SECONDS;
+  const statusListUri = `${issuerUrl}/vci/status-lists/${listData.id}`;
+  const lst = await convertStatusListTo1Bit(base64UrlToBytes(listData.encoded_list), listData.bits);
+  const cwtClaims = new Map<number, unknown>([
+    [2, statusListUri], // sub
+    [6, iat], // iat
+    [4, exp], // exp
+    [65534, TOKEN_TTL_SECONDS], // ttl
+    [
+      65533,
+      {
+        bits: 1,
+        lst,
+      },
+    ], // status_list
+  ]);
+  const stub = env.KEY_MANAGER.get(keyManagerId) as unknown as VcCertificateKeyManager & {
+    signStatusListCwtRpc(
+      input: { payloadBase64Url: string; iss: string; exp?: number },
+      options?: { requireX5c: boolean }
+    ): Promise<{ cwtBase64Url: string }>;
+  };
+  await ensureVcSigningCertificate(
+    env,
+    stub,
+    issuerUrl,
+    listData.tenant_id,
+    Date.now(),
+    exp * 1000
+  );
+  const signer = env.KEY_MANAGER.get(keyManagerId) as unknown as typeof stub;
+  const input = {
+    payloadBase64Url: bytesToBase64Url(cborEncode(cwtClaims)),
+    iss: issuerUrl,
+    exp,
+  };
+  const { cwtBase64Url } = await (requireX5c
+    ? signer.signStatusListCwtRpc(input, { requireX5c: true })
+    : signer.signStatusListCwtRpc(input));
+  return base64UrlToBytes(cwtBase64Url);
+}
+
+/**
  * A tenant that issues over HAIP signs its lists with an `x5c` chain or not at all: HAIP
  * credentials reference these lists (HAIP 1.0 section 6.1). A list that has held a HAIP
  * credential keeps x5c even after the allowlist changes.
@@ -272,14 +363,17 @@ export async function statusListRoute(c: Context<{ Bindings: Env }>): Promise<Re
   const issuerUrl = getRequestIssuerUrl(c);
 
   try {
+    const wantsCwt =
+      tokenList &&
+      (c.req.header('Accept') ?? '').toLowerCase().includes('application/statuslist+cwt');
     // Decided before the ETag: a token signed without x5c is never answered 304 once the list
     // needs x5c (a HAIP credential joined it, or the tenant now serves HAIP wallets).
     const requireX5c = tokenList ? await tokenListRequiresX5c(c.env, listData) : false;
-    // Calculate ETag: Token Status Lists key it on the version, the iat window and x5c
+    // Calculate ETag: Token Status Lists key it on the version, the iat window, x5c, and format
     const etag = tokenList
       ? await calculateETag(
           listData.id,
-          `v${listData.version}${requireX5c ? '-x5c' : ''}`,
+          `v${listData.version}${requireX5c ? '-x5c' : ''}${wantsCwt ? '-cwt' : ''}`,
           String(iat)
         )
       : await calculateETag(listData.id, listData.encoded_list, listData.updated_at);
@@ -295,6 +389,25 @@ export async function statusListRoute(c: Context<{ Bindings: Env }>): Promise<Re
       return c.body(null, 304, {
         ETag: etag,
         'Cache-Control': cacheControl,
+      });
+    }
+
+    if (wantsCwt) {
+      const cwtBytes = await generateTokenStatusListCWT(
+        c.env,
+        listData,
+        issuerUrl,
+        iat,
+        requireX5c
+      );
+      return new Response(new Uint8Array(cwtBytes), {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/statuslist+cwt',
+          'Cache-Control': cacheControl,
+          ETag: etag,
+          Vary: 'Accept',
+        },
       });
     }
 

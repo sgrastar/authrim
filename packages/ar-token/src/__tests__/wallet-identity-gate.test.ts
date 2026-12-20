@@ -94,7 +94,7 @@ describe('identity credential scope at the token endpoint, end-user issuance on 
     // this code carries no purpose and is not an identity grant: refused after the store.
     const [consumeRequest] = store.consumeCodeRpc.mock.calls[0] as [Record<string, unknown>];
     expect(consumeRequest).not.toHaveProperty('expectedSubjectType');
-    expect(consumeRequest.expectedGrants).toHaveLength(2);
+    expect(consumeRequest.expectedGrants).toHaveLength(3);
     expect(mocks.createAccessToken).not.toHaveBeenCalled();
   });
 });

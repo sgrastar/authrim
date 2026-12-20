@@ -18,7 +18,9 @@ import {
   AR_ERROR_CODES,
   getLogger,
   getTenantIdFromContext,
+  base64UrlToBytes,
 } from '@authrim/ar-lib-core';
+import { calculateJwkThumbprint, type JWK } from 'jose';
 import { verifyVPToken } from '../services/vp-verifier';
 import { getVPRequestStoreById } from '../../utils/vp-request-sharding';
 import { sha256Base64url } from '../../utils/crypto';
@@ -69,6 +71,24 @@ function extractExpectedVcts(dcqlQuery?: VPRequestState['dcqlQuery']): string[] 
   if (!Array.isArray(vcts)) return undefined;
   const strings = vcts.filter((v): v is string => typeof v === 'string' && v.length > 0);
   return strings.length > 0 ? strings : undefined;
+}
+
+/** Extract expected ISO/IEC 18013-5 doctype from the request's DCQL query, if any. */
+function extractExpectedDocType(dcqlQuery?: VPRequestState['dcqlQuery']): string | undefined {
+  const doctype = (
+    dcqlQuery as { credentials?: Array<{ meta?: { doctype_value?: unknown } }> } | undefined
+  )?.credentials?.[0]?.meta?.doctype_value;
+  return typeof doctype === 'string' && doctype.length > 0 ? doctype : undefined;
+}
+
+async function computeEncryptionKeyThumbprintBytes(privateJwk?: JWK): Promise<Uint8Array | null> {
+  if (!privateJwk) return null;
+  try {
+    const thumbprint = await calculateJwkThumbprint(privateJwk, 'sha256');
+    return base64UrlToBytes(thumbprint);
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -242,11 +262,22 @@ export async function vpResponseRoute(c: Context<{ Bindings: Env }>): Promise<Re
     }
 
     // Verify the VP token
+    const expectedDocType = extractExpectedDocType(vpRequest.dcqlQuery);
+    const jwkThumbprintBytes = expectedDocType
+      ? await computeEncryptionKeyThumbprintBytes(vpRequest.encryptionPrivateJwk as JWK | undefined)
+      : null;
     const verificationResult = await verifyVPToken(c.env, vpTokenString, {
       nonce: vpRequest.nonce,
       audience: vpRequest.clientId,
       tenantId: vpRequest.tenantId,
       expectedVcts: extractExpectedVcts(vpRequest.dcqlQuery),
+      ...(expectedDocType
+        ? {
+            expectedDocType,
+            responseUri: vpRequest.responseUri,
+            jwkThumbprintBytes,
+          }
+        : {}),
     });
 
     // Update the request with the result

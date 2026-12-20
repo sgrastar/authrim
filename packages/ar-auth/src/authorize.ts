@@ -13,6 +13,7 @@ import {
   includesWalletOnlyScope,
   ADMIN_CREDENTIAL_SCOPE,
   IDENTITY_CREDENTIAL_SCOPE,
+  MDL_CREDENTIAL_SCOPE,
   walletGrantForScope,
   getClientAllowedScopes,
   validateState,
@@ -3220,8 +3221,9 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
   const walletScopes = walletClient ? splitScopes(scope ?? '') : [];
   if (
     walletScopes.includes(ADMIN_CREDENTIAL_SCOPE) &&
-    // Never next to the identity scope: that pair has no handler (and is refused below).
-    !walletScopes.includes(IDENTITY_CREDENTIAL_SCOPE)
+    // Never next to an end-user credential scope: that pair has no handler (and is refused below).
+    !walletScopes.includes(IDENTITY_CREDENTIAL_SCOPE) &&
+    !walletScopes.includes(MDL_CREDENTIAL_SCOPE)
   ) {
     return handleAdminCredentialAuthorize(c, {
       tenantId,

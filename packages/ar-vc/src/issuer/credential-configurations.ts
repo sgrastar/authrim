@@ -9,7 +9,10 @@
 
 import {
   ADMIN_CREDENTIAL_CONFIGURATION_ID,
+  COSE_ALG_ES256,
   KEY_STORAGE_LEVELS,
+  MDL_CREDENTIAL_CONFIGURATION_ID,
+  MDL_CREDENTIAL_SCOPE,
   type KeyStorageLevel,
 } from '@authrim/ar-lib-core';
 
@@ -33,7 +36,12 @@ export interface CredentialDisplay extends LocalizedName {
 
 export interface CredentialConfigurationDefinition {
   id: string;
+  /** Credential format: defaults to `dc+sd-jwt`; ISO/IEC 18013-5 configurations use `mso_mdoc`. */
+  format?: 'dc+sd-jwt' | 'mso_mdoc';
+  /** Verifiable Credential Type (`vct` for `dc+sd-jwt`, or `doctype` for `mso_mdoc`). */
   vct: string;
+  /** ISO/IEC 18013-5 doctype (set for `mso_mdoc` configurations). */
+  doctype?: string;
   scope: string;
   /** Who a credential of this configuration is issued to. Admin configurations are reserved. */
   subjectKind: CredentialSubjectKind;
@@ -166,6 +174,89 @@ const CONFIGURATIONS: readonly CredentialConfigurationDefinition[] = [
       },
     ],
   },
+  {
+    id: MDL_CREDENTIAL_CONFIGURATION_ID,
+    format: 'mso_mdoc',
+    vct: 'org.iso.18013.5.1.mDL',
+    doctype: 'org.iso.18013.5.1.mDL',
+    scope: MDL_CREDENTIAL_SCOPE,
+    subjectKind: 'end_user',
+    haipKeyAttestation: { requiredKeyStorage: 'iso_18045_high' },
+    selectivelyDisclosableClaims: [
+      'family_name',
+      'given_name',
+      'birth_date',
+      'issue_date',
+      'expiry_date',
+      'issuing_country',
+      'issuing_authority',
+      'document_number',
+      'driving_privileges',
+      'un_distinguishing_sign',
+    ],
+    validitySeconds: 365 * DAY_SECONDS,
+    display: [
+      {
+        name: 'Mobile Driving License (mDL)',
+        locale: 'en',
+        background_color: '#0F172A',
+        text_color: '#FFFFFF',
+      },
+      { name: 'モバイル運転免許証 (mDL)', locale: 'ja' },
+    ],
+    claims: [
+      {
+        path: ['org.iso.18013.5.1', 'family_name'],
+        mandatory: true,
+        display: [{ name: 'Family Name', locale: 'en' }],
+      },
+      {
+        path: ['org.iso.18013.5.1', 'given_name'],
+        mandatory: true,
+        display: [{ name: 'Given Name', locale: 'en' }],
+      },
+      {
+        path: ['org.iso.18013.5.1', 'birth_date'],
+        mandatory: true,
+        display: [{ name: 'Date of Birth', locale: 'en' }],
+      },
+      {
+        path: ['org.iso.18013.5.1', 'issue_date'],
+        mandatory: true,
+        display: [{ name: 'Issue Date', locale: 'en' }],
+      },
+      {
+        path: ['org.iso.18013.5.1', 'expiry_date'],
+        mandatory: true,
+        display: [{ name: 'Expiry Date', locale: 'en' }],
+      },
+      {
+        path: ['org.iso.18013.5.1', 'issuing_country'],
+        mandatory: true,
+        display: [{ name: 'Issuing Country', locale: 'en' }],
+      },
+      {
+        path: ['org.iso.18013.5.1', 'issuing_authority'],
+        mandatory: true,
+        display: [{ name: 'Issuing Authority', locale: 'en' }],
+      },
+      {
+        path: ['org.iso.18013.5.1', 'document_number'],
+        mandatory: true,
+        display: [{ name: 'Document Number', locale: 'en' }],
+      },
+      {
+        path: ['org.iso.18013.5.1', 'driving_privileges'],
+        mandatory: true,
+        display: [{ name: 'Driving Privileges', locale: 'en' }],
+      },
+      {
+        path: ['org.iso.18013.5.1', 'un_distinguishing_sign'],
+        mandatory: true,
+        display: [{ name: 'UN Distinguishing Sign', locale: 'en' }],
+      },
+    ],
+  },
 ];
 
 const BY_ID = new Map(CONFIGURATIONS.map((configuration) => [configuration.id, configuration]));
@@ -197,12 +288,15 @@ export function toCredentialConfigurationMetadata(
     requiredKeyStorage?: KeyStorageLevel;
   } = {}
 ): Record<string, unknown> {
+  const isMdoc = configuration.format === 'mso_mdoc';
   return {
-    format: 'dc+sd-jwt',
+    format: isMdoc ? 'mso_mdoc' : 'dc+sd-jwt',
     scope: configuration.scope,
-    vct: configuration.vct,
-    cryptographic_binding_methods_supported: ['jwk'],
-    credential_signing_alg_values_supported: [VCI_SIGNING_ALGORITHM],
+    ...(isMdoc
+      ? { doctype: configuration.doctype ?? configuration.vct }
+      : { vct: configuration.vct }),
+    cryptographic_binding_methods_supported: [isMdoc ? 'cose_key' : 'jwk'],
+    credential_signing_alg_values_supported: [isMdoc ? COSE_ALG_ES256 : VCI_SIGNING_ALGORITHM],
     proof_types_supported: {
       jwt: {
         proof_signing_alg_values_supported: [VCI_SIGNING_ALGORITHM],

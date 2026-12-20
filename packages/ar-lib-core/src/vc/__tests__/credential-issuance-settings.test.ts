@@ -17,6 +17,7 @@ describe('pre-authorized issuance rule', () => {
     expect([...HAIP_ONLY_CREDENTIAL_CONFIGURATION_IDS].sort()).toEqual([
       'AuthrimAdminCredential',
       'AuthrimIdentityCredential',
+      'org.iso.18013.5.1.mDL',
     ]);
     expect(preAuthorizedIssuanceAllowed('AuthrimAgeVerification', true)).toBe(true);
     expect(preAuthorizedIssuanceAllowed('AuthrimAgeVerification', false)).toBe(false);

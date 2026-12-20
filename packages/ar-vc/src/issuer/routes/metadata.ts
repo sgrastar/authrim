@@ -12,6 +12,7 @@ import type { Context } from 'hono';
 import type { Env } from '../../types';
 import {
   IDENTITY_CREDENTIAL_CONFIGURATION_ID,
+  MDL_CREDENTIAL_CONFIGURATION_ID,
   ensureDatabaseAdapter,
   getTenantIdFromContext,
   loadEndUserIssuanceSetting,
@@ -102,13 +103,14 @@ export async function issuerMetadataRoute(c: Context<{ Bindings: Env }>): Promis
   ];
   // Each configuration is listed only where some flow can issue it: the OP for configurations
   // with a HAIP key attestation, the pre-authorized server for the others.
+  const isEndUserHaipConfig = (id: string): boolean =>
+    id === IDENTITY_CREDENTIAL_CONFIGURATION_ID || id === MDL_CREDENTIAL_CONFIGURATION_ID;
   const available = listCredentialConfigurations().filter(
     (configuration) =>
       (opEnabled &&
         configuration.haipKeyAttestation !== undefined &&
         haipIssuanceAvailable(configuration.id) &&
-        (configuration.id !== IDENTITY_CREDENTIAL_CONFIGURATION_ID ||
-          identityKeyStorage !== null)) ||
+        (!isEndUserHaipConfig(configuration.id) || identityKeyStorage !== null)) ||
       (preAuthorized && preAuthorizedIssuanceAllowed(configuration.id, true))
   );
   const metadata = {
@@ -123,7 +125,7 @@ export async function issuerMetadataRoute(c: Context<{ Bindings: Env }>): Promis
         configuration.id,
         toCredentialConfigurationMetadata(configuration, {
           haip: opEnabled,
-          ...(configuration.id === IDENTITY_CREDENTIAL_CONFIGURATION_ID && identityKeyStorage
+          ...(isEndUserHaipConfig(configuration.id) && identityKeyStorage
             ? { requiredKeyStorage: identityKeyStorage }
             : {}),
         }),

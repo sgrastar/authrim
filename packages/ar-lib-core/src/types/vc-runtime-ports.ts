@@ -56,6 +56,8 @@ export interface VcSigningCertificateStateView {
   caSha256: string | null;
   /** The earliest `notAfter` of the stored chain (epoch ms), or null. */
   chainNotAfter: number | null;
+  /** Whether the stored leaf certificate includes a CRL Distribution Points extension. */
+  leafHasCrlDistributionPoints?: boolean;
 }
 
 export interface HaipLoginVerifierView {

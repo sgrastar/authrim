@@ -55,6 +55,7 @@ import {
   walletScopeAllowed,
   includesWalletOnlyScope,
   IDENTITY_CREDENTIAL_SCOPE,
+  MDL_CREDENTIAL_SCOPE,
   parseScopeList,
   walletScopesAreExclusive,
   type FAPIProtocolSettings,
@@ -1160,7 +1161,11 @@ export async function parHandler(c: Context<{ Bindings: Env }>): Promise<Respons
       }
       // The identity credential is asked for alone, by a tenant that enabled it, and without the
       // parameters that would let the request choose who signs in or what is released.
-      if (parseScopeList(params.scope).includes(IDENTITY_CREDENTIAL_SCOPE)) {
+      const parScopes = parseScopeList(params.scope);
+      if (
+        parScopes.includes(IDENTITY_CREDENTIAL_SCOPE) ||
+        parScopes.includes(MDL_CREDENTIAL_SCOPE)
+      ) {
         if (!walletScopesAreExclusive(params.scope)) {
           throw new RFCError('invalid_scope', 400, 'Scope not allowed for this client');
         }
@@ -1376,7 +1381,12 @@ export async function parHandler(c: Context<{ Bindings: Env }>): Promise<Respons
     // The administrator scope keeps its behaviour: a wrong resource fails at the token endpoint.
     // Reachable only while end-user issuance is available (the scope is refused above otherwise).
     let resourceFixedToIssuer = false;
-    if (walletAuthenticated && parseScopeList(params.scope).includes(IDENTITY_CREDENTIAL_SCOPE)) {
+    const finalParScopes = parseScopeList(params.scope);
+    if (
+      walletAuthenticated &&
+      (finalParScopes.includes(IDENTITY_CREDENTIAL_SCOPE) ||
+        finalParScopes.includes(MDL_CREDENTIAL_SCOPE))
+    ) {
       if (
         (params.resource !== undefined && params.resource !== issuer) ||
         params.audience !== undefined
