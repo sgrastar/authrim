@@ -292,7 +292,9 @@ export function toCredentialConfigurationMetadata(
   return {
     format: isMdoc ? 'mso_mdoc' : 'dc+sd-jwt',
     scope: configuration.scope,
-    ...(isMdoc ? { doctype: configuration.doctype ?? configuration.vct } : { vct: configuration.vct }),
+    ...(isMdoc
+      ? { doctype: configuration.doctype ?? configuration.vct }
+      : { vct: configuration.vct }),
     cryptographic_binding_methods_supported: [isMdoc ? 'cose_key' : 'jwk'],
     credential_signing_alg_values_supported: [isMdoc ? COSE_ALG_ES256 : VCI_SIGNING_ALGORITHM],
     proof_types_supported: {
