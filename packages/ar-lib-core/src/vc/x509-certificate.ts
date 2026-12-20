@@ -604,6 +604,18 @@ export interface ParsedCertificate {
   authorityKeyIdentifier?: Bytes;
   authorityKeyIdentifierCritical: boolean;
   hasCrlDistributionPoints: boolean;
+  /** Parsed OIDs from Extended Key Usage (2.5.29.37), populated when parsed under `mdoc` profile. */
+  extendedKeyUsageOids?: string[];
+}
+
+export interface ParseCertificateOptions {
+  /**
+   * Certificate profile to enforce:
+   * - `'authrim'` (default): strict Authrim SD-JWT VC profile (rejects critical EKU).
+   * - `'mdoc'`: ISO/IEC 18013-5 mDL Document Signer / IACA compatible profile (understands
+   *   critical Extended Key Usage 2.5.29.37 and full Authority Key Identifier sequences).
+   */
+  profile?: 'authrim' | 'mdoc';
 }
 
 function equalBytes(a: Bytes, b: Bytes): boolean {
@@ -638,11 +650,13 @@ const SUPPORTED_EXTENSIONS = new Set([
 ]);
 
 /**
- * Reads a certificate of the Authrim profile. Anything outside it (other key types, other
- * signature algorithms, non-minimal DER, trailing or missing elements, unknown critical
- * extensions) is rejected.
+ * Reads a certificate. Under the default `'authrim'` profile, anything outside the Authrim VC
+ * profile (other key types, other signature algorithms, non-minimal DER, trailing or missing
+ * elements, unknown critical extensions) is rejected. Under `'mdoc'`, critical Extended Key Usage
+ * (2.5.29.37) and full Authority Key Identifier sequences are also understood.
  */
-export function parseCertificate(der: Bytes): ParsedCertificate {
+export function parseCertificate(der: Bytes, options?: ParseCertificateOptions): ParsedCertificate {
+  const isMdocProfile = options?.profile === 'mdoc';
   const cert = expectTag(readTlv(der, 0), 0x30);
   if (cert.end !== der.length) throw new Error('invalid_certificate');
   const top = readChildren(der, cert);
@@ -724,6 +738,7 @@ export function parseCertificate(der: Bytes): ParsedCertificate {
   let authorityKeyIdentifier: Bytes | undefined;
   let authorityKeyIdentifierCritical = false;
   let hasCrlDistributionPoints = false;
+  let extendedKeyUsageOids: string[] | undefined;
 
   if (at < fields.length) {
     const extWrapper = expectTag(next(), 0xa3);
@@ -748,7 +763,18 @@ export function parseCertificate(der: Bytes): ParsedCertificate {
       if (seen.has(oid)) throw new Error('duplicate_extension');
       seen.add(oid);
       // A restricted extended key usage applies whether or not it is marked critical.
-      if (oid === OID_EXTENDED_KEY_USAGE) hasExtendedKeyUsage = true;
+      if (oid === OID_EXTENDED_KEY_USAGE) {
+        hasExtendedKeyUsage = true;
+        if (isMdocProfile) {
+          const ekuValue = content(der, valueTlv);
+          const ekuBody = expectTag(readTlv(ekuValue, 0), 0x30);
+          if (ekuBody.end !== ekuValue.length) throw new Error('invalid_certificate');
+          extendedKeyUsageOids = readChildren(ekuValue, ekuBody).map((item) =>
+            decodeOid(content(ekuValue, expectTag(item, 0x06)))
+          );
+          continue;
+        }
+      }
       if (oid === OID_CRL_DISTRIBUTION_POINTS) hasCrlDistributionPoints = true;
       if (!SUPPORTED_EXTENSIONS.has(oid)) {
         if (critical) throw new Error('unsupported_critical_extension');
@@ -807,11 +833,19 @@ export function parseCertificate(der: Bytes): ParsedCertificate {
         subjectKeyIdentifierCritical = critical;
       } else if (oid === OID_AUTHORITY_KEY_IDENTIFIER) {
         expectTag(body, 0x30);
-        // The profile uses the keyIdentifier form only.
         const items = readChildren(value, body);
-        if (items.length !== 1 || items[0].tag !== 0x80) throw new Error('invalid_certificate');
-        authorityKeyIdentifier = content(value, items[0]);
-        authorityKeyIdentifierCritical = critical;
+        if (isMdocProfile) {
+          const keyIdItem = items.find((item) => item.tag === 0x80);
+          if (keyIdItem) {
+            authorityKeyIdentifier = content(value, keyIdItem);
+          }
+          authorityKeyIdentifierCritical = critical;
+        } else {
+          // The profile uses the keyIdentifier form only.
+          if (items.length !== 1 || items[0].tag !== 0x80) throw new Error('invalid_certificate');
+          authorityKeyIdentifier = content(value, items[0]);
+          authorityKeyIdentifierCritical = critical;
+        }
       }
     }
   }
@@ -850,6 +884,7 @@ export function parseCertificate(der: Bytes): ParsedCertificate {
     authorityKeyIdentifier,
     authorityKeyIdentifierCritical,
     hasCrlDistributionPoints,
+    ...(extendedKeyUsageOids ? { extendedKeyUsageOids } : {}),
   };
 }
 

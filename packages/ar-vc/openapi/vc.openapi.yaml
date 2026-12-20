@@ -1137,8 +1137,24 @@ components:
         - state
       properties:
         vp_token:
-          type: string
-          description: Wallet presentation token (SD-JWT VC or base64url CBOR DeviceResponse).
+          description: >-
+            Wallet presentation token (SD-JWT VC or base64url CBOR DeviceResponse). In JSON
+            requests, may be either a single token string or a DCQL presentation object keyed by
+            credential query ID whose value is a token string or a single-element array of a token
+            string. In `application/x-www-form-urlencoded` requests, a DCQL object is passed as its
+            JSON-serialized string form.
+          oneOf:
+            - type: string
+            - type: object
+              minProperties: 1
+              additionalProperties:
+                oneOf:
+                  - type: string
+                  - type: array
+                    minItems: 1
+                    maxItems: 1
+                    items:
+                      type: string
         state:
           type: string
           description: The VP request id returned as state.

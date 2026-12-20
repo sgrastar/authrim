@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi, afterEach } from 'vitest';
 import { exportJWK, generateKeyPair } from 'jose';
 import {
   CborTag,
@@ -7,6 +7,7 @@ import {
   cborMapGet,
   COSE_ALG_ES256,
   COSE_HEADER_ALG,
+  COSE_HEADER_X5CHAIN,
   bytesToBase64Url,
   coseKeyToJwk,
   createCoseSign1,
@@ -15,8 +16,10 @@ import {
   mdocFullDate,
   buildOpenID4VPSessionTranscript,
   verifyMdocDeviceResponse,
+  fetchAndVerifyCwtStatusList,
+  fetchAndVerifyCwtIdentifierList,
 } from '../index';
-import { buildCertificate, buildEmptyCrl, parseCertificate } from '../../x509-certificate';
+import { buildCertificate, buildEmptyCrl, derOid, parseCertificate } from '../../x509-certificate';
 
 async function generateEs256Pair() {
   const { publicKey, privateKey } = await generateKeyPair('ES256', { extractable: true });
@@ -286,5 +289,294 @@ describe('CBOR + COSE + ISO 18013-5 mso_mdoc', () => {
     );
     expect(crlDer[0]).toBe(0x30); // ASN.1 SEQUENCE
     expect(crlDer.length).toBeGreaterThan(100);
+  });
+
+  it('parses mDL Document Signer certs with critical EKU under mdoc profile while strict authrim profile rejects them', async () => {
+    const ca = await generateEs256Pair();
+    const ds = await generateEs256Pair();
+    const now = new Date('2026-12-20T00:00:00Z');
+    const nextWeek = new Date('2026-12-27T00:00:00Z');
+
+    const caCert = await buildCertificate(
+      {
+        subject: { commonName: 'Test IACA Root', organization: 'Authrim' },
+        issuer: { commonName: 'Test IACA Root', organization: 'Authrim' },
+        subjectPublicKey: ca.publicJwk,
+        issuerPublicKey: ca.publicJwk,
+        isCA: true,
+        pathLength: 0,
+        notBefore: now,
+        notAfter: nextWeek,
+      },
+      (tbs) => signEs256Raw(ca.privateKey, tbs)
+    );
+    const parsedCa = parseCertificate(caCert);
+
+    // DER SEQUENCE { OID 1.0.18013.5.1.2 (ISO 18013-5 mDL DS EKU) }
+    const ekuOid = derOid('1.0.18013.5.1.2');
+    const ekuSeq = new Uint8Array(2 + ekuOid.length);
+    ekuSeq[0] = 0x30;
+    ekuSeq[1] = ekuOid.length;
+    ekuSeq.set(ekuOid, 2);
+
+    const dsCert = await buildCertificate(
+      {
+        subject: { commonName: 'mdl.example.com' },
+        issuerNameDer: parsedCa.subjectName,
+        subjectPublicKey: ds.publicJwk,
+        issuerPublicKey: ca.publicJwk,
+        isCA: false,
+        dnsNames: ['mdl.example.com'],
+        extraExtensions: [{ oid: '2.5.29.37', critical: true, value: ekuSeq }],
+        notBefore: now,
+        notAfter: nextWeek,
+      },
+      (tbs) => signEs256Raw(ca.privateKey, tbs)
+    );
+
+    expect(() => parseCertificate(dsCert)).toThrow('unsupported_critical_extension');
+    const parsedMdoc = parseCertificate(dsCert, { profile: 'mdoc' });
+    expect(parsedMdoc.hasExtendedKeyUsage).toBe(true);
+    expect(parsedMdoc.extendedKeyUsageOids).toEqual(['1.0.18013.5.1.2']);
+  });
+});
+
+async function zlibCompress(data: Uint8Array): Promise<Uint8Array> {
+  const cs = new CompressionStream('deflate');
+  const writer = cs.writable.getWriter();
+  await writer.write(data);
+  await writer.close();
+  const reader = cs.readable.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (value) {
+      chunks.push(value);
+      total += value.length;
+    }
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const c of chunks) {
+    out.set(c, offset);
+    offset += c.length;
+  }
+  return out;
+}
+
+describe('CWT Status List & Identifier List verification', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  async function makeSelfSignedCert(cn: string) {
+    const pair = await generateEs256Pair();
+    const certDer = await buildCertificate(
+      {
+        subject: { commonName: cn },
+        issuer: { commonName: cn },
+        subjectPublicKey: pair.publicJwk,
+        issuerPublicKey: pair.publicJwk,
+        isCA: false,
+        dnsNames: [cn],
+        notBefore: new Date('2026-12-01T00:00:00Z'),
+        notAfter: new Date('2027-01-01T00:00:00Z'),
+      },
+      (tbs) => signEs256Raw(pair.privateKey, tbs)
+    );
+    return { pair, certDer };
+  }
+
+  async function buildStatusListCwtBytes(
+    uri: string,
+    sub: string,
+    signer: { pair: Awaited<ReturnType<typeof generateEs256Pair>>; certDer: Uint8Array },
+    includeX5chain: boolean,
+    bitstringBytes: Uint8Array
+  ): Promise<Uint8Array> {
+    const compressed = await zlibCompress(bitstringBytes);
+    const claims = new Map<unknown, unknown>([
+      [2, sub],
+      [4, Math.floor(new Date('2026-12-25T00:00:00Z').getTime() / 1000)],
+      [
+        65533,
+        new Map<unknown, unknown>([
+          ['bits', 1],
+          ['lst', compressed],
+        ]),
+      ],
+    ]);
+    const protectedHeaders = new Map<unknown, unknown>([[COSE_HEADER_ALG, COSE_ALG_ES256]]);
+    if (includeX5chain) {
+      protectedHeaders.set(COSE_HEADER_X5CHAIN, signer.certDer);
+    }
+    const cose = await createCoseSign1({
+      protectedHeaders,
+      payload: cborEncode(claims),
+      sign: (toBeSigned) => signEs256Raw(signer.pair.privateKey, toBeSigned),
+    });
+    return cborEncode(new CborTag(61, cose));
+  }
+
+  it('verifies CWT status list signer authorization, rotation callback, and sub matching', async () => {
+    const uri = 'https://issuer.example.com/status/1';
+    const credSigner = await makeSelfSignedCert('issuer.example.com');
+    const rotatedSigner = await makeSelfSignedCert('issuer.example.com');
+    const now = new Date('2026-12-20T00:00:00Z');
+    // bit 0 = 0 (valid), bit 1 = 1 (revoked)
+    const bits = new Uint8Array([0b00000010]);
+
+    // 1. Same signer cert -> valid (idx 0 = 0, idx 1 = 1)
+    const sameBytes = await buildStatusListCwtBytes(uri, uri, credSigner, true, bits);
+    vi.spyOn(globalThis, 'fetch').mockImplementation(
+      async () => new Response(sameBytes, { status: 200 })
+    );
+    expect(await fetchAndVerifyCwtStatusList(uri, 0, credSigner.certDer, now)).toEqual({
+      valid: true,
+      status: 0,
+    });
+    expect(await fetchAndVerifyCwtStatusList(uri, 1, credSigner.certDer, now)).toEqual({
+      valid: true,
+      status: 1,
+    });
+
+    // 2. Rotated signer cert WITHOUT verifyListSignerChain -> rejected
+    const rotatedBytes = await buildStatusListCwtBytes(uri, uri, rotatedSigner, true, bits);
+    vi.spyOn(globalThis, 'fetch').mockImplementation(
+      async () => new Response(rotatedBytes, { status: 200 })
+    );
+    const rejectedNoCb = await fetchAndVerifyCwtStatusList(uri, 0, credSigner.certDer, now);
+    expect(rejectedNoCb.valid).toBe(false);
+
+    // 3. Rotated signer cert WITH verifyListSignerChain returning false -> rejected
+    const rejectedCbFalse = await fetchAndVerifyCwtStatusList(
+      uri,
+      0,
+      credSigner.certDer,
+      now,
+      async () => false
+    );
+    expect(rejectedCbFalse.valid).toBe(false);
+
+    // 4. Rotated signer cert WITH verifyListSignerChain returning true -> accepted
+    const acceptedCbTrue = await fetchAndVerifyCwtStatusList(
+      uri,
+      0,
+      credSigner.certDer,
+      now,
+      async () => true
+    );
+    expect(acceptedCbTrue).toEqual({ valid: true, status: 0 });
+
+    // 5. Mismatched sub -> rejected
+    const wrongSubBytes = await buildStatusListCwtBytes(
+      uri,
+      'https://issuer.example.com/status/other',
+      credSigner,
+      true,
+      bits
+    );
+    vi.spyOn(globalThis, 'fetch').mockImplementation(
+      async () => new Response(wrongSubBytes, { status: 200 })
+    );
+    const wrongSub = await fetchAndVerifyCwtStatusList(uri, 0, credSigner.certDer, now);
+    expect(wrongSub.valid).toBe(false);
+    expect(wrongSub.error).toContain('sub');
+  });
+
+  it('verifies CWT identifier list signer rotation, sub matching, and container validation', async () => {
+    const uri = 'https://issuer.example.com/idlist/1';
+    const credSigner = await makeSelfSignedCert('issuer.example.com');
+    const rotatedSigner = await makeSelfSignedCert('issuer.example.com');
+    const now = new Date('2026-12-20T00:00:00Z');
+    const revokedId = new Uint8Array([0xaa, 0xbb, 0xcc, 0xdd]);
+    const validId = new Uint8Array([0x11, 0x22, 0x33, 0x44]);
+
+    const signIdList = async (
+      claims: Map<unknown, unknown>,
+      signer: typeof credSigner
+    ): Promise<Uint8Array> => {
+      const protectedHeaders = new Map<unknown, unknown>([
+        [COSE_HEADER_ALG, COSE_ALG_ES256],
+        [COSE_HEADER_X5CHAIN, signer.certDer],
+      ]);
+      const cose = await createCoseSign1({
+        protectedHeaders,
+        payload: cborEncode(claims),
+        sign: (toBeSigned) => signEs256Raw(signer.pair.privateKey, toBeSigned),
+      });
+      return cborEncode(new CborTag(61, cose));
+    };
+
+    const validMap = new Map<unknown, unknown>([
+      [2, uri],
+      [4, Math.floor(new Date('2026-12-25T00:00:00Z').getTime() / 1000)],
+      [
+        'identifier_list',
+        new Map<unknown, unknown>([['identifiers', new Map<unknown, unknown>([[revokedId, 1]])]]),
+      ],
+    ]);
+
+    // 1. Valid container, matching signer -> detects revoked vs non-revoked
+    const validBytes = await signIdList(validMap, credSigner);
+    vi.spyOn(globalThis, 'fetch').mockImplementation(
+      async () => new Response(validBytes, { status: 200 })
+    );
+    expect(await fetchAndVerifyCwtIdentifierList(uri, revokedId, credSigner.certDer, now)).toEqual({
+      valid: true,
+      revoked: true,
+    });
+    expect(await fetchAndVerifyCwtIdentifierList(uri, validId, credSigner.certDer, now)).toEqual({
+      valid: true,
+      revoked: false,
+    });
+
+    // 2. Rotated signer rejected without callback, accepted with callback
+    const rotatedBytes = await signIdList(validMap, rotatedSigner);
+    vi.spyOn(globalThis, 'fetch').mockImplementation(
+      async () => new Response(rotatedBytes, { status: 200 })
+    );
+    expect(
+      (await fetchAndVerifyCwtIdentifierList(uri, validId, credSigner.certDer, now)).valid
+    ).toBe(false);
+    expect(
+      await fetchAndVerifyCwtIdentifierList(uri, validId, credSigner.certDer, now, async () => true)
+    ).toEqual({ valid: true, revoked: false });
+
+    // 3. Mismatched sub -> rejected
+    const badSubMap = new Map(validMap);
+    badSubMap.set(2, 'https://issuer.example.com/idlist/other');
+    const badSubBytes = await signIdList(badSubMap, credSigner);
+    vi.spyOn(globalThis, 'fetch').mockImplementation(
+      async () => new Response(badSubBytes, { status: 200 })
+    );
+    expect(
+      (await fetchAndVerifyCwtIdentifierList(uri, validId, credSigner.certDer, now)).valid
+    ).toBe(false);
+
+    // 4. Malformed containers (missing identifier_list, scalar value, TTL-only claim 65534) -> rejected
+    for (const malformed of [
+      new Map<unknown, unknown>([
+        [2, uri],
+        [65534, 3600],
+      ]),
+      new Map<unknown, unknown>([
+        [2, uri],
+        ['identifier_list', 'not-a-container'],
+      ]),
+      new Map<unknown, unknown>([
+        [2, uri],
+        ['identifier_list', new Map<unknown, unknown>([['other', 1]])],
+      ]),
+    ]) {
+      const badBytes = await signIdList(malformed, credSigner);
+      vi.spyOn(globalThis, 'fetch').mockImplementation(
+        async () => new Response(badBytes, { status: 200 })
+      );
+      const res = await fetchAndVerifyCwtIdentifierList(uri, validId, credSigner.certDer, now);
+      expect(res.valid).toBe(false);
+    }
   });
 });

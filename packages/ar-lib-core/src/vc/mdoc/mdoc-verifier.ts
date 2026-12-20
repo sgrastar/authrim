@@ -515,7 +515,7 @@ export async function fetchAndVerifyCwtIdentifierList(
     }
     const claims = cborDecode(cose.payload);
     const sub = cborMapGet(claims, 2);
-    if (typeof sub === 'string' && sub !== uri) {
+    if (sub !== undefined && (typeof sub !== 'string' || sub !== uri)) {
       return { valid: false, error: 'Identifier list sub does not match requested URI' };
     }
     const exp = cborMapGet(claims, 4);
@@ -527,27 +527,36 @@ export async function fetchAndVerifyCwtIdentifierList(
       cborMapGet(claims, -65537) ??
       cborMapGet(claims, 'identifier_list') ??
       cborMapGet(claims, 'identifiers');
-    if (!(candidateContainer instanceof Map) && !Array.isArray(candidateContainer)) {
-      return { valid: false, error: 'Malformed CWT identifier_list claim' };
+    let entries: unknown = candidateContainer;
+    if (
+      candidateContainer instanceof Map &&
+      cborMapGet(candidateContainer, 'identifiers') !== undefined
+    ) {
+      entries = cborMapGet(candidateContainer, 'identifiers');
     }
 
     let revoked = false;
-    const checkCollection = (col: unknown): boolean => {
-      if (col instanceof Map) {
-        for (const [k, v] of col.entries()) {
-          if (k instanceof Uint8Array && bytesEqual(k, id)) return true;
-          if (v instanceof Map || Array.isArray(v)) {
-            if (checkCollection(v)) return true;
-          }
+    if (entries instanceof Map) {
+      for (const [k] of entries.entries()) {
+        if (!(k instanceof Uint8Array)) {
+          return { valid: false, error: 'Malformed CWT identifier_list map keys' };
         }
-      } else if (Array.isArray(col)) {
-        for (const item of col) {
-          if (item instanceof Uint8Array && bytesEqual(item, id)) return true;
+        if (bytesEqual(k, id)) {
+          revoked = true;
         }
       }
-      return false;
-    };
-    revoked = checkCollection(candidateContainer);
+    } else if (Array.isArray(entries)) {
+      for (const item of entries) {
+        if (!(item instanceof Uint8Array)) {
+          return { valid: false, error: 'Malformed CWT identifier_list array entries' };
+        }
+        if (bytesEqual(item, id)) {
+          revoked = true;
+        }
+      }
+    } else {
+      return { valid: false, error: 'Malformed CWT identifier_list claim' };
+    }
     return { valid: true, revoked };
   } catch (err) {
     return {

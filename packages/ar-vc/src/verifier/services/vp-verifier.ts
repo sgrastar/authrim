@@ -106,15 +106,16 @@ export async function verifyVPToken(
   vpToken: string,
   options: VPVerifyOptions
 ): Promise<VPVerificationResult> {
+  // Route ISO/IEC 18013-5 mso_mdoc DeviceResponse when DCQL expects a doctype.
+  // Kept outside the outer catch so DB/KV infrastructure errors propagate and allow retry.
+  if (options.expectedDocType) {
+    return verifyMdocPresentation(env, vpToken, options);
+  }
+
   const errors: string[] = [];
   const warnings: string[] = [];
 
   try {
-    // Route ISO/IEC 18013-5 mso_mdoc DeviceResponse when DCQL expects a doctype
-    if (options.expectedDocType) {
-      return verifyMdocPresentation(env, vpToken, options);
-    }
-
     // 1. Parse the SD-JWT VC
     const parsed = await parseSDJWTVC(vpToken);
 
@@ -457,6 +458,60 @@ function extractStatusInfo(
   return { error: 'Malformed credentialStatus claim' };
 }
 
+function parseConfiguredMdocAnchors(
+  raw: string | undefined | null
+): ReturnType<typeof parseCertificate>[] {
+  if (!raw || raw.trim().length === 0) return [];
+  const trimmed = raw.trim();
+  const candidates: string[] = [];
+
+  if (trimmed.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          if (typeof item === 'string' && item.trim().length > 0) {
+            candidates.push(item.trim());
+          }
+        }
+      }
+    } catch {
+      // Fall through to PEM / raw base64 parsing
+    }
+  }
+
+  if (candidates.length === 0) {
+    const pemMatches = trimmed.match(
+      /-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/gu
+    );
+    if (pemMatches && pemMatches.length > 0) {
+      candidates.push(...pemMatches);
+    } else {
+      candidates.push(trimmed);
+    }
+  }
+
+  const anchors: ReturnType<typeof parseCertificate>[] = [];
+  for (const candidate of candidates) {
+    const b64 = candidate.replace(/-----(BEGIN|END) CERTIFICATE-----/gu, '').replace(/\s+/gu, '');
+    if (!b64) continue;
+    try {
+      anchors.push(parseCertificate(base64ToBytes(b64), { profile: 'mdoc' }));
+    } catch {
+      // Ignore malformed optional anchor entry
+    }
+  }
+  return anchors;
+}
+
+function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
 /**
  * Verify an ISO/IEC 18013-5 mso_mdoc DeviceResponse presentation.
  */
@@ -465,72 +520,79 @@ async function verifyMdocPresentation(
   vpToken: string,
   options: VPVerifyOptions
 ): Promise<VPVerificationResult> {
-  // Load tenant HAIP policy and all active trusted issuers (paginated) before verification.
+  // Load tenant HAIP policy and all active trusted issuers (paginated by unique id) before verification.
   const configManager = createVCConfigManager(env);
   const haipVersion = await configManager.getHaipPolicyVersion();
   const policy = getHaipPolicy(haipVersion);
+  const evaluator = new HaipPolicyEvaluator(policy);
 
   const trustedHosts = new Set<string>();
-  const pinnedAnchorCerts: ReturnType<typeof parseCertificate>[] = [];
-  try {
-    const adapter = await resolveAuthCorePersistenceAdapterFromEnv(
-      env,
-      `vc-vp-verifier:${options.tenantId}`,
-      { tenantId: options.tenantId }
-    );
-    const trustedIssuerRepo = new TrustedIssuerRepository(adapter);
-    let page = 1;
-    for (;;) {
-      const pageRes = await trustedIssuerRepo.findByTenant(options.tenantId, { page, limit: 100 });
-      for (const trusted of pageRes.items) {
-        if (trusted.status !== 'active') continue;
-        const did = trusted.issuer_did.toLowerCase();
-        let host = did;
-        if (did.startsWith('https://')) {
-          try {
-            host = new URL(did).hostname.toLowerCase();
-          } catch {
-            host = did;
-          }
-        } else if (did.startsWith('did:web:')) {
-          host = did.slice('did:web:'.length).split(':')[0] ?? did;
+  const adapter = await resolveAuthCorePersistenceAdapterFromEnv(
+    env,
+    `vc-vp-verifier:${options.tenantId}`,
+    { tenantId: options.tenantId }
+  );
+  const trustedIssuerRepo = new TrustedIssuerRepository(adapter);
+  let page = 1;
+  for (;;) {
+    const pageRes = await trustedIssuerRepo.findByTenant(options.tenantId, {
+      page,
+      limit: 100,
+      sortBy: 'id',
+      sortOrder: 'asc',
+    });
+    for (const trusted of pageRes.items) {
+      if (trusted.status !== 'active') continue;
+      const did = trusted.issuer_did.toLowerCase();
+      let host = did;
+      if (did.startsWith('https://')) {
+        try {
+          host = new URL(did).hostname.toLowerCase();
+        } catch {
+          host = did;
         }
-        trustedHosts.add(host);
-        // Extract any pinned X.509 trust anchors from issuer metadata (iaca_root_pem / x509_trust_anchor)
-        const meta = (trusted as { metadata?: Record<string, unknown> }).metadata;
-        for (const pemKey of ['iaca_root_pem', 'x509_trust_anchor', 'certificate_pem']) {
-          const pemVal = meta?.[pemKey];
-          if (typeof pemVal === 'string' && pemVal.includes('BEGIN CERTIFICATE')) {
-            try {
-              const b64 = pemVal
-                .replace(/-----(BEGIN|END) CERTIFICATE-----/gu, '')
-                .replace(/\s+/gu, '');
-              pinnedAnchorCerts.push(parseCertificate(base64ToBytes(b64)));
-            } catch {
-              // Ignore malformed optional anchor
-            }
-          }
-        }
+      } else if (did.startsWith('did:web:')) {
+        host = did.slice('did:web:'.length).split(':')[0] ?? did;
       }
-      if (!pageRes.hasNext) break;
-      page += 1;
+      trustedHosts.add(host);
     }
-  } catch {
-    // Fail closed below when requireIssuerTrust is enabled
+    if (!pageRes.hasNext) break;
+    page += 1;
   }
 
+  // Load pinned X.509 trust anchors from persisted configuration sources:
+  // tenant KV (`vc:mdoc:trust_anchors:<tenantId>`), global KV (`vc:mdoc:trust_anchors`),
+  // env `VC_MDOC_TRUST_ANCHORS`, and optional local issuing CA (`VC_ISSUING_CA_CERTIFICATE`).
+  const pinnedAnchorCerts: ReturnType<typeof parseCertificate>[] = [];
+  if (env.AUTHRIM_CONFIG) {
+    const tenantAnchors = await env.AUTHRIM_CONFIG.get(`vc:mdoc:trust_anchors:${options.tenantId}`);
+    pinnedAnchorCerts.push(...parseConfiguredMdocAnchors(tenantAnchors));
+    const globalAnchors = await env.AUTHRIM_CONFIG.get('vc:mdoc:trust_anchors');
+    pinnedAnchorCerts.push(...parseConfiguredMdocAnchors(globalAnchors));
+  }
+  pinnedAnchorCerts.push(...parseConfiguredMdocAnchors(env.VC_MDOC_TRUST_ANCHORS));
+  pinnedAnchorCerts.push(...parseConfiguredMdocAnchors(env.VC_ISSUING_CA_CERTIFICATE));
+
   const now = new Date();
-  const verifyTrustedMdocChain = async (chainDer: Uint8Array[]): Promise<boolean> => {
-    if (chainDer.length === 0) return false;
+  const evaluateMdocChain = async (
+    chainDer: Uint8Array[]
+  ): Promise<{ trusted: boolean; trustChainVerified: boolean }> => {
+    if (chainDer.length === 0) return { trusted: false, trustChainVerified: false };
     try {
-      const certs = chainDer.map((der) => parseCertificate(der));
+      const certs = chainDer.map((der) => parseCertificate(der, { profile: 'mdoc' }));
       for (let i = 0; i < certs.length; i++) {
         const cert = certs[i]!;
-        if (now < cert.notBefore || now > cert.notAfter) return false;
+        if (now < cert.notBefore || now > cert.notAfter) {
+          return { trusted: false, trustChainVerified: false };
+        }
         const parent = certs[i + 1];
         if (parent) {
-          if (!parent.isCA || !parent.keyCertSign) return false;
-          if (!(await verifyCertificateSignature(cert, parent.publicPoint))) return false;
+          if (!parent.isCA || !parent.keyCertSign) {
+            return { trusted: false, trustChainVerified: false };
+          }
+          if (!(await verifyCertificateSignature(cert, parent.publicPoint))) {
+            return { trusted: false, trustChainVerified: false };
+          }
         }
       }
       // If pinned trust anchors are configured, require cryptographic chaining to one of them.
@@ -538,13 +600,25 @@ async function verifyMdocPresentation(
         const top = certs[certs.length - 1]!;
         for (const anchor of pinnedAnchorCerts) {
           if (now < anchor.notBefore || now > anchor.notAfter) continue;
-          if (await verifyCertificateSignature(top, anchor.publicPoint)) return true;
+          if (bytesEqual(top.der, anchor.der)) {
+            return { trusted: true, trustChainVerified: true };
+          }
+          if (
+            anchor.isCA &&
+            anchor.keyCertSign &&
+            (await verifyCertificateSignature(top, anchor.publicPoint))
+          ) {
+            return { trusted: true, trustChainVerified: true };
+          }
         }
-        return false;
+        return { trusted: false, trustChainVerified: false };
       }
-      // Otherwise match leaf host/CN against active trusted_issuers entries and reject self-signed leaves.
+      // Without pinned anchors, match leaf host/CN against active trusted_issuers entries
+      // and reject self-signed leaves (trustChainVerified remains false).
       const leaf = certs[0]!;
-      if (await verifyCertificateSignature(leaf, leaf.publicPoint)) return false;
+      if (await verifyCertificateSignature(leaf, leaf.publicPoint)) {
+        return { trusted: false, trustChainVerified: false };
+      }
       const certHosts = new Set<string>([
         ...leaf.dnsNames.map((d) => d.toLowerCase()),
         ...leaf.subjectCommonNames.map((cn) => cn.toLowerCase()),
@@ -554,16 +628,21 @@ async function verifyMdocPresentation(
           certHosts.has(host) ||
           [...certHosts].some((entry) => entry === host || entry.startsWith(`${host} `))
         ) {
-          return true;
+          return { trusted: true, trustChainVerified: false };
         }
       }
-      return false;
+      return { trusted: false, trustChainVerified: false };
     } catch {
-      return false;
+      return { trusted: false, trustChainVerified: false };
     }
+  };
+  const verifyTrustedMdocChain = async (chainDer: Uint8Array[]): Promise<boolean> => {
+    const res = await evaluateMdocChain(chainDer);
+    return policy.requireTrustChain ? res.trusted && res.trustChainVerified : res.trusted;
   };
 
   let issuerTrusted = false;
+  let trustChainVerified = false;
   const mdocResult = await verifyMdocDeviceResponse(vpToken, {
     expectedDocType: options.expectedDocType,
     handover: {
@@ -574,7 +653,10 @@ async function verifyMdocPresentation(
     },
     now,
     verifyIssuerChain: async (chainDer) => {
-      issuerTrusted = await verifyTrustedMdocChain(chainDer);
+      const chainRes = await evaluateMdocChain(chainDer);
+      issuerTrusted = chainRes.trusted;
+      trustChainVerified = chainRes.trustChainVerified;
+      if (policy.requireTrustChain && !trustChainVerified) return false;
       return policy.requireIssuerTrust ? issuerTrusted : true;
     },
   });
@@ -683,6 +765,20 @@ async function verifyMdocPresentation(
     errors.push('Status check required by HAIP policy but credential has no status claim');
   }
 
+  const haipResult = evaluator.validateVerificationResult({
+    algorithm: 'ES256',
+    format: 'mso_mdoc',
+    holderBindingVerified: true,
+    issuerTrusted,
+    statusValid,
+    trustChainVerified,
+  });
+  if (!haipResult.valid) {
+    for (const err of haipResult.errors) {
+      if (!errors.includes(err)) errors.push(err);
+    }
+  }
+
   return {
     verified: statusValid && errors.length === 0,
     holderBindingVerified: true,
@@ -691,7 +787,7 @@ async function verifyMdocPresentation(
     format: 'mso_mdoc',
     disclosedClaims: doc.claims,
     errors,
-    warnings: [],
-    haipCompliant: issuerTrusted && statusValid && errors.length === 0,
+    warnings: haipResult.warnings,
+    haipCompliant: haipResult.haipCompliant && errors.length === 0,
   };
 }

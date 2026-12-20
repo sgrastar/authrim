@@ -1,0 +1,441 @@
+/**
+ * mso_mdoc VP Verifier & HAIP Signed Request Matrix Tests
+ *
+ * Exercises real crypto (X.509 critical EKU DS cert, IACA trust anchor, COSE_Sign1,
+ * OpenID4VP SessionTranscript), real TrustedIssuerRepository pagination shape,
+ * HAIP policy evaluation (requireTrustChain), DB failure retryability, and
+ * DCQL claim_sets across KeyManager's haipLoginRequestShape and verifyVPToken.
+ */
+
+import { describe, it, expect, vi } from 'vitest';
+import { exportJWK, generateKeyPair } from 'jose';
+
+const mockResolveAdapter = vi.fn();
+
+vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@authrim/ar-lib-core')>();
+  return {
+    ...actual,
+    resolveAuthCorePersistenceAdapterFromEnv: (...args: unknown[]) => mockResolveAdapter(...args),
+  };
+});
+
+import {
+  buildCertificate,
+  buildOpenID4VPSessionTranscript,
+  bytesToBase64,
+  bytesToBase64Url,
+  cborDecode,
+  cborEncode,
+  CborTag,
+  COSE_ALG_ES256,
+  COSE_HEADER_ALG,
+  createCoseSign1,
+  createMdocIssuerSigned,
+  derOid,
+  haipLoginRequestShape,
+  parseCertificate,
+  type DatabaseAdapter,
+} from '@authrim/ar-lib-core';
+import type { Env } from '../../../types';
+import { verifyVPToken } from '../vp-verifier';
+
+async function generateEs256Pair() {
+  const { publicKey, privateKey } = await generateKeyPair('ES256', { extractable: true });
+  const publicJwk = await exportJWK(publicKey);
+  return { publicKey, privateKey, publicJwk };
+}
+
+async function signEs256Raw(privateKey: CryptoKey, data: Uint8Array): Promise<Uint8Array> {
+  const sig = await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, privateKey, data);
+  return new Uint8Array(sig);
+}
+
+function derToPem(der: Uint8Array): string {
+  const b64 = bytesToBase64(der);
+  const lines = b64.match(/.{1,64}/gu) ?? [b64];
+  return `-----BEGIN CERTIFICATE-----\n${lines.join('\n')}\n-----END CERTIFICATE-----`;
+}
+
+async function buildMdocFixture(options?: {
+  discloseClaims?: Record<string, unknown>;
+  includeCriticalMdlEku?: boolean;
+}) {
+  const iaca = await generateEs256Pair();
+  const ds = await generateEs256Pair();
+  const device = await generateEs256Pair();
+  const now = new Date();
+  const notBefore = new Date(now.getTime() - 60_000);
+  const notAfter = new Date(now.getTime() + 7 * 24 * 60 * 60_000);
+
+  const iacaCertDer = await buildCertificate(
+    {
+      subject: { commonName: 'Test IACA Root', organization: 'Authrim' },
+      issuer: { commonName: 'Test IACA Root', organization: 'Authrim' },
+      subjectPublicKey: iaca.publicJwk,
+      issuerPublicKey: iaca.publicJwk,
+      isCA: true,
+      pathLength: 0,
+      notBefore,
+      notAfter,
+    },
+    (tbs) => signEs256Raw(iaca.privateKey, tbs)
+  );
+  const parsedIaca = parseCertificate(iacaCertDer);
+
+  const extraExtensions: { oid: string; critical: boolean; value: Uint8Array }[] = [];
+  if (options?.includeCriticalMdlEku ?? true) {
+    const ekuOid = derOid('1.0.18013.5.1.2');
+    const ekuSeq = new Uint8Array(2 + ekuOid.length);
+    ekuSeq[0] = 0x30;
+    ekuSeq[1] = ekuOid.length;
+    ekuSeq.set(ekuOid, 2);
+    extraExtensions.push({ oid: '2.5.29.37', critical: true, value: ekuSeq });
+  }
+
+  const dsCertDer = await buildCertificate(
+    {
+      subject: { commonName: 'mdl-issuer.example.com' },
+      issuerNameDer: parsedIaca.subjectName,
+      subjectPublicKey: ds.publicJwk,
+      issuerPublicKey: iaca.publicJwk,
+      isCA: false,
+      dnsNames: ['mdl-issuer.example.com'],
+      extraExtensions,
+      notBefore,
+      notAfter,
+    },
+    (tbs) => signEs256Raw(iaca.privateKey, tbs)
+  );
+
+  const docType = 'org.iso.18013.5.1.mDL';
+  const claims = options?.discloseClaims ?? {
+    family_name: 'Yamada',
+    given_name: 'Taro',
+    age_over_18: true,
+  };
+
+  const issuerSignedResult = await createMdocIssuerSigned({
+    docType,
+    namespaces: { [docType]: claims },
+    devicePublicJwk: device.publicJwk,
+    issuerCertChainDer: [dsCertDer],
+    signedAt: notBefore,
+    validFrom: notBefore,
+    validUntil: notAfter,
+    signSigStructure: (tbs: Uint8Array) => signEs256Raw(ds.privateKey, tbs),
+  });
+
+  const clientId = 'x509_hash:test-verifier';
+  const nonce = 'nonce-1234567890abcdef';
+  const responseUri = 'https://verifier.example.com/vp/response/req-1';
+
+  const sessionTranscript = await buildOpenID4VPSessionTranscript({
+    clientId,
+    nonce,
+    jwkThumbprintBytes: null,
+    responseUri,
+  });
+
+  const deviceNameSpacesBytes = cborEncode(new Map());
+  const deviceAuthBytes = cborEncode([
+    'DeviceAuthentication',
+    sessionTranscript,
+    docType,
+    new CborTag(24, deviceNameSpacesBytes),
+  ]);
+  const detachedPayload = cborEncode(new CborTag(24, deviceAuthBytes));
+  const deviceSignature = await createCoseSign1({
+    protectedHeaders: new Map<number, unknown>([[COSE_HEADER_ALG, COSE_ALG_ES256]]),
+    payload: null,
+    detachedPayload,
+    sign: (tbs: Uint8Array) => signEs256Raw(device.privateKey, tbs),
+  });
+
+  const deviceResponse = new Map<unknown, unknown>([
+    ['version', '1.0'],
+    [
+      'documents',
+      [
+        new Map<unknown, unknown>([
+          ['docType', docType],
+          ['issuerSigned', cborDecode(issuerSignedResult.issuerSignedBytes)],
+          [
+            'deviceSigned',
+            new Map<unknown, unknown>([
+              ['nameSpaces', new CborTag(24, deviceNameSpacesBytes)],
+              ['deviceAuth', new Map<unknown, unknown>([['deviceSignature', deviceSignature]])],
+            ]),
+          ],
+        ]),
+      ],
+    ],
+    ['status', 0],
+  ]);
+
+  return {
+    vpToken: bytesToBase64Url(cborEncode(deviceResponse)),
+    docType,
+    clientId,
+    nonce,
+    responseUri,
+    iacaCertDer,
+    iacaPem: derToPem(iacaCertDer),
+    dsCertDer,
+  };
+}
+
+interface TrustedIssuerRow {
+  id: string;
+  tenant_id: string;
+  issuer_did: string;
+  display_name: string | null;
+  credential_types: string | null;
+  trust_level: 'standard' | 'high';
+  jwks_uri: string | null;
+  status: 'active' | 'suspended' | 'revoked';
+  created_at: number;
+  updated_at: number;
+}
+
+function createFakeAdapter(rows: TrustedIssuerRow[], recordedSql: string[]): DatabaseAdapter {
+  return {
+    query: vi.fn(async (sql: string) => {
+      recordedSql.push(sql);
+      return rows;
+    }),
+    queryOne: vi.fn(async (sql: string) => {
+      recordedSql.push(sql);
+      if (sql.includes('COUNT(*)')) {
+        return { count: rows.length };
+      }
+      return rows[0] ?? null;
+    }),
+    execute: vi.fn(async () => ({ rowsAffected: 0, success: true })),
+    transaction: vi.fn(),
+    batch: vi.fn(),
+    close: vi.fn(),
+    isHealthy: vi.fn(async () => ({ healthy: true, latencyMs: 1 })),
+    getType: () => 'd1' as const,
+  } as unknown as DatabaseAdapter;
+}
+
+function createBaseEnv(
+  adapter: DatabaseAdapter,
+  overrides?: {
+    haipPolicyVersion?: 'draft-06' | 'final-1.0';
+    kvStore?: Record<string, string>;
+    vcMdocTrustAnchors?: string;
+  }
+): Env {
+  mockResolveAdapter.mockResolvedValue(adapter);
+  const kvMap = new Map<string, string>(Object.entries(overrides?.kvStore ?? {}));
+  return {
+    DB: {} as D1Database,
+    AUTHRIM_CONFIG: {
+      get: vi.fn(async (key: string) => kvMap.get(key) ?? null),
+    } as unknown as KVNamespace,
+    VP_REQUEST_STORE: {} as DurableObjectNamespace,
+    CREDENTIAL_OFFER_STORE: {} as DurableObjectNamespace,
+    KEY_MANAGER: {} as DurableObjectNamespace,
+    POLICY_SERVICE: {} as Fetcher,
+    VERIFIER_IDENTIFIER: 'x509_hash:test-verifier',
+    HAIP_POLICY_VERSION: overrides?.haipPolicyVersion ?? 'final-1.0',
+    VP_REQUEST_EXPIRY_SECONDS: '300',
+    NONCE_EXPIRY_SECONDS: '300',
+    ISSUER_IDENTIFIER: 'https://issuer.example.com',
+    CREDENTIAL_OFFER_EXPIRY_SECONDS: '600',
+    C_NONCE_EXPIRY_SECONDS: '300',
+    VC_MDOC_TRUST_ANCHORS: overrides?.vcMdocTrustAnchors,
+  };
+}
+
+describe('verifyVPToken (mso_mdoc)', () => {
+  it('verifies critical-EKU mDL DS cert against KV-persisted trust anchor under HAIP final-1.0 and orders trusted_issuers by id', async () => {
+    const fx = await buildMdocFixture({ includeCriticalMdlEku: true });
+    const recordedSql: string[] = [];
+    const realRow: TrustedIssuerRow = {
+      id: 'ti-1',
+      tenant_id: 'tenant-1',
+      issuer_did: 'https://mdl-issuer.example.com',
+      display_name: 'mDL Issuer',
+      credential_types: JSON.stringify([fx.docType]),
+      trust_level: 'high',
+      jwks_uri: null,
+      status: 'active',
+      created_at: 1_700_000_000_000,
+      updated_at: 1_700_000_000_000,
+    };
+    const adapter = createFakeAdapter([realRow], recordedSql);
+    const env = createBaseEnv(adapter, {
+      haipPolicyVersion: 'final-1.0',
+      kvStore: {
+        'vc:mdoc:trust_anchors:tenant-1': fx.iacaPem,
+      },
+    });
+
+    const result = await verifyVPToken(env, fx.vpToken, {
+      tenantId: 'tenant-1',
+      audience: fx.clientId,
+      nonce: fx.nonce,
+      expectedDocType: fx.docType,
+      responseUri: fx.responseUri,
+    });
+
+    expect(result.verified).toBe(true);
+    expect(result.issuerTrusted).toBe(true);
+    expect(result.haipCompliant).toBe(true);
+    expect(result.format).toBe('mso_mdoc');
+    expect(recordedSql.some((sql) => sql.includes('ORDER BY id ASC'))).toBe(true);
+  });
+
+  it('rejects mdoc under HAIP final-1.0 (requireTrustChain) when no trust anchor is configured', async () => {
+    const fx = await buildMdocFixture({ includeCriticalMdlEku: true });
+    const recordedSql: string[] = [];
+    const realRow: TrustedIssuerRow = {
+      id: 'ti-1',
+      tenant_id: 'tenant-1',
+      issuer_did: 'https://mdl-issuer.example.com',
+      display_name: 'mDL Issuer',
+      credential_types: null,
+      trust_level: 'high',
+      jwks_uri: null,
+      status: 'active',
+      created_at: 1_700_000_000_000,
+      updated_at: 1_700_000_000_000,
+    };
+    const adapter = createFakeAdapter([realRow], recordedSql);
+    const env = createBaseEnv(adapter, { haipPolicyVersion: 'final-1.0' });
+
+    const result = await verifyVPToken(env, fx.vpToken, {
+      tenantId: 'tenant-1',
+      audience: fx.clientId,
+      nonce: fx.nonce,
+      expectedDocType: fx.docType,
+      responseUri: fx.responseUri,
+    });
+
+    expect(result.verified).toBe(false);
+    expect(result.haipCompliant).toBe(false);
+  });
+
+  it('propagates DB errors when loading trusted_issuers so the route can release the reservation for retry', async () => {
+    const fx = await buildMdocFixture();
+    const failingAdapter = {
+      query: vi.fn(async () => {
+        throw new Error('d1_transient_error');
+      }),
+      queryOne: vi.fn(async () => {
+        throw new Error('d1_transient_error');
+      }),
+    } as unknown as DatabaseAdapter;
+    const env = createBaseEnv(failingAdapter, { haipPolicyVersion: 'final-1.0' });
+
+    await expect(
+      verifyVPToken(env, fx.vpToken, {
+        tenantId: 'tenant-1',
+        audience: fx.clientId,
+        nonce: fx.nonce,
+        expectedDocType: fx.docType,
+        responseUri: fx.responseUri,
+      })
+    ).rejects.toThrow('d1_transient_error');
+  });
+
+  it('validates mdoc claim_sets across KeyManager haipLoginRequestShape and verifyVPToken', async () => {
+    const fx = await buildMdocFixture({
+      discloseClaims: {
+        age_over_18: true,
+      },
+    });
+    const nowSec = Math.floor(Date.now() / 1000);
+    const hash = 'A'.repeat(43);
+    const encKey = await generateEs256Pair();
+
+    const makeRequestPayload = (dcqlQuery: unknown) => ({
+      aud: 'https://self-issued.me/v2',
+      response_type: 'vp_token',
+      response_mode: 'direct_post.jwt',
+      client_id: `x509_hash:${hash}`,
+      response_uri: 'https://verifier.example.com/vp/response/req-1',
+      nonce: 'n'.repeat(32),
+      state: 's'.repeat(32),
+      iat: nowSec,
+      exp: nowSec + 300,
+      dcql_query: dcqlQuery,
+      client_metadata: {
+        jwks: { keys: [{ ...encKey.publicJwk, kid: 'enc-1', use: 'enc', alg: 'ECDH-ES' }] },
+        encrypted_response_enc_values_supported: ['A128GCM'],
+        vp_formats_supported: {
+          mso_mdoc: { issuerauth_alg_values: [-7], deviceauth_alg_values: [-7] },
+        },
+      },
+    });
+
+    const validDcql = {
+      credentials: [
+        {
+          id: 'mdl',
+          format: 'mso_mdoc',
+          meta: { doctype_value: fx.docType },
+          claims: [
+            { id: 'c_family', path: [fx.docType, 'family_name'] },
+            { id: 'c_age', path: [fx.docType, 'age_over_18'] },
+          ],
+          claim_sets: [['c_family'], ['c_age']],
+        },
+      ],
+    };
+    expect(haipLoginRequestShape(makeRequestPayload(validDcql), nowSec)).not.toBeNull();
+
+    // Unknown claim id in claim_sets -> rejected by KeyManager signing contract
+    const invalidDcql = {
+      credentials: [
+        {
+          id: 'mdl',
+          format: 'mso_mdoc',
+          meta: { doctype_value: fx.docType },
+          claims: [{ id: 'c_age', path: [fx.docType, 'age_over_18'] }],
+          claim_sets: [['c_nonexistent']],
+        },
+      ],
+    };
+    expect(haipLoginRequestShape(makeRequestPayload(invalidDcql), nowSec)).toBeNull();
+
+    // Presentation satisfies second claim_set ['c_age'] -> verified
+    const adapter = createFakeAdapter([], []);
+    const env = createBaseEnv(adapter, {
+      haipPolicyVersion: 'final-1.0',
+      vcMdocTrustAnchors: fx.iacaPem,
+    });
+    const okRes = await verifyVPToken(env, fx.vpToken, {
+      tenantId: 'tenant-1',
+      audience: fx.clientId,
+      nonce: fx.nonce,
+      expectedDocType: fx.docType,
+      responseUri: fx.responseUri,
+      requestedMdocClaims: [
+        { id: 'c_family', namespace: fx.docType, elementIdentifier: 'family_name' },
+        { id: 'c_age', namespace: fx.docType, elementIdentifier: 'age_over_18' },
+      ],
+      requestedMdocClaimSets: [['c_family'], ['c_age']],
+    });
+    expect(okRes.verified).toBe(true);
+
+    // Presentation satisfies neither claim_set -> rejected
+    const failRes = await verifyVPToken(env, fx.vpToken, {
+      tenantId: 'tenant-1',
+      audience: fx.clientId,
+      nonce: fx.nonce,
+      expectedDocType: fx.docType,
+      responseUri: fx.responseUri,
+      requestedMdocClaims: [
+        { id: 'c_family', namespace: fx.docType, elementIdentifier: 'family_name' },
+        { id: 'c_given', namespace: fx.docType, elementIdentifier: 'given_name' },
+      ],
+      requestedMdocClaimSets: [['c_family'], ['c_given']],
+    });
+    expect(failRes.verified).toBe(false);
+    expect(failRes.errors).toContain('Presentation does not satisfy any requested DCQL claim_set');
+  });
+});

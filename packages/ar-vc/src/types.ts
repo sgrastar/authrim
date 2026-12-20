@@ -81,6 +81,8 @@ export interface Env extends SamlDrWriterEnv {
   VC_X5C_LEAF_LIFETIME_DAYS?: string;
   /** Optional comma-separated issuer hosts (or `*.domain`) that may receive a certificate. */
   VC_X5C_ALLOWED_ISSUER_HOSTS?: string;
+  /** Optional PEM bundle or JSON array of PEM/base64-DER X.509 trust anchors for mdoc IACA verification. */
+  VC_MDOC_TRUST_ANCHORS?: string;
   RATE_LIMIT_PROFILE?: string;
 }
 

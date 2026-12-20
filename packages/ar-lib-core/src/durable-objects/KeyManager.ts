@@ -412,10 +412,34 @@ function isHaipLoginDcqlQuery(value: unknown): boolean {
   if (query.credentials.length !== 1) return false;
   const credential = query.credentials[0] as Record<string, unknown> | null;
   if (typeof credential !== 'object' || credential === null) return false;
-  const allowed = new Set(['id', 'format', 'meta', 'claims', 'trusted_authorities']);
+  const allowed = new Set(['id', 'format', 'meta', 'claims', 'claim_sets', 'trusted_authorities']);
   if (!Object.keys(credential).every((key) => allowed.has(key))) return false;
   const meta = credential.meta as { vct_values?: unknown; doctype_value?: unknown } | undefined;
   const authorities = credential.trusted_authorities;
+  const claims = credential.claims;
+  const claimSets = credential.claim_sets;
+  if (claims !== undefined && !Array.isArray(claims)) return false;
+  if (claimSets !== undefined) {
+    if (!Array.isArray(claims) || claims.length === 0) return false;
+    const claimIds = new Set<string>();
+    for (const c of claims) {
+      if (typeof c !== 'object' || c === null) return false;
+      const cid = (c as { id?: unknown }).id;
+      if (typeof cid === 'string' && cid.length > 0) claimIds.add(cid);
+    }
+    if (
+      !Array.isArray(claimSets) ||
+      claimSets.length === 0 ||
+      !claimSets.every(
+        (set) =>
+          Array.isArray(set) &&
+          set.length > 0 &&
+          set.every((id) => typeof id === 'string' && claimIds.has(id))
+      )
+    ) {
+      return false;
+    }
+  }
   const formatValid =
     (credential.format === 'dc+sd-jwt' &&
       Array.isArray(meta?.vct_values) &&
