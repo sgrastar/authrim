@@ -8,7 +8,7 @@
  */
 
 import { describe, it, expect, vi } from 'vitest';
-import { exportJWK, generateKeyPair } from 'jose';
+import { exportJWK, generateKeyPair, SignJWT } from 'jose';
 
 const mockResolveAdapter = vi.fn<() => Promise<DatabaseAdapter>>();
 
@@ -39,6 +39,7 @@ import {
 } from '@authrim/ar-lib-core';
 import type { Env } from '../../../types';
 import { verifyVPToken } from '../vp-verifier';
+import { extractRequestedMdocClaims } from '../../routes/response';
 import { extractRequestedClaimNames } from '../../durable-objects/VPRequestStore';
 
 async function generateEs256Pair() {
@@ -949,5 +950,275 @@ describe('verifyVPToken (mso_mdoc)', () => {
       expectedAuthorityKeyIds: [bytesToBase64Url(validAki)],
     });
     expect(accepted.verified).toBe(true);
+  });
+
+  it('includes pinned intermediate CA AKI when the intermediate signs leaf and appears in x5chain', async () => {
+    const root = await generateEs256Pair();
+    const intermediate = await generateEs256Pair();
+    const ds = await generateEs256Pair();
+    const holder = await generateEs256Pair();
+    const now = new Date();
+    const notBefore = new Date(now.getTime() - 60_000);
+    const notAfter = new Date(now.getTime() + 86_400_000);
+
+    const rootDer = await buildCertificate(
+      {
+        subject: { commonName: 'Root IACA', organization: 'Test' },
+        issuer: { commonName: 'Root IACA', organization: 'Test' },
+        subjectPublicKey: root.publicJwk,
+        issuerPublicKey: root.publicJwk,
+        isCA: true,
+        pathLength: 1,
+        notBefore,
+        notAfter,
+      },
+      (tbs) => signEs256Raw(root.privateKey, tbs)
+    );
+    const parsedRoot = parseCertificate(rootDer);
+    const interDer = await buildCertificate(
+      {
+        subject: { commonName: 'Intermediate CA', organization: 'Test' },
+        issuerNameDer: parsedRoot.subjectName,
+        subjectPublicKey: intermediate.publicJwk,
+        issuerPublicKey: root.publicJwk,
+        isCA: true,
+        pathLength: 0,
+        notBefore,
+        notAfter,
+      },
+      (tbs) => signEs256Raw(root.privateKey, tbs)
+    );
+    const parsedInter = parseCertificate(interDer);
+    const dsDer = await buildCertificate(
+      {
+        subject: { commonName: 'ds.example.com' },
+        issuerNameDer: parsedInter.subjectName,
+        subjectPublicKey: ds.publicJwk,
+        issuerPublicKey: intermediate.publicJwk,
+        isCA: false,
+        dnsNames: ['ds.example.com'],
+        notBefore,
+        notAfter,
+      },
+      (tbs) => signEs256Raw(intermediate.privateKey, tbs)
+    );
+
+    const docType = 'org.iso.18013.5.1.mDL';
+    const issuerSigned = await createMdocIssuerSigned({
+      docType,
+      namespaces: { 'org.iso.18013.5.1': { family_name: 'Yamada' } },
+      devicePublicJwk: holder.publicJwk,
+      issuerCertChainDer: [dsDer, interDer],
+      signSigStructure: (sigStructure) => signEs256Raw(ds.privateKey, sigStructure),
+      signedAt: now,
+      validFrom: notBefore,
+      validUntil: notAfter,
+    });
+    const clientId = 'x509_hash:test-verifier';
+    const nonce = 'inter-aki-nonce';
+    const responseUri = 'https://verifier.example.com/vp/response';
+    const sessionTranscript = await buildOpenID4VPSessionTranscript({
+      clientId,
+      nonce,
+      jwkThumbprintBytes: null,
+      responseUri,
+    });
+    const deviceAuthPayload = cborEncode([
+      'DeviceAuthentication',
+      sessionTranscript,
+      docType,
+      new CborTag(24, cborEncode(new Map())),
+    ]);
+    const deviceSignature = await createCoseSign1({
+      protectedHeaders: new Map<number, unknown>([[COSE_HEADER_ALG, COSE_ALG_ES256]]),
+      payload: null,
+      detachedPayload: cborEncode(new CborTag(24, deviceAuthPayload)),
+      sign: (sigStructure) => signEs256Raw(holder.privateKey, sigStructure),
+    });
+    const deviceResponse = cborEncode(
+      new Map<string, unknown>([
+        ['version', '1.0'],
+        [
+          'documents',
+          [
+            new Map<string, unknown>([
+              ['docType', docType],
+              ['issuerSigned', cborDecode(issuerSigned.issuerSignedBytes)],
+              [
+                'deviceSigned',
+                new Map<string, unknown>([
+                  ['nameSpaces', new CborTag(24, cborEncode(new Map()))],
+                  ['deviceAuth', new Map<string, unknown>([['deviceSignature', deviceSignature]])],
+                ]),
+              ],
+            ]),
+          ],
+        ],
+        ['status', 0],
+      ])
+    );
+
+    // Pin ONLY the intermediate CA as the trust anchor; it both signs leaf (k=0) and appears at k=1.
+    const interPem = derToPem(interDer);
+    const interAki = parsedInter.authorityKeyIdentifier!;
+    const adapter = createFakeAdapter([], []);
+    const env = createBaseEnv(adapter, {
+      haipPolicyVersion: 'final-1.0',
+      vcMdocTrustAnchors: interPem,
+    });
+    const res = await verifyVPToken(env, bytesToBase64Url(deviceResponse), {
+      tenantId: 'tenant-1',
+      audience: clientId,
+      nonce,
+      expectedDocType: docType,
+      responseUri,
+      expectedAuthorityKeyIds: [bytesToBase64Url(interAki)],
+    });
+    expect(res.verified).toBe(true);
+  });
+
+  it('evaluates SD-JWT x5c trust chain consistently with and without expectedAuthorityKeyIds under final-1.0', async () => {
+    const ca = await generateEs256Pair();
+    const leaf = await generateEs256Pair();
+    const holder = await generateEs256Pair();
+    const now = new Date();
+    const notBefore = new Date(now.getTime() - 60_000);
+    const notAfter = new Date(now.getTime() + 86_400_000);
+
+    const caDer = await buildCertificate(
+      {
+        subject: { commonName: 'SD-JWT CA', organization: 'Test' },
+        issuer: { commonName: 'SD-JWT CA', organization: 'Test' },
+        subjectPublicKey: ca.publicJwk,
+        issuerPublicKey: ca.publicJwk,
+        isCA: true,
+        pathLength: 0,
+        notBefore,
+        notAfter,
+      },
+      (tbs) => signEs256Raw(ca.privateKey, tbs)
+    );
+    const parsedCa = parseCertificate(caDer);
+    const leafDer = await buildCertificate(
+      {
+        subject: { commonName: 'issuer.example.com' },
+        issuerNameDer: parsedCa.subjectName,
+        subjectPublicKey: leaf.publicJwk,
+        issuerPublicKey: ca.publicJwk,
+        isCA: false,
+        dnsNames: ['issuer.example.com'],
+        notBefore,
+        notAfter,
+      },
+      (tbs) => signEs256Raw(ca.privateKey, tbs)
+    );
+    const leafAki = bytesToBase64Url(parseCertificate(leafDer).authorityKeyIdentifier!);
+
+    const issuerDid = 'https://issuer.example.com';
+    const vct = 'urn:eudi:pid:1';
+    const audience = 'x509_hash:test-verifier';
+    const nonce = 'sdjwt-x5c-nonce';
+    const iat = Math.floor(now.getTime() / 1000);
+    const issuerJwt = await new SignJWT({
+      iss: issuerDid,
+      vct,
+      iat,
+      exp: iat + 3600,
+      cnf: { jwk: holder.publicJwk },
+      given_name: 'Alice',
+    })
+      .setProtectedHeader({
+        alg: 'ES256',
+        typ: 'dc+sd-jwt',
+        x5c: [bytesToBase64(leafDer), bytesToBase64(caDer)],
+      })
+      .sign(leaf.privateKey);
+    const sdJwtWithoutKb = `${issuerJwt}~`;
+    const sdHashBuf = await crypto.subtle.digest(
+      'SHA-256',
+      new TextEncoder().encode(sdJwtWithoutKb)
+    );
+    const kbJwt = await new SignJWT({
+      aud: audience,
+      nonce,
+      iat,
+      sd_hash: bytesToBase64Url(new Uint8Array(sdHashBuf)),
+    })
+      .setProtectedHeader({ alg: 'ES256', typ: 'kb+jwt' })
+      .sign(holder.privateKey);
+    const vpToken = `${sdJwtWithoutKb}${kbJwt}`;
+
+    const trustedRow = {
+      id: 'ti-1',
+      tenant_id: 'tenant-1',
+      issuer_did: issuerDid,
+      display_name: 'Test Issuer',
+      credential_types: JSON.stringify([vct]),
+      trust_level: 'standard' as const,
+      jwks_uri: null,
+      status: 'active' as const,
+      created_at: iat,
+      updated_at: iat,
+    };
+
+    // Unanchored CA under final-1.0 must fail trust chain check BOTH with and without expectedAuthorityKeyIds
+    const unanchoredEnv = createBaseEnv(createFakeAdapter([trustedRow], []), {
+      haipPolicyVersion: 'final-1.0',
+    });
+    const unanchoredWithoutFilter = await verifyVPToken(unanchoredEnv, vpToken, {
+      tenantId: 'tenant-1',
+      audience,
+      nonce,
+      expectedVcts: [vct],
+    });
+    const unanchoredWithFilter = await verifyVPToken(unanchoredEnv, vpToken, {
+      tenantId: 'tenant-1',
+      audience,
+      nonce,
+      expectedVcts: [vct],
+      expectedAuthorityKeyIds: [leafAki],
+    });
+    expect(unanchoredWithoutFilter.verified).toBe(false);
+    expect(unanchoredWithFilter.verified).toBe(false);
+    expect(unanchoredWithoutFilter.errors.some((e) => e.includes('Trust chain'))).toBe(true);
+    expect(unanchoredWithFilter.errors.some((e) => e.includes('Trust chain'))).toBe(true);
+
+    // Anchored CA under final-1.0 passes trust chain check BOTH with and without expectedAuthorityKeyIds
+    // (draft-06 omits status check requirement so we also verify final-1.0 policy has no trust-chain error)
+    const anchoredEnv = createBaseEnv(createFakeAdapter([trustedRow], []), {
+      haipPolicyVersion: 'final-1.0',
+      vcMdocTrustAnchors: derToPem(caDer),
+    });
+    const anchoredWithoutFilter = await verifyVPToken(anchoredEnv, vpToken, {
+      tenantId: 'tenant-1',
+      audience,
+      nonce,
+      expectedVcts: [vct],
+    });
+    const anchoredWithFilter = await verifyVPToken(anchoredEnv, vpToken, {
+      tenantId: 'tenant-1',
+      audience,
+      nonce,
+      expectedVcts: [vct],
+      expectedAuthorityKeyIds: [leafAki],
+    });
+    expect(anchoredWithoutFilter.errors.some((e) => e.includes('Trust chain'))).toBe(false);
+    expect(anchoredWithFilter.errors.some((e) => e.includes('Trust chain'))).toBe(false);
+    expect(anchoredWithFilter.errors.some((e) => e.includes('trusted_authorities AKI'))).toBe(
+      false
+    );
+  });
+
+  it('rejects unsupported DCQL credential properties like multiple: true', () => {
+    const rejected = extractRequestedMdocClaims({
+      credentials: [
+        {
+          id: 'pid_cred',
+          format: 'dc+sd-jwt',
+          multiple: true,
+        } as unknown as { id: string; format: 'dc+sd-jwt' },
+      ],
+    });
+    expect(rejected.ok).toBe(false);
   });
 });

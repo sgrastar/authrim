@@ -316,59 +316,27 @@ export async function verifyVPToken(
       }
     }
 
-    // 7.6. Verify requested DCQL trusted_authorities AKI filter for dc+sd-jwt against
-    // the cryptographically validated x5c certificate path only.
+    // 7.6. Evaluate x5c certificate chain trust against configured anchors independently of
+    // whether an optional DCQL trusted_authorities AKI filter is present, then apply the
+    // optional AKI filter against the cryptographically validated path prefix only.
     let sdJwtTrustChainVerified: boolean | undefined;
+    let sdJwtValidatedAkis = new Set<string>();
+    if (issuerX5c && issuerX5c.length > 0) {
+      try {
+        const x5cChainDer = issuerX5c.map((b64) => base64ToBytes(b64));
+        const anchors = await loadPinnedTrustAnchors(env, options.tenantId);
+        const x5cEval = await evaluateX5cCertChain(x5cChainDer, anchors, new Date(), {
+          requireMdlEku: false,
+        });
+        sdJwtTrustChainVerified = x5cEval.trustChainVerified;
+        sdJwtValidatedAkis = x5cEval.validatedAuthorityKeyIds;
+      } catch {
+        sdJwtTrustChainVerified = false;
+      }
+    }
     if (options.expectedAuthorityKeyIds && options.expectedAuthorityKeyIds.length > 0) {
       const allowedAkis = new Set(options.expectedAuthorityKeyIds);
-      let akiMatched = false;
-      sdJwtTrustChainVerified = false;
-      if (issuerX5c && issuerX5c.length > 0) {
-        const nowDate = new Date();
-        try {
-          const leafCert = parseCertificate(base64ToBytes(issuerX5c[0]), { profile: 'mdoc' });
-          if (nowDate >= leafCert.notBefore && nowDate <= leafCert.notAfter) {
-            const verifiedChainCerts = [leafCert];
-            let prevCert = leafCert;
-            let allLinksValid = true;
-            for (let k = 1; k < issuerX5c.length; k++) {
-              let parentCert: ReturnType<typeof parseCertificate>;
-              try {
-                parentCert = parseCertificate(base64ToBytes(issuerX5c[k]), { profile: 'mdoc' });
-              } catch {
-                allLinksValid = false;
-                break;
-              }
-              if (
-                nowDate < parentCert.notBefore ||
-                nowDate > parentCert.notAfter ||
-                !parentCert.isCA ||
-                !parentCert.keyCertSign ||
-                !bytesEqual(prevCert.issuerName, parentCert.subjectName) ||
-                (parentCert.pathLength !== undefined && k - 1 > parentCert.pathLength) ||
-                !(await verifyCertificateSignature(prevCert, parentCert.publicPoint))
-              ) {
-                allLinksValid = false;
-                break;
-              }
-              verifiedChainCerts.push(parentCert);
-              prevCert = parentCert;
-            }
-            sdJwtTrustChainVerified = allLinksValid && verifiedChainCerts.length >= 2;
-            for (const cert of verifiedChainCerts) {
-              if (
-                cert.authorityKeyIdentifier &&
-                allowedAkis.has(bytesToBase64Url(cert.authorityKeyIdentifier))
-              ) {
-                akiMatched = true;
-                break;
-              }
-            }
-          }
-        } catch {
-          // Invalid leaf certificate
-        }
-      }
+      const akiMatched = Array.from(sdJwtValidatedAkis).some((aki) => allowedAkis.has(aki));
       if (!akiMatched) {
         errors.push(
           'Presentation certificate chain does not match requested trusted_authorities AKI'
@@ -686,35 +654,36 @@ function parseTrustedCaFingerprints(raw: string | undefined): Set<string> | null
   return set;
 }
 
-/**
- * Verify an ISO/IEC 18013-5 mso_mdoc DeviceResponse presentation.
- */
-async function verifyMdocPresentation(
-  env: Env,
-  vpToken: string,
-  options: VPVerifyOptions
-): Promise<VPVerificationResult> {
-  // Strict HAIP policy lookup so transient KV failures propagate and release the reservation for retry.
-  const configManager = createVCConfigManager(env);
-  const haipVersion = await configManager.getHaipPolicyVersionStrict();
-  const policy = getHaipPolicy(haipVersion);
-  const evaluator = new HaipPolicyEvaluator(policy);
+interface PinnedTrustAnchors {
+  pinnedAnchorCerts: Array<{
+    cert: ReturnType<typeof parseCertificate>;
+    fingerprint: string;
+  }>;
+  localCaFingerprints: Set<string> | null;
+}
 
+interface X5cChainEval {
+  trusted: boolean;
+  trustChainVerified: boolean;
+  anchorFingerprints: Set<string>;
+  validatedAuthorityKeyIds: Set<string>;
+  leafIssuerName?: Uint8Array;
+  leafHosts?: Set<string>;
+}
+
+async function loadPinnedTrustAnchors(env: Env, tenantId: string): Promise<PinnedTrustAnchors> {
   // Load pinned X.509 trust anchors from persisted configuration sources:
   // tenant KV (`vc:mdoc:trust_anchors:<tenantId>`), global KV (`vc:mdoc:trust_anchors`),
   // env `VC_MDOC_TRUST_ANCHORS`, and optional local issuing CA (`VC_ISSUING_CA_CERTIFICATE`)
   // gated by `VC_X5C_ISSUING_CA_SHA256` during rollover.
-  const pinnedAnchorCerts: Array<{
-    cert: ReturnType<typeof parseCertificate>;
-    fingerprint: string;
-  }> = [];
+  const pinnedAnchorCerts: PinnedTrustAnchors['pinnedAnchorCerts'] = [];
   const addAnchors = async (certs: ReturnType<typeof parseCertificate>[]): Promise<void> => {
     for (const cert of certs) {
       pinnedAnchorCerts.push({ cert, fingerprint: await sha256Hex(cert.der) });
     }
   };
   if (env.AUTHRIM_CONFIG) {
-    const tenantAnchors = await env.AUTHRIM_CONFIG.get(`vc:mdoc:trust_anchors:${options.tenantId}`);
+    const tenantAnchors = await env.AUTHRIM_CONFIG.get(`vc:mdoc:trust_anchors:${tenantId}`);
     await addAnchors(parseConfiguredMdocAnchors(tenantAnchors));
     const globalAnchors = await env.AUTHRIM_CONFIG.get('vc:mdoc:trust_anchors');
     await addAnchors(parseConfiguredMdocAnchors(globalAnchors));
@@ -730,127 +699,147 @@ async function verifyMdocPresentation(
       }
     }
   }
+  return { pinnedAnchorCerts, localCaFingerprints };
+}
 
-  const now = new Date();
-  interface MdocChainEval {
-    trusted: boolean;
-    trustChainVerified: boolean;
-    anchorFingerprints: Set<string>;
-    validatedAuthorityKeyIds: Set<string>;
-    leafIssuerName?: Uint8Array;
-    leafHosts?: Set<string>;
-  }
-
-  const evaluateMdocChain = async (chainDer: Uint8Array[]): Promise<MdocChainEval> => {
-    const empty: MdocChainEval = {
-      trusted: false,
-      trustChainVerified: false,
-      anchorFingerprints: new Set(),
-      validatedAuthorityKeyIds: new Set(),
-    };
-    if (chainDer.length === 0) return empty;
-    try {
-      const leaf = parseCertificate(chainDer[0], { profile: 'mdoc' });
-      // Leaf Document Signer must be an end-entity signing certificate; when EKU is present,
-      // it must authorize ISO 18013-5 mDL Document Signing (1.0.18013.5.1.2).
-      if (leaf.isCA || !leaf.digitalSignature) {
-        return empty;
-      }
-      if (
-        leaf.hasExtendedKeyUsage &&
-        !leaf.extendedKeyUsageOids?.includes(OID_MDL_DOCUMENT_SIGNER_EKU)
-      ) {
-        return empty;
-      }
-      if (now < leaf.notBefore || now > leaf.notAfter) {
-        return empty;
-      }
-
-      const leafHosts = new Set<string>([
-        ...leaf.dnsNames.map((d) => d.toLowerCase()),
-        ...leaf.subjectCommonNames.map((cn) => cn.toLowerCase()),
-      ]);
-      const matchedAnchors = new Set<string>();
-
-      const checkAnchorsAt = async (
-        certAtK: ReturnType<typeof parseCertificate>,
-        k: number
-      ): Promise<void> => {
-        for (const { cert: anchor, fingerprint } of pinnedAnchorCerts) {
-          if (now < anchor.notBefore || now > anchor.notAfter) continue;
-          if (bytesEqual(certAtK.der, anchor.der)) {
-            matchedAnchors.add(fingerprint);
-            continue;
-          }
-          if (
-            anchor.isCA &&
-            anchor.keyCertSign &&
-            bytesEqual(certAtK.issuerName, anchor.subjectName) &&
-            (anchor.pathLength === undefined || k <= anchor.pathLength) &&
-            (await verifyCertificateSignature(certAtK, anchor.publicPoint))
-          ) {
-            matchedAnchors.add(fingerprint);
-          }
-        }
-        // Local CA rollover support: if `VC_X5C_ISSUING_CA_SHA256` pins a CA cert in the chain
-        // (`k >= 1`), trust that pinned CA fingerprint.
-        if (localCaFingerprints && k >= 1 && certAtK.isCA && certAtK.keyCertSign) {
-          const caFp = await sha256Hex(certAtK.der);
-          if (localCaFingerprints.has(caFp)) {
-            matchedAnchors.add(caFp);
-          }
-        }
-      };
-
-      // Validate incrementally from leaf upwards so an already-matched pinned anchor is not
-      // invalidated by an expired or unsupported certificate higher up in the supplied chain.
-      const verifiedPathCerts: Array<ReturnType<typeof parseCertificate>> = [leaf];
-      let matchedDepth = 0;
-      await checkAnchorsAt(leaf, 0);
-      if (matchedAnchors.size > 0) matchedDepth = 1;
-      let prevCert = leaf;
-      for (let k = 1; k < chainDer.length; k++) {
-        let certAtK: ReturnType<typeof parseCertificate>;
-        try {
-          certAtK = parseCertificate(chainDer[k], { profile: 'mdoc' });
-        } catch {
-          break;
-        }
-        if (now < certAtK.notBefore || now > certAtK.notAfter) break;
-        if (!certAtK.isCA || !certAtK.keyCertSign) break;
-        if (!bytesEqual(prevCert.issuerName, certAtK.subjectName)) break;
-        // `k - 1` is the count of intermediate CA certs strictly below `certAtK` (certs[1..k-1]).
-        if (certAtK.pathLength !== undefined && k - 1 > certAtK.pathLength) break;
-        if (!(await verifyCertificateSignature(prevCert, certAtK.publicPoint))) break;
-        verifiedPathCerts.push(certAtK);
-        const before = matchedAnchors.size;
-        await checkAnchorsAt(certAtK, k);
-        if (matchedAnchors.size > before) matchedDepth = verifiedPathCerts.length;
-        prevCert = certAtK;
-      }
-
-      if (matchedAnchors.size > 0) {
-        const validatedAuthorityKeyIds = new Set<string>();
-        for (let i = 0; i < matchedDepth; i++) {
-          const aki = verifiedPathCerts[i].authorityKeyIdentifier;
-          if (aki) validatedAuthorityKeyIds.add(bytesToBase64Url(aki));
-        }
-        return {
-          trusted: true,
-          trustChainVerified: true,
-          anchorFingerprints: matchedAnchors,
-          validatedAuthorityKeyIds,
-          leafIssuerName: leaf.issuerName,
-          leafHosts,
-        };
-      }
-
-      // Never trust unanchored mdoc certificates on CN/DNS name match alone.
-      return empty;
-    } catch {
+async function evaluateX5cCertChain(
+  chainDer: Uint8Array[],
+  anchors: PinnedTrustAnchors,
+  now: Date,
+  options: { requireMdlEku: boolean }
+): Promise<X5cChainEval> {
+  const empty: X5cChainEval = {
+    trusted: false,
+    trustChainVerified: false,
+    anchorFingerprints: new Set(),
+    validatedAuthorityKeyIds: new Set(),
+  };
+  if (chainDer.length === 0) return empty;
+  try {
+    const leaf = parseCertificate(chainDer[0], { profile: 'mdoc' });
+    // Leaf signer must be an end-entity signing certificate.
+    if (leaf.isCA || !leaf.digitalSignature) {
       return empty;
     }
-  };
+    // For ISO 18013-5 mdoc, when EKU is present it must authorize mDL Document Signing.
+    if (
+      options.requireMdlEku &&
+      leaf.hasExtendedKeyUsage &&
+      !leaf.extendedKeyUsageOids?.includes(OID_MDL_DOCUMENT_SIGNER_EKU)
+    ) {
+      return empty;
+    }
+    if (now < leaf.notBefore || now > leaf.notAfter) {
+      return empty;
+    }
+
+    const leafHosts = new Set<string>([
+      ...leaf.dnsNames.map((d) => d.toLowerCase()),
+      ...leaf.subjectCommonNames.map((cn) => cn.toLowerCase()),
+    ]);
+    const matchedAnchors = new Set<string>();
+
+    const checkAnchorsAt = async (
+      certAtK: ReturnType<typeof parseCertificate>,
+      k: number
+    ): Promise<boolean> => {
+      let matchedAtThisDepth = false;
+      for (const { cert: anchor, fingerprint } of anchors.pinnedAnchorCerts) {
+        if (now < anchor.notBefore || now > anchor.notAfter) continue;
+        if (bytesEqual(certAtK.der, anchor.der)) {
+          matchedAnchors.add(fingerprint);
+          matchedAtThisDepth = true;
+          continue;
+        }
+        if (
+          anchor.isCA &&
+          anchor.keyCertSign &&
+          bytesEqual(certAtK.issuerName, anchor.subjectName) &&
+          (anchor.pathLength === undefined || k <= anchor.pathLength) &&
+          (await verifyCertificateSignature(certAtK, anchor.publicPoint))
+        ) {
+          matchedAnchors.add(fingerprint);
+          matchedAtThisDepth = true;
+        }
+      }
+      // Local CA rollover support: if `VC_X5C_ISSUING_CA_SHA256` pins a CA cert in the chain
+      // (`k >= 1`), trust that pinned CA fingerprint.
+      if (anchors.localCaFingerprints && k >= 1 && certAtK.isCA && certAtK.keyCertSign) {
+        const caFp = await sha256Hex(certAtK.der);
+        if (anchors.localCaFingerprints.has(caFp)) {
+          matchedAnchors.add(caFp);
+          matchedAtThisDepth = true;
+        }
+      }
+      return matchedAtThisDepth;
+    };
+
+    // Validate incrementally from leaf upwards so an already-matched pinned anchor is not
+    // invalidated by an expired or unsupported certificate higher up in the supplied chain.
+    const verifiedPathCerts: Array<ReturnType<typeof parseCertificate>> = [leaf];
+    let matchedDepth = 0;
+    if (await checkAnchorsAt(leaf, 0)) matchedDepth = 1;
+    let prevCert = leaf;
+    for (let k = 1; k < chainDer.length; k++) {
+      let certAtK: ReturnType<typeof parseCertificate>;
+      try {
+        certAtK = parseCertificate(chainDer[k], { profile: 'mdoc' });
+      } catch {
+        break;
+      }
+      if (now < certAtK.notBefore || now > certAtK.notAfter) break;
+      if (!certAtK.isCA || !certAtK.keyCertSign) break;
+      if (!bytesEqual(prevCert.issuerName, certAtK.subjectName)) break;
+      // `k - 1` is the count of intermediate CA certs strictly below `certAtK` (certs[1..k-1]).
+      if (certAtK.pathLength !== undefined && k - 1 > certAtK.pathLength) break;
+      if (!(await verifyCertificateSignature(prevCert, certAtK.publicPoint))) break;
+      verifiedPathCerts.push(certAtK);
+      if (await checkAnchorsAt(certAtK, k)) matchedDepth = verifiedPathCerts.length;
+      prevCert = certAtK;
+    }
+
+    if (matchedAnchors.size > 0) {
+      const validatedAuthorityKeyIds = new Set<string>();
+      for (let i = 0; i < matchedDepth; i++) {
+        const aki = verifiedPathCerts[i].authorityKeyIdentifier;
+        if (aki) validatedAuthorityKeyIds.add(bytesToBase64Url(aki));
+      }
+      return {
+        trusted: true,
+        trustChainVerified: true,
+        anchorFingerprints: matchedAnchors,
+        validatedAuthorityKeyIds,
+        leafIssuerName: leaf.issuerName,
+        leafHosts,
+      };
+    }
+
+    // Never trust unanchored certificates on CN/DNS name match alone.
+    return empty;
+  } catch {
+    return empty;
+  }
+}
+
+/**
+ * Verify an ISO/IEC 18013-5 mso_mdoc DeviceResponse presentation.
+ */
+async function verifyMdocPresentation(
+  env: Env,
+  vpToken: string,
+  options: VPVerifyOptions
+): Promise<VPVerificationResult> {
+  // Strict HAIP policy lookup so transient KV failures propagate and release the reservation for retry.
+  const configManager = createVCConfigManager(env);
+  const haipVersion = await configManager.getHaipPolicyVersionStrict();
+  const policy = getHaipPolicy(haipVersion);
+  const evaluator = new HaipPolicyEvaluator(policy);
+
+  const anchors = await loadPinnedTrustAnchors(env, options.tenantId);
+  const { localCaFingerprints } = anchors;
+  const now = new Date();
+  const evaluateMdocChain = (chainDer: Uint8Array[]): Promise<X5cChainEval> =>
+    evaluateX5cCertChain(chainDer, anchors, now, { requireMdlEku: true });
 
   let issuerTrusted = false;
   let trustChainVerified = false;

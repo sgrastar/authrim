@@ -89,6 +89,9 @@ export function extractRequestedMdocClaims(
   if (!dcqlQuery || typeof dcqlQuery !== 'object' || Array.isArray(dcqlQuery)) {
     return { ok: false, error: 'Malformed DCQL query object' };
   }
+  if (!Object.keys(dcqlQuery).every((k) => k === 'credentials')) {
+    return { ok: false, error: 'Unsupported top-level DCQL query property' };
+  }
   const creds = dcqlQuery.credentials;
   if (!Array.isArray(creds) || creds.length !== 1) {
     return {
@@ -99,6 +102,13 @@ export function extractRequestedMdocClaims(
   const cred = creds[0];
   if (!cred || typeof cred !== 'object' || Array.isArray(cred)) {
     return { ok: false, error: 'Malformed DCQL credential query' };
+  }
+  const allowedCredentialKeys =
+    cred.format === 'mso_mdoc'
+      ? new Set(['id', 'format', 'meta', 'claims', 'claim_sets', 'trusted_authorities'])
+      : new Set(['id', 'format', 'meta', 'claims', 'trusted_authorities']);
+  if (!Object.keys(cred).every((k) => allowedCredentialKeys.has(k))) {
+    return { ok: false, error: 'Unsupported DCQL credential query property' };
   }
   const dcqlIdPattern = /^[A-Za-z0-9_-]+$/u;
   const auths = (cred as { trusted_authorities?: unknown }).trusted_authorities;
@@ -175,6 +185,9 @@ export function extractRequestedMdocClaims(
             error: 'DCQL claim values is only supported for mso_mdoc credentials',
           };
         }
+        if (!Object.keys(cl).every((k) => k === 'id' || k === 'path')) {
+          return { ok: false, error: 'Unsupported DCQL claim property for dc+sd-jwt' };
+        }
         if (
           !Array.isArray(cl.path) ||
           cl.path.length === 0 ||
@@ -242,9 +255,17 @@ export function extractRequestedMdocClaims(
     (typeof v === 'number' && Number.isSafeInteger(v)) ||
     typeof v === 'boolean';
   const mdocSegmentPattern = /^[A-Za-z0-9_.:-]{1,128}$/u;
+  const allowedMdocClaimKeys = new Set(['id', 'path', 'values', 'intent_to_retain']);
   for (const claim of cred.claims) {
-    if (!claim || typeof claim !== 'object') {
+    if (!claim || typeof claim !== 'object' || Array.isArray(claim)) {
       return { ok: false, error: 'Malformed DCQL claim entry for mso_mdoc' };
+    }
+    if (!Object.keys(claim).every((k) => allowedMdocClaimKeys.has(k))) {
+      return { ok: false, error: 'Unsupported DCQL claim property for mso_mdoc' };
+    }
+    const intentToRetain = (claim as { intent_to_retain?: unknown }).intent_to_retain;
+    if (intentToRetain !== undefined && typeof intentToRetain !== 'boolean') {
+      return { ok: false, error: 'Malformed DCQL intent_to_retain for mso_mdoc' };
     }
     if (
       !Array.isArray(claim.path) ||

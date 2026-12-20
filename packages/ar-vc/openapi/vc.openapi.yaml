@@ -1265,6 +1265,7 @@ components:
           minItems: 1
           items:
             type: object
+            additionalProperties: false
             required:
               - path
             properties:
@@ -1295,6 +1296,8 @@ components:
                       minimum: -9007199254740991
                       maximum: 9007199254740991
                     - type: boolean
+              intent_to_retain:
+                type: boolean
         claim_sets:
           type: array
           minItems: 1
@@ -1367,6 +1370,7 @@ components:
           example: user_123
     VPAuthorizeX509HashRequest:
       type: object
+      additionalProperties: false
       required:
         - client_id_scheme
         - dcql_query

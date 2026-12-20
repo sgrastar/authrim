@@ -427,9 +427,27 @@ function isHaipLoginDcqlQuery(value: unknown): boolean {
   const claimIds = new Set<string>();
   let allClaimsHaveIds = true;
   if (Array.isArray(claims)) {
+    const allowedClaimKeys =
+      credential.format === 'mso_mdoc'
+        ? new Set(['id', 'path', 'values', 'intent_to_retain'])
+        : new Set(['id', 'path']);
     for (const c of claims) {
-      if (typeof c !== 'object' || c === null) return false;
-      const claimObj = c as { id?: unknown; path?: unknown; values?: unknown };
+      if (typeof c !== 'object' || c === null || Array.isArray(c)) return false;
+      if (!Object.keys(c as Record<string, unknown>).every((k) => allowedClaimKeys.has(k))) {
+        return false;
+      }
+      const claimObj = c as {
+        id?: unknown;
+        path?: unknown;
+        values?: unknown;
+        intent_to_retain?: unknown;
+      };
+      if (
+        claimObj.intent_to_retain !== undefined &&
+        typeof claimObj.intent_to_retain !== 'boolean'
+      ) {
+        return false;
+      }
       if (claimObj.id !== undefined) {
         if (typeof claimObj.id !== 'string' || !dcqlIdPattern.test(claimObj.id)) return false;
         if (claimIds.has(claimObj.id)) return false;
