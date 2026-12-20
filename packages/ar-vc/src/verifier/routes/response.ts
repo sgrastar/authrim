@@ -127,12 +127,24 @@ export function extractRequestedMdocClaims(
     ) {
       return { ok: false, error: 'Unsupported DCQL trusted_authorities entry (expected aki)' };
     }
+    const isCanonicalBase64Url = (v: unknown): v is string => {
+      if (typeof v !== 'string' || v.length === 0 || v.length % 4 === 1) return false;
+      if (!/^[A-Za-z0-9_-]+$/u.test(v)) return false;
+      const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+      const lastVal = alphabet.indexOf(v[v.length - 1]);
+      if (v.length % 4 === 2 && (lastVal & 0x0f) !== 0) return false;
+      if (v.length % 4 === 3 && (lastVal & 0x03) !== 0) return false;
+      return true;
+    };
     if (
       !Array.isArray(entryObj.values) ||
       entryObj.values.length === 0 ||
-      !entryObj.values.every((v) => typeof v === 'string' && v.length > 0)
+      !entryObj.values.every(isCanonicalBase64Url)
     ) {
-      return { ok: false, error: 'DCQL trusted_authorities requires a non-empty values array' };
+      return {
+        ok: false,
+        error: 'DCQL trusted_authorities requires non-empty canonical base64url AKI values',
+      };
     }
   }
   if (cred.format !== 'mso_mdoc') {

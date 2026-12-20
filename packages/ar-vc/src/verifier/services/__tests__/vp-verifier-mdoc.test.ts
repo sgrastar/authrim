@@ -1207,10 +1207,64 @@ describe('verifyVPToken (mso_mdoc)', () => {
     expect(anchoredWithFilter.errors.some((e) => e.includes('trusted_authorities AKI'))).toBe(
       false
     );
+
+    // SD-JWT without x5c under final-1.0 must also fail required trust-chain check
+    const noX5cIssuerJwt = await new SignJWT({
+      iss: issuerDid,
+      vct,
+      iat,
+      exp: iat + 3600,
+      cnf: { jwk: holder.publicJwk },
+      given_name: 'Alice',
+    })
+      .setProtectedHeader({ alg: 'ES256', typ: 'dc+sd-jwt' })
+      .sign(leaf.privateKey);
+    const noX5cWithoutKb = `${noX5cIssuerJwt}~`;
+    const noX5cHashBuf = await crypto.subtle.digest(
+      'SHA-256',
+      new TextEncoder().encode(noX5cWithoutKb)
+    );
+    const noX5cKbJwt = await new SignJWT({
+      aud: audience,
+      nonce,
+      iat,
+      sd_hash: bytesToBase64Url(new Uint8Array(noX5cHashBuf)),
+    })
+      .setProtectedHeader({ alg: 'ES256', typ: 'kb+jwt' })
+      .sign(holder.privateKey);
+    const noX5cRes = await verifyVPToken(anchoredEnv, `${noX5cWithoutKb}${noX5cKbJwt}`, {
+      tenantId: 'tenant-1',
+      audience,
+      nonce,
+      expectedVcts: [vct],
+    });
+    expect(noX5cRes.verified).toBe(false);
+    expect(noX5cRes.haipCompliant).toBe(false);
+    expect(noX5cRes.errors.some((e) => e.includes('Trust chain'))).toBe(true);
+
+    // Transient KV error while reading trust anchors for SD-JWT x5c must propagate for retry
+    const kvErrorEnv = createBaseEnv(createFakeAdapter([trustedRow], []), {
+      haipPolicyVersion: 'final-1.0',
+    });
+    const origGet = kvErrorEnv.AUTHRIM_CONFIG!.get;
+    kvErrorEnv.AUTHRIM_CONFIG!.get = (async (key: string) => {
+      if (key.startsWith('vc:mdoc:trust_anchors')) {
+        throw new Error('KV transient read failure');
+      }
+      return (origGet as (k: string) => Promise<string | null>)(key);
+    }) as typeof kvErrorEnv.AUTHRIM_CONFIG.get;
+    await expect(
+      verifyVPToken(kvErrorEnv, vpToken, {
+        tenantId: 'tenant-1',
+        audience,
+        nonce,
+        expectedVcts: [vct],
+      })
+    ).rejects.toThrow('Failed to load pinned trust anchors');
   });
 
-  it('rejects unsupported DCQL credential properties like multiple: true', () => {
-    const rejected = extractRequestedMdocClaims({
+  it('rejects unsupported DCQL credential properties and malformed AKI values', () => {
+    const rejectedMultiple = extractRequestedMdocClaims({
       credentials: [
         {
           id: 'pid_cred',
@@ -1219,6 +1273,30 @@ describe('verifyVPToken (mso_mdoc)', () => {
         } as unknown as { id: string; format: 'dc+sd-jwt' },
       ],
     });
-    expect(rejected.ok).toBe(false);
+    expect(rejectedMultiple.ok).toBe(false);
+
+    for (const badAki of ['', '   ', 'a', 'abc=', 'AB', 'not+base64/url']) {
+      const rejectedAki = extractRequestedMdocClaims({
+        credentials: [
+          {
+            id: 'pid_cred',
+            format: 'dc+sd-jwt',
+            trusted_authorities: [{ type: 'aki', values: [badAki] }],
+          } as unknown as { id: string; format: 'dc+sd-jwt' },
+        ],
+      });
+      expect(rejectedAki.ok).toBe(false);
+    }
+
+    const validAki = extractRequestedMdocClaims({
+      credentials: [
+        {
+          id: 'pid_cred',
+          format: 'dc+sd-jwt',
+          trusted_authorities: [{ type: 'aki', values: ['AA'] }],
+        } as unknown as { id: string; format: 'dc+sd-jwt' },
+      ],
+    });
+    expect(validAki.ok).toBe(true);
   });
 });

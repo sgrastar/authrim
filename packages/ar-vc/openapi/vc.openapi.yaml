@@ -1045,6 +1045,7 @@ components:
         - $ref: '#/components/schemas/VPAuthorizeX509HashRequest'
     VPAuthorizePreRegisteredDCQLQuery:
       type: object
+      additionalProperties: false
       description: >-
         Digital Credentials Query Language (OpenID4VP 1.0) query for `pre-registered`
         authorization requests. Supports a single credential query (`credentials` maxItems: 1).
@@ -1147,7 +1148,8 @@ components:
                 minItems: 1
                 items:
                   type: string
-                  minLength: 1
+                  minLength: 2
+                  pattern: '^[A-Za-z0-9_-]+$'
     VPAuthorizeX509HashSDJWTDCQLCredential:
       type: object
       additionalProperties: false
@@ -1223,7 +1225,8 @@ components:
                 minItems: 1
                 items:
                   type: string
-                  minLength: 1
+                  minLength: 2
+                  pattern: '^[A-Za-z0-9_-]+$'
     VPAuthorizeMdocDCQLCredential:
       type: object
       additionalProperties: false
@@ -1333,7 +1336,8 @@ components:
                 minItems: 1
                 items:
                   type: string
-                  minLength: 1
+                  minLength: 2
+                  pattern: '^[A-Za-z0-9_-]+$'
     VPAuthorizePreRegisteredRequest:
       type: object
       required:

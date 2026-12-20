@@ -319,19 +319,27 @@ export async function verifyVPToken(
     // 7.6. Evaluate x5c certificate chain trust against configured anchors independently of
     // whether an optional DCQL trusted_authorities AKI filter is present, then apply the
     // optional AKI filter against the cryptographically validated path prefix only.
-    let sdJwtTrustChainVerified: boolean | undefined;
+    let sdJwtTrustChainVerified: boolean | undefined = policy.requireTrustChain ? false : undefined;
     let sdJwtValidatedAkis = new Set<string>();
     if (issuerX5c && issuerX5c.length > 0) {
+      let x5cChainDer: Uint8Array[] | null = null;
       try {
-        const x5cChainDer = issuerX5c.map((b64) => base64ToBytes(b64));
-        const anchors = await loadPinnedTrustAnchors(env, options.tenantId);
+        x5cChainDer = issuerX5c.map((b64) => base64ToBytes(b64));
+      } catch {
+        sdJwtTrustChainVerified = false;
+      }
+      if (x5cChainDer) {
+        let anchors: PinnedTrustAnchors;
+        try {
+          anchors = await loadPinnedTrustAnchors(env, options.tenantId);
+        } catch (anchorErr) {
+          throw new TrustAnchorStoreError(anchorErr);
+        }
         const x5cEval = await evaluateX5cCertChain(x5cChainDer, anchors, new Date(), {
           requireMdlEku: false,
         });
         sdJwtTrustChainVerified = x5cEval.trustChainVerified;
         sdJwtValidatedAkis = x5cEval.validatedAuthorityKeyIds;
-      } catch {
-        sdJwtTrustChainVerified = false;
       }
     }
     if (options.expectedAuthorityKeyIds && options.expectedAuthorityKeyIds.length > 0) {
@@ -398,6 +406,9 @@ export async function verifyVPToken(
       haipCompliant: fullHaipResult.haipCompliant && errors.length === 0,
     };
   } catch (error) {
+    if (error instanceof TrustAnchorStoreError) {
+      throw error;
+    }
     log.error('VP token verification failed', {}, error as Error);
     // SECURITY: Do not expose internal error details in response
     return {
@@ -652,6 +663,14 @@ function parseTrustedCaFingerprints(raw: string | undefined): Set<string> | null
     if (/^[0-9a-f]{64}$/u.test(clean)) set.add(clean);
   }
   return set;
+}
+
+class TrustAnchorStoreError extends Error {
+  constructor(cause: unknown) {
+    super('Failed to load pinned trust anchors');
+    this.name = 'TrustAnchorStoreError';
+    this.cause = cause;
+  }
 }
 
 interface PinnedTrustAnchors {

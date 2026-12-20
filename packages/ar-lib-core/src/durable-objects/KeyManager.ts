@@ -542,6 +542,15 @@ function isHaipLoginDcqlQuery(value: unknown): boolean {
       Object.keys(meta).every((k) => k === 'doctype_value') &&
       typeof meta.doctype_value === 'string' &&
       meta.doctype_value.length > 0);
+  const isCanonicalBase64Url = (v: unknown): v is string => {
+    if (typeof v !== 'string' || v.length === 0 || v.length % 4 === 1) return false;
+    if (!/^[A-Za-z0-9_-]+$/u.test(v)) return false;
+    const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+    const lastVal = alphabet.indexOf(v[v.length - 1]);
+    if (v.length % 4 === 2 && (lastVal & 0x0f) !== 0) return false;
+    if (v.length % 4 === 3 && (lastVal & 0x03) !== 0) return false;
+    return true;
+  };
   const authoritiesValid =
     authorities === undefined ||
     (Array.isArray(authorities) &&
@@ -555,9 +564,7 @@ function isHaipLoginDcqlQuery(value: unknown): boolean {
       ) &&
       Array.isArray((authorities[0] as { values?: unknown }).values) &&
       (authorities[0] as { values: unknown[] }).values.length > 0 &&
-      (authorities[0] as { values: unknown[] }).values.every(
-        (v) => typeof v === 'string' && v.length > 0
-      ));
+      (authorities[0] as { values: unknown[] }).values.every(isCanonicalBase64Url));
   return (
     typeof credential.id === 'string' &&
     dcqlIdPattern.test(credential.id) &&
