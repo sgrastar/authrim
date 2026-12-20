@@ -166,7 +166,8 @@ export function extractRequestedClaimNames(row: VPRequestRow): Set<string> {
       }
     }
   }
-  return new Set([...names].slice(0, 64));
+  // Do not truncate before intersecting in minimizeVerifiedClaimNames (which caps output at 64).
+  return names;
 }
 
 function minimizeVerifiedClaimNames(

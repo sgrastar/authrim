@@ -750,5 +750,18 @@ describe('verifyVPToken (mso_mdoc)', () => {
     });
     expect(mixedRes.verified).toBe(true);
     expect(Object.keys(mixedRes.disclosedClaims ?? {})).toEqual(['family_name']);
+
+    // Inherited Object.prototype property name (e.g. 'toString') must NOT satisfy a requested claim
+    const protoRes = await verifyVPToken(mixedEnv, mixedFx.vpToken, {
+      tenantId: 'tenant-1',
+      audience: mixedFx.clientId,
+      nonce: mixedFx.nonce,
+      expectedDocType: mixedFx.docType,
+      responseUri: mixedFx.responseUri,
+      requestedMdocClaims: [
+        { id: 'c_proto', namespace: mixedFx.docType, elementIdentifier: 'toString' },
+      ],
+    });
+    expect(protoRes.verified).toBe(false);
   });
 });

@@ -1047,9 +1047,7 @@ components:
       type: object
       description: >-
         Digital Credentials Query Language (OpenID4VP 1.0) query. Currently supports a single
-        credential query (`credentials` maxItems: 1). For `mso_mdoc`, `meta.doctype_value` is
-        required, `claims` entries use `[namespace, elementIdentifier]` paths with optional `id`
-        and scalar `values` arrays, and `claim_sets` is an array of claim-ID arrays (`string[][]`).
+        credential query (`credentials` maxItems: 1).
       required:
         - credentials
       properties:
@@ -1058,51 +1056,120 @@ components:
           minItems: 1
           maxItems: 1
           items:
+            oneOf:
+              - $ref: '#/components/schemas/VPAuthorizeSDJWTDCQLCredential'
+              - $ref: '#/components/schemas/VPAuthorizeMdocDCQLCredential'
+    VPAuthorizeSDJWTDCQLCredential:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - format
+        - meta
+      properties:
+        id:
+          type: string
+        format:
+          type: string
+          enum:
+            - dc+sd-jwt
+        meta:
+          type: object
+          required:
+            - vct_values
+          properties:
+            vct_values:
+              type: array
+              minItems: 1
+              maxItems: 1
+              items:
+                type: string
+        claims:
+          type: array
+          minItems: 1
+          items:
             type: object
             required:
-              - id
-              - format
+              - path
             properties:
               id:
                 type: string
-              format:
+              path:
+                type: array
+                minItems: 1
+                items:
+                  type: string
+              values:
+                type: array
+                minItems: 1
+                items:
+                  oneOf:
+                    - type: string
+                    - type: number
+                    - type: boolean
+        trusted_authorities:
+          type: array
+          items:
+            type: object
+    VPAuthorizeMdocDCQLCredential:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - format
+        - meta
+      properties:
+        id:
+          type: string
+        format:
+          type: string
+          enum:
+            - mso_mdoc
+        meta:
+          type: object
+          required:
+            - doctype_value
+          properties:
+            doctype_value:
+              type: string
+              minLength: 1
+        claims:
+          type: array
+          minItems: 1
+          items:
+            type: object
+            required:
+              - path
+            properties:
+              id:
                 type: string
-                enum:
-                  - dc+sd-jwt
-                  - mso_mdoc
-              meta:
-                type: object
-              claims:
+              path:
+                type: array
+                minItems: 2
+                maxItems: 2
+                items:
+                  type: string
+                  minLength: 1
+              values:
                 type: array
                 minItems: 1
                 items:
-                  type: object
-                  required:
-                    - path
-                  properties:
-                    id:
-                      type: string
-                    path:
-                      type: array
-                      minItems: 1
-                      items:
-                        type: string
-                    values:
-                      type: array
-                      minItems: 1
-                      items:
-                        oneOf:
-                          - type: string
-                          - type: number
-                          - type: boolean
-              claim_sets:
-                type: array
-                minItems: 1
-                items:
-                  type: array
-                  minItems: 1
-                  items:
-                    type: string
+                  oneOf:
+                    - type: string
+                    - type: number
+                    - type: boolean
+        claim_sets:
+          type: array
+          minItems: 1
+          items:
+            type: array
+            minItems: 1
+            items:
+              type: string
+        trusted_authorities:
+          type: array
+          items:
+            type: object
     VPAuthorizePreRegisteredRequest:
       type: object
       required:
