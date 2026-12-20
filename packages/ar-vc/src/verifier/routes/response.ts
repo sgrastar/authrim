@@ -242,6 +242,7 @@ export function extractRequestedMdocClaims(
     typeof v === 'string' ||
     (typeof v === 'number' && Number.isSafeInteger(v)) ||
     typeof v === 'boolean';
+  const mdocSegmentPattern = /^[A-Za-z0-9_.:-]{1,128}$/u;
   for (const claim of cred.claims) {
     if (!claim || typeof claim !== 'object') {
       return { ok: false, error: 'Malformed DCQL claim entry for mso_mdoc' };
@@ -250,9 +251,9 @@ export function extractRequestedMdocClaims(
       !Array.isArray(claim.path) ||
       claim.path.length !== 2 ||
       typeof claim.path[0] !== 'string' ||
-      claim.path[0].length === 0 ||
+      !mdocSegmentPattern.test(claim.path[0]) ||
       typeof claim.path[1] !== 'string' ||
-      claim.path[1].length === 0
+      !mdocSegmentPattern.test(claim.path[1])
     ) {
       return {
         ok: false,

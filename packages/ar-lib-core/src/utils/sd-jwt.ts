@@ -742,7 +742,8 @@ export async function processArrayForSD(
  */
 export function reconstructArrayFromDisclosures(
   arr: unknown[],
-  disclosures: SDJWTDisclosure[] | Map<string, SDJWTDisclosure>
+  disclosures: SDJWTDisclosure[] | Map<string, SDJWTDisclosure>,
+  options?: { preserveArrayPositions?: boolean }
 ): { result: unknown[]; undisclosedCount: number } {
   const result: unknown[] = [];
   let undisclosedCount = 0;
@@ -760,20 +761,27 @@ export function reconstructArrayFromDisclosures(
       if (matchingDisclosure) {
         resolved = matchingDisclosure.claimValue;
       } else {
-        // Element not disclosed - skip it
+        // Element not disclosed - omit by default, or keep positional hole for indexed DCQL paths
         undisclosedCount++;
         hasElement = false;
+        if (options?.preserveArrayPositions) {
+          result.push(undefined);
+        }
       }
     } else {
       resolved = element;
     }
     if (!hasElement) continue;
     if (resolved && typeof resolved === 'object' && !Array.isArray(resolved)) {
-      const nested = processNestedDisclosures(resolved as Record<string, unknown>, disclosureMap);
+      const nested = processNestedDisclosures(
+        resolved as Record<string, unknown>,
+        disclosureMap,
+        options
+      );
       resolved = nested.result;
       undisclosedCount += nested.undisclosedCount;
     } else if (Array.isArray(resolved)) {
-      const nested = reconstructArrayFromDisclosures(resolved, disclosureMap);
+      const nested = reconstructArrayFromDisclosures(resolved, disclosureMap, options);
       resolved = nested.result;
       undisclosedCount += nested.undisclosedCount;
     }
@@ -797,7 +805,8 @@ export function reconstructArrayFromDisclosures(
  */
 export function processNestedDisclosures(
   claims: Record<string, unknown>,
-  disclosures: SDJWTDisclosure[] | Map<string, SDJWTDisclosure>
+  disclosures: SDJWTDisclosure[] | Map<string, SDJWTDisclosure>,
+  options?: { preserveArrayPositions?: boolean }
 ): { result: Record<string, unknown>; undisclosedCount: number } {
   const result: Record<string, unknown> = {};
   const setOwn = (target: Record<string, unknown>, key: string, val: unknown): void => {
@@ -829,14 +838,18 @@ export function processNestedDisclosures(
 
         // Recursively process nested plain objects (even when `_sd` lives deeper inside)
         if (value && typeof value === 'object' && !Array.isArray(value)) {
-          const nested = processNestedDisclosures(value as Record<string, unknown>, disclosureMap);
+          const nested = processNestedDisclosures(
+            value as Record<string, unknown>,
+            disclosureMap,
+            options
+          );
           value = nested.result;
           totalUndisclosed += nested.undisclosedCount;
         }
 
         // Process arrays with disclosure markers
         if (Array.isArray(value)) {
-          const processed = reconstructArrayFromDisclosures(value, disclosureMap);
+          const processed = reconstructArrayFromDisclosures(value, disclosureMap, options);
           value = processed.result;
           totalUndisclosed += processed.undisclosedCount;
         }
@@ -862,14 +875,18 @@ export function processNestedDisclosures(
 
     // Recursively process nested plain objects (even when `_sd` lives deeper inside)
     if (value && typeof value === 'object' && !Array.isArray(value)) {
-      const nested = processNestedDisclosures(value as Record<string, unknown>, disclosureMap);
+      const nested = processNestedDisclosures(
+        value as Record<string, unknown>,
+        disclosureMap,
+        options
+      );
       processedValue = nested.result;
       totalUndisclosed += nested.undisclosedCount;
     }
 
     // Process arrays with disclosure markers
     if (Array.isArray(value)) {
-      const processed = reconstructArrayFromDisclosures(value, disclosureMap);
+      const processed = reconstructArrayFromDisclosures(value, disclosureMap, options);
       processedValue = processed.result;
       totalUndisclosed += processed.undisclosedCount;
     }

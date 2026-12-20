@@ -510,6 +510,22 @@ describe('CBOR + COSE + ISO 18013-5 mso_mdoc', () => {
     expect(addresses[0].country).toBe('JP');
     expect(Object.prototype.hasOwnProperty.call(addresses[0], 'constructor')).toBe(true);
     expect(addresses[0].constructor).toBe('Smith');
+
+    // Positional array preservation: when element 0 is undisclosed and only element 1 is disclosed,
+    // index 1 stays at position 1 and index 0 remains undefined.
+    const addr0Disclosure = await createDisclosure(undefined, { country: 'US' });
+    const addr1Disclosure = await createDisclosure(undefined, { country: 'JP' });
+    const positional = processNestedDisclosures(
+      {
+        addresses: [{ '...': addr0Disclosure.hash }, { '...': addr1Disclosure.hash }],
+      },
+      [addr1Disclosure],
+      { preserveArrayPositions: true }
+    );
+    const posAddresses = positional.result.addresses as Array<Record<string, unknown> | undefined>;
+    expect(posAddresses).toHaveLength(2);
+    expect(posAddresses[0]).toBeUndefined();
+    expect(posAddresses[1]).toEqual({ country: 'JP' });
   });
 });
 

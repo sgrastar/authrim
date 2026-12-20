@@ -8,6 +8,7 @@
 import {
   parseSDJWTVC,
   verifySDJWTVC,
+  processNestedDisclosures,
   verifyMdocDeviceResponse,
   fetchAndVerifyCwtStatusList,
   fetchAndVerifyCwtIdentifierList,
@@ -295,10 +296,17 @@ export async function verifyVPToken(
       }
     }
 
-    // 7.5. Verify requested SD-JWT DCQL Claims Path Pointers (OpenID4VP 1.0 §7.1)
+    // 7.5. Verify requested SD-JWT DCQL Claims Path Pointers (OpenID4VP 1.0 §7.1).
+    // Preserve array element positions when evaluating indexed paths against selectively disclosed arrays.
     if (options.requestedSdJwtClaimPaths && options.requestedSdJwtClaimPaths.length > 0) {
+      const positionalClaims =
+        parsed.disclosures.length > 0
+          ? processNestedDisclosures(payload as Record<string, unknown>, parsed.disclosures, {
+              preserveArrayPositions: true,
+            }).result
+          : disclosedClaims;
       for (const path of options.requestedSdJwtClaimPaths) {
-        if (!matchesDcqlClaimPath(disclosedClaims, path)) {
+        if (!matchesDcqlClaimPath(positionalClaims, path)) {
           errors.push(`Missing requested SD-JWT claim path: ${JSON.stringify(path)}`);
         }
       }

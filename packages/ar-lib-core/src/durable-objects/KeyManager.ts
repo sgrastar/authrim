@@ -453,9 +453,9 @@ function isHaipLoginDcqlQuery(value: unknown): boolean {
           !Array.isArray(claimObj.path) ||
           claimObj.path.length !== 2 ||
           typeof claimObj.path[0] !== 'string' ||
-          claimObj.path[0].length === 0 ||
+          !/^[A-Za-z0-9_.:-]{1,128}$/u.test(claimObj.path[0]) ||
           typeof claimObj.path[1] !== 'string' ||
-          claimObj.path[1].length === 0
+          !/^[A-Za-z0-9_.:-]{1,128}$/u.test(claimObj.path[1])
         ) {
           return false;
         }

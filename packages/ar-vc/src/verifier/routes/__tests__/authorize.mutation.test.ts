@@ -210,6 +210,16 @@ describe('vpAuthorizeRoute: the request', () => {
             id: 'mdl',
             format: 'mso_mdoc',
             meta: { doctype_value: 'org.iso.18013.5.1.mDL' },
+            claims: [{ id: 'c1', path: ['org.iso.18013.5.1 invalid', 'family_name'] }],
+          },
+        ],
+      },
+      {
+        credentials: [
+          {
+            id: 'mdl',
+            format: 'mso_mdoc',
+            meta: { doctype_value: 'org.iso.18013.5.1.mDL' },
             claims: [{ id: 'age', path: ['org.iso.18013.5.1', 'age_in_years'] }],
             claim_sets: [['age', 'age']],
           },
