@@ -174,6 +174,35 @@ describe('vpAuthorizeRoute: the request', () => {
       {
         credentials: [
           {
+            id: 'pid',
+            format: 'dc+sd-jwt',
+            meta: { vct_values: ['urn:eudi:pid:1'], doctype_value: 'org.iso.18013.5.1.mDL' },
+          },
+        ],
+      },
+      {
+        credentials: [
+          {
+            id: 'pid',
+            format: 'dc+sd-jwt',
+            trusted_authorities: [null],
+          },
+        ],
+      },
+      {
+        credentials: [
+          {
+            id: 'mdl',
+            format: 'mso_mdoc',
+            meta: { doctype_value: 'org.iso.18013.5.1.mDL' },
+            claims: [{ id: 'age', path: ['org.iso.18013.5.1', 'age_in_years'] }],
+            claim_sets: [['age', 'age']],
+          },
+        ],
+      },
+      {
+        credentials: [
+          {
             id: 'mdl',
             format: 'mso_mdoc',
             meta: { doctype_value: 'org.iso.18013.5.1.mDL' },

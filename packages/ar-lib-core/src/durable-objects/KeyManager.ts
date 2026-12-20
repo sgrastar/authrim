@@ -498,7 +498,8 @@ function isHaipLoginDcqlQuery(value: unknown): boolean {
         (set) =>
           Array.isArray(set) &&
           set.length > 0 &&
-          set.every((id) => typeof id === 'string' && claimIds.has(id))
+          set.every((id) => typeof id === 'string' && claimIds.has(id)) &&
+          new Set(set).size === set.length
       )
     ) {
       return false;
@@ -506,20 +507,37 @@ function isHaipLoginDcqlQuery(value: unknown): boolean {
   }
   const formatValid =
     (credential.format === 'dc+sd-jwt' &&
+      meta?.doctype_value === undefined &&
       Array.isArray(meta?.vct_values) &&
       meta.vct_values.length === 1 &&
-      typeof meta.vct_values[0] === 'string') ||
+      typeof meta.vct_values[0] === 'string' &&
+      meta.vct_values[0].length > 0) ||
     (credential.format === 'mso_mdoc' &&
+      meta?.vct_values === undefined &&
       typeof meta?.doctype_value === 'string' &&
       meta.doctype_value.length > 0);
+  const authoritiesValid =
+    authorities === undefined ||
+    (Array.isArray(authorities) &&
+      authorities.length === 1 &&
+      typeof authorities[0] === 'object' &&
+      authorities[0] !== null &&
+      !Array.isArray(authorities[0]) &&
+      (authorities[0] as { type?: unknown }).type === 'aki' &&
+      Object.keys(authorities[0] as Record<string, unknown>).every(
+        (k) => k === 'type' || k === 'values'
+      ) &&
+      ((authorities[0] as { values?: unknown }).values === undefined ||
+        (Array.isArray((authorities[0] as { values?: unknown }).values) &&
+          (authorities[0] as { values: unknown[] }).values.length > 0 &&
+          (authorities[0] as { values: unknown[] }).values.every(
+            (v) => typeof v === 'string' && v.length > 0
+          ))));
   return (
     typeof credential.id === 'string' &&
     dcqlIdPattern.test(credential.id) &&
     formatValid &&
-    (authorities === undefined ||
-      (Array.isArray(authorities) &&
-        authorities.length === 1 &&
-        (authorities[0] as { type?: unknown }).type === 'aki'))
+    authoritiesValid
   );
 }
 

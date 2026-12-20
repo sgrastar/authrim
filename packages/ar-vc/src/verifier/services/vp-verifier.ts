@@ -699,8 +699,9 @@ async function verifyMdocPresentation(
 
   const verifyRotatedListSignerChain = async (chainDer: Uint8Array[]): Promise<boolean> => {
     // Bind rotated status/identifier list signers to the same verified issuer:
-    // either sharing a matched anchor + issuing CA subject, OR an explicitly authorized local
-    // issuing CA rollover (both anchors in `VC_X5C_ISSUING_CA_SHA256` and same issuer host).
+    // - For local issuing CAs (`VC_X5C_ISSUING_CA_SHA256`), always require matching issuer host
+    //   even when the CA has not rotated, because multiple tenant hosts share one issuing CA.
+    // - For external IACAs, require matching issuing CA subject and a shared pinned anchor.
     if (verifiedCredentialAnchorFingerprints.size === 0 || !verifiedCredentialLeafIssuerName) {
       return false;
     }
@@ -713,20 +714,24 @@ async function verifyMdocPresentation(
     ) {
       return false;
     }
+    const credHasLocal =
+      localCaFingerprints !== null &&
+      [...verifiedCredentialAnchorFingerprints].some((fp) => localCaFingerprints.has(fp));
+    const listHasLocal =
+      localCaFingerprints !== null &&
+      [...res.anchorFingerprints].some((fp) => localCaFingerprints.has(fp));
+    if (credHasLocal || listHasLocal) {
+      if (!credHasLocal || !listHasLocal || !verifiedCredentialLeafHosts || !res.leafHosts) {
+        return false;
+      }
+      for (const host of verifiedCredentialLeafHosts) {
+        if (res.leafHosts.has(host)) return true;
+      }
+      return false;
+    }
     if (bytesEqual(res.leafIssuerName, verifiedCredentialLeafIssuerName)) {
       for (const fp of res.anchorFingerprints) {
         if (verifiedCredentialAnchorFingerprints.has(fp)) return true;
-      }
-    }
-    if (localCaFingerprints && verifiedCredentialLeafHosts && res.leafHosts) {
-      const credHasLocal = [...verifiedCredentialAnchorFingerprints].some((fp) =>
-        localCaFingerprints.has(fp)
-      );
-      const listHasLocal = [...res.anchorFingerprints].some((fp) => localCaFingerprints.has(fp));
-      if (credHasLocal && listHasLocal) {
-        for (const host of verifiedCredentialLeafHosts) {
-          if (res.leafHosts.has(host)) return true;
-        }
       }
     }
     return false;
@@ -787,8 +792,11 @@ async function verifyMdocPresentation(
       if (!nsMap || !Object.prototype.hasOwnProperty.call(nsMap, req.elementIdentifier)) {
         return false;
       }
+      const actual = nsMap[req.elementIdentifier];
+      if (actual === undefined) {
+        return false;
+      }
       if (req.values && req.values.length > 0) {
-        const actual = nsMap[req.elementIdentifier];
         if (!req.values.some((v) => v === actual)) return false;
       }
       return true;

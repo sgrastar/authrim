@@ -1270,6 +1270,7 @@ components:
           items:
             type: array
             minItems: 1
+            uniqueItems: true
             items:
               type: string
               pattern: '^[A-Za-z0-9_-]+$'

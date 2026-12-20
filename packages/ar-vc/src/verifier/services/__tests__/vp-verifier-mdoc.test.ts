@@ -64,6 +64,7 @@ async function buildMdocFixture(options?: {
   customLeafEkuOid?: string;
   leafIsCA?: boolean;
   useIntermediateWithRootPathLen0?: boolean;
+  statusList?: { uri: string; idx: number };
 }) {
   const iaca = await generateEs256Pair();
   const ds = await generateEs256Pair();
@@ -153,6 +154,7 @@ async function buildMdocFixture(options?: {
     signedAt: notBefore,
     validFrom: notBefore,
     validUntil: notAfter,
+    ...(options?.statusList ? { status: { status_list: options.statusList } } : {}),
     signSigStructure: (tbs: Uint8Array) => signEs256Raw(ds.privateKey, tbs),
   });
 
@@ -211,6 +213,7 @@ async function buildMdocFixture(options?: {
     responseUri,
     iacaCertDer,
     iacaPem: derToPem(iacaCertDer),
+    iacaKey: iaca,
     dsCertDer,
   };
 }
@@ -776,5 +779,101 @@ describe('verifyVPToken (mso_mdoc)', () => {
       ],
     });
     expect(protoRes.verified).toBe(false);
+  });
+
+  it('rejects a rotated CWT status-list signer for a different tenant host sharing the same local CA', async () => {
+    const statusUri = 'https://mdl-issuer.example.com/status/1';
+    const fx = await buildMdocFixture({
+      includeCriticalMdlEku: true,
+      statusList: { uri: statusUri, idx: 0 },
+    });
+    const parsedIaca = parseCertificate(fx.iacaCertDer);
+    const now = new Date();
+    const notBefore = new Date(now.getTime() - 60_000);
+    const notAfter = new Date(now.getTime() + 86_400_000);
+
+    // Issue a second leaf for a DIFFERENT tenant host under the exact same local CA
+    const otherTenantKey = await generateEs256Pair();
+    const ekuOid = derOid('1.0.18013.5.1.2');
+    const ekuSeq = new Uint8Array(2 + ekuOid.length);
+    ekuSeq[0] = 0x30;
+    ekuSeq[1] = ekuOid.length;
+    ekuSeq.set(ekuOid, 2);
+    const otherTenantLeafDer = await buildCertificate(
+      {
+        subject: { commonName: 'other-tenant.example.com' },
+        issuerNameDer: parsedIaca.subjectName,
+        subjectPublicKey: otherTenantKey.publicJwk,
+        issuerPublicKey: fx.iacaKey.publicJwk,
+        isCA: false,
+        dnsNames: ['other-tenant.example.com'],
+        extraExtensions: [{ oid: '2.5.29.37', critical: true, value: ekuSeq }],
+        notBefore,
+        notAfter,
+      },
+      (tbs) => signEs256Raw(fx.iacaKey.privateKey, tbs)
+    );
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    const statusPayload = cborEncode(
+      new Map<unknown, unknown>([
+        [2, statusUri],
+        [6, nowSec - 10],
+        [4, nowSec + 3600],
+        [
+          65533,
+          new Map<unknown, unknown>([
+            ['bits', 1],
+            ['lst', new Uint8Array([0x78, 0x9c, 0x63, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01])],
+          ]),
+        ],
+      ])
+    );
+    const cwtBytes = cborEncode(
+      new CborTag(
+        61,
+        await createCoseSign1({
+          protectedHeaders: new Map<number, unknown>([
+            [COSE_HEADER_ALG, COSE_ALG_ES256],
+            [16, 'application/statuslist+cwt'],
+          ]),
+          unprotectedHeaders: new Map<number, unknown>([[33, [otherTenantLeafDer]]]),
+          payload: statusPayload,
+          sign: (tbs: Uint8Array) => signEs256Raw(otherTenantKey.privateKey, tbs),
+        })
+      )
+    );
+
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = vi.fn(async () => {
+      return new Response(cwtBytes, {
+        status: 200,
+        headers: { 'Content-Type': 'application/statuslist+cwt' },
+      });
+    }) as typeof fetch;
+
+    try {
+      const adapter = createFakeAdapter([], []);
+      const copy = new Uint8Array(fx.iacaCertDer.byteLength);
+      copy.set(fx.iacaCertDer);
+      const iacaFp = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', copy)), (b) =>
+        b.toString(16).padStart(2, '0')
+      ).join('');
+      const env = createBaseEnv(adapter, { haipPolicyVersion: 'final-1.0' });
+      env.VC_ISSUING_CA_CERTIFICATE = bytesToBase64(fx.iacaCertDer);
+      env.VC_X5C_ISSUING_CA_SHA256 = iacaFp;
+
+      const result = await verifyVPToken(env, fx.vpToken, {
+        tenantId: 'tenant-1',
+        audience: fx.clientId,
+        nonce: fx.nonce,
+        expectedDocType: fx.docType,
+        responseUri: fx.responseUri,
+      });
+      expect(result.verified).toBe(false);
+      expect(result.statusValid).toBe(false);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 });

@@ -101,6 +101,31 @@ export function extractRequestedMdocClaims(
     return { ok: false, error: 'Malformed DCQL credential query' };
   }
   const dcqlIdPattern = /^[A-Za-z0-9_-]+$/u;
+  const auths = (cred as { trusted_authorities?: unknown }).trusted_authorities;
+  if (auths !== undefined) {
+    if (!Array.isArray(auths) || auths.length !== 1) {
+      return { ok: false, error: 'Malformed DCQL trusted_authorities (expected single aki entry)' };
+    }
+    const entry = auths[0] as unknown;
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      return { ok: false, error: 'Malformed DCQL trusted_authorities entry' };
+    }
+    const entryObj = entry as Record<string, unknown>;
+    if (
+      entryObj.type !== 'aki' ||
+      !Object.keys(entryObj).every((k) => k === 'type' || k === 'values')
+    ) {
+      return { ok: false, error: 'Unsupported DCQL trusted_authorities entry (expected aki)' };
+    }
+    if (
+      entryObj.values !== undefined &&
+      (!Array.isArray(entryObj.values) ||
+        entryObj.values.length === 0 ||
+        !entryObj.values.every((v) => typeof v === 'string' && v.length > 0))
+    ) {
+      return { ok: false, error: 'Malformed DCQL trusted_authorities values' };
+    }
+  }
   if (cred.format !== 'mso_mdoc') {
     if (cred.format !== 'dc+sd-jwt') {
       return {
@@ -117,6 +142,12 @@ export function extractRequestedMdocClaims(
     if (cred.meta !== undefined) {
       if (!cred.meta || typeof cred.meta !== 'object' || Array.isArray(cred.meta)) {
         return { ok: false, error: 'Malformed dc+sd-jwt DCQL meta object' };
+      }
+      if ((cred.meta as { doctype_value?: unknown }).doctype_value !== undefined) {
+        return {
+          ok: false,
+          error: 'dc+sd-jwt DCQL meta must not contain mso_mdoc doctype_value',
+        };
       }
       if (cred.meta.vct_values !== undefined) {
         if (
@@ -172,7 +203,14 @@ export function extractRequestedMdocClaims(
       error: 'mso_mdoc DCQL credential query requires a valid id ([A-Za-z0-9_-]+)',
     };
   }
-  if (typeof cred.meta?.doctype_value !== 'string' || cred.meta.doctype_value.length === 0) {
+  if (
+    !cred.meta ||
+    typeof cred.meta !== 'object' ||
+    Array.isArray(cred.meta) ||
+    (cred.meta as { vct_values?: unknown }).vct_values !== undefined ||
+    typeof cred.meta.doctype_value !== 'string' ||
+    cred.meta.doctype_value.length === 0
+  ) {
     return { ok: false, error: 'mso_mdoc DCQL credential query requires meta.doctype_value' };
   }
   if (cred.claims === undefined) {
@@ -281,9 +319,13 @@ export function extractRequestedMdocClaims(
       if (
         !Array.isArray(set) ||
         set.length === 0 ||
-        !set.every((item): item is string => typeof item === 'string' && claimIds.has(item))
+        !set.every((item): item is string => typeof item === 'string' && claimIds.has(item)) ||
+        new Set(set).size !== set.length
       ) {
-        return { ok: false, error: 'DCQL claim_sets references missing or invalid claim ID' };
+        return {
+          ok: false,
+          error: 'DCQL claim_sets references missing, duplicate, or invalid claim ID',
+        };
       }
       parsedSets.push(set);
     }
@@ -310,9 +352,13 @@ function extractExpectedVcts(dcqlQuery?: VPRequestState['dcqlQuery']): string[] 
 
 /** Extract expected ISO/IEC 18013-5 doctype from the request's DCQL query, if any. */
 function extractExpectedDocType(dcqlQuery?: VPRequestState['dcqlQuery']): string | undefined {
-  const doctype = (
-    dcqlQuery as { credentials?: Array<{ meta?: { doctype_value?: unknown } }> } | undefined
-  )?.credentials?.[0]?.meta?.doctype_value;
+  const cred = (
+    dcqlQuery as
+      | { credentials?: Array<{ format?: unknown; meta?: { doctype_value?: unknown } }> }
+      | undefined
+  )?.credentials?.[0];
+  if (cred?.format !== 'mso_mdoc') return undefined;
+  const doctype = cred.meta?.doctype_value;
   return typeof doctype === 'string' && doctype.length > 0 ? doctype : undefined;
 }
 

@@ -260,7 +260,13 @@ export async function verifyMdocDeviceResponse(
           const digestId = cborMapGet(item, 'digestID');
           const elementIdentifier = cborMapGet(item, 'elementIdentifier');
           const elementValue = cborMapGet(item, 'elementValue');
-          if (typeof digestId !== 'number' || typeof elementIdentifier !== 'string') {
+          if (
+            !(item instanceof Map) ||
+            typeof digestId !== 'number' ||
+            typeof elementIdentifier !== 'string' ||
+            !item.has('elementValue') ||
+            elementValue === undefined
+          ) {
             return { valid: false, error: 'Malformed IssuerSignedItem' };
           }
           const expectedDigest: unknown = nsDigests.get(digestId);
