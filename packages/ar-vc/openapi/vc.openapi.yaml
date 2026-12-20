@@ -1345,6 +1345,9 @@ components:
         tenant_id:
           type: string
           example: tenant_123
+        client_id:
+          type: string
+          description: Optional; ignored for `x509_hash` requests because the server derives `x509_hash:<sha256>` from the signing certificate.
         client_id_scheme:
           type: string
           enum:

@@ -1303,6 +1303,125 @@ describe('verifyVPToken (mso_mdoc)', () => {
         )
       ).toBe(true);
 
+      // did:web issuer host binding: matching host succeeds, mismatching host fails
+      const didWebIssuer = 'did:web:issuer.example.com';
+      const didWebStatusJwt = await new SignJWT({
+        iss: didWebIssuer,
+        sub: statusUri,
+        iat,
+        exp: iat + 3600,
+        status_list: { bits: 1, lst: statusListLst },
+      })
+        .setProtectedHeader({ alg: 'ES256', typ: 'statuslist+jwt', kid: 'issuer-key-1' })
+        .sign(leaf.privateKey);
+      const didWebMatchJwt = await new SignJWT({
+        iss: didWebIssuer,
+        vct,
+        iat,
+        exp: iat + 3600,
+        cnf: { jwk: holder.publicJwk },
+        status: { status_list: { uri: `${issuerDid}/status/didweb`, idx: 0 } },
+        given_name: 'Alice',
+      })
+        .setProtectedHeader({
+          alg: 'ES256',
+          typ: 'dc+sd-jwt',
+          x5c: [bytesToBase64(leafDer), bytesToBase64(caDer)],
+        })
+        .sign(leaf.privateKey);
+      const didWebMatchBase = `${didWebMatchJwt}~`;
+      const didWebMatchHash = await crypto.subtle.digest(
+        'SHA-256',
+        new TextEncoder().encode(didWebMatchBase)
+      );
+      const didWebMatchKb = await new SignJWT({
+        aud: audience,
+        nonce,
+        iat,
+        sd_hash: bytesToBase64Url(new Uint8Array(didWebMatchHash)),
+      })
+        .setProtectedHeader({ alg: 'ES256', typ: 'kb+jwt' })
+        .sign(holder.privateKey);
+      const didWebMismatchJwt = await new SignJWT({
+        iss: didWebIssuer,
+        vct,
+        iat,
+        exp: iat + 3600,
+        cnf: { jwk: holder.publicJwk },
+        status: { status_list: { uri: `${issuerDid}/status/didweb`, idx: 0 } },
+        given_name: 'Alice',
+      })
+        .setProtectedHeader({
+          alg: 'ES256',
+          typ: 'dc+sd-jwt',
+          x5c: [bytesToBase64(wrongHostDer), bytesToBase64(caDer)],
+        })
+        .sign(wrongHostLeaf.privateKey);
+      const didWebMismatchBase = `${didWebMismatchJwt}~`;
+      const didWebMismatchHash = await crypto.subtle.digest(
+        'SHA-256',
+        new TextEncoder().encode(didWebMismatchBase)
+      );
+      const didWebMismatchKb = await new SignJWT({
+        aud: audience,
+        nonce,
+        iat,
+        sd_hash: bytesToBase64Url(new Uint8Array(didWebMismatchHash)),
+      })
+        .setProtectedHeader({ alg: 'ES256', typ: 'kb+jwt' })
+        .sign(holder.privateKey);
+      const didWebRow = { ...trustedRow, id: 'ti-didweb', issuer_did: didWebIssuer };
+      const didWebEnv = createBaseEnv(createFakeAdapter([didWebRow], []), {
+        haipPolicyVersion: 'final-1.0',
+        vcMdocTrustAnchors: derToPem(caDer),
+      });
+      const prevImpl = fetchSpy.getMockImplementation();
+      fetchSpy.mockImplementation(async (input) => {
+        const url =
+          typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        if (url === `${issuerDid}/status/didweb`) {
+          const jwt = await new SignJWT({
+            iss: didWebIssuer,
+            sub: url,
+            iat,
+            exp: iat + 3600,
+            status_list: { bits: 1, lst: statusListLst },
+          })
+            .setProtectedHeader({ alg: 'ES256', typ: 'statuslist+jwt', kid: 'issuer-key-1' })
+            .sign(leaf.privateKey);
+          return new Response(jwt, {
+            status: 200,
+            headers: { 'Content-Type': 'application/statuslist+jwt' },
+          });
+        }
+        return prevImpl!(input);
+      });
+      void didWebStatusJwt;
+      const didWebMatchRes = await verifyVPToken(didWebEnv, `${didWebMatchBase}${didWebMatchKb}`, {
+        tenantId: 'tenant-1',
+        audience,
+        nonce,
+        expectedVcts: [vct],
+      });
+      expect(didWebMatchRes.verified).toBe(true);
+      expect(didWebMatchRes.haipCompliant).toBe(true);
+      const didWebMismatchRes = await verifyVPToken(
+        didWebEnv,
+        `${didWebMismatchBase}${didWebMismatchKb}`,
+        {
+          tenantId: 'tenant-1',
+          audience,
+          nonce,
+          expectedVcts: [vct],
+        }
+      );
+      expect(didWebMismatchRes.verified).toBe(false);
+      expect(
+        didWebMismatchRes.errors.some((e) =>
+          e.includes('Issuer certificate does not match credential issuer host')
+        )
+      ).toBe(true);
+
       // SD-JWT without x5c under final-1.0 fails strictly due to missing trust chain
       const noX5cIssuerJwt = await new SignJWT({
         iss: issuerDid,

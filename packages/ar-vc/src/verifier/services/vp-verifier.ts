@@ -320,11 +320,29 @@ export async function verifyVPToken(
           errors.push(`Missing requested SD-JWT claim path: ${JSON.stringify(path)}`);
         }
       }
+      const hasIndexedPath = options.requestedSdJwtClaimPaths.some((p) =>
+        p.some((seg) => typeof seg === 'number')
+      );
+      if (hasIndexedPath) {
+        const syncedClaims: Record<string, unknown> = {};
+        for (const key of Object.keys(disclosedClaims)) {
+          const val = Object.prototype.hasOwnProperty.call(positionalClaims, key)
+            ? positionalClaims[key]
+            : disclosedClaims[key];
+          Object.defineProperty(syncedClaims, key, {
+            value: val,
+            enumerable: true,
+            writable: true,
+            configurable: true,
+          });
+        }
+        disclosedClaims = syncedClaims;
+      }
     }
 
     // 7.6. Evaluate x5c certificate chain trust against configured anchors when required by
     // HAIP policy or when a DCQL trusted_authorities AKI filter is present, binding HTTPS
-    // issuer identity to the leaf certificate's SAN DNS names before reporting trust.
+    // and did:web issuer identities to the leaf certificate's SAN DNS names before reporting trust.
     const needsSdJwtChainEval =
       policy.requireTrustChain ||
       (options.expectedAuthorityKeyIds !== undefined && options.expectedAuthorityKeyIds.length > 0);
@@ -348,13 +366,12 @@ export async function verifyVPToken(
           requireMdlEku: false,
         });
         let issuerHostMatches = true;
-        if (x5cEval.trustChainVerified && issuerDid.startsWith('https://')) {
-          try {
-            const issuerHost = new URL(issuerDid).hostname.toLowerCase();
-            issuerHostMatches = x5cEval.leafDnsNames?.has(issuerHost) === true;
-          } catch {
-            issuerHostMatches = false;
-          }
+        if (
+          x5cEval.trustChainVerified &&
+          (issuerDid.startsWith('https://') || issuerDid.startsWith('did:web:'))
+        ) {
+          const issuerHost = extractIssuerHost(issuerDid);
+          issuerHostMatches = issuerHost !== null && x5cEval.leafDnsNames?.has(issuerHost) === true;
         }
         if (x5cEval.trustChainVerified && !issuerHostMatches) {
           sdJwtTrustChainVerified = false;
@@ -687,6 +704,30 @@ function parseTrustedCaFingerprints(raw: string | undefined): Set<string> | null
     if (/^[0-9a-f]{64}$/u.test(clean)) set.add(clean);
   }
   return set;
+}
+
+function extractIssuerHost(issuer: string): string | null {
+  if (issuer.startsWith('did:web:')) {
+    const rest = issuer.slice('did:web:'.length);
+    const hostSegment = rest.split(':')[0];
+    if (!hostSegment) return null;
+    try {
+      const decoded = decodeURIComponent(hostSegment);
+      const url = new URL(`https://${decoded}`);
+      return url.hostname.toLowerCase();
+    } catch {
+      return null;
+    }
+  }
+  if (issuer.startsWith('https://')) {
+    try {
+      const url = new URL(issuer);
+      return url.protocol === 'https:' ? url.hostname.toLowerCase() : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
 }
 
 class VerifierInfrastructureError extends Error {

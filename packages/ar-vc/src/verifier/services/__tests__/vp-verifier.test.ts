@@ -1249,6 +1249,10 @@ describe('verifyVPToken', () => {
           requestedSdJwtClaimPaths: [['addresses', 1, 'country']],
         });
         expect(index1Res.verified).toBe(true);
+        expect((index1Res.disclosedClaims?.addresses as unknown[])?.[0]).toBeUndefined();
+        expect((index1Res.disclosedClaims?.addresses as Array<{ country?: string }>)?.[1]).toEqual({
+          country: 'JP',
+        });
         const index0Res = await verifyVPToken(env, 'vp-token', {
           ...defaultOptions,
           usedRequestObject: true,
