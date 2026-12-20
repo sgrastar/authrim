@@ -404,7 +404,7 @@ describe('completing, failing and releasing', () => {
     expect(requestRow('r2')?.verified_claim_names_json).toBeNull();
   });
 
-  it('caps requested and reported names at 64', () => {
+  it('caps persisted verified claim names at 64 without dropping requested alternatives past index 63', () => {
     const names = Array.from({ length: 70 }, (_, index) => `claim_${index}`);
     create({ dcqlQuery: { credentials: [{ claims: names.map((name) => ({ path: [name] })) }] } });
     const reservationId = reserved();
@@ -414,15 +414,10 @@ describe('completing, failing and releasing', () => {
       reservationId,
       verifiedClaimNames: [...names].reverse(),
     });
-    // The last 70 reported are cut to the first 64 of them; only requested names among them stay.
+    // All 70 requested names are eligible for intersection; the persisted output is capped at 64.
     const stored = JSON.parse(String(requestRow()?.verified_claim_names_json)) as string[];
-    expect(stored).toEqual(
-      names
-        .slice(6)
-        .reverse()
-        .filter((name) => names.slice(0, 64).includes(name))
-    );
-    expect(stored).toHaveLength(58);
+    expect(stored).toEqual(names.slice(6).reverse());
+    expect(stored).toHaveLength(64);
   });
 
   it('fails a response terminally, with a bounded description', () => {

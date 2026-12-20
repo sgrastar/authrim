@@ -161,8 +161,26 @@ describe('vpAuthorizeRoute: validation', () => {
 });
 
 describe('vpAuthorizeRoute: the request', () => {
+  it('rejects an empty or malformed dcql_query without storing anything', async () => {
+    for (const badDcql of [{ credentials: [] }, { credentials: {} }, { credentials: [null] }]) {
+      expect(await post({ ...valid, dcql_query: badDcql })).toMatchObject(
+        failure(AR_ERROR_CODES.VALIDATION_INVALID_VALUE)
+      );
+    }
+    expect(stub.fetch).not.toHaveBeenCalled();
+  });
+
   it('stores the request with a hashed status capability and the response endpoint', async () => {
-    await post({ ...valid, dcql_query: { credentials: [] } });
+    const dcql = {
+      credentials: [
+        {
+          id: 'pid',
+          format: 'dc+sd-jwt',
+          meta: { vct_values: ['urn:eudi:pid:1'] },
+        },
+      ],
+    };
+    await post({ ...valid, dcql_query: dcql });
     expect(h.sha).toHaveBeenCalledWith('status-token');
     expect(h.newStore).toHaveBeenCalledWith(env, 'tenant-1', 'client-1', expect.any(String));
     const request = stub.fetch.mock.calls[0][0] as Request;
@@ -177,7 +195,7 @@ describe('vpAuthorizeRoute: the request', () => {
       state: 'g1:apac:1:vp_1',
       statusTokenHash: 'status-hash',
       presentationDefinition: definition,
-      dcqlQuery: { credentials: [] },
+      dcqlQuery: dcql,
       responseUri: 'https://verifier.example.com/vp/response',
       responseMode: 'direct_post',
       status: 'pending',
