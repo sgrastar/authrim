@@ -63,6 +63,63 @@ function extractSingleVpTokenString(
   return null;
 }
 
+/** Extract requested (namespace, elementIdentifier) claims and optional claim_sets from an mso_mdoc DCQL query. */
+function extractRequestedMdocClaims(dcqlQuery?: VPRequestState['dcqlQuery']):
+  | {
+      claims: Array<{
+        id?: string;
+        namespace: string;
+        elementIdentifier: string;
+        values?: unknown[];
+      }>;
+      claimSets?: string[][];
+    }
+  | undefined {
+  if (!dcqlQuery || typeof dcqlQuery !== 'object') return undefined;
+  const creds = (dcqlQuery as { credentials?: unknown[] }).credentials;
+  if (!Array.isArray(creds)) return undefined;
+  for (const cred of creds) {
+    if (!cred || typeof cred !== 'object') continue;
+    const obj = cred as { format?: unknown; claims?: unknown; claim_sets?: unknown };
+    if (obj.format !== 'mso_mdoc') continue;
+    if (!Array.isArray(obj.claims)) return undefined;
+    const claims: Array<{
+      id?: string;
+      namespace: string;
+      elementIdentifier: string;
+      values?: unknown[];
+    }> = [];
+    for (const claim of obj.claims) {
+      if (!claim || typeof claim !== 'object') continue;
+      const cObj = claim as { id?: unknown; path?: unknown; values?: unknown };
+      if (
+        Array.isArray(cObj.path) &&
+        cObj.path.length === 2 &&
+        typeof cObj.path[0] === 'string' &&
+        typeof cObj.path[1] === 'string'
+      ) {
+        claims.push({
+          ...(typeof cObj.id === 'string' ? { id: cObj.id } : {}),
+          namespace: cObj.path[0],
+          elementIdentifier: cObj.path[1],
+          ...(Array.isArray(cObj.values) ? { values: cObj.values } : {}),
+        });
+      }
+    }
+    const claimSets = Array.isArray(obj.claim_sets)
+      ? (obj.claim_sets as unknown[]).filter(
+          (set): set is string[] =>
+            Array.isArray(set) && set.every((item) => typeof item === 'string')
+        )
+      : undefined;
+    return {
+      claims,
+      ...(claimSets && claimSets.length > 0 ? { claimSets } : {}),
+    };
+  }
+  return undefined;
+}
+
 /** Extract expected VCT values from the request's DCQL query, if any. */
 function extractExpectedVcts(dcqlQuery?: VPRequestState['dcqlQuery']): string[] | undefined {
   const vcts = (
@@ -263,6 +320,9 @@ export async function vpResponseRoute(c: Context<{ Bindings: Env }>): Promise<Re
 
     // Verify the VP token
     const expectedDocType = extractExpectedDocType(vpRequest.dcqlQuery);
+    const requestedMdocClaims = expectedDocType
+      ? extractRequestedMdocClaims(vpRequest.dcqlQuery)
+      : undefined;
     const jwkThumbprintBytes = expectedDocType
       ? await computeEncryptionKeyThumbprintBytes(vpRequest.encryptionPrivateJwk as JWK | undefined)
       : null;
@@ -276,6 +336,14 @@ export async function vpResponseRoute(c: Context<{ Bindings: Env }>): Promise<Re
             expectedDocType,
             responseUri: vpRequest.responseUri,
             jwkThumbprintBytes,
+            ...(requestedMdocClaims
+              ? {
+                  requestedMdocClaims: requestedMdocClaims.claims,
+                  ...(requestedMdocClaims.claimSets
+                    ? { requestedMdocClaimSets: requestedMdocClaims.claimSets }
+                    : {}),
+                }
+              : {}),
           }
         : {}),
     });

@@ -180,6 +180,34 @@ describe('CBOR + COSE + ISO 18013-5 mso_mdoc', () => {
       uri: 'https://haip.authrim.com/vci/status-list/list-1',
     });
 
+    // Non-detached deviceSignature (embedded payload instead of null) -> rejected even with valid signature!
+    const forgedSig = await createCoseSign1({
+      protectedHeaders: new Map([[COSE_HEADER_ALG, COSE_ALG_ES256]]),
+      payload: cborEncode(['forged']),
+      sign: (data) => signEs256Raw(holder.privateKey, data),
+    });
+    const forgedResp = bytesToBase64Url(
+      cborEncode({
+        ...deviceResponse,
+        documents: [
+          {
+            ...deviceResponse.documents[0],
+            deviceSigned: {
+              nameSpaces: deviceNameSpacesBytes,
+              deviceAuth: { deviceSignature: forgedSig },
+            },
+          },
+        ],
+      })
+    );
+    const forgedResult = await verifyMdocDeviceResponse(forgedResp, {
+      expectedDocType: 'org.iso.18013.5.1.mDL',
+      handover,
+      now: new Date('2026-12-20T01:00:00Z'),
+    });
+    expect(forgedResult.valid).toBe(false);
+    expect(forgedResult.error).toContain('deviceSignature');
+
     // Wrong nonce in handover -> deviceSignature fails
     const badNonce = await verifyMdocDeviceResponse(vpToken, {
       expectedDocType: 'org.iso.18013.5.1.mDL',

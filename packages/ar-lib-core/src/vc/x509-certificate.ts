@@ -866,6 +866,18 @@ export interface BuildCrlInput {
   crlNumber?: number;
 }
 
+function positiveBigIntToBytes(value: number): Bytes {
+  if (!Number.isInteger(value) || value < 0) throw new Error('invalid_integer');
+  if (value === 0) return Uint8Array.of(0);
+  const bytes: number[] = [];
+  let rest = BigInt(value);
+  while (rest > 0n) {
+    bytes.unshift(Number(rest & 0xffn));
+    rest >>= 8n;
+  }
+  return Uint8Array.from(bytes);
+}
+
 /**
  * Builds an empty X.509 v2 CRL (RFC 5280 §5.1) signed with ECDSA P-256 / SHA-256.
  * Used for ISO 18013-5 Document Signer CRL Distribution Point checks.
@@ -882,7 +894,7 @@ export async function buildEmptyCrl(input: BuildCrlInput, sign: TbsSigner): Prom
   const signatureAlgorithm = sequence(derOid(OID_ECDSA_SHA256));
   const crlExtensions = [
     extension(OID_AUTHORITY_KEY_IDENTIFIER, false, sequence(tlv(0x80, aki))),
-    extension(OID_CRL_NUMBER, false, smallInteger(crlNumber)),
+    extension(OID_CRL_NUMBER, false, derInteger(positiveBigIntToBytes(crlNumber))),
   ];
   const tbsCertList = sequence(
     smallInteger(1), // v2

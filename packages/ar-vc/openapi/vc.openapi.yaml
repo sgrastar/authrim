@@ -80,14 +80,14 @@ paths:
       tags:
         - OpenID4VP
       operationId: postVpResponseById
-      summary: Receive a wallet VP response for a specific request ID.
+      summary: Receive a wallet VP response (direct_post or encrypted direct_post.jwt) for a specific request ID.
       parameters:
         - $ref: '#/components/parameters/Id'
       requestBody:
-        $ref: '#/components/requestBodies/VPResponse'
+        $ref: '#/components/requestBodies/VPResponseById'
       responses:
         '200':
-          $ref: '#/components/responses/VPResponse'
+          $ref: '#/components/responses/VPResponseById'
         '400':
           $ref: '#/components/responses/Error'
         '500':
@@ -743,6 +743,15 @@ components:
         application/x-www-form-urlencoded:
           schema:
             $ref: '#/components/schemas/VPResponseRequest'
+    VPResponseById:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/VPResponseByIdRequest'
+        application/x-www-form-urlencoded:
+          schema:
+            $ref: '#/components/schemas/VPResponseByIdRequest'
     VCIToken:
       required: true
       content:
@@ -798,6 +807,12 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/VPResponseResult'
+    VPResponseById:
+      description: Verified VP response (direct_post result or direct_post.jwt redirect_uri).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/VPResponseByIdResult'
     VPRequestStatus:
       description: VP request status.
       content:
@@ -812,6 +827,10 @@ components:
             type: string
           description: Always no-store.
       content:
+        application/oauth-authz-req+jwt:
+          schema:
+            type: string
+            description: Signed OpenID4VP 1.0 JAR request object (compact JWS).
         application/json:
           schema:
             $ref: '#/components/schemas/VPAuthorizationRequestObject'
@@ -863,12 +882,17 @@ components:
           schema:
             $ref: '#/components/schemas/DIDResolutionResult'
     StatusListCredential:
-      description: JWT status list credential.
+      description: Status list credential in JWT or CWT format (negotiated via Accept header).
       content:
         application/statuslist+jwt:
           schema:
             type: string
             description: JWT-formatted status list credential.
+        application/statuslist+cwt:
+          schema:
+            type: string
+            format: binary
+            description: CBOR/COSE CWT-formatted status list credential (ISO/IEC 18013-5).
     StatusListJson:
       description: Status list record.
       content:
@@ -1114,13 +1138,23 @@ components:
       properties:
         vp_token:
           type: string
-          description: Wallet presentation token, typically an SD-JWT VC with key binding.
+          description: Wallet presentation token (SD-JWT VC or base64url CBOR DeviceResponse).
         state:
           type: string
           description: The VP request id returned as state.
           example: g1:apac:3:vp_550e8400-e29b-41d4-a716-446655440000
         presentation_submission:
           type: object
+    VPResponseByIdRequest:
+      oneOf:
+        - $ref: '#/components/schemas/VPResponseRequest'
+        - type: object
+          required:
+            - response
+          properties:
+            response:
+              type: string
+              description: Encrypted JWE response for direct_post.jwt (OID4VP 1.0 / HAIP 1.0).
     VPResponseResult:
       type: object
       required:
@@ -1137,12 +1171,20 @@ components:
           type: array
           items:
             type: string
-          example:
-            email: user@example.com
-            age_over_18: true
         haip_compliant:
           type: boolean
           example: true
+    VPResponseByIdResult:
+      oneOf:
+        - $ref: '#/components/schemas/VPResponseResult'
+        - type: object
+          required:
+            - redirect_uri
+          properties:
+            redirect_uri:
+              type: string
+              format: uri
+              description: Redirect URI returned for direct_post.jwt (OID4VP 1.0 §8.2).
     VPRequestStatus:
       type: object
       required:
@@ -1249,7 +1291,6 @@ components:
       required:
         - format
         - scope
-        - vct
       properties:
         format:
           type: string
@@ -1259,7 +1300,12 @@ components:
           example: authrim_age_verification
         vct:
           type: string
-          example: https://authrim.com/credentials/age-verification/v1
+          description: Verifiable Credential Type (present for dc+sd-jwt).
+          example: urn:authrim:credentials:identity:v1
+        doctype:
+          type: string
+          description: ISO/IEC 18013-5 document type (present for mso_mdoc).
+          example: org.iso.18013.5.1.mDL
         cryptographic_binding_methods_supported:
           type: array
           items:
@@ -1269,7 +1315,9 @@ components:
         credential_signing_alg_values_supported:
           type: array
           items:
-            type: string
+            oneOf:
+              - type: string
+              - type: integer
           example:
             - ES256
         proof_types_supported:

@@ -724,13 +724,15 @@ export async function credentialRoute(c: Context<{ Bindings: Env }>): Promise<Re
       };
     }
 
+    const credentialFormat = configuration.format ?? 'dc+sd-jwt';
+
     // D4 step 3: reserve an unpredictable status list slot and record the credential as `pending`
     // before anything is signed, so a revocation can always find it.
     const reserved = await reserveCredentialStatusSlot(adapter, {
       tenantId,
       userId: tokenResult.userId,
       credentialType: vct,
-      format: 'dc+sd-jwt',
+      format: credentialFormat,
       holderBinding,
       expiresAt,
       // Every new row records how it was issued (NULL stays for legacy rows). The administrator
@@ -817,7 +819,6 @@ export async function credentialRoute(c: Context<{ Bindings: Env }>): Promise<Re
     };
 
     // D4 step 5: sign.
-    const credentialFormat = configuration.format ?? 'dc+sd-jwt';
     let credentialValue: string;
     if (credentialFormat === 'mso_mdoc') {
       if (!holderBinding) {

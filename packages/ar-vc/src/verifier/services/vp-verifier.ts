@@ -11,6 +11,9 @@ import {
   verifyMdocDeviceResponse,
   fetchAndVerifyCwtStatusList,
   fetchAndVerifyCwtIdentifierList,
+  parseCertificate,
+  verifyCertificateSignature,
+  base64ToBytes,
   HaipPolicyEvaluator,
   getHaipPolicy,
   getCredentialStatusValue,
@@ -82,6 +85,17 @@ export interface VPVerifyOptions {
 
   /** Raw 32-byte SHA-256 JWK thumbprint of the verifier encryption key (for direct_post.jwt mdoc handover) */
   jwkThumbprintBytes?: Uint8Array | null;
+
+  /** Requested (namespace, elementIdentifier) claims from the DCQL query for mso_mdoc */
+  requestedMdocClaims?: Array<{
+    id?: string;
+    namespace: string;
+    elementIdentifier: string;
+    values?: unknown[];
+  }>;
+
+  /** Optional DCQL claim_sets alternatives for mso_mdoc */
+  requestedMdocClaimSets?: string[][];
 }
 
 /**
@@ -451,6 +465,105 @@ async function verifyMdocPresentation(
   vpToken: string,
   options: VPVerifyOptions
 ): Promise<VPVerificationResult> {
+  // Load tenant HAIP policy and all active trusted issuers (paginated) before verification.
+  const configManager = createVCConfigManager(env);
+  const haipVersion = await configManager.getHaipPolicyVersion();
+  const policy = getHaipPolicy(haipVersion);
+
+  const trustedHosts = new Set<string>();
+  const pinnedAnchorCerts: ReturnType<typeof parseCertificate>[] = [];
+  try {
+    const adapter = await resolveAuthCorePersistenceAdapterFromEnv(
+      env,
+      `vc-vp-verifier:${options.tenantId}`,
+      { tenantId: options.tenantId }
+    );
+    const trustedIssuerRepo = new TrustedIssuerRepository(adapter);
+    let page = 1;
+    for (;;) {
+      const pageRes = await trustedIssuerRepo.findByTenant(options.tenantId, { page, limit: 100 });
+      for (const trusted of pageRes.items) {
+        if (trusted.status !== 'active') continue;
+        const did = trusted.issuer_did.toLowerCase();
+        let host = did;
+        if (did.startsWith('https://')) {
+          try {
+            host = new URL(did).hostname.toLowerCase();
+          } catch {
+            host = did;
+          }
+        } else if (did.startsWith('did:web:')) {
+          host = did.slice('did:web:'.length).split(':')[0] ?? did;
+        }
+        trustedHosts.add(host);
+        // Extract any pinned X.509 trust anchors from issuer metadata (iaca_root_pem / x509_trust_anchor)
+        const meta = (trusted as { metadata?: Record<string, unknown> }).metadata;
+        for (const pemKey of ['iaca_root_pem', 'x509_trust_anchor', 'certificate_pem']) {
+          const pemVal = meta?.[pemKey];
+          if (typeof pemVal === 'string' && pemVal.includes('BEGIN CERTIFICATE')) {
+            try {
+              const b64 = pemVal
+                .replace(/-----(BEGIN|END) CERTIFICATE-----/gu, '')
+                .replace(/\s+/gu, '');
+              pinnedAnchorCerts.push(parseCertificate(base64ToBytes(b64)));
+            } catch {
+              // Ignore malformed optional anchor
+            }
+          }
+        }
+      }
+      if (!pageRes.hasNext) break;
+      page += 1;
+    }
+  } catch {
+    // Fail closed below when requireIssuerTrust is enabled
+  }
+
+  const now = new Date();
+  const verifyTrustedMdocChain = async (chainDer: Uint8Array[]): Promise<boolean> => {
+    if (chainDer.length === 0) return false;
+    try {
+      const certs = chainDer.map((der) => parseCertificate(der));
+      for (let i = 0; i < certs.length; i++) {
+        const cert = certs[i]!;
+        if (now < cert.notBefore || now > cert.notAfter) return false;
+        const parent = certs[i + 1];
+        if (parent) {
+          if (!parent.isCA || !parent.keyCertSign) return false;
+          if (!(await verifyCertificateSignature(cert, parent.publicPoint))) return false;
+        }
+      }
+      // If pinned trust anchors are configured, require cryptographic chaining to one of them.
+      if (pinnedAnchorCerts.length > 0) {
+        const top = certs[certs.length - 1]!;
+        for (const anchor of pinnedAnchorCerts) {
+          if (now < anchor.notBefore || now > anchor.notAfter) continue;
+          if (await verifyCertificateSignature(top, anchor.publicPoint)) return true;
+        }
+        return false;
+      }
+      // Otherwise match leaf host/CN against active trusted_issuers entries and reject self-signed leaves.
+      const leaf = certs[0]!;
+      if (await verifyCertificateSignature(leaf, leaf.publicPoint)) return false;
+      const certHosts = new Set<string>([
+        ...leaf.dnsNames.map((d) => d.toLowerCase()),
+        ...leaf.subjectCommonNames.map((cn) => cn.toLowerCase()),
+      ]);
+      for (const host of trustedHosts) {
+        if (
+          certHosts.has(host) ||
+          [...certHosts].some((entry) => entry === host || entry.startsWith(`${host} `))
+        ) {
+          return true;
+        }
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  };
+
+  let issuerTrusted = false;
   const mdocResult = await verifyMdocDeviceResponse(vpToken, {
     expectedDocType: options.expectedDocType,
     handover: {
@@ -459,13 +572,18 @@ async function verifyMdocPresentation(
       jwkThumbprintBytes: options.jwkThumbprintBytes ?? null,
       responseUri: options.responseUri ?? '',
     },
+    now,
+    verifyIssuerChain: async (chainDer) => {
+      issuerTrusted = await verifyTrustedMdocChain(chainDer);
+      return policy.requireIssuerTrust ? issuerTrusted : true;
+    },
   });
 
   if (!mdocResult.valid || !mdocResult.document) {
     return {
       verified: false,
       holderBindingVerified: false,
-      issuerTrusted: false,
+      issuerTrusted,
       statusValid: false,
       errors: [mdocResult.error ?? 'Failed to verify mso_mdoc DeviceResponse'],
       warnings: [],
@@ -477,11 +595,62 @@ async function verifyMdocPresentation(
   let statusValid = true;
   const errors: string[] = [];
 
+  if (!issuerTrusted && policy.requireIssuerTrust) {
+    errors.push('Issuer is not trusted');
+  }
+
+  // 2. Verify DCQL-requested claims (including claim_sets alternatives) against doc.namespaces
+  if (options.requestedMdocClaims && options.requestedMdocClaims.length > 0) {
+    const checkClaim = (req: {
+      namespace: string;
+      elementIdentifier: string;
+      values?: unknown[];
+    }): boolean => {
+      const nsMap = doc.namespaces[req.namespace];
+      if (!nsMap || !(req.elementIdentifier in nsMap)) return false;
+      if (req.values && req.values.length > 0) {
+        const actual = nsMap[req.elementIdentifier];
+        if (!req.values.some((v) => v === actual)) return false;
+      }
+      return true;
+    };
+
+    if (options.requestedMdocClaimSets && options.requestedMdocClaimSets.length > 0) {
+      const byId = new Map<
+        string,
+        { id?: string; namespace: string; elementIdentifier: string; values?: unknown[] }
+      >();
+      for (const req of options.requestedMdocClaims) {
+        if (req.id) byId.set(req.id, req);
+      }
+      const satisfied = options.requestedMdocClaimSets.some((setIds) => {
+        if (setIds.length === 0) return false;
+        return setIds.every((id) => {
+          const req = byId.get(id);
+          return req ? checkClaim(req) : false;
+        });
+      });
+      if (!satisfied) {
+        errors.push('Presentation does not satisfy any requested DCQL claim_set');
+      }
+    } else {
+      for (const req of options.requestedMdocClaims) {
+        if (!checkClaim(req)) {
+          errors.push(
+            `Missing or mismatched requested mdoc claim: ${req.namespace}.${req.elementIdentifier}`
+          );
+        }
+      }
+    }
+  }
+
   if (doc.statusList) {
     const cwtResult = await fetchAndVerifyCwtStatusList(
       doc.statusList.uri,
       doc.statusList.idx,
-      doc.x5chainDer[0]
+      doc.x5chainDer[0],
+      now,
+      verifyTrustedMdocChain
     );
     if (!cwtResult.valid) {
       statusValid = false;
@@ -498,7 +667,9 @@ async function verifyMdocPresentation(
     const idListResult = await fetchAndVerifyCwtIdentifierList(
       doc.identifierList.uri,
       doc.identifierList.id,
-      doc.x5chainDer[0]
+      doc.x5chainDer[0],
+      now,
+      verifyTrustedMdocChain
     );
     if (!idListResult.valid) {
       statusValid = false;
@@ -507,17 +678,20 @@ async function verifyMdocPresentation(
       statusValid = false;
       errors.push('Credential is revoked (identifier list)');
     }
+  } else if (policy.requireStatusCheck) {
+    statusValid = false;
+    errors.push('Status check required by HAIP policy but credential has no status claim');
   }
 
   return {
     verified: statusValid && errors.length === 0,
     holderBindingVerified: true,
-    issuerTrusted: true,
+    issuerTrusted,
     statusValid,
     format: 'mso_mdoc',
     disclosedClaims: doc.claims,
     errors,
     warnings: [],
-    haipCompliant: statusValid && errors.length === 0,
+    haipCompliant: issuerTrusted && statusValid && errors.length === 0,
   };
 }
