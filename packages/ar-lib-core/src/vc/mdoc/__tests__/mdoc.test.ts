@@ -26,7 +26,11 @@ import {
   parseCertificate,
   verifyCertificateSignature,
 } from '../../x509-certificate';
-import { createDisclosure, processNestedDisclosures } from '../../../utils/sd-jwt';
+import {
+  createArrayElementDisclosure,
+  createDisclosure,
+  processNestedDisclosures,
+} from '../../../utils/sd-jwt';
 
 async function generateEs256Pair() {
   const { publicKey, privateKey } = await generateKeyPair('ES256', { extractable: true });
@@ -513,8 +517,8 @@ describe('CBOR + COSE + ISO 18013-5 mso_mdoc', () => {
 
     // Positional array preservation: when element 0 is undisclosed and only element 1 is disclosed,
     // index 1 stays at position 1 and index 0 remains undefined.
-    const addr0Disclosure = await createDisclosure(undefined, { country: 'US' });
-    const addr1Disclosure = await createDisclosure(undefined, { country: 'JP' });
+    const addr0Disclosure = await createArrayElementDisclosure({ country: 'US' });
+    const addr1Disclosure = await createArrayElementDisclosure({ country: 'JP' });
     const positional = processNestedDisclosures(
       {
         addresses: [{ '...': addr0Disclosure.hash }, { '...': addr1Disclosure.hash }],

@@ -14,7 +14,8 @@ vi.mock('../issuer-trust', () => ({
   getIssuerPublicKey: vi.fn(),
 }));
 
-vi.mock('@authrim/ar-lib-core', () => {
+vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@authrim/ar-lib-core')>();
   const mockLoggerInstance = {
     info: vi.fn(),
     warn: vi.fn(),
@@ -27,6 +28,7 @@ vi.mock('@authrim/ar-lib-core', () => {
   return {
     parseSDJWTVC: vi.fn(),
     verifySDJWTVC: vi.fn(),
+    processNestedDisclosures: actual.processNestedDisclosures,
     HaipPolicyEvaluator: class {
       validateVerificationResult() {
         return {
@@ -1194,6 +1196,15 @@ describe('verifyVPToken', () => {
 
       try {
         // 1. Disclosed nested country with signed x509_hash -> verified: true, haipCompliant: true
+        vi.mocked(parseSDJWTVC).mockResolvedValue({
+          payload: {
+            iss: 'did:web:issuer.com',
+            vct: 'https://authrim.com/credentials/identity/v1',
+            addresses: [{ country: 'JP' }],
+          },
+          disclosures: [],
+          kbJwt: 'kb-jwt',
+        } as never);
         vi.mocked(verifySDJWTVC).mockResolvedValue({
           verified: true,
           disclosedClaims: { addresses: [{ country: 'JP' }] },
@@ -1221,7 +1232,41 @@ describe('verifyVPToken', () => {
         expect(unsignedRes.verified).toBe(true);
         expect(unsignedRes.haipCompliant).toBe(false);
 
-        // 3. Missing nested country inside address object -> fails verification
+        // 3. Zero disclosures with undisclosed index 0 and visible index 1 -> index 1 passes, index 0 fails
+        vi.mocked(parseSDJWTVC).mockResolvedValue({
+          payload: {
+            iss: 'did:web:issuer.com',
+            vct: 'https://authrim.com/credentials/identity/v1',
+            addresses: [{ '...': 'undisclosed-hash-0' }, { country: 'JP' }],
+          },
+          disclosures: [],
+          kbJwt: 'kb-jwt',
+        } as never);
+        const index1Res = await verifyVPToken(env, 'vp-token', {
+          ...defaultOptions,
+          usedRequestObject: true,
+          clientIdScheme: 'x509_hash',
+          requestedSdJwtClaimPaths: [['addresses', 1, 'country']],
+        });
+        expect(index1Res.verified).toBe(true);
+        const index0Res = await verifyVPToken(env, 'vp-token', {
+          ...defaultOptions,
+          usedRequestObject: true,
+          clientIdScheme: 'x509_hash',
+          requestedSdJwtClaimPaths: [['addresses', 0, 'country']],
+        });
+        expect(index0Res.verified).toBe(false);
+
+        // 4. Missing nested country inside address object -> fails verification
+        vi.mocked(parseSDJWTVC).mockResolvedValue({
+          payload: {
+            iss: 'did:web:issuer.com',
+            vct: 'https://authrim.com/credentials/identity/v1',
+            addresses: [{ locality: 'Tokyo' }],
+          },
+          disclosures: [],
+          kbJwt: 'kb-jwt',
+        } as never);
         vi.mocked(verifySDJWTVC).mockResolvedValue({
           verified: true,
           disclosedClaims: { addresses: [{ locality: 'Tokyo' }] },

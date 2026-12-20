@@ -1092,6 +1092,7 @@ components:
             - dc+sd-jwt
         meta:
           type: object
+          additionalProperties: false
           properties:
             vct_values:
               type: array
@@ -1164,6 +1165,7 @@ components:
             - dc+sd-jwt
         meta:
           type: object
+          additionalProperties: false
           required:
             - vct_values
           properties:
@@ -1251,6 +1253,7 @@ components:
             - mso_mdoc
         meta:
           type: object
+          additionalProperties: false
           required:
             - doctype_value
           properties:
