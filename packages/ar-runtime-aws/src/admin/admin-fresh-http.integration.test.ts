@@ -247,6 +247,7 @@ describe('fresh environment: the console host alone, through the real entry poin
     const expected: Record<string, number> = {
       '/api/admin/tenants': 200,
       '/api/admin/notices': 200,
+      '/api/admin/me/onboarding': 200,
       '/api/admin/users': 200,
       '/api/admin/sessions': 200,
       '/api/admin/roles': 200,
@@ -443,5 +444,220 @@ describe('fresh environment with the Control database: the release rollout fence
       operationId: scenario.expected.operationId,
     });
     await runtime.close();
+  });
+});
+
+describe('fresh environment with OIDC ingress: X-Tenant-Id forwarding and tenant info URLs', () => {
+  const ISSUER = 'https://id.example.test';
+  const LOGIN = 'https://login.example.test';
+
+  it('forwards X-Tenant-Id: default on admin routes, rejects other tenants, and returns issuer-prefixed tenant info', async () => {
+    const oidcAdminDb = migrated('admin');
+    const oidcAdapters = {
+      ...adapters,
+      'postgresql://runtime@db/oidc-admin': sqliteAdapter(oidcAdminDb),
+    } as const;
+    const oidcAdmin = createAwsFreshAdminRuntime({
+      config: { profile: 'm0_setup', mode: 'read_only', origin: ADMIN },
+      environmentName: 'fresh-oidc-test',
+      state,
+      rateLimit: { check: allow },
+      auth: { rateLimit: { check: allow } } as unknown as AuthRuntimePorts,
+      audit,
+      lookupReadKeys: [{ generation: 1, secret: 'synthetic-lookup-key-with-at-least-32-bytes' }],
+      adminDatabaseUrl: 'postgresql://runtime@db/oidc-admin',
+      adminCoreDatabaseUrl: 'postgresql://reader@db/core',
+      adminPiiDatabaseUrl: 'postgresql://reader@db/pii',
+      loggingCursorHmacSecret: 'C'.repeat(43),
+      issuerOrigin: ISSUER,
+      loginUiOrigin: LOGIN,
+      assertStateReady,
+      createDatabase: (url: string) => {
+        const adapter = oidcAdapters[url as keyof typeof oidcAdapters];
+        if (!adapter) throw new Error(`unexpected database ${url}`);
+        return adapter;
+      },
+    });
+    const freshTenant = {
+      tenantId: 'default',
+      origin: ISSUER,
+      fresh: true as const,
+      env: {
+        DEFAULT_TENANT_ID: 'default',
+        ISSUER_URL: ISSUER,
+        AUTH_RUNTIME_PORTS: {} as never,
+        RUNTIME_DATA_PORTS: {} as never,
+        AUDIT_RUNTIME_PORTS: {} as never,
+        EVENT_RUNTIME_PORTS: {} as never,
+        KEY_RUNTIME_PORTS: {} as never,
+        OIDC_PROTOCOL_SURFACE: {} as never,
+      } as unknown as Env,
+      assertReady: async () => undefined,
+    };
+    const { app: oidcApp } = createAwsSamlRuntime({
+      tenants: [freshTenant],
+      platformAdmin: {
+        tenantId: 'default',
+        admin: oidcAdmin,
+        ingress: { originVerifySecret: VERIFY },
+      },
+      freshIngress: {
+        layout: {
+          issuerOrigin: ISSUER,
+          loginUiOrigin: LOGIN,
+          adminUiOrigin: ADMIN,
+        },
+        loginUiProxySecret: 'P'.repeat(43),
+      },
+    });
+
+    const callOidcAdmin = async (
+      path: string,
+      init: { method?: string; body?: unknown; cookie?: string; tenant?: string } = {}
+    ) => {
+      const method = init.method ?? (init.body === undefined ? 'GET' : 'POST');
+      const headers: Record<string, string> = {
+        accept: 'application/json',
+        'x-authrim-origin-verify': VERIFY,
+        'cloudfront-viewer-address': `${VIEWER_IP}:46532`,
+      };
+      if (method !== 'GET') headers.origin = ADMIN;
+      if (init.body !== undefined) headers['content-type'] = 'application/json';
+      if (init.cookie) headers.cookie = init.cookie;
+      if (init.tenant !== undefined) headers['x-tenant-id'] = init.tenant;
+      const res = await oidcApp.fetch(
+        new Request(`${ADMIN}${path}`, {
+          method,
+          headers,
+          ...(init.body === undefined ? {} : { body: JSON.stringify(init.body) }),
+        })
+      );
+      const text = await res.text();
+      return {
+        status: res.status,
+        body: (text ? JSON.parse(text) : {}) as Record<string, unknown>,
+        cookie: res.headers.get('set-cookie'),
+      };
+    };
+
+    const now = Date.now();
+    const oidcToken = 'setup-token-oidc-0123456789abcdefghijklmnopqr';
+    oidcAdminDb
+      .prepare(
+        `INSERT INTO admin_users (id, tenant_id, email, name, is_active, status, created_at, updated_at)
+         VALUES ('oidc-admin', 'default', 'admin@example.test', 'Admin', 1, 'active', ?, ?)`
+      )
+      .run(now, now);
+    oidcAdminDb
+      .prepare(
+        `INSERT INTO admin_role_assignments (id, tenant_id, admin_user_id, admin_role_id, scope_type, scope_id, created_at)
+         VALUES ('ra-oidc-admin', 'default', 'oidc-admin', 'role_ar_super_admin', 'global', NULL, ?)`
+      )
+      .run(now);
+    oidcAdminDb
+      .prepare(
+        `INSERT INTO admin_setup_tokens (id, tenant_id, admin_user_id, status, expires_at, created_at, created_by)
+         VALUES (?, 'default', 'oidc-admin', 'pending', ?, ?, 'initial_setup')`
+      )
+      .run(oidcToken, now + 600_000, now);
+
+    // Enrol and sign in through the real WebAuthn endpoints: TENANT_INFO_ISSUER does not widen
+    // WebAuthn origins to ISSUER, while ADMIN succeeds.
+    const issuerPasskey = await createSoftwarePasskey(ISSUER);
+    const badOpts = await callOidcAdmin('/api/admin/setup-token/passkey/options', {
+      body: { token: oidcToken, rp_id: 'admin.example.test' },
+    });
+    expect(badOpts.status).toBe(200);
+    const badReg = badOpts.body.options as { challenge: string; user: { id: string } };
+    const rejectedIssuerOrigin = await callOidcAdmin('/api/admin/setup-token/passkey/complete', {
+      body: {
+        token: oidcToken,
+        challenge_id: String(badOpts.body.challenge_id),
+        passkey_response: await issuerPasskey.register(badReg.challenge),
+        origin: ISSUER,
+      },
+    });
+    expect(rejectedIssuerOrigin.status).toBe(400);
+
+    const passkey = await createSoftwarePasskey(ADMIN);
+    const opts = await callOidcAdmin('/api/admin/setup-token/passkey/options', {
+      body: { token: oidcToken, rp_id: 'admin.example.test' },
+    });
+    expect(opts.status).toBe(200);
+    const reg = opts.body.options as { challenge: string; user: { id: string } };
+    const enrolled = await callOidcAdmin('/api/admin/setup-token/passkey/complete', {
+      body: {
+        token: oidcToken,
+        challenge_id: String(opts.body.challenge_id),
+        passkey_response: await passkey.register(reg.challenge),
+        origin: ADMIN,
+      },
+    });
+    expect(enrolled.status).toBe(200);
+
+    const signInOpts = await callOidcAdmin('/api/admin/auth/passkey/options', { body: {} });
+    expect(signInOpts.status).toBe(200);
+    const signInChallenge = (signInOpts.body.options as { challenge: string }).challenge;
+    const signedIn = await callOidcAdmin('/api/admin/auth/passkey/verify', {
+      body: {
+        challengeId: String(signInOpts.body.challengeId),
+        credential: await passkey.assert(signInChallenge, reg.user.id),
+      },
+    });
+    expect(signedIn.status).toBe(200);
+    const cookie = /authrim_admin_session=[^;]+/u.exec(signedIn.cookie ?? '')?.[0];
+    expect(cookie).toBeDefined();
+
+    const ask = (path: string, tenant?: string) => callOidcAdmin(path, { cookie, tenant });
+
+    // Previously failed with 400 "X-Tenant-Id header is required" when fetchFreshEnvironment stripped x-tenant-id.
+    expect((await ask('/api/admin/notices', 'default')).status).toBe(200);
+    expect(await ask('/api/admin/me/onboarding', 'default')).toMatchObject({
+      status: 200,
+      body: { completed: [] },
+    });
+    // Missing X-Tenant-Id on a tenant-scoped route still returns 400 from ar-management.
+    expect(await ask('/api/admin/me/onboarding')).toMatchObject({
+      status: 400,
+      body: { error: 'invalid_request', error_description: 'X-Tenant-Id header is required' },
+    });
+    // Wrong X-Tenant-Id is rejected with 404 by the AWS admin boundary before ar-management runs.
+    expect(await ask('/api/admin/me/onboarding', 'other')).toMatchObject({
+      status: 404,
+      body: { error: 'not_found' },
+    });
+
+    // Tenant info displays the issuer host (and Cloudflare-equivalent endpoint URLs) while ISSUER_URL stays unset.
+    expect((oidcAdmin.env() as unknown as Record<string, unknown>).ISSUER_URL).toBeUndefined();
+    const info = await ask('/api/admin/tenants/default/info');
+    expect(info.status).toBe(200);
+    expect(info.body).toMatchObject({
+      tenant_id: 'default',
+      issuer: ISSUER,
+      api_url: ISSUER,
+      login_ui_url: `${LOGIN}/login`,
+      login_ui_base_url: LOGIN,
+      admin_ui_url: ADMIN,
+      components: {
+        login_ui: true,
+        admin_ui: true,
+      },
+      well_known: {
+        openid_configuration: `${ISSUER}/.well-known/openid-configuration`,
+        jwks: `${ISSUER}/.well-known/jwks.json`,
+      },
+      oidc: {
+        authorization: `${ISSUER}/authorize`,
+        token: `${ISSUER}/token`,
+      },
+      scim: {
+        base: `${ISSUER}/scim/v2`,
+      },
+      admin_api: {
+        base: `${ISSUER}/api/admin`,
+      },
+    });
+
+    await oidcAdmin.close();
   });
 });

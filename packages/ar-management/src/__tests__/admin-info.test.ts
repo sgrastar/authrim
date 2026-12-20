@@ -525,4 +525,74 @@ describe('admin-info tenant base URL resolution', () => {
       vc: false,
     });
   });
+
+  it('uses TENANT_INFO_ISSUER when ISSUER_URL and BASE_DOMAIN are absent on a separate admin host', async () => {
+    const env = {
+      ADMIN_UI_URL: 'https://console.example.test',
+      UI_URL: 'https://login.example.test',
+      LOGIN_UI_ENABLED: 'true',
+      LOGIN_UI_EXECUTION_HOST_MODE: 'dedicated',
+      TENANT_INFO_ISSUER: {
+        issuerOriginOf: (tenantId: string) =>
+          tenantId === 'default' ? 'https://id.example.test' : undefined,
+      },
+      SETTINGS: {
+        get: async () => null,
+      },
+      DB: {
+        prepare: vi.fn().mockReturnValue({
+          bind: vi.fn().mockReturnValue({
+            first: vi.fn().mockResolvedValue({
+              id: 'default',
+              name: 'Default Tenant',
+            }),
+          }),
+        }),
+      },
+    } as unknown as Env;
+
+    expect(buildTenantBaseUrl(env, 'default')).toBe('https://id.example.test');
+    expect(buildTenantBaseUrl(env, 'other')).toBe('');
+
+    const response = await adminTenantInfoHandler({
+      req: { param: () => 'default' },
+      env,
+      json: (body: unknown, status = 200) =>
+        new Response(JSON.stringify(body), {
+          status,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      get: vi.fn((key: string) =>
+        key === 'adminAuth' ? { roles: ['ar_super_admin'], tenantScope: ['*'] } : undefined
+      ),
+    } as unknown as Parameters<typeof adminTenantInfoHandler>[0]);
+
+    expect(response.status).toBe(200);
+    const body = await response.json<{
+      issuer: string;
+      api_url: string;
+      login_ui_url: string;
+      login_ui_base_url: string;
+      admin_ui_url: string;
+      components: { login_ui: boolean; admin_ui: boolean };
+      well_known: { openid_configuration: string };
+      oidc: { authorization: string; token: string };
+      scim: { base: string };
+      admin_api: { base: string };
+    }>();
+    expect(body.issuer).toBe('https://id.example.test');
+    expect(body.api_url).toBe('https://id.example.test');
+    expect(body.login_ui_url).toBe('https://login.example.test/login');
+    expect(body.login_ui_base_url).toBe('https://login.example.test');
+    expect(body.admin_ui_url).toBe('https://console.example.test');
+    expect(body.components.login_ui).toBe(true);
+    expect(body.components.admin_ui).toBe(true);
+    expect(body.well_known.openid_configuration).toBe(
+      'https://id.example.test/.well-known/openid-configuration'
+    );
+    expect(body.oidc.authorization).toBe('https://id.example.test/authorize');
+    expect(body.oidc.token).toBe('https://id.example.test/token');
+    expect(body.scim.base).toBe('https://id.example.test/scim/v2');
+    expect(body.admin_api.base).toBe('https://id.example.test/api/admin');
+  });
 });

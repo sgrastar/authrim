@@ -294,12 +294,15 @@ function fetchFreshEnvironment(
     if (route === 'not_found') return refuseFresh('not_found', 404);
     const isReadyRoute = url.pathname === '/health/ready';
     if (route === 'admin' || isReadyRoute) {
-      // The admin side checks the CloudFront hop again itself, so its two headers stay.
+      // The admin side checks the CloudFront hop and `X-Tenant-Id` (`default` only) itself, so
+      // those headers stay on `admin` routes; non-admin readiness still drops `X-Tenant-Id`.
       const adminRequest = new Request(raw, {
-        headers: stripIngressHeaders(raw.headers, [
-          ADMIN_ORIGIN_VERIFY_HEADER,
-          VIEWER_ADDRESS_HEADER,
-        ]),
+        headers: stripIngressHeaders(
+          raw.headers,
+          route === 'admin'
+            ? [ADMIN_ORIGIN_VERIFY_HEADER, VIEWER_ADDRESS_HEADER, 'x-tenant-id']
+            : [ADMIN_ORIGIN_VERIFY_HEADER, VIEWER_ADDRESS_HEADER]
+        ),
       });
       if (isReadyRoute) {
         if (raw.method !== 'GET') return refuseFresh('not_found', 404);
