@@ -449,6 +449,15 @@ export interface ClientOwnedConfigurationPort {
   deleteClientConfiguration(tenantId: string, clientId: string): Promise<void>;
 }
 
+/**
+ * Resolves a tenant's canonical issuer origin for the Admin API's read-only tenant info display
+ * (`GET /api/admin/tenants/:id/info`) when `ISSUER_URL` and `BASE_DOMAIN` are deliberately omitted
+ * from the admin runtime environment.
+ */
+export interface TenantInfoIssuerPort {
+  issuerOriginOf(tenantId: string): string | undefined;
+}
+
 export interface Env extends LogIcebergSettingsEnv {
   LOG_ARCHIVE?: R2Bucket;
   LOG_ARCHIVE_STREAM?: import('cloudflare:pipelines').Pipeline;
@@ -915,6 +924,14 @@ export interface Env extends LogIcebergSettingsEnv {
    * the client, as before.
    */
   CLIENT_OWNED_CONFIGURATION?: ClientOwnedConfigurationPort;
+  /**
+   * Deployment composition only: a tenant's canonical issuer origin for the Admin API's tenant
+   * info read (`GET /api/admin/tenants/:id/info`), where the admin runtime deliberately leaves
+   * `ISSUER_URL` and `BASE_DOMAIN` unset so administrator WebAuthn origin checks stay scoped to
+   * `ADMIN_UI_URL` alone. Absent (Cloudflare, or a restored tenant with `ISSUER_URL`): derived
+   * from `ISSUER_URL` / `BASE_DOMAIN`, as before.
+   */
+  TENANT_INFO_ISSUER?: TenantInfoIssuerPort;
   ADMIN_UI_URL?: string; // URL of the Admin UI deployment (e.g., https://admin.example.com)
   ADMIN_WEBAUTHN_ALLOWED_ORIGINS?: string; // Optional extra Admin WebAuthn origins
   LOGIN_UI_ENABLED?: string; // "true" when Login UI is deployed/enabled for this environment

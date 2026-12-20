@@ -118,31 +118,43 @@ describe('the m5_users admin Env', () => {
     expect(() => createAwsFreshAdminEnv(input)).toThrow(AWS_FRESH_ADMIN_USERS_COMPOSITION_INVALID);
   });
 
-  it('names the login UI origin as UI_URL where the environment has one, and nothing otherwise', () => {
+  it('names the login UI origin as UI_URL and the issuer origin on TENANT_INFO_ISSUER only', () => {
     const LOGIN = 'https://login.example.test';
-    const env = createAwsFreshAdminEnv(envInput({ loginUiOrigin: LOGIN })) as unknown as Record<
-      string,
-      unknown
-    >;
+    const ISSUER = 'https://id.example.test';
+    const env = createAwsFreshAdminEnv(
+      envInput({ issuerOrigin: ISSUER, loginUiOrigin: LOGIN })
+    ) as unknown as Record<string, unknown>;
     expect(env.UI_URL).toBe(LOGIN);
+    expect(env.LOGIN_UI_ENABLED).toBe('true');
     expect(env.LOGIN_UI_EXECUTION_HOST_MODE).toBe('dedicated');
+    const infoIssuer = env.TENANT_INFO_ISSUER as { issuerOriginOf(id: string): string | undefined };
+    expect(infoIssuer.issuerOriginOf('default')).toBe(ISSUER);
+    expect(infoIssuer.issuerOriginOf('other')).toBeUndefined();
     // The administrator WebAuthn origins stay the console's.
     expect(env).not.toHaveProperty('ISSUER_URL');
     expect(env).not.toHaveProperty('BASE_DOMAIN');
     const without = createAwsFreshAdminEnv(envInput());
     expect(without).not.toHaveProperty('UI_URL');
+    expect(without.LOGIN_UI_ENABLED).toBe('false');
     expect(without).not.toHaveProperty('LOGIN_UI_EXECUTION_HOST_MODE');
-    for (const loginUiOrigin of [
+    expect(without).not.toHaveProperty('TENANT_INFO_ISSUER');
+    for (const badOrigin of [
       'http://login.example.test',
       'https://login.example.test/',
       'https://login.example.test/enroll',
       'https://user@login.example.test',
       'login.example.test',
       '',
-    ])
-      expect(() => createAwsFreshAdminEnv(envInput({ loginUiOrigin })), loginUiOrigin).toThrow(
-        'aws_fresh_admin_env_invalid'
-      );
+    ]) {
+      expect(
+        () => createAwsFreshAdminEnv(envInput({ loginUiOrigin: badOrigin })),
+        badOrigin
+      ).toThrow('aws_fresh_admin_env_invalid');
+      expect(
+        () => createAwsFreshAdminEnv(envInput({ issuerOrigin: badOrigin })),
+        badOrigin
+      ).toThrow('aws_fresh_admin_env_invalid');
+    }
   });
 
   it("resolves the tenant's login origin to the login UI origin, as the tenant Env does", async () => {

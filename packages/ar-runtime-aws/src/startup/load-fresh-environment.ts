@@ -199,8 +199,14 @@ export async function loadAwsFreshEnvironment(
       ...(input.control ? { controlDatabaseUrl: input.control.connectionString } : {}),
       loggingCursorHmacSecret: input.adminApi.loggingCursorHmacSecret,
       ...(input.adminAuditLogStore ? { adminAuditLogStore: input.adminAuditLogStore } : {}),
-      // The origin a passkey enrolment link is issued for, from the manifest's `oidc` block.
-      ...(input.tenant ? { loginUiOrigin: input.tenant.manifest.loginUiOrigin } : {}),
+      // From the manifest's `oidc` block: the tenant info screen's issuer origin (without setting
+      // ISSUER_URL) and the login UI origin a passkey enrolment link is issued for.
+      ...(input.tenant
+        ? {
+            issuerOrigin: input.tenant.manifest.issuerOrigin,
+            loginUiOrigin: input.tenant.manifest.loginUiOrigin,
+          }
+        : {}),
       assertStateReady: () => assertAwsRuntimeSchemaReady(stateDb),
       ...(dependencies.createDatabase ? { createDatabase: dependencies.createDatabase } : {}),
     });

@@ -135,7 +135,6 @@ describe('the AWS Admin API profiles against every registered route', () => {
           "GET /api/admin/admins/id-1",
           "GET /api/admin/ip-allowlist",
           "GET /api/admin/ip-allowlist/id-1",
-          "GET /api/admin/me/onboarding",
           "GET /api/admin/me/passkeys",
           "GET /api/admin/me/second-factors",
           "GET /api/admin/me/step-up/requirements",
