@@ -322,12 +322,15 @@ export async function verifyVPToken(
       }
     }
 
-    // 7.6. Evaluate x5c certificate chain trust against configured anchors independently of
-    // whether an optional DCQL trusted_authorities AKI filter is present, then apply the
-    // optional AKI filter against the cryptographically validated path prefix only.
+    // 7.6. Evaluate x5c certificate chain trust against configured anchors when required by
+    // HAIP policy or when a DCQL trusted_authorities AKI filter is present, binding HTTPS
+    // issuer identity to the leaf certificate's SAN DNS names before reporting trust.
+    const needsSdJwtChainEval =
+      policy.requireTrustChain ||
+      (options.expectedAuthorityKeyIds !== undefined && options.expectedAuthorityKeyIds.length > 0);
     let sdJwtTrustChainVerified: boolean | undefined = policy.requireTrustChain ? false : undefined;
     let sdJwtValidatedAkis = new Set<string>();
-    if (issuerX5c && issuerX5c.length > 0) {
+    if (needsSdJwtChainEval && issuerX5c && issuerX5c.length > 0) {
       let x5cChainDer: Uint8Array[] | null = null;
       try {
         x5cChainDer = issuerX5c.map((b64) => base64ToBytes(b64));
@@ -344,8 +347,23 @@ export async function verifyVPToken(
         const x5cEval = await evaluateX5cCertChain(x5cChainDer, anchors, new Date(), {
           requireMdlEku: false,
         });
-        sdJwtTrustChainVerified = x5cEval.trustChainVerified;
-        sdJwtValidatedAkis = x5cEval.validatedAuthorityKeyIds;
+        let issuerHostMatches = true;
+        if (x5cEval.trustChainVerified && issuerDid.startsWith('https://')) {
+          try {
+            const issuerHost = new URL(issuerDid).hostname.toLowerCase();
+            issuerHostMatches = x5cEval.leafDnsNames?.has(issuerHost) === true;
+          } catch {
+            issuerHostMatches = false;
+          }
+        }
+        if (x5cEval.trustChainVerified && !issuerHostMatches) {
+          sdJwtTrustChainVerified = false;
+          sdJwtValidatedAkis = new Set();
+          errors.push('Issuer certificate does not match credential issuer host');
+        } else {
+          sdJwtTrustChainVerified = x5cEval.trustChainVerified;
+          sdJwtValidatedAkis = x5cEval.validatedAuthorityKeyIds;
+        }
       }
     }
     if (options.expectedAuthorityKeyIds && options.expectedAuthorityKeyIds.length > 0) {
@@ -694,6 +712,7 @@ interface X5cChainEval {
   validatedAuthorityKeyIds: Set<string>;
   leafIssuerName?: Uint8Array;
   leafHosts?: Set<string>;
+  leafDnsNames?: Set<string>;
 }
 
 async function loadPinnedTrustAnchors(env: Env, tenantId: string): Promise<PinnedTrustAnchors> {
@@ -758,8 +777,9 @@ async function evaluateX5cCertChain(
       return empty;
     }
 
+    const leafDnsNames = new Set<string>(leaf.dnsNames.map((d) => d.toLowerCase()));
     const leafHosts = new Set<string>([
-      ...leaf.dnsNames.map((d) => d.toLowerCase()),
+      ...leafDnsNames,
       ...leaf.subjectCommonNames.map((cn) => cn.toLowerCase()),
     ]);
     const matchedAnchors = new Set<string>();
@@ -847,6 +867,7 @@ async function evaluateX5cCertChain(
         validatedAuthorityKeyIds,
         leafIssuerName: leaf.issuerName,
         leafHosts,
+        leafDnsNames,
       };
     }
 

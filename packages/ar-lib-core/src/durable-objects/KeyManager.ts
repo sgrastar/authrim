@@ -477,6 +477,23 @@ function isHaipLoginDcqlQuery(value: unknown): boolean {
         ) {
           return false;
         }
+      } else if (credential.format === 'dc+sd-jwt') {
+        if (
+          !Array.isArray(claimObj.path) ||
+          claimObj.path.length === 0 ||
+          typeof claimObj.path[0] !== 'string' ||
+          claimObj.path[0].length === 0 ||
+          !claimObj.path
+            .slice(1)
+            .every(
+              (seg) =>
+                (typeof seg === 'string' && seg.length > 0) ||
+                (typeof seg === 'number' && Number.isSafeInteger(seg) && seg >= 0) ||
+                seg === null
+            )
+        ) {
+          return false;
+        }
       }
     }
   }

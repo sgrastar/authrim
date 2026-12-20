@@ -1119,12 +1119,27 @@ describe('verifyVPToken (mso_mdoc)', () => {
     const audience = 'x509_hash:test-verifier';
     const nonce = 'sdjwt-x5c-nonce';
     const iat = Math.floor(now.getTime() / 1000);
+    const statusUri = `${issuerDid}/status/1`;
+    // zlib([0x00]) -> status 0 (valid) for index 0
+    const statusListLst = bytesToBase64Url(
+      new Uint8Array([0x78, 0x9c, 0x63, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01])
+    );
+    const statusListJwt = await new SignJWT({
+      iss: issuerDid,
+      sub: statusUri,
+      iat,
+      exp: iat + 3600,
+      status_list: { bits: 1, lst: statusListLst },
+    })
+      .setProtectedHeader({ alg: 'ES256', typ: 'statuslist+jwt', kid: 'issuer-key-1' })
+      .sign(leaf.privateKey);
     const issuerJwt = await new SignJWT({
       iss: issuerDid,
       vct,
       iat,
       exp: iat + 3600,
       cnf: { jwk: holder.publicJwk },
+      status: { status_list: { uri: statusUri, idx: 0 } },
       given_name: 'Alice',
     })
       .setProtectedHeader({
@@ -1155,133 +1170,215 @@ describe('verifyVPToken (mso_mdoc)', () => {
       display_name: 'Test Issuer',
       credential_types: JSON.stringify([vct]),
       trust_level: 'standard' as const,
-      jwks_uri: null,
+      jwks_uri: 'https://issuer.example.com/.well-known/jwks.json',
       status: 'active' as const,
       created_at: iat,
       updated_at: iat,
     };
 
-    // Unanchored CA under final-1.0 must fail trust chain check BOTH with and without expectedAuthorityKeyIds
-    const unanchoredEnv = createBaseEnv(createFakeAdapter([trustedRow], []), {
-      haipPolicyVersion: 'final-1.0',
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url === statusUri) {
+        return new Response(statusListJwt, {
+          status: 200,
+          headers: { 'Content-Type': 'application/statuslist+jwt' },
+        });
+      }
+      if (url === trustedRow.jwks_uri) {
+        return new Response(
+          JSON.stringify({ keys: [{ ...leaf.publicJwk, kid: 'issuer-key-1' }] }),
+          {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          }
+        );
+      }
+      throw new Error(`Unexpected network fetch in test: ${url}`);
     });
-    const unanchoredWithoutFilter = await verifyVPToken(unanchoredEnv, vpToken, {
-      tenantId: 'tenant-1',
-      audience,
-      nonce,
-      expectedVcts: [vct],
-    });
-    const unanchoredWithFilter = await verifyVPToken(unanchoredEnv, vpToken, {
-      tenantId: 'tenant-1',
-      audience,
-      nonce,
-      expectedVcts: [vct],
-      expectedAuthorityKeyIds: [leafAki],
-    });
-    expect(unanchoredWithoutFilter.verified).toBe(false);
-    expect(unanchoredWithFilter.verified).toBe(false);
-    expect(unanchoredWithoutFilter.errors.some((e) => e.includes('Trust chain'))).toBe(true);
-    expect(unanchoredWithFilter.errors.some((e) => e.includes('Trust chain'))).toBe(true);
 
-    // Anchored CA under final-1.0 passes trust chain check BOTH with and without expectedAuthorityKeyIds
-    // (draft-06 omits status check requirement so we also verify final-1.0 policy has no trust-chain error)
-    const anchoredEnv = createBaseEnv(createFakeAdapter([trustedRow], []), {
-      haipPolicyVersion: 'final-1.0',
-      vcMdocTrustAnchors: derToPem(caDer),
-    });
-    const anchoredWithoutFilter = await verifyVPToken(anchoredEnv, vpToken, {
-      tenantId: 'tenant-1',
-      audience,
-      nonce,
-      expectedVcts: [vct],
-    });
-    const anchoredWithFilter = await verifyVPToken(anchoredEnv, vpToken, {
-      tenantId: 'tenant-1',
-      audience,
-      nonce,
-      expectedVcts: [vct],
-      expectedAuthorityKeyIds: [leafAki],
-    });
-    expect(anchoredWithoutFilter.errors.some((e) => e.includes('Trust chain'))).toBe(false);
-    expect(anchoredWithFilter.errors.some((e) => e.includes('Trust chain'))).toBe(false);
-    expect(anchoredWithFilter.errors.some((e) => e.includes('trusted_authorities AKI'))).toBe(
-      false
-    );
-
-    // SD-JWT without x5c under final-1.0 must also fail required trust-chain check
-    // (mocking local JWKS so signature verification succeeds offline and rejection is strictly due to missing chain)
-    const noX5cIssuerJwt = await new SignJWT({
-      iss: issuerDid,
-      vct,
-      iat,
-      exp: iat + 3600,
-      cnf: { jwk: holder.publicJwk },
-      given_name: 'Alice',
-    })
-      .setProtectedHeader({ alg: 'ES256', typ: 'dc+sd-jwt', kid: 'issuer-key-1' })
-      .sign(leaf.privateKey);
-    const noX5cWithoutKb = `${noX5cIssuerJwt}~`;
-    const noX5cHashBuf = await crypto.subtle.digest(
-      'SHA-256',
-      new TextEncoder().encode(noX5cWithoutKb)
-    );
-    const noX5cKbJwt = await new SignJWT({
-      aud: audience,
-      nonce,
-      iat,
-      sd_hash: bytesToBase64Url(new Uint8Array(noX5cHashBuf)),
-    })
-      .setProtectedHeader({ alg: 'ES256', typ: 'kb+jwt' })
-      .sign(holder.privateKey);
-    const jwksTrustedRow = {
-      ...trustedRow,
-      jwks_uri: 'https://issuer.example.com/.well-known/jwks.json',
-    };
-    const jwksEnv = createBaseEnv(createFakeAdapter([jwksTrustedRow], []), {
-      haipPolicyVersion: 'final-1.0',
-      vcMdocTrustAnchors: derToPem(caDer),
-    });
-    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
-      new Response(JSON.stringify({ keys: [{ ...leaf.publicJwk, kid: 'issuer-key-1' }] }), {
-        status: 200,
-        headers: { 'Content-Type': 'application/json' },
-      })
-    );
-    let noX5cRes: Awaited<ReturnType<typeof verifyVPToken>>;
     try {
-      noX5cRes = await verifyVPToken(jwksEnv, `${noX5cWithoutKb}${noX5cKbJwt}`, {
+      // Unanchored CA under final-1.0 must fail trust chain check BOTH with and without expectedAuthorityKeyIds
+      const unanchoredEnv = createBaseEnv(createFakeAdapter([trustedRow], []), {
+        haipPolicyVersion: 'final-1.0',
+      });
+      const unanchoredWithoutFilter = await verifyVPToken(unanchoredEnv, vpToken, {
         tenantId: 'tenant-1',
         audience,
         nonce,
         expectedVcts: [vct],
       });
-    } finally {
-      fetchSpy.mockRestore();
-    }
-    expect(noX5cRes.verified).toBe(false);
-    expect(noX5cRes.haipCompliant).toBe(false);
-    expect(noX5cRes.errors.some((e) => e.includes('Failed to get issuer public key'))).toBe(false);
-    expect(noX5cRes.errors.some((e) => e.includes('Trust chain'))).toBe(true);
-
-    // Transient KV error while reading trust anchors for SD-JWT x5c must propagate for retry
-    const kvErrorEnv = createBaseEnv(createFakeAdapter([trustedRow], []), {
-      haipPolicyVersion: 'final-1.0',
-    });
-    const origGet = kvErrorEnv.AUTHRIM_CONFIG!.get;
-    kvErrorEnv.AUTHRIM_CONFIG!.get = (async (key: string) => {
-      if (key.startsWith('vc:mdoc:trust_anchors')) {
-        throw new Error('KV transient read failure');
-      }
-      return (origGet as (k: string) => Promise<string | null>)(key);
-    }) as typeof kvErrorEnv.AUTHRIM_CONFIG.get;
-    await expect(
-      verifyVPToken(kvErrorEnv, vpToken, {
+      const unanchoredWithFilter = await verifyVPToken(unanchoredEnv, vpToken, {
         tenantId: 'tenant-1',
         audience,
         nonce,
         expectedVcts: [vct],
+        expectedAuthorityKeyIds: [leafAki],
+      });
+      expect(unanchoredWithoutFilter.verified).toBe(false);
+      expect(unanchoredWithFilter.verified).toBe(false);
+      expect(unanchoredWithoutFilter.errors.some((e) => e.includes('Trust chain'))).toBe(true);
+      expect(unanchoredWithFilter.errors.some((e) => e.includes('Trust chain'))).toBe(true);
+
+      // Anchored CA under final-1.0 succeeds completely BOTH with and without expectedAuthorityKeyIds
+      const anchoredEnv = createBaseEnv(createFakeAdapter([trustedRow], []), {
+        haipPolicyVersion: 'final-1.0',
+        vcMdocTrustAnchors: derToPem(caDer),
+      });
+      const anchoredWithoutFilter = await verifyVPToken(anchoredEnv, vpToken, {
+        tenantId: 'tenant-1',
+        audience,
+        nonce,
+        expectedVcts: [vct],
+      });
+      const anchoredWithFilter = await verifyVPToken(anchoredEnv, vpToken, {
+        tenantId: 'tenant-1',
+        audience,
+        nonce,
+        expectedVcts: [vct],
+        expectedAuthorityKeyIds: [leafAki],
+      });
+      expect(anchoredWithoutFilter.verified).toBe(true);
+      expect(anchoredWithoutFilter.haipCompliant).toBe(true);
+      expect(anchoredWithFilter.verified).toBe(true);
+      expect(anchoredWithFilter.haipCompliant).toBe(true);
+
+      // Anchored CA signing a leaf cert for a DIFFERENT hostname must fail issuer-host binding
+      const wrongHostLeaf = await generateEs256Pair();
+      const wrongHostDer = await buildCertificate(
+        {
+          subject: { commonName: 'other.example.com' },
+          issuerNameDer: parsedCa.subjectName,
+          subjectPublicKey: wrongHostLeaf.publicJwk,
+          issuerPublicKey: ca.publicJwk,
+          isCA: false,
+          dnsNames: ['other.example.com'],
+          notBefore,
+          notAfter,
+        },
+        (tbs) => signEs256Raw(ca.privateKey, tbs)
+      );
+      const wrongHostJwt = await new SignJWT({
+        iss: issuerDid,
+        vct,
+        iat,
+        exp: iat + 3600,
+        cnf: { jwk: holder.publicJwk },
+        status: { status_list: { uri: statusUri, idx: 0 } },
+        given_name: 'Alice',
       })
-    ).rejects.toThrow('Failed to load pinned trust anchors');
+        .setProtectedHeader({
+          alg: 'ES256',
+          typ: 'dc+sd-jwt',
+          x5c: [bytesToBase64(wrongHostDer), bytesToBase64(caDer)],
+        })
+        .sign(wrongHostLeaf.privateKey);
+      const wrongHostWithoutKb = `${wrongHostJwt}~`;
+      const wrongHostHashBuf = await crypto.subtle.digest(
+        'SHA-256',
+        new TextEncoder().encode(wrongHostWithoutKb)
+      );
+      const wrongHostKbJwt = await new SignJWT({
+        aud: audience,
+        nonce,
+        iat,
+        sd_hash: bytesToBase64Url(new Uint8Array(wrongHostHashBuf)),
+      })
+        .setProtectedHeader({ alg: 'ES256', typ: 'kb+jwt' })
+        .sign(holder.privateKey);
+      const wrongHostRes = await verifyVPToken(
+        anchoredEnv,
+        `${wrongHostWithoutKb}${wrongHostKbJwt}`,
+        {
+          tenantId: 'tenant-1',
+          audience,
+          nonce,
+          expectedVcts: [vct],
+        }
+      );
+      expect(wrongHostRes.verified).toBe(false);
+      expect(wrongHostRes.haipCompliant).toBe(false);
+      expect(
+        wrongHostRes.errors.some((e) =>
+          e.includes('Issuer certificate does not match credential issuer host')
+        )
+      ).toBe(true);
+
+      // SD-JWT without x5c under final-1.0 fails strictly due to missing trust chain
+      const noX5cIssuerJwt = await new SignJWT({
+        iss: issuerDid,
+        vct,
+        iat,
+        exp: iat + 3600,
+        cnf: { jwk: holder.publicJwk },
+        status: { status_list: { uri: statusUri, idx: 0 } },
+        given_name: 'Alice',
+      })
+        .setProtectedHeader({ alg: 'ES256', typ: 'dc+sd-jwt', kid: 'issuer-key-1' })
+        .sign(leaf.privateKey);
+      const noX5cWithoutKb = `${noX5cIssuerJwt}~`;
+      const noX5cHashBuf = await crypto.subtle.digest(
+        'SHA-256',
+        new TextEncoder().encode(noX5cWithoutKb)
+      );
+      const noX5cKbJwt = await new SignJWT({
+        aud: audience,
+        nonce,
+        iat,
+        sd_hash: bytesToBase64Url(new Uint8Array(noX5cHashBuf)),
+      })
+        .setProtectedHeader({ alg: 'ES256', typ: 'kb+jwt' })
+        .sign(holder.privateKey);
+      const noX5cRes = await verifyVPToken(anchoredEnv, `${noX5cWithoutKb}${noX5cKbJwt}`, {
+        tenantId: 'tenant-1',
+        audience,
+        nonce,
+        expectedVcts: [vct],
+      });
+      expect(noX5cRes.verified).toBe(false);
+      expect(noX5cRes.haipCompliant).toBe(false);
+      expect(noX5cRes.errors).toEqual(['Trust chain verification is required but failed']);
+
+      // Under draft-06 without expectedAuthorityKeyIds, anchor KV is not queried
+      const draftKvErrorEnv = createBaseEnv(createFakeAdapter([trustedRow], []), {
+        haipPolicyVersion: 'draft-06',
+      });
+      const origDraftGet = draftKvErrorEnv.AUTHRIM_CONFIG!.get;
+      draftKvErrorEnv.AUTHRIM_CONFIG!.get = (async (key: string) => {
+        if (key.startsWith('vc:mdoc:trust_anchors')) {
+          throw new Error('Unexpected anchor KV read under draft-06');
+        }
+        return (origDraftGet as (k: string) => Promise<string | null>)(key);
+      }) as typeof draftKvErrorEnv.AUTHRIM_CONFIG.get;
+      const draftRes = await verifyVPToken(draftKvErrorEnv, vpToken, {
+        tenantId: 'tenant-1',
+        audience,
+        nonce,
+        expectedVcts: [vct],
+      });
+      expect(draftRes.verified).toBe(true);
+
+      // Transient KV error while reading trust anchors under final-1.0 must propagate for retry
+      const kvErrorEnv = createBaseEnv(createFakeAdapter([trustedRow], []), {
+        haipPolicyVersion: 'final-1.0',
+      });
+      const origGet = kvErrorEnv.AUTHRIM_CONFIG!.get;
+      kvErrorEnv.AUTHRIM_CONFIG!.get = (async (key: string) => {
+        if (key.startsWith('vc:mdoc:trust_anchors')) {
+          throw new Error('KV transient read failure');
+        }
+        return (origGet as (k: string) => Promise<string | null>)(key);
+      }) as typeof kvErrorEnv.AUTHRIM_CONFIG.get;
+      await expect(
+        verifyVPToken(kvErrorEnv, vpToken, {
+          tenantId: 'tenant-1',
+          audience,
+          nonce,
+          expectedVcts: [vct],
+        })
+      ).rejects.toThrow('Failed to load pinned trust anchors');
+    } finally {
+      fetchSpy.mockRestore();
+    }
   });
 
   it('rejects unsupported DCQL credential properties and malformed AKI values', () => {
