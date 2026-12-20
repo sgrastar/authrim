@@ -240,6 +240,14 @@ export async function verifyMdocDeviceResponse(
     const nameSpacesRaw = cborMapGet(issuerSigned, 'nameSpaces');
     const namespaces: Record<string, Record<string, unknown>> = {};
     const claims: Record<string, unknown> = {};
+    const setOwn = <T>(target: Record<string, T>, key: string, value: T): void => {
+      Object.defineProperty(target, key, {
+        value,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    };
 
     if (nameSpacesRaw instanceof Map) {
       for (const [nsKey, itemsRaw] of nameSpacesRaw.entries()) {
@@ -278,10 +286,10 @@ export async function verifyMdocDeviceResponse(
             return { valid: false, error: `Digest mismatch for ${nsKey}.${elementIdentifier}` };
           }
           const normalized = normalizeClaimValue(elementValue);
-          nsClaims[elementIdentifier] = normalized;
-          claims[elementIdentifier] = normalized;
+          setOwn(nsClaims, elementIdentifier, normalized);
+          setOwn(claims, elementIdentifier, normalized);
         }
-        namespaces[nsKey] = nsClaims;
+        setOwn(namespaces, nsKey, nsClaims);
       }
     }
 

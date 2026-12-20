@@ -507,14 +507,20 @@ function isHaipLoginDcqlQuery(value: unknown): boolean {
   }
   const formatValid =
     (credential.format === 'dc+sd-jwt' &&
-      meta?.doctype_value === undefined &&
-      Array.isArray(meta?.vct_values) &&
+      meta !== undefined &&
+      typeof meta === 'object' &&
+      !Array.isArray(meta) &&
+      Object.keys(meta).every((k) => k === 'vct_values') &&
+      Array.isArray(meta.vct_values) &&
       meta.vct_values.length === 1 &&
       typeof meta.vct_values[0] === 'string' &&
       meta.vct_values[0].length > 0) ||
     (credential.format === 'mso_mdoc' &&
-      meta?.vct_values === undefined &&
-      typeof meta?.doctype_value === 'string' &&
+      meta !== undefined &&
+      typeof meta === 'object' &&
+      !Array.isArray(meta) &&
+      Object.keys(meta).every((k) => k === 'doctype_value') &&
+      typeof meta.doctype_value === 'string' &&
       meta.doctype_value.length > 0);
   const authoritiesValid =
     authorities === undefined ||

@@ -288,11 +288,13 @@ describe('CBOR + COSE + ISO 18013-5 mso_mdoc', () => {
     const parsedLeaf = parseCertificate(leafCert);
     expect(parsedLeaf.hasCrlDistributionPoints).toBe(true);
 
+    const crlNum = 499_380; // Multi-byte hourly CRL number (> 65535)
     const crlDer = await buildEmptyCrl(
       {
         issuerNameDer: parsedCa.subjectName,
         issuerPublicKey: ca.publicJwk,
         issuerKeyIdentifier: parsedCa.subjectKeyIdentifier,
+        crlNumber: crlNum,
         thisUpdate: now,
         nextUpdate: nextWeek,
       },
@@ -300,6 +302,14 @@ describe('CBOR + COSE + ISO 18013-5 mso_mdoc', () => {
     );
     expect(crlDer[0]).toBe(0x30); // ASN.1 SEQUENCE
     expect(crlDer.length).toBeGreaterThan(100);
+    // Verify UTCTime timestamps and multi-byte DER INTEGER (499380 = 0x07 0x9e 0xb4) appear in CRL DER
+    const crlText = new TextDecoder('latin1').decode(crlDer);
+    expect(crlText).toContain('261220000000Z');
+    expect(crlText).toContain('261227000000Z');
+    // OID 2.5.29.20 (cRLNumber) followed by OCTET STRING wrapping INTEGER 0x02 0x03 0x07 0x9e 0xb4
+    const hex = Array.from(crlDer, (b) => b.toString(16).padStart(2, '0')).join('');
+    expect(hex).toContain('551d14'); // 2.5.29.20
+    expect(hex).toContain('0203079eb4'); // DER INTEGER 499380
   });
 
   it('parses mDL Document Signer certs with critical EKU under mdoc profile while strict authrim profile rejects them', async () => {

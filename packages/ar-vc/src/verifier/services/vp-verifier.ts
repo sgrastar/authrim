@@ -15,6 +15,7 @@ import {
   parseCertificate,
   verifyCertificateSignature,
   base64ToBytes,
+  bytesToBase64Url,
   HaipPolicyEvaluator,
   getHaipPolicy,
   type HaipClientIdScheme,
@@ -101,6 +102,9 @@ export interface VPVerifyOptions {
 
   /** Requested OpenID4VP 1.0 §7.1 Claims Path Pointers for dc+sd-jwt DCQL queries */
   requestedSdJwtClaimPaths?: Array<Array<string | number | null>>;
+
+  /** Requested OpenID4VP 1.0 `trusted_authorities` AKI values (base64url) */
+  expectedAuthorityKeyIds?: string[];
 
   /** Whether the authorization request was sent as a signed JAR request object */
   usedRequestObject?: boolean;
@@ -309,6 +313,33 @@ export async function verifyVPToken(
         if (!matchesDcqlClaimPath(positionalClaims, path)) {
           errors.push(`Missing requested SD-JWT claim path: ${JSON.stringify(path)}`);
         }
+      }
+    }
+
+    // 7.6. Verify requested DCQL trusted_authorities AKI filter for dc+sd-jwt
+    if (options.expectedAuthorityKeyIds && options.expectedAuthorityKeyIds.length > 0) {
+      const allowedAkis = new Set(options.expectedAuthorityKeyIds);
+      let akiMatched = false;
+      if (issuerX5c && issuerX5c.length > 0) {
+        for (const b64 of issuerX5c) {
+          try {
+            const parsedCert = parseCertificate(base64ToBytes(b64), { profile: 'mdoc' });
+            if (
+              parsedCert.authorityKeyIdentifier &&
+              allowedAkis.has(bytesToBase64Url(parsedCert.authorityKeyIdentifier))
+            ) {
+              akiMatched = true;
+              break;
+            }
+          } catch {
+            // Skip unparseable certificate
+          }
+        }
+      }
+      if (!akiMatched) {
+        errors.push(
+          'Presentation certificate chain does not match requested trusted_authorities AKI'
+        );
       }
     }
 
@@ -855,6 +886,31 @@ async function verifyMdocPresentation(
     errors.push('Issuer is not trusted');
   }
 
+  // Verify requested DCQL trusted_authorities AKI filter against the verified mdoc certificate chain
+  if (options.expectedAuthorityKeyIds && options.expectedAuthorityKeyIds.length > 0) {
+    const allowedAkis = new Set(options.expectedAuthorityKeyIds);
+    let akiMatched = false;
+    for (const certDer of doc.x5chainDer) {
+      try {
+        const parsedCert = parseCertificate(certDer, { profile: 'mdoc' });
+        if (
+          parsedCert.authorityKeyIdentifier &&
+          allowedAkis.has(bytesToBase64Url(parsedCert.authorityKeyIdentifier))
+        ) {
+          akiMatched = true;
+          break;
+        }
+      } catch {
+        // Ignore unparseable cert
+      }
+    }
+    if (!akiMatched) {
+      errors.push(
+        'Presentation certificate chain does not match requested trusted_authorities AKI'
+      );
+    }
+  }
+
   // 2. Verify DCQL-requested claims (including claim_sets alternatives) against doc.namespaces
   //    and record only the claims that satisfied the matched paths/values.
   let reportedClaims: Record<string, unknown> = doc.claims;
@@ -894,6 +950,14 @@ async function verifyMdocPresentation(
         : req.elementIdentifier;
 
     const satisfiedClaims: Record<string, unknown> = {};
+    const setOwnClaim = (key: string, value: unknown): void => {
+      Object.defineProperty(satisfiedClaims, key, {
+        value,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    };
     if (options.requestedMdocClaimSets && options.requestedMdocClaimSets.length > 0) {
       const byId = new Map<
         string,
@@ -915,7 +979,7 @@ async function verifyMdocPresentation(
         for (const id of matchedSet) {
           const req = byId.get(id);
           if (req) {
-            satisfiedClaims[claimKey(req)] = doc.namespaces[req.namespace]?.[req.elementIdentifier];
+            setOwnClaim(claimKey(req), doc.namespaces[req.namespace]?.[req.elementIdentifier]);
           }
         }
       }
@@ -926,7 +990,7 @@ async function verifyMdocPresentation(
             `Missing or mismatched requested mdoc claim: ${req.namespace}.${req.elementIdentifier}`
           );
         } else {
-          satisfiedClaims[claimKey(req)] = doc.namespaces[req.namespace]?.[req.elementIdentifier];
+          setOwnClaim(claimKey(req), doc.namespaces[req.namespace]?.[req.elementIdentifier]);
         }
       }
     }

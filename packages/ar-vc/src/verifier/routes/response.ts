@@ -139,14 +139,13 @@ export function extractRequestedMdocClaims(
       };
     }
     if (cred.meta !== undefined) {
-      if (!cred.meta || typeof cred.meta !== 'object' || Array.isArray(cred.meta)) {
+      if (
+        !cred.meta ||
+        typeof cred.meta !== 'object' ||
+        Array.isArray(cred.meta) ||
+        !Object.keys(cred.meta).every((k) => k === 'vct_values')
+      ) {
         return { ok: false, error: 'Malformed dc+sd-jwt DCQL meta object' };
-      }
-      if ((cred.meta as { doctype_value?: unknown }).doctype_value !== undefined) {
-        return {
-          ok: false,
-          error: 'dc+sd-jwt DCQL meta must not contain mso_mdoc doctype_value',
-        };
       }
       if (cred.meta.vct_values !== undefined) {
         if (
@@ -215,7 +214,7 @@ export function extractRequestedMdocClaims(
     !cred.meta ||
     typeof cred.meta !== 'object' ||
     Array.isArray(cred.meta) ||
-    (cred.meta as { vct_values?: unknown }).vct_values !== undefined ||
+    !Object.keys(cred.meta).every((k) => k === 'doctype_value') ||
     typeof cred.meta.doctype_value !== 'string' ||
     cred.meta.doctype_value.length === 0
   ) {
@@ -369,6 +368,24 @@ function extractExpectedDocType(dcqlQuery?: VPRequestState['dcqlQuery']): string
   if (cred?.format !== 'mso_mdoc') return undefined;
   const doctype = cred.meta?.doctype_value;
   return typeof doctype === 'string' && doctype.length > 0 ? doctype : undefined;
+}
+
+function extractExpectedAuthorityKeyIds(
+  dcqlQuery?: VPRequestState['dcqlQuery']
+): string[] | undefined {
+  const cred = dcqlQuery?.credentials?.[0] as
+    | { trusted_authorities?: Array<{ type?: unknown; values?: unknown }> }
+    | undefined;
+  const entry = cred?.trusted_authorities?.[0];
+  if (
+    entry?.type === 'aki' &&
+    Array.isArray(entry.values) &&
+    entry.values.length > 0 &&
+    entry.values.every((v): v is string => typeof v === 'string' && v.length > 0)
+  ) {
+    return entry.values;
+  }
+  return undefined;
 }
 
 function extractRequestedSdJwtClaimPaths(
@@ -602,6 +619,7 @@ export async function vpResponseRoute(c: Context<{ Bindings: Env }>): Promise<Re
     const requestedSdJwtClaimPaths = !expectedDocType
       ? extractRequestedSdJwtClaimPaths(vpRequest.dcqlQuery)
       : undefined;
+    const expectedAuthorityKeyIds = extractExpectedAuthorityKeyIds(vpRequest.dcqlQuery);
     const jwkThumbprintBytes = expectedDocType
       ? await computeEncryptionKeyThumbprintBytes(vpRequest.encryptionPrivateJwk as JWK | undefined)
       : null;
@@ -610,6 +628,7 @@ export async function vpResponseRoute(c: Context<{ Bindings: Env }>): Promise<Re
       audience: vpRequest.clientId,
       tenantId: vpRequest.tenantId,
       expectedVcts: extractExpectedVcts(vpRequest.dcqlQuery),
+      ...(expectedAuthorityKeyIds ? { expectedAuthorityKeyIds } : {}),
       ...(requestedSdJwtClaimPaths ? { requestedSdJwtClaimPaths } : {}),
       usedRequestObject: Boolean(vpRequest.signedRequestObject),
       clientIdScheme: vpRequest.clientId.startsWith('x509_hash:')

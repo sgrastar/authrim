@@ -182,6 +182,15 @@ describe('vpAuthorizeRoute: the request', () => {
           {
             id: 'pid',
             format: 'dc+sd-jwt',
+            meta: { vct_value: ['urn:eudi:pid:1'] },
+          },
+        ],
+      },
+      {
+        credentials: [
+          {
+            id: 'pid',
+            format: 'dc+sd-jwt',
             meta: { vct_values: ['urn:eudi:pid:1'], doctype_value: 'org.iso.18013.5.1.mDL' },
           },
         ],
