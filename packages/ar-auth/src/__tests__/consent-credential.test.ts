@@ -4,7 +4,7 @@
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { Hono } from 'hono';
-import type { Env } from '@authrim/ar-lib-core';
+import { MDL_CREDENTIAL_CONFIGURATION_ID, type Env } from '@authrim/ar-lib-core';
 
 const mocks = vi.hoisted(() => ({
   prepare: vi.fn(),
@@ -351,5 +351,17 @@ describe('POST: deny', () => {
     expect((await readJson<{ redirect_url: string }>(response)).redirect_url).toContain(
       'access_denied'
     );
+  });
+
+  it('passes the mDL configurationId to writeCredentialConsentAudit on denial', async () => {
+    const mdlBlock = block({ configuration_id: MDL_CREDENTIAL_CONFIGURATION_ID });
+    const denyRes = await post(false, challenge(mdlBlock));
+    expect(denyRes.status).toBe(200);
+    const denyAudit = mocks.audit.mock.calls.at(-1)?.[1] as {
+      event: string;
+      configurationId?: string;
+    };
+    expect(denyAudit.event).toBe('credential.consent.denied');
+    expect(denyAudit.configurationId).toBe(MDL_CREDENTIAL_CONFIGURATION_ID);
   });
 });

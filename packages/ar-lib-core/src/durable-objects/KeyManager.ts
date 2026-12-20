@@ -419,7 +419,24 @@ function isHaipLoginDcqlQuery(value: unknown): boolean {
   const claims = credential.claims;
   const claimSets = credential.claim_sets;
   if (claims !== undefined && !Array.isArray(claims)) return false;
+  if (credential.format === 'mso_mdoc' && Array.isArray(claims)) {
+    const validMdocClaims = claims.every((c) => {
+      if (typeof c !== 'object' || c === null) return false;
+      const path = (c as { path?: unknown }).path;
+      return (
+        Array.isArray(path) &&
+        path.length === 2 &&
+        typeof path[0] === 'string' &&
+        path[0].length > 0 &&
+        typeof path[1] === 'string' &&
+        path[1].length > 0
+      );
+    });
+    if (!validMdocClaims) return false;
+  }
   if (claimSets !== undefined) {
+    // Only mso_mdoc verifies claim_sets in verifyVPToken; reject claim_sets for other formats.
+    if (credential.format !== 'mso_mdoc') return false;
     if (!Array.isArray(claims) || claims.length === 0) return false;
     const claimIds = new Set<string>();
     for (const c of claims) {

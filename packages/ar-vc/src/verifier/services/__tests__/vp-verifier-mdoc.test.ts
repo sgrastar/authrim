@@ -60,6 +60,9 @@ function derToPem(der: Uint8Array): string {
 async function buildMdocFixture(options?: {
   discloseClaims?: Record<string, unknown>;
   includeCriticalMdlEku?: boolean;
+  customLeafEkuOid?: string;
+  leafIsCA?: boolean;
+  useIntermediateWithRootPathLen0?: boolean;
 }) {
   const iaca = await generateEs256Pair();
   const ds = await generateEs256Pair();
@@ -84,8 +87,11 @@ async function buildMdocFixture(options?: {
   const parsedIaca = parseCertificate(iacaCertDer);
 
   const extraExtensions: { oid: string; critical: boolean; value: Uint8Array }[] = [];
-  if (options?.includeCriticalMdlEku ?? true) {
-    const ekuOid = derOid('1.0.18013.5.1.2');
+  const ekuOidStr =
+    options?.customLeafEkuOid ??
+    ((options?.includeCriticalMdlEku ?? true) ? '1.0.18013.5.1.2' : undefined);
+  if (ekuOidStr) {
+    const ekuOid = derOid(ekuOidStr);
     const ekuSeq = new Uint8Array(2 + ekuOid.length);
     ekuSeq[0] = 0x30;
     ekuSeq[1] = ekuOid.length;
@@ -93,19 +99,42 @@ async function buildMdocFixture(options?: {
     extraExtensions.push({ oid: '2.5.29.37', critical: true, value: ekuSeq });
   }
 
+  let signingCaKey = iaca;
+  let signingCaSubjectName = parsedIaca.subjectName;
+  const extraChainCerts: Uint8Array[] = [];
+  if (options?.useIntermediateWithRootPathLen0) {
+    const inter = await generateEs256Pair();
+    const interDer = await buildCertificate(
+      {
+        subject: { commonName: 'Intermediate CA', organization: 'Authrim' },
+        issuerNameDer: parsedIaca.subjectName,
+        subjectPublicKey: inter.publicJwk,
+        issuerPublicKey: iaca.publicJwk,
+        isCA: true,
+        pathLength: 0,
+        notBefore,
+        notAfter,
+      },
+      (tbs) => signEs256Raw(iaca.privateKey, tbs)
+    );
+    signingCaKey = inter;
+    signingCaSubjectName = parseCertificate(interDer).subjectName;
+    extraChainCerts.push(interDer);
+  }
+
   const dsCertDer = await buildCertificate(
     {
       subject: { commonName: 'mdl-issuer.example.com' },
-      issuerNameDer: parsedIaca.subjectName,
+      issuerNameDer: signingCaSubjectName,
       subjectPublicKey: ds.publicJwk,
-      issuerPublicKey: iaca.publicJwk,
-      isCA: false,
+      issuerPublicKey: signingCaKey.publicJwk,
+      isCA: options?.leafIsCA ?? false,
       dnsNames: ['mdl-issuer.example.com'],
       extraExtensions,
       notBefore,
       notAfter,
     },
-    (tbs) => signEs256Raw(iaca.privateKey, tbs)
+    (tbs) => signEs256Raw(signingCaKey.privateKey, tbs)
   );
 
   const docType = 'org.iso.18013.5.1.mDL';
@@ -119,7 +148,7 @@ async function buildMdocFixture(options?: {
     docType,
     namespaces: { [docType]: claims },
     devicePublicJwk: device.publicJwk,
-    issuerCertChainDer: [dsCertDer],
+    issuerCertChainDer: [dsCertDer, ...extraChainCerts],
     signedAt: notBefore,
     validFrom: notBefore,
     validUntil: notAfter,
@@ -251,22 +280,10 @@ function createBaseEnv(
 }
 
 describe('verifyVPToken (mso_mdoc)', () => {
-  it('verifies critical-EKU mDL DS cert against KV-persisted trust anchor under HAIP final-1.0 and orders trusted_issuers by id', async () => {
+  it('verifies critical-EKU mDL DS cert against KV-persisted trust anchor under HAIP final-1.0 without querying trusted_issuers', async () => {
     const fx = await buildMdocFixture({ includeCriticalMdlEku: true });
     const recordedSql: string[] = [];
-    const realRow: TrustedIssuerRow = {
-      id: 'ti-1',
-      tenant_id: 'tenant-1',
-      issuer_did: 'https://mdl-issuer.example.com',
-      display_name: 'mDL Issuer',
-      credential_types: JSON.stringify([fx.docType]),
-      trust_level: 'high',
-      jwks_uri: null,
-      status: 'active',
-      created_at: 1_700_000_000_000,
-      updated_at: 1_700_000_000_000,
-    };
-    const adapter = createFakeAdapter([realRow], recordedSql);
+    const adapter = createFakeAdapter([], recordedSql);
     const env = createBaseEnv(adapter, {
       haipPolicyVersion: 'final-1.0',
       kvStore: {
@@ -286,7 +303,116 @@ describe('verifyVPToken (mso_mdoc)', () => {
     expect(result.issuerTrusted).toBe(true);
     expect(result.haipCompliant).toBe(true);
     expect(result.format).toBe('mso_mdoc');
+    // Pinned anchors decide trust directly without scanning trusted_issuers
+    expect(recordedSql).toHaveLength(0);
+  });
+
+  it('orders trusted_issuers by unique id when falling back under draft-06 without pinned anchors', async () => {
+    const fx = await buildMdocFixture({ includeCriticalMdlEku: true });
+    const recordedSql: string[] = [];
+    const realRow: TrustedIssuerRow = {
+      id: 'ti-1',
+      tenant_id: 'tenant-1',
+      issuer_did: 'https://mdl-issuer.example.com',
+      display_name: 'mDL Issuer',
+      credential_types: JSON.stringify([fx.docType]),
+      trust_level: 'high',
+      jwks_uri: null,
+      status: 'active',
+      created_at: 1_700_000_000_000,
+      updated_at: 1_700_000_000_000,
+    };
+    const adapter = createFakeAdapter([realRow], recordedSql);
+    const env = createBaseEnv(adapter, { haipPolicyVersion: 'draft-06' });
+
+    const result = await verifyVPToken(env, fx.vpToken, {
+      tenantId: 'tenant-1',
+      audience: fx.clientId,
+      nonce: fx.nonce,
+      expectedDocType: fx.docType,
+      responseUri: fx.responseUri,
+    });
+
+    expect(result.issuerTrusted).toBe(true);
     expect(recordedSql.some((sql) => sql.includes('ORDER BY id ASC'))).toBe(true);
+  });
+
+  it('rejects leaf certificates with unrelated EKU, CA flag, or pathLength violation', async () => {
+    // 1. Unrelated EKU (serverAuth 1.3.6.1.5.5.7.3.1)
+    const wrongEkuFx = await buildMdocFixture({ customLeafEkuOid: '1.3.6.1.5.5.7.3.1' });
+    const adapter = createFakeAdapter([], []);
+    const wrongEkuRes = await verifyVPToken(
+      createBaseEnv(adapter, {
+        haipPolicyVersion: 'final-1.0',
+        vcMdocTrustAnchors: wrongEkuFx.iacaPem,
+      }),
+      wrongEkuFx.vpToken,
+      {
+        tenantId: 'tenant-1',
+        audience: wrongEkuFx.clientId,
+        nonce: wrongEkuFx.nonce,
+        expectedDocType: wrongEkuFx.docType,
+        responseUri: wrongEkuFx.responseUri,
+      }
+    );
+    expect(wrongEkuRes.verified).toBe(false);
+
+    // 2. Leaf with isCA: true
+    const caLeafFx = await buildMdocFixture({ leafIsCA: true });
+    const caLeafRes = await verifyVPToken(
+      createBaseEnv(adapter, {
+        haipPolicyVersion: 'final-1.0',
+        vcMdocTrustAnchors: caLeafFx.iacaPem,
+      }),
+      caLeafFx.vpToken,
+      {
+        tenantId: 'tenant-1',
+        audience: caLeafFx.clientId,
+        nonce: caLeafFx.nonce,
+        expectedDocType: caLeafFx.docType,
+        responseUri: caLeafFx.responseUri,
+      }
+    );
+    expect(caLeafRes.verified).toBe(false);
+
+    // 3. Intermediate CA below root CA that has pathLength: 0
+    const pathLenFx = await buildMdocFixture({ useIntermediateWithRootPathLen0: true });
+    const pathLenRes = await verifyVPToken(
+      createBaseEnv(adapter, {
+        haipPolicyVersion: 'final-1.0',
+        vcMdocTrustAnchors: pathLenFx.iacaPem,
+      }),
+      pathLenFx.vpToken,
+      {
+        tenantId: 'tenant-1',
+        audience: pathLenFx.clientId,
+        nonce: pathLenFx.nonce,
+        expectedDocType: pathLenFx.docType,
+        responseUri: pathLenFx.responseUri,
+      }
+    );
+    expect(pathLenRes.verified).toBe(false);
+  });
+
+  it('propagates KV policy lookup errors so vpResponseRoute can release the reservation for retry', async () => {
+    const fx = await buildMdocFixture();
+    const adapter = createFakeAdapter([], []);
+    const env = createBaseEnv(adapter, { haipPolicyVersion: 'final-1.0' });
+    env.AUTHRIM_CONFIG = {
+      get: vi.fn(async () => {
+        throw new Error('kv_transient_error');
+      }),
+    } as unknown as KVNamespace;
+
+    await expect(
+      verifyVPToken(env, fx.vpToken, {
+        tenantId: 'tenant-1',
+        audience: fx.clientId,
+        nonce: fx.nonce,
+        expectedDocType: fx.docType,
+        responseUri: fx.responseUri,
+      })
+    ).rejects.toThrow('kv_transient_error');
   });
 
   it('rejects mdoc under HAIP final-1.0 (requireTrustChain) when no trust anchor is configured', async () => {
@@ -319,7 +445,7 @@ describe('verifyVPToken (mso_mdoc)', () => {
     expect(result.haipCompliant).toBe(false);
   });
 
-  it('propagates DB errors when loading trusted_issuers so the route can release the reservation for retry', async () => {
+  it('propagates DB errors when loading trusted_issuers under host-based fallback', async () => {
     const fx = await buildMdocFixture();
     const failingAdapter = {
       query: vi.fn(async () => {
@@ -329,7 +455,7 @@ describe('verifyVPToken (mso_mdoc)', () => {
         throw new Error('d1_transient_error');
       }),
     } as unknown as DatabaseAdapter;
-    const env = createBaseEnv(failingAdapter, { haipPolicyVersion: 'final-1.0' });
+    const env = createBaseEnv(failingAdapter, { haipPolicyVersion: 'draft-06' });
 
     await expect(
       verifyVPToken(env, fx.vpToken, {
@@ -401,6 +527,33 @@ describe('verifyVPToken (mso_mdoc)', () => {
       ],
     };
     expect(haipLoginRequestShape(makeRequestPayload(invalidDcql), nowSec)).toBeNull();
+
+    // Malformed mdoc claim path (not 2 strings) -> rejected by KeyManager signing contract
+    const malformedPathDcql = {
+      credentials: [
+        {
+          id: 'mdl',
+          format: 'mso_mdoc',
+          meta: { doctype_value: fx.docType },
+          claims: [{ id: 'c_age', path: ['only_one'] }],
+        },
+      ],
+    };
+    expect(haipLoginRequestShape(makeRequestPayload(malformedPathDcql), nowSec)).toBeNull();
+
+    // claim_sets on dc+sd-jwt -> rejected until SD-JWT claim_sets verification is implemented
+    const sdJwtClaimSetsDcql = {
+      credentials: [
+        {
+          id: 'pid',
+          format: 'dc+sd-jwt',
+          meta: { vct_values: ['urn:eudi:pid:1'] },
+          claims: [{ id: 'c_name', path: ['family_name'] }],
+          claim_sets: [['c_name']],
+        },
+      ],
+    };
+    expect(haipLoginRequestShape(makeRequestPayload(sdJwtClaimSetsDcql), nowSec)).toBeNull();
 
     // Presentation satisfies second claim_set ['c_age'] -> verified
     const adapter = createFakeAdapter([], []);

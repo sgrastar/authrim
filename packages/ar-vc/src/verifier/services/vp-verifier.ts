@@ -512,6 +512,9 @@ function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
   return true;
 }
 
+/** ISO/IEC 18013-5 Table B.3 mDL Document Signer Extended Key Usage OID. */
+const OID_MDL_DOCUMENT_SIGNER_EKU = '1.0.18013.5.1.2';
+
 /**
  * Verify an ISO/IEC 18013-5 mso_mdoc DeviceResponse presentation.
  */
@@ -520,47 +523,13 @@ async function verifyMdocPresentation(
   vpToken: string,
   options: VPVerifyOptions
 ): Promise<VPVerificationResult> {
-  // Load tenant HAIP policy and all active trusted issuers (paginated by unique id) before verification.
+  // Strict HAIP policy lookup so transient KV failures propagate and release the reservation for retry.
   const configManager = createVCConfigManager(env);
-  const haipVersion = await configManager.getHaipPolicyVersion();
+  const haipVersion = await configManager.getHaipPolicyVersionStrict();
   const policy = getHaipPolicy(haipVersion);
   const evaluator = new HaipPolicyEvaluator(policy);
 
-  const trustedHosts = new Set<string>();
-  const adapter = await resolveAuthCorePersistenceAdapterFromEnv(
-    env,
-    `vc-vp-verifier:${options.tenantId}`,
-    { tenantId: options.tenantId }
-  );
-  const trustedIssuerRepo = new TrustedIssuerRepository(adapter);
-  let page = 1;
-  for (;;) {
-    const pageRes = await trustedIssuerRepo.findByTenant(options.tenantId, {
-      page,
-      limit: 100,
-      sortBy: 'id',
-      sortOrder: 'asc',
-    });
-    for (const trusted of pageRes.items) {
-      if (trusted.status !== 'active') continue;
-      const did = trusted.issuer_did.toLowerCase();
-      let host = did;
-      if (did.startsWith('https://')) {
-        try {
-          host = new URL(did).hostname.toLowerCase();
-        } catch {
-          host = did;
-        }
-      } else if (did.startsWith('did:web:')) {
-        host = did.slice('did:web:'.length).split(':')[0] ?? did;
-      }
-      trustedHosts.add(host);
-    }
-    if (!pageRes.hasNext) break;
-    page += 1;
-  }
-
-  // Load pinned X.509 trust anchors from persisted configuration sources:
+  // Load pinned X.509 trust anchors first from persisted configuration sources:
   // tenant KV (`vc:mdoc:trust_anchors:<tenantId>`), global KV (`vc:mdoc:trust_anchors`),
   // env `VC_MDOC_TRUST_ANCHORS`, and optional local issuing CA (`VC_ISSUING_CA_CERTIFICATE`).
   const pinnedAnchorCerts: ReturnType<typeof parseCertificate>[] = [];
@@ -573,6 +542,44 @@ async function verifyMdocPresentation(
   pinnedAnchorCerts.push(...parseConfiguredMdocAnchors(env.VC_MDOC_TRUST_ANCHORS));
   pinnedAnchorCerts.push(...parseConfiguredMdocAnchors(env.VC_ISSUING_CA_CERTIFICATE));
 
+  // Only scan trusted_issuers when host-based fallback is actually applicable
+  // (no pinned anchors AND policy does not require an anchored trust chain).
+  const trustedHosts = new Set<string>();
+  if (pinnedAnchorCerts.length === 0 && !policy.requireTrustChain) {
+    const adapter = await resolveAuthCorePersistenceAdapterFromEnv(
+      env,
+      `vc-vp-verifier:${options.tenantId}`,
+      { tenantId: options.tenantId }
+    );
+    const trustedIssuerRepo = new TrustedIssuerRepository(adapter);
+    let page = 1;
+    for (;;) {
+      const pageRes = await trustedIssuerRepo.findByTenant(options.tenantId, {
+        page,
+        limit: 100,
+        sortBy: 'id',
+        sortOrder: 'asc',
+      });
+      for (const trusted of pageRes.items) {
+        if (trusted.status !== 'active') continue;
+        const did = trusted.issuer_did.toLowerCase();
+        let host = did;
+        if (did.startsWith('https://')) {
+          try {
+            host = new URL(did).hostname.toLowerCase();
+          } catch {
+            host = did;
+          }
+        } else if (did.startsWith('did:web:')) {
+          host = did.slice('did:web:'.length).split(':')[0] ?? did;
+        }
+        trustedHosts.add(host);
+      }
+      if (!pageRes.hasNext) break;
+      page += 1;
+    }
+  }
+
   const now = new Date();
   const evaluateMdocChain = async (
     chainDer: Uint8Array[]
@@ -580,6 +587,19 @@ async function verifyMdocPresentation(
     if (chainDer.length === 0) return { trusted: false, trustChainVerified: false };
     try {
       const certs = chainDer.map((der) => parseCertificate(der, { profile: 'mdoc' }));
+      const leaf = certs[0]!;
+      // Leaf Document Signer must be an end-entity signing certificate; when EKU is present,
+      // it must authorize ISO 18013-5 mDL Document Signing (1.0.18013.5.1.2).
+      if (leaf.isCA || !leaf.digitalSignature) {
+        return { trusted: false, trustChainVerified: false };
+      }
+      if (
+        leaf.hasExtendedKeyUsage &&
+        !leaf.extendedKeyUsageOids?.includes(OID_MDL_DOCUMENT_SIGNER_EKU)
+      ) {
+        return { trusted: false, trustChainVerified: false };
+      }
+
       for (let i = 0; i < certs.length; i++) {
         const cert = certs[i]!;
         if (now < cert.notBefore || now > cert.notAfter) {
@@ -588,6 +608,13 @@ async function verifyMdocPresentation(
         const parent = certs[i + 1];
         if (parent) {
           if (!parent.isCA || !parent.keyCertSign) {
+            return { trusted: false, trustChainVerified: false };
+          }
+          if (!bytesEqual(cert.issuerName, parent.subjectName)) {
+            return { trusted: false, trustChainVerified: false };
+          }
+          // `i` is the count of intermediate CA certs strictly below `parent` (certs[1..i]).
+          if (parent.pathLength !== undefined && i > parent.pathLength) {
             return { trusted: false, trustChainVerified: false };
           }
           if (!(await verifyCertificateSignature(cert, parent.publicPoint))) {
@@ -606,6 +633,8 @@ async function verifyMdocPresentation(
           if (
             anchor.isCA &&
             anchor.keyCertSign &&
+            bytesEqual(top.issuerName, anchor.subjectName) &&
+            (anchor.pathLength === undefined || certs.length - 1 <= anchor.pathLength) &&
             (await verifyCertificateSignature(top, anchor.publicPoint))
           ) {
             return { trusted: true, trustChainVerified: true };
@@ -615,7 +644,6 @@ async function verifyMdocPresentation(
       }
       // Without pinned anchors, match leaf host/CN against active trusted_issuers entries
       // and reject self-signed leaves (trustChainVerified remains false).
-      const leaf = certs[0]!;
       if (await verifyCertificateSignature(leaf, leaf.publicPoint)) {
         return { trusted: false, trustChainVerified: false };
       }

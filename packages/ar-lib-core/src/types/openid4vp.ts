@@ -187,12 +187,9 @@ export interface DCQLClaimQuery {
 }
 
 /**
- * DCQL Claim Set
+ * DCQL Claim Set (OpenID4VP 1.0 §6.1: array of claim IDs referencing entries in `claims`)
  */
-export interface DCQLClaimSet {
-  /** Claim set options */
-  options: DCQLClaimQuery[][];
-}
+export type DCQLClaimSet = string[];
 
 /**
  * DCQL Credential Set

@@ -63,61 +63,104 @@ function extractSingleVpTokenString(
   return null;
 }
 
-/** Extract requested (namespace, elementIdentifier) claims and optional claim_sets from an mso_mdoc DCQL query. */
-function extractRequestedMdocClaims(dcqlQuery?: VPRequestState['dcqlQuery']):
+type ExtractedMdocClaimsResult =
   | {
-      claims: Array<{
-        id?: string;
-        namespace: string;
-        elementIdentifier: string;
-        values?: unknown[];
-      }>;
-      claimSets?: string[][];
+      ok: true;
+      value?: {
+        claims: Array<{
+          id?: string;
+          namespace: string;
+          elementIdentifier: string;
+          values?: unknown[];
+        }>;
+        claimSets?: string[][];
+      };
     }
-  | undefined {
-  if (!dcqlQuery || typeof dcqlQuery !== 'object') return undefined;
-  const creds = (dcqlQuery as { credentials?: unknown[] }).credentials;
-  if (!Array.isArray(creds)) return undefined;
+  | { ok: false; error: string };
+
+/**
+ * Extract requested (namespace, elementIdentifier) claims and optional claim_sets from an
+ * mso_mdoc DCQL query. Rejects malformed claim paths or claim_sets instead of silently dropping them.
+ */
+function extractRequestedMdocClaims(
+  dcqlQuery?: VPRequestState['dcqlQuery']
+): ExtractedMdocClaimsResult {
+  if (!dcqlQuery || typeof dcqlQuery !== 'object') return { ok: true };
+  const creds = dcqlQuery.credentials;
+  if (!Array.isArray(creds)) return { ok: true };
   for (const cred of creds) {
     if (!cred || typeof cred !== 'object') continue;
-    const obj = cred as { format?: unknown; claims?: unknown; claim_sets?: unknown };
-    if (obj.format !== 'mso_mdoc') continue;
-    if (!Array.isArray(obj.claims)) return undefined;
+    if (cred.format !== 'mso_mdoc') continue;
+    if (cred.claims === undefined) {
+      if (cred.claim_sets !== undefined) {
+        return { ok: false, error: 'DCQL claim_sets requires claims to be present' };
+      }
+      return { ok: true };
+    }
+    if (!Array.isArray(cred.claims)) {
+      return { ok: false, error: 'Malformed DCQL claims array for mso_mdoc' };
+    }
     const claims: Array<{
       id?: string;
       namespace: string;
       elementIdentifier: string;
       values?: unknown[];
     }> = [];
-    for (const claim of obj.claims) {
-      if (!claim || typeof claim !== 'object') continue;
-      const cObj = claim as { id?: unknown; path?: unknown; values?: unknown };
-      if (
-        Array.isArray(cObj.path) &&
-        cObj.path.length === 2 &&
-        typeof cObj.path[0] === 'string' &&
-        typeof cObj.path[1] === 'string'
-      ) {
-        claims.push({
-          ...(typeof cObj.id === 'string' ? { id: cObj.id } : {}),
-          namespace: cObj.path[0],
-          elementIdentifier: cObj.path[1],
-          ...(Array.isArray(cObj.values) ? { values: cObj.values } : {}),
-        });
+    const claimIds = new Set<string>();
+    for (const claim of cred.claims) {
+      if (!claim || typeof claim !== 'object') {
+        return { ok: false, error: 'Malformed DCQL claim entry for mso_mdoc' };
       }
+      if (
+        !Array.isArray(claim.path) ||
+        claim.path.length !== 2 ||
+        typeof claim.path[0] !== 'string' ||
+        claim.path[0].length === 0 ||
+        typeof claim.path[1] !== 'string' ||
+        claim.path[1].length === 0
+      ) {
+        return {
+          ok: false,
+          error: 'Malformed mso_mdoc DCQL claim path (expected [namespace, element])',
+        };
+      }
+      if (typeof claim.id === 'string' && claim.id.length > 0) {
+        claimIds.add(claim.id);
+      }
+      claims.push({
+        ...(typeof claim.id === 'string' ? { id: claim.id } : {}),
+        namespace: claim.path[0],
+        elementIdentifier: claim.path[1],
+        ...(Array.isArray(claim.values) ? { values: claim.values } : {}),
+      });
     }
-    const claimSets = Array.isArray(obj.claim_sets)
-      ? (obj.claim_sets as unknown[]).filter(
-          (set): set is string[] =>
-            Array.isArray(set) && set.every((item) => typeof item === 'string')
-        )
-      : undefined;
+    let claimSets: string[][] | undefined;
+    if (cred.claim_sets !== undefined) {
+      if (!Array.isArray(cred.claim_sets) || cred.claim_sets.length === 0) {
+        return { ok: false, error: 'Malformed DCQL claim_sets for mso_mdoc' };
+      }
+      const parsedSets: string[][] = [];
+      for (const set of cred.claim_sets) {
+        if (
+          !Array.isArray(set) ||
+          set.length === 0 ||
+          !set.every((item): item is string => typeof item === 'string' && claimIds.has(item))
+        ) {
+          return { ok: false, error: 'DCQL claim_sets references missing or invalid claim ID' };
+        }
+        parsedSets.push(set);
+      }
+      claimSets = parsedSets;
+    }
     return {
-      claims,
-      ...(claimSets && claimSets.length > 0 ? { claimSets } : {}),
+      ok: true,
+      value: {
+        claims,
+        ...(claimSets ? { claimSets } : {}),
+      },
     };
   }
-  return undefined;
+  return { ok: true };
 }
 
 /** Extract expected VCT values from the request's DCQL query, if any. */
@@ -320,9 +363,27 @@ export async function vpResponseRoute(c: Context<{ Bindings: Env }>): Promise<Re
 
     // Verify the VP token
     const expectedDocType = extractExpectedDocType(vpRequest.dcqlQuery);
-    const requestedMdocClaims = expectedDocType
+    const extractedMdocClaims = expectedDocType
       ? extractRequestedMdocClaims(vpRequest.dcqlQuery)
-      : undefined;
+      : { ok: true as const };
+    if (!extractedMdocClaims.ok) {
+      await stub.fetch(
+        new Request('https://internal/fail', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            id: requestId,
+            tenantId,
+            reservationId: reservation.reservationId,
+            errorCode: 'invalid_dcql_query',
+            errorDescription: extractedMdocClaims.error,
+          }),
+        })
+      );
+      reservation = undefined;
+      return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_VALUE);
+    }
+    const requestedMdocClaims = extractedMdocClaims.value;
     const jwkThumbprintBytes = expectedDocType
       ? await computeEncryptionKeyThumbprintBytes(vpRequest.encryptionPrivateJwk as JWK | undefined)
       : null;
