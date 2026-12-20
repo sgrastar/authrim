@@ -75,6 +75,23 @@ paths:
           $ref: '#/components/responses/Error'
         '500':
           $ref: '#/components/responses/Error'
+  /vp/response/{id}:
+    post:
+      tags:
+        - OpenID4VP
+      operationId: postVpResponseById
+      summary: Receive a wallet VP response for a specific request ID.
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      requestBody:
+        $ref: '#/components/requestBodies/VPResponse'
+      responses:
+        '200':
+          $ref: '#/components/responses/VPResponse'
+        '400':
+          $ref: '#/components/responses/Error'
+        '500':
+          $ref: '#/components/responses/Error'
   /vp/request/{id}:
     get:
       tags:
@@ -82,6 +99,31 @@ paths:
       summary: Return the wallet-facing OpenID4VP authorization request.
       parameters:
         - $ref: '#/components/parameters/Id'
+      responses:
+        '200':
+          $ref: '#/components/responses/VPRequestObject'
+        '404':
+          $ref: '#/components/responses/Error'
+        '500':
+          $ref: '#/components/responses/Error'
+    post:
+      tags:
+        - OpenID4VP
+      operationId: postVpRequestById
+      summary: Return the wallet-facing OpenID4VP authorization request via POST (request_uri_method=post).
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      requestBody:
+        required: false
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              properties:
+                wallet_nonce:
+                  type: string
+                wallet_metadata:
+                  type: string
       responses:
         '200':
           $ref: '#/components/responses/VPRequestObject'
@@ -597,6 +639,25 @@ paths:
           $ref: '#/components/responses/Error'
       parameters:
         - $ref: '#/components/parameters/ListId'
+  /vci/crl:
+    get:
+      tags:
+        - Status Lists
+      operationId: getVciCrl
+      summary: Return the Document Signer Certificate Revocation List (DER).
+      description:
+        Returns an X.509 v2 Certificate Revocation List signed by the configured VC issuing CA
+        for ISO/IEC 18013-5 Document Signer certificate revocation checks.
+      responses:
+        '200':
+          description: DER-encoded X.509 v2 CRL.
+          content:
+            application/pkix-crl:
+              schema:
+                type: string
+                format: binary
+        '404':
+          $ref: '#/components/responses/Error'
   /vp/initiate:
     post:
       tags: [OpenID4VP]

@@ -17,26 +17,33 @@ export function isEndUserHaipIssuanceAvailable(): boolean {
 
 /** The end-user identity credential: issued over HAIP only. */
 export const IDENTITY_CREDENTIAL_CONFIGURATION_ID = 'AuthrimIdentityCredential';
+/** The ISO/IEC 18013-5 mDL credential (`mso_mdoc`): issued over HAIP only. */
+export const MDL_CREDENTIAL_CONFIGURATION_ID_SETTING = 'org.iso.18013.5.1.mDL';
 
 /**
  * Credential configurations that are never issued through a pre-authorized code. The rule is by
- * configuration id, not by `haipKeyAttestation`: the decision is that these two have no
+ * configuration id, not by `haipKeyAttestation`: the decision is that these have no
  * pre-authorized path at all.
  */
 export const HAIP_ONLY_CREDENTIAL_CONFIGURATION_IDS: ReadonlySet<string> = new Set([
   IDENTITY_CREDENTIAL_CONFIGURATION_ID,
+  MDL_CREDENTIAL_CONFIGURATION_ID_SETTING,
   ADMIN_CREDENTIAL_CONFIGURATION_ID,
 ]);
 
 /**
  * Whether a configuration may be issued over HAIP (the Authrim OP) at all. The end-user identity
- * credential stays unavailable until end-user HAIP issuance is turned on (phase 1C), whatever its
- * configuration declares; metadata and the OP credential path both ask this.
+ * and mDL credentials stay unavailable until end-user HAIP issuance is turned on (phase 1C),
+ * whatever their configuration declares; metadata and the OP credential path both ask this.
  */
 export function haipIssuanceAvailable(configurationId: string): boolean {
-  return (
-    configurationId !== IDENTITY_CREDENTIAL_CONFIGURATION_ID || END_USER_HAIP_ISSUANCE_AVAILABLE
-  );
+  if (
+    configurationId === IDENTITY_CREDENTIAL_CONFIGURATION_ID ||
+    configurationId === MDL_CREDENTIAL_CONFIGURATION_ID_SETTING
+  ) {
+    return END_USER_HAIP_ISSUANCE_AVAILABLE;
+  }
+  return true;
 }
 
 /** Whether a configuration may still go through the pre-authorized (`/vci`) flow. */

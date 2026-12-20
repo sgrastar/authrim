@@ -8,6 +8,9 @@
 import {
   parseSDJWTVC,
   verifySDJWTVC,
+  verifyMdocDeviceResponse,
+  fetchAndVerifyCwtStatusList,
+  fetchAndVerifyCwtIdentifierList,
   HaipPolicyEvaluator,
   getHaipPolicy,
   getCredentialStatusValue,
@@ -70,10 +73,19 @@ export interface VPVerifyOptions {
 
   /** Expected VCT values from DCQL query (when present, credential vct must match one) */
   expectedVcts?: string[];
+
+  /** Expected ISO/IEC 18013-5 doctype from DCQL query (for mso_mdoc verification) */
+  expectedDocType?: string;
+
+  /** Verifier response_uri used in OpenID4VP 1.0 §B.2.6.1 SessionTranscript */
+  responseUri?: string;
+
+  /** Raw 32-byte SHA-256 JWK thumbprint of the verifier encryption key (for direct_post.jwt mdoc handover) */
+  jwkThumbprintBytes?: Uint8Array | null;
 }
 
 /**
- * Verify a VP token (SD-JWT VC with optional KB-JWT)
+ * Verify a VP token (SD-JWT VC with optional KB-JWT, or ISO/IEC 18013-5 mso_mdoc DeviceResponse)
  */
 export async function verifyVPToken(
   env: Env,
@@ -84,6 +96,11 @@ export async function verifyVPToken(
   const warnings: string[] = [];
 
   try {
+    // Route ISO/IEC 18013-5 mso_mdoc DeviceResponse when DCQL expects a doctype
+    if (options.expectedDocType) {
+      return verifyMdocPresentation(env, vpToken, options);
+    }
+
     // 1. Parse the SD-JWT VC
     const parsed = await parseSDJWTVC(vpToken);
 
@@ -424,4 +441,83 @@ function extractStatusInfo(
     };
   }
   return { error: 'Malformed credentialStatus claim' };
+}
+
+/**
+ * Verify an ISO/IEC 18013-5 mso_mdoc DeviceResponse presentation.
+ */
+async function verifyMdocPresentation(
+  env: Env,
+  vpToken: string,
+  options: VPVerifyOptions
+): Promise<VPVerificationResult> {
+  const mdocResult = await verifyMdocDeviceResponse(vpToken, {
+    expectedDocType: options.expectedDocType,
+    handover: {
+      clientId: options.audience,
+      nonce: options.nonce,
+      jwkThumbprintBytes: options.jwkThumbprintBytes ?? null,
+      responseUri: options.responseUri ?? '',
+    },
+  });
+
+  if (!mdocResult.valid || !mdocResult.document) {
+    return {
+      verified: false,
+      holderBindingVerified: false,
+      issuerTrusted: false,
+      statusValid: false,
+      errors: [mdocResult.error ?? 'Failed to verify mso_mdoc DeviceResponse'],
+      warnings: [],
+      haipCompliant: false,
+    };
+  }
+
+  const doc = mdocResult.document;
+  let statusValid = true;
+  const errors: string[] = [];
+
+  if (doc.statusList) {
+    const cwtResult = await fetchAndVerifyCwtStatusList(
+      doc.statusList.uri,
+      doc.statusList.idx,
+      doc.x5chainDer[0]
+    );
+    if (!cwtResult.valid) {
+      statusValid = false;
+      errors.push(`Status list verification failed: ${cwtResult.error ?? 'unknown error'}`);
+    } else if (cwtResult.status !== 0) {
+      statusValid = false;
+      errors.push(
+        cwtResult.status === TSL_STATUS_SUSPENDED
+          ? 'Credential is suspended'
+          : 'Credential is revoked'
+      );
+    }
+  } else if (doc.identifierList) {
+    const idListResult = await fetchAndVerifyCwtIdentifierList(
+      doc.identifierList.uri,
+      doc.identifierList.id,
+      doc.x5chainDer[0]
+    );
+    if (!idListResult.valid) {
+      statusValid = false;
+      errors.push(`Identifier list verification failed: ${idListResult.error ?? 'unknown error'}`);
+    } else if (idListResult.revoked) {
+      statusValid = false;
+      errors.push('Credential is revoked (identifier list)');
+    }
+  }
+
+  return {
+    verified: statusValid && errors.length === 0,
+    holderBindingVerified: true,
+    issuerTrusted: true,
+    statusValid,
+    format: 'mso_mdoc',
+    disclosedClaims: doc.claims,
+    errors,
+    warnings: [],
+    haipCompliant: statusValid && errors.length === 0,
+  };
 }

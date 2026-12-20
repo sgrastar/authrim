@@ -11,6 +11,11 @@ import type { Env } from '../../types';
 import {
   createSDJWTVCWithSigner,
   type SDJWTVCCreateOptions,
+  createMdocIssuerSigned,
+  mdocFullDate,
+  base64UrlToBytes,
+  bytesToBase64Url,
+  cborDecode,
   IssuedCredentialRepository,
   reserveCredentialStatusSlot,
   transitionCredentialStatus,
@@ -99,13 +104,20 @@ interface CredentialResponse {
  *
  * @throws Error if response format is invalid
  */
-function validateCredentialResponse(response: CredentialResponse): void {
+function validateCredentialResponse(
+  response: CredentialResponse,
+  format: 'dc+sd-jwt' | 'mso_mdoc' = 'dc+sd-jwt'
+): void {
   for (const entry of response.credentials) {
     const credential = entry?.credential;
     if (typeof credential !== 'string' || credential.length === 0) {
       throw new Error('credentials entries must carry a non-empty credential string');
     }
-    if (credential.split('~')[0].split('.').length !== 3) {
+    if (format === 'mso_mdoc') {
+      if (!/^[A-Za-z0-9_-]+$/u.test(credential)) {
+        throw new Error('Invalid base64url format in mso_mdoc credential');
+      }
+    } else if (credential.split('~')[0].split('.').length !== 3) {
       throw new Error('Invalid JWT format in credential');
     }
   }
@@ -805,20 +817,84 @@ export async function credentialRoute(c: Context<{ Bindings: Env }>): Promise<Re
     };
 
     // D4 step 5: sign.
-    const sdjwtvc = await createSDJWTVCWithSigner(
-      claims,
-      requestIssuerUrl,
-      (payload) =>
-        signSDJWTIssuer(c.env, tenantId, payload, opToken ? { requireX5c: true } : undefined),
-      options
-    );
+    const credentialFormat = configuration.format ?? 'dc+sd-jwt';
+    let credentialValue: string;
+    if (credentialFormat === 'mso_mdoc') {
+      if (!holderBinding) {
+        return refuse(() =>
+          vciError(c, 400, 'invalid_proof', 'Holder key binding is required for mso_mdoc')
+        );
+      }
+      const nowDate = new Date();
+      const expiryDate = new Date(expiresAt * 1000);
+      const formatDateOnly = (d: Date): string => d.toISOString().slice(0, 10);
+      const birthDateRaw =
+        typeof claims.birthdate === 'string' && /^\d{4}-\d{2}-\d{2}$/u.test(claims.birthdate)
+          ? claims.birthdate
+          : '1990-01-01';
+      const mdlNamespace: Record<string, unknown> = {
+        family_name:
+          typeof claims.family_name === 'string' && claims.family_name.length > 0
+            ? claims.family_name
+            : 'User',
+        given_name:
+          typeof claims.given_name === 'string' && claims.given_name.length > 0
+            ? claims.given_name
+            : 'Authrim',
+        birth_date: mdocFullDate(birthDateRaw),
+        issue_date: mdocFullDate(formatDateOnly(nowDate)),
+        expiry_date: mdocFullDate(formatDateOnly(expiryDate)),
+        issuing_country: 'JP',
+        issuing_authority: 'Authrim',
+        document_number: reserved.listId.slice(0, 24) + '-' + String(reserved.index),
+        // Minimal valid 1x1 JPEG placeholder when no user portrait bytes are available (ISO 18013-5 mandatory element).
+        portrait: base64UrlToBytes(
+          '_9j_4AAQSkZJRgABAQEASABIAAD_2wBDAP______________________________________________________________________________________wgALCAABAAEBAREA_8QAFBABAAAAAAAAAAAAAAAAAAAAAP_aAAgBAQABPxA'
+        ),
+        driving_privileges: [],
+        un_distinguishing_sign: 'J',
+      };
+      const issuedMdoc = await createMdocIssuerSigned({
+        docType: configuration.doctype ?? vct,
+        namespaces: { 'org.iso.18013.5.1': mdlNamespace },
+        devicePublicJwk: holderBinding,
+        signedAt: nowDate,
+        validFrom: nowDate,
+        validUntil: expiryDate,
+        status: {
+          status_list: {
+            idx: status.status_list.idx,
+            uri: status.status_list.uri,
+          },
+        },
+        signMso: (msoBytes: Uint8Array) =>
+          signMdocIssuer(
+            c.env,
+            tenantId,
+            msoBytes,
+            requestIssuerUrl,
+            expiresAt,
+            opToken ? { requireX5c: true } : undefined
+          ),
+      });
+      credentialValue = issuedMdoc.credential;
+    } else {
+      const sdjwtvc = await createSDJWTVCWithSigner(
+        claims,
+        requestIssuerUrl,
+        (payload) =>
+          signSDJWTIssuer(c.env, tenantId, payload, opToken ? { requireX5c: true } : undefined),
+        options
+      );
+      credentialValue = sdjwtvc.combined;
+    }
 
     const response: CredentialResponse = {
-      credentials: [{ credential: sdjwtvc.combined }],
+      credentials: [{ credential: credentialValue }],
     };
 
     // Validate response format before returning
-    validateCredentialResponse(response);
+    validateCredentialResponse(response, credentialFormat);
 
     // D4 step 6: `pending → active` only if the row is still `pending`. A revocation that
     // happened while signing leaves no credential behind.
@@ -1020,4 +1096,39 @@ async function signSDJWTIssuer(
       ? signer.signSDJWTIssuerRpc(payload, options)
       : signer.signSDJWTIssuerRpc(payload))
   ).token;
+}
+
+/**
+ * Sign an ISO/IEC 18013-5 MSO inside KeyManager so private key material never crosses the DO boundary.
+ */
+async function signMdocIssuer(
+  env: Env,
+  tenantId: string,
+  msoBytes: Uint8Array,
+  issuer: string,
+  expiresAtSec: number,
+  options?: { requireX5c: boolean }
+): Promise<unknown[]> {
+  const doId = env.KEY_MANAGER.idFromName(`${tenantId}-v3`);
+  const stub = env.KEY_MANAGER.get(doId) as unknown as VcCertificateKeyManager & {
+    signMdocIssuerRpc(
+      input: { msoBytesBase64Url: string; iss: string; exp?: number },
+      options?: { requireX5c: boolean }
+    ): Promise<{ issuerAuthBase64Url: string }>;
+  };
+  await ensureVcSigningCertificate(env, stub, issuer, tenantId, Date.now(), expiresAtSec * 1000);
+  const signer = env.KEY_MANAGER.get(doId) as unknown as typeof stub;
+  const input = {
+    msoBytesBase64Url: bytesToBase64Url(msoBytes),
+    iss: issuer,
+    exp: expiresAtSec,
+  };
+  const { issuerAuthBase64Url } = await (options
+    ? signer.signMdocIssuerRpc(input, options)
+    : signer.signMdocIssuerRpc(input));
+  const decoded = cborDecode(base64UrlToBytes(issuerAuthBase64Url));
+  if (!Array.isArray(decoded) || decoded.length !== 4) {
+    throw new Error('Invalid COSE_Sign1 returned by KeyManager');
+  }
+  return decoded as unknown[];
 }

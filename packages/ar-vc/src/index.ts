@@ -61,6 +61,7 @@ import { credentialOfferRoute } from './issuer/routes/offer';
 import { credentialRoute } from './issuer/routes/credential';
 import { deferredCredentialRoute } from './issuer/routes/deferred';
 import { statusListRoute, statusListJsonRoute } from './issuer/routes/status-list';
+import { issuerCrlRoute } from './issuer/routes/crl';
 import { vciTokenRoute } from './issuer/routes/token';
 import { vciNonceRoute } from './issuer/routes/nonce';
 
@@ -202,6 +203,9 @@ app.post('/vci/deferred', deferredCredentialRoute);
 // Status list credential (for revocation/suspension checks)
 app.get('/vci/status-lists/:listId', statusListRoute);
 app.get('/vci/status-lists/:listId/json', statusListJsonRoute);
+
+// Document Signer CRL (ISO/IEC 18013-5 Table B.3)
+app.get('/vci/crl', issuerCrlRoute);
 
 // =============================================================================
 // DID Endpoints

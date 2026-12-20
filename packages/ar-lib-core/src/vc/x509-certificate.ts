@@ -35,6 +35,8 @@ const OID_SUBJECT_KEY_IDENTIFIER = '2.5.29.14';
 const OID_KEY_USAGE = '2.5.29.15';
 const OID_SUBJECT_ALT_NAME = '2.5.29.17';
 const OID_BASIC_CONSTRAINTS = '2.5.29.19';
+const OID_CRL_NUMBER = '2.5.29.20';
+const OID_CRL_DISTRIBUTION_POINTS = '2.5.29.31';
 const OID_AUTHORITY_KEY_IDENTIFIER = '2.5.29.35';
 const OID_EXTENDED_KEY_USAGE = '2.5.29.37';
 
@@ -257,6 +259,8 @@ export interface BuildCertificateInput {
   authorityKeyIdentifier?: 'omit' | 'critical';
   /** The issuer's recorded subject key identifier, when it is not derived from its public key. */
   issuerKeyIdentifier?: Bytes;
+  /** Optional HTTP/HTTPS CRL Distribution Point URI (RFC 5280 4.2.1.13, ISO 18013-5 Table B.3). */
+  crlDistributionPointUri?: string;
 }
 
 /** Minimal DER BIT STRING content (unused-bits octet, then the data octets) for key usage bits. */
@@ -385,6 +389,22 @@ export async function buildCertificate(
             sequence(tlv(0x80, input.issuerKeyIdentifier ?? (await keyIdentifier(issuerPoint))))
           ),
         ]),
+    ...(input.crlDistributionPointUri
+      ? [
+          extension(
+            OID_CRL_DISTRIBUTION_POINTS,
+            false,
+            sequence(
+              sequence(
+                explicit(
+                  0,
+                  explicit(0, tlv(0x86, textEncoder.encode(input.crlDistributionPointUri)))
+                )
+              )
+            )
+          ),
+        ]
+      : []),
     ...(input.extraExtensions ?? []).map((extra) =>
       extension(extra.oid, extra.critical, extra.value)
     ),
@@ -583,6 +603,7 @@ export interface ParsedCertificate {
   subjectKeyIdentifierCritical: boolean;
   authorityKeyIdentifier?: Bytes;
   authorityKeyIdentifierCritical: boolean;
+  hasCrlDistributionPoints: boolean;
 }
 
 function equalBytes(a: Bytes, b: Bytes): boolean {
@@ -702,6 +723,7 @@ export function parseCertificate(der: Bytes): ParsedCertificate {
   let subjectKeyIdentifierCritical = false;
   let authorityKeyIdentifier: Bytes | undefined;
   let authorityKeyIdentifierCritical = false;
+  let hasCrlDistributionPoints = false;
 
   if (at < fields.length) {
     const extWrapper = expectTag(next(), 0xa3);
@@ -727,6 +749,7 @@ export function parseCertificate(der: Bytes): ParsedCertificate {
       seen.add(oid);
       // A restricted extended key usage applies whether or not it is marked critical.
       if (oid === OID_EXTENDED_KEY_USAGE) hasExtendedKeyUsage = true;
+      if (oid === OID_CRL_DISTRIBUTION_POINTS) hasCrlDistributionPoints = true;
       if (!SUPPORTED_EXTENSIONS.has(oid)) {
         if (critical) throw new Error('unsupported_critical_extension');
         continue;
@@ -826,7 +849,51 @@ export function parseCertificate(der: Bytes): ParsedCertificate {
     subjectKeyIdentifierCritical,
     authorityKeyIdentifier,
     authorityKeyIdentifierCritical,
+    hasCrlDistributionPoints,
   };
+}
+
+export interface BuildCrlInput {
+  /** Exact DER of the issuing CA's subject Name (from `ParsedCertificate.subjectName`). */
+  issuerNameDer: Bytes;
+  /** The issuing CA's public key, used for Authority Key Identifier. */
+  issuerPublicKey: JWK;
+  /** Optional explicit issuer Subject Key Identifier. */
+  issuerKeyIdentifier?: Bytes;
+  thisUpdate: Date;
+  nextUpdate: Date;
+  /** Positive CRL number (default 1). */
+  crlNumber?: number;
+}
+
+/**
+ * Builds an empty X.509 v2 CRL (RFC 5280 §5.1) signed with ECDSA P-256 / SHA-256.
+ * Used for ISO 18013-5 Document Signer CRL Distribution Point checks.
+ */
+export async function buildEmptyCrl(input: BuildCrlInput, sign: TbsSigner): Promise<Bytes> {
+  assertCertificateTime(input.thisUpdate);
+  assertCertificateTime(input.nextUpdate);
+  if (input.nextUpdate.getTime() <= input.thisUpdate.getTime()) {
+    throw new Error('invalid_validity');
+  }
+  const issuerPoint = p256PointFromJwk(input.issuerPublicKey);
+  const aki = input.issuerKeyIdentifier ?? (await keyIdentifier(issuerPoint));
+  const crlNumber = input.crlNumber ?? 1;
+  const signatureAlgorithm = sequence(derOid(OID_ECDSA_SHA256));
+  const crlExtensions = [
+    extension(OID_AUTHORITY_KEY_IDENTIFIER, false, sequence(tlv(0x80, aki))),
+    extension(OID_CRL_NUMBER, false, smallInteger(crlNumber)),
+  ];
+  const tbsCertList = sequence(
+    smallInteger(1), // v2
+    signatureAlgorithm,
+    input.issuerNameDer,
+    derTime(input.thisUpdate),
+    derTime(input.nextUpdate),
+    explicit(0, sequence(...crlExtensions))
+  );
+  const signature = ecdsaRawToDer(await sign(tbsCertList));
+  return sequence(tbsCertList, signatureAlgorithm, bitString(signature));
 }
 
 /** Verifies the ECDSA P-256 / SHA-256 signature of `certificate` with the issuer's public point. */

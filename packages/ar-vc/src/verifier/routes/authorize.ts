@@ -195,6 +195,10 @@ export async function vpAuthorizeRoute(c: Context<{ Bindings: Env }>): Promise<R
               'sd-jwt_alg_values': ['ES256', 'ES384', 'ES512'],
               'kb-jwt_alg_values': ['ES256', 'ES384', 'ES512'],
             },
+            mso_mdoc: {
+              issuerauth_alg_values: [-7],
+              deviceauth_alg_values: [-7],
+            },
           },
         },
         ...(body.dcql_query ? { dcql_query: body.dcql_query } : {}),

@@ -15,6 +15,7 @@ import type { JWK } from 'jose';
 import {
   base64ToBytes,
   buildCertificate,
+  buildEmptyCrl,
   bytesToBase64,
   createLogger,
   isCertificateHostName,
@@ -63,6 +64,7 @@ export interface VcCertificateKeyManager {
     issuerHost: string | null;
     caSha256: string | null;
     chainNotAfter: number | null;
+    leafHasCrlDistributionPoints?: boolean;
   }>;
   setVcIssuerKeyCertificateChainRpc(input: {
     kid: string;
@@ -296,7 +298,7 @@ export async function ensureVcSigningCertificate(
     // `x5c` until the key's certificate ends or the CA changes.
     if (live && state.issuerHost !== host) return 'current';
     const sameChain = live && state.issuerHost === host;
-    if (sameChain && have !== null) {
+    if (sameChain && have !== null && state.leafHasCrlDistributionPoints !== false) {
       const covers = requiredUntil === undefined || have >= requiredUntil;
       if (!covers) {
         // The credential outlives the leaf: a new leaf helps only if it reaches that far.
@@ -322,6 +324,7 @@ export async function ensureVcSigningCertificate(
         notAfter: new Date(bestNotAfter),
         dnsNames: [host],
         isCA: false,
+        crlDistributionPointUri: `https://${host}/vci/crl`,
       },
       async (tbs) =>
         new Uint8Array(
@@ -348,4 +351,31 @@ export async function ensureVcSigningCertificate(
   } catch (error) {
     return fail(error instanceof Error ? error.message : 'unknown');
   }
+}
+
+/**
+ * Builds an empty X.509 v2 DER CRL signed by the configured VC issuing CA.
+ * Returns null when the issuing CA is not configured or cannot be loaded.
+ */
+export async function buildIssuerCrlDer(
+  env: IssuerCaEnv,
+  now: number = Date.now()
+): Promise<Uint8Array | null> {
+  const loadedCa = await loadIssuingCa(env, now);
+  if (!loadedCa || 'error' in loadedCa) return null;
+  const { ca } = loadedCa;
+  return buildEmptyCrl(
+    {
+      issuerNameDer: ca.certificate.subjectName,
+      issuerPublicKey: ca.publicJwk,
+      issuerKeyIdentifier: ca.certificate.subjectKeyIdentifier,
+      thisUpdate: new Date(now - 5 * 60_000),
+      nextUpdate: new Date(now + 7 * DAY_MS),
+      crlNumber: 1,
+    },
+    async (tbs) =>
+      new Uint8Array(
+        await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, ca.signingKey, tbs)
+      )
+  );
 }

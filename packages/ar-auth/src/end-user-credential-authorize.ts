@@ -21,6 +21,8 @@ import type { Context } from 'hono';
 import {
   IDENTITY_CREDENTIAL_CONFIGURATION_ID,
   IDENTITY_CREDENTIAL_SCOPE,
+  MDL_CREDENTIAL_CONFIGURATION_ID,
+  MDL_CREDENTIAL_SCOPE,
   buildAuthCodeShardInstanceName,
   buildDOInstanceName,
   createAuthContextFromHono,
@@ -182,9 +184,30 @@ async function refuseOrRetry(
   });
 }
 
+function resolveEndUserCredentialTarget(scope: string): {
+  scope: typeof IDENTITY_CREDENTIAL_SCOPE | typeof MDL_CREDENTIAL_SCOPE;
+  configurationId: string;
+} | null {
+  const normalized = scope.split(' ').filter(Boolean).join(' ');
+  if (normalized === IDENTITY_CREDENTIAL_SCOPE) {
+    return {
+      scope: IDENTITY_CREDENTIAL_SCOPE,
+      configurationId: IDENTITY_CREDENTIAL_CONFIGURATION_ID,
+    };
+  }
+  if (normalized === MDL_CREDENTIAL_SCOPE) {
+    return {
+      scope: MDL_CREDENTIAL_SCOPE,
+      configurationId: MDL_CREDENTIAL_CONFIGURATION_ID,
+    };
+  }
+  return null;
+}
+
 function baseBlock(input: EndUserCredentialAuthorizeInput, round: number): CredentialConsentBlock {
+  const target = resolveEndUserCredentialTarget(input.scope);
   return {
-    configuration_id: IDENTITY_CREDENTIAL_CONFIGURATION_ID,
+    configuration_id: target?.configurationId ?? IDENTITY_CREDENTIAL_CONFIGURATION_ID,
     wallet_client_id: input.clientId,
     wallet_label: input.walletLabel,
     round,
@@ -252,13 +275,14 @@ export async function handleEndUserCredentialAuthorize(
   //    the only target. DPoP binding at PAR/authorize is optional (RFC 9449 §10 / FAPI 2.0 / HAIP
   //    1.0); when omitted, the token endpoint still requires DPoP. An anonymous (guest) session is
   //    never an identity.
+  const target = resolveEndUserCredentialTarget(input.scope);
   if (
     input.responseType !== 'code' ||
     (input.responseMode !== undefined && input.responseMode !== 'query') ||
     input.codeChallengeMethod !== 'S256' ||
     !input.codeChallenge ||
     input.resource !== input.issuer ||
-    input.scope.split(' ').filter(Boolean).join(' ') !== IDENTITY_CREDENTIAL_SCOPE
+    !target
   ) {
     return walletError(c, input, 'invalid_request', 'This authorization request is not valid');
   }
@@ -377,7 +401,7 @@ export async function handleEndUserCredentialAuthorize(
       requestId: input.requestId,
       payload: {
         consent_id: confirmed.consent_id,
-        configuration_id: IDENTITY_CREDENTIAL_CONFIGURATION_ID,
+        configuration_id: target.configurationId,
         claim_names: prepared.includedClaims,
         policy_revision: prepared.policyRevision,
         claims_digest_key_generation: prepared.claimsDigestKeyGeneration,
@@ -399,7 +423,7 @@ export async function handleEndUserCredentialAuthorize(
       maxCodesPerUser: typeof maxCodes === 'number' ? maxCodes : undefined,
       redirectUri: input.redirectUri,
       userId: input.userId,
-      scope: IDENTITY_CREDENTIAL_SCOPE,
+      scope: target.scope,
       codeChallenge: input.codeChallenge,
       codeChallengeMethod: 'S256',
       state: input.state,

@@ -13,7 +13,10 @@ import type { DatabaseAdapter } from '../db/adapter';
 import type { CanonicalRuntimeValueResolver } from '../repositories/identity/canonical-runtime-user-projection';
 import { readAccountAuthenticationState } from '../services/session-revocation-store';
 import { resolveSubjectRolesAndGroups, roleAssignmentHolds } from '../services/tenant-rbac';
-import { IDENTITY_CREDENTIAL_CONFIGURATION_ID } from './credential-issuance-settings';
+import {
+  IDENTITY_CREDENTIAL_CONFIGURATION_ID,
+  MDL_CREDENTIAL_CONFIGURATION_ID_SETTING,
+} from './credential-issuance-settings';
 import {
   END_USER_ISSUANCE_DEFAULT_KEY_STORAGE,
   loadEndUserIssuanceSetting,
@@ -112,7 +115,10 @@ export function resolveRequiredKeyStorage(
   configuration: { id: string; haipKeyAttestation: { requiredKeyStorage: KeyStorageLevel } },
   tenantSetting?: { minimumKeyStorage?: unknown } | null
 ): KeyStorageLevel {
-  if (configuration.id !== IDENTITY_CREDENTIAL_CONFIGURATION_ID) {
+  if (
+    configuration.id !== IDENTITY_CREDENTIAL_CONFIGURATION_ID &&
+    configuration.id !== MDL_CREDENTIAL_CONFIGURATION_ID_SETTING
+  ) {
     return configuration.haipKeyAttestation.requiredKeyStorage;
   }
   const level = tenantSetting?.minimumKeyStorage;

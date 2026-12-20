@@ -23,6 +23,8 @@ import {
 
 export const ADMIN_CREDENTIAL_SCOPE = 'authrim_admin_credential' as const;
 export const IDENTITY_CREDENTIAL_SCOPE = 'authrim_identity_credential' as const;
+export const MDL_CREDENTIAL_CONFIGURATION_ID = 'org.iso.18013.5.1.mDL' as const;
+export const MDL_CREDENTIAL_SCOPE = 'authrim_mdl_credential' as const;
 
 /** What an authorization code (and the token made from it) is for. */
 export type WalletGrantPurpose = 'admin_credential' | 'end_user_identity_credential';
@@ -30,7 +32,10 @@ export type WalletGrantPurpose = 'admin_credential' | 'end_user_identity_credent
 export type WalletGrantSubjectType = 'admin_user' | 'end_user';
 
 export interface WalletGrantCombination {
-  scope: typeof ADMIN_CREDENTIAL_SCOPE | typeof IDENTITY_CREDENTIAL_SCOPE;
+  scope:
+    | typeof ADMIN_CREDENTIAL_SCOPE
+    | typeof IDENTITY_CREDENTIAL_SCOPE
+    | typeof MDL_CREDENTIAL_SCOPE;
   subjectType: WalletGrantSubjectType;
   purpose: WalletGrantPurpose;
   configurationId: string;
@@ -49,6 +54,12 @@ export const ALL_WALLET_GRANTS: readonly WalletGrantCombination[] = Object.freez
     subjectType: 'end_user',
     purpose: 'end_user_identity_credential',
     configurationId: IDENTITY_CREDENTIAL_CONFIGURATION_ID,
+  } as const),
+  Object.freeze({
+    scope: MDL_CREDENTIAL_SCOPE,
+    subjectType: 'end_user',
+    purpose: 'end_user_identity_credential',
+    configurationId: MDL_CREDENTIAL_CONFIGURATION_ID,
   } as const),
 ]);
 
@@ -111,7 +122,9 @@ export function walletGrantForScope(
 export function walletScopesAreExclusive(scope: string | readonly string[] | undefined): boolean {
   const joined = typeof scope === 'string' || scope === undefined ? scope : scope.join(' ');
   const scopes = parseScopeList(joined);
-  if (!scopes.includes(IDENTITY_CREDENTIAL_SCOPE)) return true;
+  if (!scopes.includes(IDENTITY_CREDENTIAL_SCOPE) && !scopes.includes(MDL_CREDENTIAL_SCOPE)) {
+    return true;
+  }
   return scopes.length === 1;
 }
 

@@ -1,0 +1,262 @@
+import { describe, it, expect } from 'vitest';
+import { exportJWK, generateKeyPair } from 'jose';
+import {
+  CborTag,
+  cborDecode,
+  cborEncode,
+  cborMapGet,
+  COSE_ALG_ES256,
+  COSE_HEADER_ALG,
+  bytesToBase64Url,
+  coseKeyToJwk,
+  createCoseSign1,
+  jwkToCoseKey,
+  createMdocIssuerSigned,
+  mdocFullDate,
+  buildOpenID4VPSessionTranscript,
+  verifyMdocDeviceResponse,
+} from '../index';
+import { buildCertificate, buildEmptyCrl, parseCertificate } from '../../x509-certificate';
+
+async function generateEs256Pair() {
+  const { publicKey, privateKey } = await generateKeyPair('ES256', { extractable: true });
+  const publicJwk = await exportJWK(publicKey);
+  return { publicKey, privateKey, publicJwk };
+}
+
+async function signEs256Raw(privateKey: CryptoKey, data: Uint8Array): Promise<Uint8Array> {
+  const sig = await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, privateKey, data);
+  return new Uint8Array(sig);
+}
+
+describe('CBOR + COSE + ISO 18013-5 mso_mdoc', () => {
+  it('round-trips CBOR primitives, negative keys, tags, and byte strings', () => {
+    const map = new Map<unknown, unknown>([
+      [1, 2],
+      [-1, 1],
+      [-2, new Uint8Array([1, 2, 3, 4])],
+      ['date', new CborTag(1004, '1990-05-15')],
+      ['embedded', new CborTag(24, cborEncode({ ok: true, count: 42, nothing: null }))],
+    ]);
+    const encoded = cborEncode(map);
+    const decoded = cborDecode(encoded) as Map<unknown, unknown>;
+    expect(decoded.get(1)).toBe(2);
+    expect(decoded.get(-1)).toBe(1);
+    expect(decoded.get(-2)).toEqual(new Uint8Array([1, 2, 3, 4]));
+    const dateTag = decoded.get('date') as CborTag;
+    expect(dateTag.tag).toBe(1004);
+    expect(dateTag.value).toBe('1990-05-15');
+    const embeddedTag = decoded.get('embedded') as CborTag;
+    expect(embeddedTag.tag).toBe(24);
+    const inner = cborDecode(embeddedTag.value as Uint8Array) as Map<unknown, unknown>;
+    expect(inner.get('ok')).toBe(true);
+    expect(inner.get('count')).toBe(42);
+    expect(inner.get('nothing')).toBeNull();
+  });
+
+  it('converts EC P-256 JWK to COSE_Key and back', async () => {
+    const { publicJwk } = await generateEs256Pair();
+    const coseKey = jwkToCoseKey(publicJwk);
+    const roundTripped = coseKeyToJwk(coseKey);
+    expect(roundTripped.kty).toBe('EC');
+    expect(roundTripped.crv).toBe('P-256');
+    expect(roundTripped.x).toBe(publicJwk.x);
+    expect(roundTripped.y).toBe(publicJwk.y);
+  });
+
+  it('issues an mso_mdoc and verifies a selectively-disclosed DeviceResponse with OpenID4VPHandover', async () => {
+    const issuer = await generateEs256Pair();
+    const holder = await generateEs256Pair();
+
+    const now = new Date('2026-12-20T00:00:00Z');
+    const validUntil = new Date('2027-12-20T00:00:00Z');
+
+    const issuerCertDer = await buildCertificate(
+      {
+        subject: { commonName: 'haip.authrim.com' },
+        issuer: { commonName: 'haip.authrim.com' },
+        subjectPublicKey: issuer.publicJwk,
+        issuerPublicKey: issuer.publicJwk,
+        isCA: false,
+        dnsNames: ['haip.authrim.com'],
+        notBefore: new Date(now.getTime() - 60_000),
+        notAfter: validUntil,
+      },
+      (tbs) => signEs256Raw(issuer.privateKey, tbs)
+    );
+
+    const issued = await createMdocIssuerSigned({
+      docType: 'org.iso.18013.5.1.mDL',
+      namespaces: {
+        'org.iso.18013.5.1': {
+          family_name: 'Dupont',
+          given_name: 'Jean',
+          birth_date: mdocFullDate('1980-05-23'),
+          document_number: 'DL-123456',
+        },
+      },
+      devicePublicJwk: holder.publicJwk,
+      issuerCertChainDer: [issuerCertDer],
+      signedAt: now,
+      validFrom: now,
+      validUntil,
+      status: {
+        status_list: {
+          idx: 7,
+          uri: 'https://haip.authrim.com/vci/status-list/list-1',
+        },
+      },
+      signSigStructure: (data) => signEs256Raw(issuer.privateKey, data),
+    });
+
+    // Wallet selectively discloses only family_name + given_name
+    const decodedIssuerSigned = cborDecode(issued.issuerSignedBytes);
+    const nsMap = cborMapGet(decodedIssuerSigned, 'nameSpaces') as Map<string, CborTag[]>;
+    const allItems = nsMap.get('org.iso.18013.5.1')!;
+    expect(allItems).toHaveLength(4);
+    const disclosedItems = allItems.filter((tagged) => {
+      const item = cborDecode(tagged.value as Uint8Array);
+      const id = cborMapGet(item, 'elementIdentifier');
+      return id === 'family_name' || id === 'given_name';
+    });
+    expect(disclosedItems).toHaveLength(2);
+
+    const handover = {
+      clientId: 'x509_hash:test-verifier',
+      nonce: 'nonce-1234567890abcdef',
+      jwkThumbprintBytes: new Uint8Array(32).fill(0x42),
+      responseUri: 'https://haip.authrim.com/vp/response/req-1',
+    };
+    const sessionTranscript = await buildOpenID4VPSessionTranscript(handover);
+    const deviceNameSpacesBytes = new CborTag(24, cborEncode(new Map()));
+    const deviceAuthBytes = cborEncode(
+      new CborTag(
+        24,
+        cborEncode([
+          'DeviceAuthentication',
+          sessionTranscript,
+          'org.iso.18013.5.1.mDL',
+          deviceNameSpacesBytes,
+        ])
+      )
+    );
+    const deviceSignature = await createCoseSign1({
+      protectedHeaders: new Map([[COSE_HEADER_ALG, COSE_ALG_ES256]]),
+      payload: null,
+      detachedPayload: deviceAuthBytes,
+      sign: (data) => signEs256Raw(holder.privateKey, data),
+    });
+
+    const deviceResponse = {
+      version: '1.0',
+      documents: [
+        {
+          docType: 'org.iso.18013.5.1.mDL',
+          issuerSigned: {
+            nameSpaces: { 'org.iso.18013.5.1': disclosedItems },
+            issuerAuth: cborMapGet(decodedIssuerSigned, 'issuerAuth'),
+          },
+          deviceSigned: {
+            nameSpaces: deviceNameSpacesBytes,
+            deviceAuth: { deviceSignature },
+          },
+        },
+      ],
+      status: 0,
+    };
+    const vpToken = bytesToBase64Url(cborEncode(deviceResponse));
+
+    // Happy path verification
+    const result = await verifyMdocDeviceResponse(vpToken, {
+      expectedDocType: 'org.iso.18013.5.1.mDL',
+      handover,
+      now: new Date('2026-12-20T01:00:00Z'),
+    });
+    expect(result.valid).toBe(true);
+    expect(result.document?.docType).toBe('org.iso.18013.5.1.mDL');
+    expect(result.document?.claims).toEqual({ family_name: 'Dupont', given_name: 'Jean' });
+    expect(result.document?.statusList).toEqual({
+      idx: 7,
+      uri: 'https://haip.authrim.com/vci/status-list/list-1',
+    });
+
+    // Wrong nonce in handover -> deviceSignature fails
+    const badNonce = await verifyMdocDeviceResponse(vpToken, {
+      expectedDocType: 'org.iso.18013.5.1.mDL',
+      handover: { ...handover, nonce: 'wrong-nonce' },
+      now: new Date('2026-12-20T01:00:00Z'),
+    });
+    expect(badNonce.valid).toBe(false);
+    expect(badNonce.error).toContain('deviceSignature');
+
+    // Expired credential -> fails
+    const expired = await verifyMdocDeviceResponse(vpToken, {
+      expectedDocType: 'org.iso.18013.5.1.mDL',
+      handover,
+      now: new Date('2028-01-01T00:00:00Z'),
+    });
+    expect(expired.valid).toBe(false);
+    expect(expired.error).toContain('expired');
+
+    // Untrusted x5chain -> fails
+    const untrusted = await verifyMdocDeviceResponse(vpToken, {
+      expectedDocType: 'org.iso.18013.5.1.mDL',
+      handover,
+      now: new Date('2026-12-20T01:00:00Z'),
+      verifyIssuerChain: async () => false,
+    });
+    expect(untrusted.valid).toBe(false);
+  });
+
+  it('embeds CRL Distribution Point on leaf certificates and builds an empty X.509 v2 CRL', async () => {
+    const ca = await generateEs256Pair();
+    const leaf = await generateEs256Pair();
+    const now = new Date('2026-12-20T00:00:00Z');
+    const nextWeek = new Date('2026-12-27T00:00:00Z');
+
+    const caCert = await buildCertificate(
+      {
+        subject: { commonName: 'Test Issuing CA', organization: 'Authrim' },
+        issuer: { commonName: 'Test Root CA', organization: 'Authrim' },
+        subjectPublicKey: ca.publicJwk,
+        issuerPublicKey: ca.publicJwk,
+        isCA: true,
+        pathLength: 0,
+        notBefore: now,
+        notAfter: nextWeek,
+      },
+      (tbs) => signEs256Raw(ca.privateKey, tbs)
+    );
+    const parsedCa = parseCertificate(caCert);
+
+    const leafCert = await buildCertificate(
+      {
+        subject: { commonName: 'haip.authrim.com' },
+        issuerNameDer: parsedCa.subjectName,
+        subjectPublicKey: leaf.publicJwk,
+        issuerPublicKey: ca.publicJwk,
+        isCA: false,
+        dnsNames: ['haip.authrim.com'],
+        crlDistributionPointUri: 'https://haip.authrim.com/vci/crl',
+        notBefore: now,
+        notAfter: nextWeek,
+      },
+      (tbs) => signEs256Raw(ca.privateKey, tbs)
+    );
+    const parsedLeaf = parseCertificate(leafCert);
+    expect(parsedLeaf.hasCrlDistributionPoints).toBe(true);
+
+    const crlDer = await buildEmptyCrl(
+      {
+        issuerNameDer: parsedCa.subjectName,
+        issuerPublicKey: ca.publicJwk,
+        issuerKeyIdentifier: parsedCa.subjectKeyIdentifier,
+        thisUpdate: now,
+        nextUpdate: nextWeek,
+      },
+      (tbs) => signEs256Raw(ca.privateKey, tbs)
+    );
+    expect(crlDer[0]).toBe(0x30); // ASN.1 SEQUENCE
+    expect(crlDer.length).toBeGreaterThan(100);
+  });
+});

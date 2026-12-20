@@ -456,6 +456,7 @@ export {
 // Phase 9: VC (Verifiable Credentials)
 export * from './vc/haip-policy';
 export * from './vc/sd-jwt-vc';
+export * from './vc/mdoc';
 export * from './vc/x509-certificate';
 export * from './vc/wallet-attestation';
 export * from './vc/wallet-allowlist';

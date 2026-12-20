@@ -36,6 +36,16 @@ import { readRequestJsonWithLimit } from '../utils/body-limits';
 import { createLogger } from '../utils/logger';
 import { base64ToBytes, parseCertificate, validateVcSigningChain } from '../vc/x509-certificate';
 import {
+  COSE_ALG_ES256,
+  COSE_HEADER_ALG,
+  COSE_HEADER_X5CHAIN,
+  CborTag,
+  base64UrlToBytes,
+  bytesToBase64Url,
+  cborEncode,
+  createCoseSign1,
+} from '../vc/mdoc';
+import {
   keyManagerTenantBackupSnapshotIsEmpty,
   keyManagerTenantBackupSnapshotsEqual,
   normalizeKeyManagerTenantBackupSnapshot,
@@ -222,6 +232,8 @@ export interface VcSigningCertificateState {
   caSha256: string | null;
   /** The earliest `notAfter` of the stored chain (epoch milliseconds), or null. */
   chainNotAfter: number | null;
+  /** Whether the stored leaf certificate includes a CRL Distribution Points extension. */
+  leafHasCrlDistributionPoints?: boolean;
 }
 
 /** Options of the two VC signing RPCs. */
@@ -392,7 +404,7 @@ const HAIP_LOGIN_METADATA_KEYS = new Set([
   'vp_formats_supported',
 ]);
 
-/** One `dc+sd-jwt` credential query for one VCT, optionally limited to authority key identifiers. */
+/** One `dc+sd-jwt` or `mso_mdoc` credential query, optionally limited to authority key identifiers. */
 function isHaipLoginDcqlQuery(value: unknown): boolean {
   if (typeof value !== 'object' || value === null) return false;
   const query = value as { credentials?: unknown };
@@ -402,14 +414,19 @@ function isHaipLoginDcqlQuery(value: unknown): boolean {
   if (typeof credential !== 'object' || credential === null) return false;
   const allowed = new Set(['id', 'format', 'meta', 'claims', 'trusted_authorities']);
   if (!Object.keys(credential).every((key) => allowed.has(key))) return false;
-  const meta = credential.meta as { vct_values?: unknown } | undefined;
+  const meta = credential.meta as { vct_values?: unknown; doctype_value?: unknown } | undefined;
   const authorities = credential.trusted_authorities;
+  const formatValid =
+    (credential.format === 'dc+sd-jwt' &&
+      Array.isArray(meta?.vct_values) &&
+      meta.vct_values.length === 1 &&
+      typeof meta.vct_values[0] === 'string') ||
+    (credential.format === 'mso_mdoc' &&
+      typeof meta?.doctype_value === 'string' &&
+      meta.doctype_value.length > 0);
   return (
     typeof credential.id === 'string' &&
-    credential.format === 'dc+sd-jwt' &&
-    Array.isArray(meta?.vct_values) &&
-    meta.vct_values.length === 1 &&
-    typeof meta.vct_values[0] === 'string' &&
+    formatValid &&
     (authorities === undefined ||
       (Array.isArray(authorities) &&
         authorities.length === 1 &&
@@ -1678,6 +1695,169 @@ export class KeyManager extends DurableObject<Env> {
   }
 
   /**
+   * Sign an ISO/IEC 18013-5 MobileSecurityObject (Tag 24 CBOR bytes, base64url-encoded) as a
+   * COSE_Sign1 (`issuerAuth`) using the active VC ES256 key and its X.509 `x5chain` certificate.
+   * Private key material never leaves KeyManager.
+   */
+  async signMdocIssuerRpc(
+    input: { msoBytesBase64Url: string; iss: string; exp?: number },
+    options?: VcSigningOptions
+  ): Promise<{ issuerAuthBase64Url: string; kid: string }> {
+    const outcome = await runSamlDrCoveredOperation(
+      this.env,
+      undefined,
+      async (): Promise<{ issuerAuthBase64Url: string; kid: string } | Refusal> => {
+        const parsed = parseVcSigningOptions(options);
+        if (!parsed) return { refused: 'invalid_vc_signing_options' };
+        const requireX5c = parsed.requireX5c === true;
+        if (
+          !input ||
+          typeof input.msoBytesBase64Url !== 'string' ||
+          input.msoBytesBase64Url.length === 0 ||
+          input.msoBytesBase64Url.length > 96 * 1024 ||
+          typeof input.iss !== 'string' ||
+          input.iss.trim().length === 0 ||
+          input.iss.length > 2048
+        ) {
+          return { refused: 'invalid_mdoc_issuer_signing_input' };
+        }
+        let msoBytes: Uint8Array;
+        try {
+          msoBytes = base64UrlToBytes(input.msoBytesBase64Url);
+        } catch {
+          return { refused: 'invalid_mdoc_issuer_signing_input' };
+        }
+        // Must start with CBOR Tag 24 (0xd8 0x18) per ISO/IEC 18013-5 §9.1.2.4
+        if (msoBytes.length < 4 || msoBytes[0] !== 0xd8 || msoBytes[1] !== 0x18) {
+          return { refused: 'invalid_mdoc_issuer_signing_input' };
+        }
+        await this.#initializeState();
+        const activeKey = await ensureVcKeyOrRefusal(() => this.#ensureActiveVcES256Key());
+        if (!activeKey) return { refused: 'vc_issuer_key_retention_cap_reached' };
+        const payloadForX5c: JWTPayload = {
+          iss: input.iss.trim(),
+          ...(typeof input.exp === 'number' ? { exp: input.exp } : {}),
+        };
+        const x5c = x5cHeader(
+          activeKey,
+          Date.now(),
+          payloadForX5c,
+          trustedIssuingCaFingerprints(this.env.VC_X5C_ISSUING_CA_SHA256)
+        );
+        if (requireX5c && !x5c) return { refused: 'x5c_required' };
+        const privateKey = await importPKCS8(activeKey.privatePEM, 'ES256');
+        const unprotectedHeaders = new Map<number, unknown>();
+        if (x5c?.x5c && x5c.x5c.length > 0) {
+          const derChain = x5c.x5c.map((b64) => base64ToBytes(b64));
+          unprotectedHeaders.set(
+            COSE_HEADER_X5CHAIN,
+            derChain.length === 1 ? derChain[0] : derChain
+          );
+        }
+        const issuerAuth = await createCoseSign1({
+          protectedHeaders: new Map<number, unknown>([[COSE_HEADER_ALG, COSE_ALG_ES256]]),
+          unprotectedHeaders,
+          payload: msoBytes,
+          sign: async (sigStructure) => {
+            const sig = await crypto.subtle.sign(
+              { name: 'ECDSA', hash: 'SHA-256' },
+              privateKey,
+              sigStructure
+            );
+            return new Uint8Array(sig);
+          },
+        });
+        return {
+          issuerAuthBase64Url: bytesToBase64Url(cborEncode(issuerAuth)),
+          kid: activeKey.kid,
+        };
+      }
+    );
+    if ('refused' in outcome) throw new Error(outcome.refused);
+    return outcome;
+  }
+
+  /**
+   * Sign an IETF Token Status List CWT (`application/statuslist+cwt`, draft-ietf-oauth-status-list §5.2)
+   * using the active VC ES256 key and its X.509 `x5chain` certificate.
+   */
+  async signStatusListCwtRpc(
+    input: { payloadBase64Url: string; iss: string; exp?: number },
+    options?: VcSigningOptions
+  ): Promise<{ cwtBase64Url: string; kid: string }> {
+    const outcome = await runSamlDrCoveredOperation(
+      this.env,
+      undefined,
+      async (): Promise<{ cwtBase64Url: string; kid: string } | Refusal> => {
+        const parsed = parseVcSigningOptions(options);
+        if (!parsed) return { refused: 'invalid_vc_signing_options' };
+        const requireX5c = parsed.requireX5c === true;
+        if (
+          !input ||
+          typeof input.payloadBase64Url !== 'string' ||
+          input.payloadBase64Url.length === 0 ||
+          input.payloadBase64Url.length > 128 * 1024 ||
+          typeof input.iss !== 'string' ||
+          input.iss.trim().length === 0 ||
+          input.iss.length > 2048
+        ) {
+          return { refused: 'invalid_status_list_cwt_signing_input' };
+        }
+        let payloadBytes: Uint8Array;
+        try {
+          payloadBytes = base64UrlToBytes(input.payloadBase64Url);
+        } catch {
+          return { refused: 'invalid_status_list_cwt_signing_input' };
+        }
+        await this.#initializeState();
+        const activeKey = await ensureVcKeyOrRefusal(() => this.#ensureActiveVcES256Key());
+        if (!activeKey) return { refused: 'vc_issuer_key_retention_cap_reached' };
+        const payloadForX5c: JWTPayload = {
+          iss: input.iss.trim(),
+          ...(typeof input.exp === 'number' ? { exp: input.exp } : {}),
+        };
+        const x5c = x5cHeader(
+          activeKey,
+          Date.now(),
+          payloadForX5c,
+          trustedIssuingCaFingerprints(this.env.VC_X5C_ISSUING_CA_SHA256)
+        );
+        if (requireX5c && !x5c) return { refused: 'x5c_required' };
+        const privateKey = await importPKCS8(activeKey.privatePEM, 'ES256');
+        // ISO/IEC 18013-5 §12.3.6.3 requires x5chain (label 33) in the protected header.
+        // RFC 9596 header label 16 (`typ`) = 'application/statuslist+cwt'.
+        const protectedHeaders = new Map<number, unknown>([
+          [COSE_HEADER_ALG, COSE_ALG_ES256],
+          [16, 'application/statuslist+cwt'],
+        ]);
+        if (x5c?.x5c && x5c.x5c.length > 0) {
+          const derChain = x5c.x5c.map((b64) => base64ToBytes(b64));
+          protectedHeaders.set(COSE_HEADER_X5CHAIN, derChain.length === 1 ? derChain[0] : derChain);
+        }
+        const coseSign1 = await createCoseSign1({
+          protectedHeaders,
+          unprotectedHeaders: new Map<number, unknown>(),
+          payload: payloadBytes,
+          sign: async (sigStructure) => {
+            const sig = await crypto.subtle.sign(
+              { name: 'ECDSA', hash: 'SHA-256' },
+              privateKey,
+              sigStructure
+            );
+            return new Uint8Array(sig);
+          },
+        });
+        return {
+          cwtBase64Url: bytesToBase64Url(cborEncode(new CborTag(18, coseSign1))),
+          kid: activeKey.kid,
+        };
+      }
+    );
+    if ('refused' in outcome) throw new Error(outcome.refused);
+    return outcome;
+  }
+
+  /**
    * Sign the request object of an administrator presentation (OpenID4VP 1.0, signed request with
    * the `decentralized_identifier` Client Identifier Prefix). Only that one fixed shape is
    * accepted, and the `kid` is the DID URL under which the DID document publishes the key.
@@ -2069,12 +2249,24 @@ export class KeyManager extends DurableObject<Env> {
         const key = await ensureVcKeyOrRefusal(() => this.#ensureActiveVcES256Key());
         if (!key) return { refused: 'vc_issuer_key_retention_cap_reached' };
         const jwk = key.publicJWK;
+        let leafHasCrlDistributionPoints = false;
+        const leafBase64 = key.certificateChain?.[0];
+        if (leafBase64) {
+          try {
+            leafHasCrlDistributionPoints = parseCertificate(
+              base64ToBytes(leafBase64)
+            ).hasCrlDistributionPoints;
+          } catch {
+            leafHasCrlDistributionPoints = false;
+          }
+        }
         return {
           kid: key.kid,
           publicJWK: { kty: 'EC', crv: 'P-256', x: jwk.x, y: jwk.y },
           issuerHost: key.certificateIssuerHost ?? null,
           caSha256: key.certificateCaSha256 ?? null,
           chainNotAfter: key.certificateNotAfter ?? null,
+          leafHasCrlDistributionPoints,
         };
       }
     );
