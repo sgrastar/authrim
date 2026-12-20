@@ -106,6 +106,9 @@ export function extractRequestedMdocClaims(
   if (!cred || typeof cred !== 'object') {
     return { ok: false, error: 'Malformed mso_mdoc DCQL credential query' };
   }
+  if (typeof cred.id !== 'string' || cred.id.length === 0) {
+    return { ok: false, error: 'mso_mdoc DCQL credential query requires a non-empty id' };
+  }
   if (typeof cred.meta?.doctype_value !== 'string' || cred.meta.doctype_value.length === 0) {
     return { ok: false, error: 'mso_mdoc DCQL credential query requires meta.doctype_value' };
   }
@@ -194,6 +197,9 @@ export function extractRequestedMdocClaims(
       (elemNamespaces.get(c.elementIdentifier)?.size ?? 0) > 1
         ? `${c.namespace}.${c.elementIdentifier}`
         : c.elementIdentifier;
+    if (!/^[A-Za-z0-9_.:-]{1,128}$/u.test(flatKey)) {
+      return { ok: false, error: 'Unsupported mso_mdoc DCQL claim name characters or length' };
+    }
     if (flattenedKeys.has(flatKey)) {
       return { ok: false, error: 'Ambiguous mso_mdoc DCQL claim names after namespace flattening' };
     }

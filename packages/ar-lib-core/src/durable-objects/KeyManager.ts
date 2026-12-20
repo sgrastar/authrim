@@ -479,6 +479,7 @@ function isHaipLoginDcqlQuery(value: unknown): boolean {
       if (seenPairs.has(pairKey)) continue;
       seenPairs.add(pairKey);
       const flatKey = (elemNamespaces.get(elem)?.size ?? 0) > 1 ? `${ns}.${elem}` : elem;
+      if (!/^[A-Za-z0-9_.:-]{1,128}$/u.test(flatKey)) return false;
       if (flattenedKeys.has(flatKey)) return false;
       flattenedKeys.add(flatKey);
     }
@@ -510,6 +511,7 @@ function isHaipLoginDcqlQuery(value: unknown): boolean {
       meta.doctype_value.length > 0);
   return (
     typeof credential.id === 'string' &&
+    credential.id.length > 0 &&
     formatValid &&
     (authorities === undefined ||
       (Array.isArray(authorities) &&

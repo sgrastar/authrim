@@ -640,34 +640,35 @@ async function verifyMdocPresentation(
         ...leaf.dnsNames.map((d) => d.toLowerCase()),
         ...leaf.subjectCommonNames.map((cn) => cn.toLowerCase()),
       ]);
-      const top = certs[certs.length - 1]!;
       const matchedAnchors = new Set<string>();
 
-      // Collect ALL valid anchor matches (independent of anchor configuration order) so
-      // rotated status-list signers with different chain depths still match the same anchor.
-      for (const { cert: anchor, fingerprint } of pinnedAnchorCerts) {
-        if (now < anchor.notBefore || now > anchor.notAfter) continue;
-        if (bytesEqual(top.der, anchor.der)) {
-          matchedAnchors.add(fingerprint);
-          continue;
+      // Collect ALL valid anchor matches at any position in the validated chain (so e.g.
+      // `[DS, issuingCA, rootCA]` still matches a pinned `issuingCA` at index 1).
+      for (let k = 0; k < certs.length; k++) {
+        const certAtK = certs[k]!;
+        for (const { cert: anchor, fingerprint } of pinnedAnchorCerts) {
+          if (now < anchor.notBefore || now > anchor.notAfter) continue;
+          if (bytesEqual(certAtK.der, anchor.der)) {
+            matchedAnchors.add(fingerprint);
+            continue;
+          }
+          if (
+            anchor.isCA &&
+            anchor.keyCertSign &&
+            bytesEqual(certAtK.issuerName, anchor.subjectName) &&
+            (anchor.pathLength === undefined || k <= anchor.pathLength) &&
+            (await verifyCertificateSignature(certAtK, anchor.publicPoint))
+          ) {
+            matchedAnchors.add(fingerprint);
+          }
         }
-        if (
-          anchor.isCA &&
-          anchor.keyCertSign &&
-          bytesEqual(top.issuerName, anchor.subjectName) &&
-          (anchor.pathLength === undefined || certs.length - 1 <= anchor.pathLength) &&
-          (await verifyCertificateSignature(top, anchor.publicPoint))
-        ) {
-          matchedAnchors.add(fingerprint);
-        }
-      }
-
-      // Local CA rollover support: if `VC_X5C_ISSUING_CA_SHA256` pins the chain's top CA
-      // certificate (chain includes leaf + CA), trust that pinned CA fingerprint.
-      if (localCaFingerprints && certs.length >= 2 && top.isCA && top.keyCertSign) {
-        const topFp = await sha256Hex(top.der);
-        if (localCaFingerprints.has(topFp)) {
-          matchedAnchors.add(topFp);
+        // Local CA rollover support: if `VC_X5C_ISSUING_CA_SHA256` pins a CA cert in the chain
+        // (`k >= 1`), trust that pinned CA fingerprint.
+        if (localCaFingerprints && k >= 1 && certAtK.isCA && certAtK.keyCertSign) {
+          const caFp = await sha256Hex(certAtK.der);
+          if (localCaFingerprints.has(caFp)) {
+            matchedAnchors.add(caFp);
+          }
         }
       }
 
