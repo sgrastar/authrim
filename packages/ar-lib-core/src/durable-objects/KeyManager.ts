@@ -419,31 +419,47 @@ function isHaipLoginDcqlQuery(value: unknown): boolean {
   const claims = credential.claims;
   const claimSets = credential.claim_sets;
   if (claims !== undefined && !Array.isArray(claims)) return false;
-  if (credential.format === 'mso_mdoc' && Array.isArray(claims)) {
-    const validMdocClaims = claims.every((c) => {
+  const isPermittedDcqlScalar = (v: unknown): boolean =>
+    typeof v === 'string' ||
+    (typeof v === 'number' && Number.isFinite(v)) ||
+    typeof v === 'boolean';
+  const claimIds = new Set<string>();
+  if (Array.isArray(claims)) {
+    for (const c of claims) {
       if (typeof c !== 'object' || c === null) return false;
-      const path = (c as { path?: unknown }).path;
-      return (
-        Array.isArray(path) &&
-        path.length === 2 &&
-        typeof path[0] === 'string' &&
-        path[0].length > 0 &&
-        typeof path[1] === 'string' &&
-        path[1].length > 0
-      );
-    });
-    if (!validMdocClaims) return false;
+      const claimObj = c as { id?: unknown; path?: unknown; values?: unknown };
+      if (claimObj.id !== undefined) {
+        if (typeof claimObj.id !== 'string' || claimObj.id.length === 0) return false;
+        if (claimIds.has(claimObj.id)) return false;
+        claimIds.add(claimObj.id);
+      }
+      if (claimObj.values !== undefined) {
+        if (
+          !Array.isArray(claimObj.values) ||
+          claimObj.values.length === 0 ||
+          !claimObj.values.every(isPermittedDcqlScalar)
+        ) {
+          return false;
+        }
+      }
+      if (credential.format === 'mso_mdoc') {
+        if (
+          !Array.isArray(claimObj.path) ||
+          claimObj.path.length !== 2 ||
+          typeof claimObj.path[0] !== 'string' ||
+          claimObj.path[0].length === 0 ||
+          typeof claimObj.path[1] !== 'string' ||
+          claimObj.path[1].length === 0
+        ) {
+          return false;
+        }
+      }
+    }
   }
   if (claimSets !== undefined) {
     // Only mso_mdoc verifies claim_sets in verifyVPToken; reject claim_sets for other formats.
     if (credential.format !== 'mso_mdoc') return false;
     if (!Array.isArray(claims) || claims.length === 0) return false;
-    const claimIds = new Set<string>();
-    for (const c of claims) {
-      if (typeof c !== 'object' || c === null) return false;
-      const cid = (c as { id?: unknown }).id;
-      if (typeof cid === 'string' && cid.length > 0) claimIds.add(cid);
-    }
     if (
       !Array.isArray(claimSets) ||
       claimSets.length === 0 ||

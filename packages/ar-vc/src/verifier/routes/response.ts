@@ -107,6 +107,10 @@ function extractRequestedMdocClaims(
       values?: unknown[];
     }> = [];
     const claimIds = new Set<string>();
+    const isPermittedDcqlScalar = (v: unknown): boolean =>
+      typeof v === 'string' ||
+      (typeof v === 'number' && Number.isFinite(v)) ||
+      typeof v === 'boolean';
     for (const claim of cred.claims) {
       if (!claim || typeof claim !== 'object') {
         return { ok: false, error: 'Malformed DCQL claim entry for mso_mdoc' };
@@ -124,14 +128,29 @@ function extractRequestedMdocClaims(
           error: 'Malformed mso_mdoc DCQL claim path (expected [namespace, element])',
         };
       }
-      if (typeof claim.id === 'string' && claim.id.length > 0) {
+      if (claim.id !== undefined) {
+        if (typeof claim.id !== 'string' || claim.id.length === 0) {
+          return { ok: false, error: 'Malformed DCQL claim ID for mso_mdoc' };
+        }
+        if (claimIds.has(claim.id)) {
+          return { ok: false, error: 'Duplicate DCQL claim ID for mso_mdoc' };
+        }
         claimIds.add(claim.id);
+      }
+      if (claim.values !== undefined) {
+        if (
+          !Array.isArray(claim.values) ||
+          claim.values.length === 0 ||
+          !claim.values.every(isPermittedDcqlScalar)
+        ) {
+          return { ok: false, error: 'Malformed DCQL values constraint for mso_mdoc' };
+        }
       }
       claims.push({
         ...(typeof claim.id === 'string' ? { id: claim.id } : {}),
         namespace: claim.path[0],
         elementIdentifier: claim.path[1],
-        ...(Array.isArray(claim.values) ? { values: claim.values } : {}),
+        ...(claim.values !== undefined ? { values: claim.values } : {}),
       });
     }
     let claimSets: string[][] | undefined;
@@ -367,7 +386,7 @@ export async function vpResponseRoute(c: Context<{ Bindings: Env }>): Promise<Re
       ? extractRequestedMdocClaims(vpRequest.dcqlQuery)
       : { ok: true as const };
     if (!extractedMdocClaims.ok) {
-      await stub.fetch(
+      const failResponse = await stub.fetch(
         new Request('https://internal/fail', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -380,6 +399,10 @@ export async function vpResponseRoute(c: Context<{ Bindings: Env }>): Promise<Re
           }),
         })
       );
+      const failed = failResponse.ok
+        ? ((await failResponse.json()) as { failed?: boolean }).failed
+        : false;
+      if (!failed) throw new Error('vp_response_failure_transition_failed');
       reservation = undefined;
       return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_VALUE);
     }

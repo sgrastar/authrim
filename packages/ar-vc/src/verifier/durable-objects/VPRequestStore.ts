@@ -113,18 +113,21 @@ function requestFromRow(row: VPRequestRow): VPRequestState {
   };
 }
 
-function extractRequestedClaimNames(row: VPRequestRow): Set<string> {
+export function extractRequestedClaimNames(row: VPRequestRow): Set<string> {
   const names = new Set<string>();
   const add = (value: unknown): void => {
     if (typeof value === 'string' && /^[A-Za-z0-9_.:-]{1,128}$/.test(value)) names.add(value);
   };
   const dcql = parseJsonObject(row.dcql_query_json) as
     | {
-        credentials?: Array<{ claims?: Array<{ path?: unknown[] }> }>;
+        credentials?: Array<{ format?: unknown; claims?: Array<{ path?: unknown[] }> }>;
       }
     | undefined;
   for (const credential of dcql?.credentials ?? []) {
-    for (const claim of credential.claims ?? []) add(claim.path?.[0]);
+    const isMdoc = credential.format === 'mso_mdoc';
+    for (const claim of credential.claims ?? []) {
+      add(isMdoc ? claim.path?.[1] : claim.path?.[0]);
+    }
   }
   const definition = parseJsonObject(row.presentation_definition_json) as
     | {

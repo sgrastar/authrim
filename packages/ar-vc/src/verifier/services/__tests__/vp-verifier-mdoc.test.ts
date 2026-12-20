@@ -39,6 +39,7 @@ import {
 } from '@authrim/ar-lib-core';
 import type { Env } from '../../../types';
 import { verifyVPToken } from '../vp-verifier';
+import { extractRequestedClaimNames } from '../../durable-objects/VPRequestStore';
 
 async function generateEs256Pair() {
   const { publicKey, privateKey } = await generateKeyPair('ES256', { extractable: true });
@@ -307,22 +308,9 @@ describe('verifyVPToken (mso_mdoc)', () => {
     expect(recordedSql).toHaveLength(0);
   });
 
-  it('orders trusted_issuers by unique id when falling back under draft-06 without pinned anchors', async () => {
+  it('rejects unanchored mdoc under draft-06 (never trusts CN/DNS name match without cryptographic anchor)', async () => {
     const fx = await buildMdocFixture({ includeCriticalMdlEku: true });
-    const recordedSql: string[] = [];
-    const realRow: TrustedIssuerRow = {
-      id: 'ti-1',
-      tenant_id: 'tenant-1',
-      issuer_did: 'https://mdl-issuer.example.com',
-      display_name: 'mDL Issuer',
-      credential_types: JSON.stringify([fx.docType]),
-      trust_level: 'high',
-      jwks_uri: null,
-      status: 'active',
-      created_at: 1_700_000_000_000,
-      updated_at: 1_700_000_000_000,
-    };
-    const adapter = createFakeAdapter([realRow], recordedSql);
+    const adapter = createFakeAdapter([], []);
     const env = createBaseEnv(adapter, { haipPolicyVersion: 'draft-06' });
 
     const result = await verifyVPToken(env, fx.vpToken, {
@@ -333,8 +321,67 @@ describe('verifyVPToken (mso_mdoc)', () => {
       responseUri: fx.responseUri,
     });
 
-    expect(result.issuerTrusted).toBe(true);
-    expect(recordedSql.some((sql) => sql.includes('ORDER BY id ASC'))).toBe(true);
+    expect(result.verified).toBe(false);
+    expect(result.issuerTrusted).toBe(false);
+  });
+
+  it('honors VC_X5C_ISSUING_CA_SHA256 during local CA rollover and rejects unallowlisted local CA', async () => {
+    const fx = await buildMdocFixture({ includeCriticalMdlEku: true });
+    const adapter = createFakeAdapter([], []);
+    const copy = new Uint8Array(fx.iacaCertDer.byteLength);
+    copy.set(fx.iacaCertDer);
+    const iacaFp = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', copy)), (b) =>
+      b.toString(16).padStart(2, '0')
+    ).join('');
+
+    // Removed from VC_X5C_ISSUING_CA_SHA256 -> local CA rejected
+    const removedEnv = createBaseEnv(adapter, { haipPolicyVersion: 'final-1.0' });
+    removedEnv.VC_ISSUING_CA_CERTIFICATE = bytesToBase64(fx.iacaCertDer);
+    removedEnv.VC_X5C_ISSUING_CA_SHA256 = '0'.repeat(64);
+    const rejected = await verifyVPToken(removedEnv, fx.vpToken, {
+      tenantId: 'tenant-1',
+      audience: fx.clientId,
+      nonce: fx.nonce,
+      expectedDocType: fx.docType,
+      responseUri: fx.responseUri,
+    });
+    expect(rejected.verified).toBe(false);
+
+    // Included in VC_X5C_ISSUING_CA_SHA256 -> accepted
+    const allowedEnv = createBaseEnv(adapter, { haipPolicyVersion: 'final-1.0' });
+    allowedEnv.VC_ISSUING_CA_CERTIFICATE = bytesToBase64(fx.iacaCertDer);
+    allowedEnv.VC_X5C_ISSUING_CA_SHA256 = `${'0'.repeat(64)},${iacaFp}`;
+    const accepted = await verifyVPToken(allowedEnv, fx.vpToken, {
+      tenantId: 'tenant-1',
+      audience: fx.clientId,
+      nonce: fx.nonce,
+      expectedDocType: fx.docType,
+      responseUri: fx.responseUri,
+    });
+    expect(accepted.verified).toBe(true);
+    expect(accepted.haipCompliant).toBe(true);
+  });
+
+  it('extracts mdoc element names (path[1]) in VPRequestStore.extractRequestedClaimNames', () => {
+    const row = {
+      dcql_query_json: JSON.stringify({
+        credentials: [
+          {
+            id: 'mdl',
+            format: 'mso_mdoc',
+            meta: { doctype_value: 'org.iso.18013.5.1.mDL' },
+            claims: [
+              { id: 'c1', path: ['org.iso.18013.5.1', 'family_name'] },
+              { id: 'c2', path: ['org.iso.18013.5.1', 'age_over_18'] },
+            ],
+          },
+        ],
+      }),
+      presentation_definition_json: null,
+    } as Parameters<typeof extractRequestedClaimNames>[0];
+
+    const names = extractRequestedClaimNames(row);
+    expect([...names]).toEqual(['family_name', 'age_over_18']);
   });
 
   it('rejects leaf certificates with unrelated EKU, CA flag, or pathLength violation', async () => {
@@ -445,27 +492,71 @@ describe('verifyVPToken (mso_mdoc)', () => {
     expect(result.haipCompliant).toBe(false);
   });
 
-  it('propagates DB errors when loading trusted_issuers under host-based fallback', async () => {
-    const fx = await buildMdocFixture();
-    const failingAdapter = {
-      query: vi.fn(async () => {
-        throw new Error('d1_transient_error');
-      }),
-      queryOne: vi.fn(async () => {
-        throw new Error('d1_transient_error');
-      }),
-    } as unknown as DatabaseAdapter;
-    const env = createBaseEnv(failingAdapter, { haipPolicyVersion: 'draft-06' });
+  it('rejects duplicate DCQL claim IDs and malformed values constraints in haipLoginRequestShape', async () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const hash = 'A'.repeat(43);
+    const encKey = await generateEs256Pair();
+    const makePayload = (dcqlQuery: unknown) => ({
+      aud: 'https://self-issued.me/v2',
+      response_type: 'vp_token',
+      response_mode: 'direct_post.jwt',
+      client_id: `x509_hash:${hash}`,
+      response_uri: 'https://verifier.example.com/vp/response/req-1',
+      nonce: 'n'.repeat(32),
+      state: 's'.repeat(32),
+      iat: nowSec,
+      exp: nowSec + 300,
+      dcql_query: dcqlQuery,
+      client_metadata: {
+        jwks: { keys: [{ ...encKey.publicJwk, kid: 'enc-1', use: 'enc', alg: 'ECDH-ES' }] },
+        encrypted_response_enc_values_supported: ['A128GCM'],
+        vp_formats_supported: {
+          mso_mdoc: { issuerauth_alg_values: [-7], deviceauth_alg_values: [-7] },
+        },
+      },
+    });
 
-    await expect(
-      verifyVPToken(env, fx.vpToken, {
-        tenantId: 'tenant-1',
-        audience: fx.clientId,
-        nonce: fx.nonce,
-        expectedDocType: fx.docType,
-        responseUri: fx.responseUri,
-      })
-    ).rejects.toThrow('d1_transient_error');
+    // Duplicate claim IDs on two different paths -> rejected
+    expect(
+      haipLoginRequestShape(
+        makePayload({
+          credentials: [
+            {
+              id: 'mdl',
+              format: 'mso_mdoc',
+              meta: { doctype_value: 'org.iso.18013.5.1.mDL' },
+              claims: [
+                { id: 'dup', path: ['org.iso.18013.5.1', 'family_name'] },
+                { id: 'dup', path: ['org.iso.18013.5.1', 'given_name'] },
+              ],
+              claim_sets: [['dup']],
+            },
+          ],
+        }),
+        nowSec
+      )
+    ).toBeNull();
+
+    // Non-array or empty `values` -> rejected
+    for (const badValues of [true, [], [{ nested: 1 }]]) {
+      expect(
+        haipLoginRequestShape(
+          makePayload({
+            credentials: [
+              {
+                id: 'mdl',
+                format: 'mso_mdoc',
+                meta: { doctype_value: 'org.iso.18013.5.1.mDL' },
+                claims: [
+                  { id: 'c1', path: ['org.iso.18013.5.1', 'age_over_18'], values: badValues },
+                ],
+              },
+            ],
+          }),
+          nowSec
+        )
+      ).toBeNull();
+    }
   });
 
   it('validates mdoc claim_sets across KeyManager haipLoginRequestShape and verifyVPToken', async () => {

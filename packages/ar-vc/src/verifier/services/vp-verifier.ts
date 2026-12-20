@@ -515,6 +515,23 @@ function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
 /** ISO/IEC 18013-5 Table B.3 mDL Document Signer Extended Key Usage OID. */
 const OID_MDL_DOCUMENT_SIGNER_EKU = '1.0.18013.5.1.2';
 
+async function sha256Hex(bytes: Uint8Array): Promise<string> {
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  const digest = await crypto.subtle.digest('SHA-256', copy);
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+function parseTrustedCaFingerprints(raw: string | undefined): Set<string> | null {
+  if (!raw || raw.trim().length === 0) return null;
+  const set = new Set<string>();
+  for (const part of raw.split(',')) {
+    const clean = part.trim().toLowerCase();
+    if (/^[0-9a-f]{64}$/u.test(clean)) set.add(clean);
+  }
+  return set;
+}
+
 /**
  * Verify an ISO/IEC 18013-5 mso_mdoc DeviceResponse presentation.
  */
@@ -529,61 +546,44 @@ async function verifyMdocPresentation(
   const policy = getHaipPolicy(haipVersion);
   const evaluator = new HaipPolicyEvaluator(policy);
 
-  // Load pinned X.509 trust anchors first from persisted configuration sources:
+  // Load pinned X.509 trust anchors from persisted configuration sources:
   // tenant KV (`vc:mdoc:trust_anchors:<tenantId>`), global KV (`vc:mdoc:trust_anchors`),
-  // env `VC_MDOC_TRUST_ANCHORS`, and optional local issuing CA (`VC_ISSUING_CA_CERTIFICATE`).
-  const pinnedAnchorCerts: ReturnType<typeof parseCertificate>[] = [];
+  // env `VC_MDOC_TRUST_ANCHORS`, and optional local issuing CA (`VC_ISSUING_CA_CERTIFICATE`)
+  // gated by `VC_X5C_ISSUING_CA_SHA256` during rollover.
+  const pinnedAnchorCerts: Array<{
+    cert: ReturnType<typeof parseCertificate>;
+    fingerprint: string;
+  }> = [];
+  const addAnchors = async (certs: ReturnType<typeof parseCertificate>[]): Promise<void> => {
+    for (const cert of certs) {
+      pinnedAnchorCerts.push({ cert, fingerprint: await sha256Hex(cert.der) });
+    }
+  };
   if (env.AUTHRIM_CONFIG) {
     const tenantAnchors = await env.AUTHRIM_CONFIG.get(`vc:mdoc:trust_anchors:${options.tenantId}`);
-    pinnedAnchorCerts.push(...parseConfiguredMdocAnchors(tenantAnchors));
+    await addAnchors(parseConfiguredMdocAnchors(tenantAnchors));
     const globalAnchors = await env.AUTHRIM_CONFIG.get('vc:mdoc:trust_anchors');
-    pinnedAnchorCerts.push(...parseConfiguredMdocAnchors(globalAnchors));
+    await addAnchors(parseConfiguredMdocAnchors(globalAnchors));
   }
-  pinnedAnchorCerts.push(...parseConfiguredMdocAnchors(env.VC_MDOC_TRUST_ANCHORS));
-  pinnedAnchorCerts.push(...parseConfiguredMdocAnchors(env.VC_ISSUING_CA_CERTIFICATE));
+  await addAnchors(parseConfiguredMdocAnchors(env.VC_MDOC_TRUST_ANCHORS));
 
-  // Only scan trusted_issuers when host-based fallback is actually applicable
-  // (no pinned anchors AND policy does not require an anchored trust chain).
-  const trustedHosts = new Set<string>();
-  if (pinnedAnchorCerts.length === 0 && !policy.requireTrustChain) {
-    const adapter = await resolveAuthCorePersistenceAdapterFromEnv(
-      env,
-      `vc-vp-verifier:${options.tenantId}`,
-      { tenantId: options.tenantId }
-    );
-    const trustedIssuerRepo = new TrustedIssuerRepository(adapter);
-    let page = 1;
-    for (;;) {
-      const pageRes = await trustedIssuerRepo.findByTenant(options.tenantId, {
-        page,
-        limit: 100,
-        sortBy: 'id',
-        sortOrder: 'asc',
-      });
-      for (const trusted of pageRes.items) {
-        if (trusted.status !== 'active') continue;
-        const did = trusted.issuer_did.toLowerCase();
-        let host = did;
-        if (did.startsWith('https://')) {
-          try {
-            host = new URL(did).hostname.toLowerCase();
-          } catch {
-            host = did;
-          }
-        } else if (did.startsWith('did:web:')) {
-          host = did.slice('did:web:'.length).split(':')[0] ?? did;
-        }
-        trustedHosts.add(host);
-      }
-      if (!pageRes.hasNext) break;
-      page += 1;
+  const localCaFingerprints = parseTrustedCaFingerprints(env.VC_X5C_ISSUING_CA_SHA256);
+  for (const localCa of parseConfiguredMdocAnchors(env.VC_ISSUING_CA_CERTIFICATE)) {
+    const fp = await sha256Hex(localCa.der);
+    if (!localCaFingerprints || localCaFingerprints.has(fp)) {
+      pinnedAnchorCerts.push({ cert: localCa, fingerprint: fp });
     }
   }
 
   const now = new Date();
-  const evaluateMdocChain = async (
-    chainDer: Uint8Array[]
-  ): Promise<{ trusted: boolean; trustChainVerified: boolean }> => {
+  interface MdocChainEval {
+    trusted: boolean;
+    trustChainVerified: boolean;
+    anchorFingerprint?: string;
+    leafIssuerName?: Uint8Array;
+  }
+
+  const evaluateMdocChain = async (chainDer: Uint8Array[]): Promise<MdocChainEval> => {
     if (chainDer.length === 0) return { trusted: false, trustChainVerified: false };
     try {
       const certs = chainDer.map((der) => parseCertificate(der, { profile: 'mdoc' }));
@@ -622,55 +622,76 @@ async function verifyMdocPresentation(
           }
         }
       }
-      // If pinned trust anchors are configured, require cryptographic chaining to one of them.
-      if (pinnedAnchorCerts.length > 0) {
-        const top = certs[certs.length - 1]!;
-        for (const anchor of pinnedAnchorCerts) {
-          if (now < anchor.notBefore || now > anchor.notAfter) continue;
-          if (bytesEqual(top.der, anchor.der)) {
-            return { trusted: true, trustChainVerified: true };
-          }
-          if (
-            anchor.isCA &&
-            anchor.keyCertSign &&
-            bytesEqual(top.issuerName, anchor.subjectName) &&
-            (anchor.pathLength === undefined || certs.length - 1 <= anchor.pathLength) &&
-            (await verifyCertificateSignature(top, anchor.publicPoint))
-          ) {
-            return { trusted: true, trustChainVerified: true };
-          }
+
+      const top = certs[certs.length - 1]!;
+      // 1. Check explicitly configured pinned X.509 trust anchors (KV, VC_MDOC_TRUST_ANCHORS,
+      //    and allowlisted VC_ISSUING_CA_CERTIFICATE).
+      for (const { cert: anchor, fingerprint } of pinnedAnchorCerts) {
+        if (now < anchor.notBefore || now > anchor.notAfter) continue;
+        if (bytesEqual(top.der, anchor.der)) {
+          return {
+            trusted: true,
+            trustChainVerified: true,
+            anchorFingerprint: fingerprint,
+            leafIssuerName: leaf.issuerName,
+          };
         }
-        return { trusted: false, trustChainVerified: false };
-      }
-      // Without pinned anchors, match leaf host/CN against active trusted_issuers entries
-      // and reject self-signed leaves (trustChainVerified remains false).
-      if (await verifyCertificateSignature(leaf, leaf.publicPoint)) {
-        return { trusted: false, trustChainVerified: false };
-      }
-      const certHosts = new Set<string>([
-        ...leaf.dnsNames.map((d) => d.toLowerCase()),
-        ...leaf.subjectCommonNames.map((cn) => cn.toLowerCase()),
-      ]);
-      for (const host of trustedHosts) {
         if (
-          certHosts.has(host) ||
-          [...certHosts].some((entry) => entry === host || entry.startsWith(`${host} `))
+          anchor.isCA &&
+          anchor.keyCertSign &&
+          bytesEqual(top.issuerName, anchor.subjectName) &&
+          (anchor.pathLength === undefined || certs.length - 1 <= anchor.pathLength) &&
+          (await verifyCertificateSignature(top, anchor.publicPoint))
         ) {
-          return { trusted: true, trustChainVerified: false };
+          return {
+            trusted: true,
+            trustChainVerified: true,
+            anchorFingerprint: fingerprint,
+            leafIssuerName: leaf.issuerName,
+          };
         }
       }
+
+      // 2. Local CA rollover support: if `VC_X5C_ISSUING_CA_SHA256` pins the chain's top CA
+      //    certificate (chain includes leaf + CA), trust that pinned CA fingerprint.
+      if (localCaFingerprints && certs.length >= 2 && top.isCA && top.keyCertSign) {
+        const topFp = await sha256Hex(top.der);
+        if (localCaFingerprints.has(topFp)) {
+          return {
+            trusted: true,
+            trustChainVerified: true,
+            anchorFingerprint: topFp,
+            leafIssuerName: leaf.issuerName,
+          };
+        }
+      }
+
+      // Never trust unanchored mdoc certificates on CN/DNS name match alone.
       return { trusted: false, trustChainVerified: false };
     } catch {
       return { trusted: false, trustChainVerified: false };
     }
   };
-  const verifyTrustedMdocChain = async (chainDer: Uint8Array[]): Promise<boolean> => {
-    const res = await evaluateMdocChain(chainDer);
-    return policy.requireTrustChain ? res.trusted && res.trustChainVerified : res.trusted;
-  };
 
   let issuerTrusted = false;
   let trustChainVerified = false;
+  let verifiedCredentialAnchorFingerprint: string | undefined;
+  let verifiedCredentialLeafIssuerName: Uint8Array | undefined;
+
+  const verifyRotatedListSignerChain = async (chainDer: Uint8Array[]): Promise<boolean> => {
+    // Bind rotated status/identifier list signers to the exact same verified anchor AND
+    // issuing CA subject as the credential's Document Signer certificate.
+    if (!verifiedCredentialAnchorFingerprint || !verifiedCredentialLeafIssuerName) return false;
+    const res = await evaluateMdocChain(chainDer);
+    if (!res.trusted || !res.trustChainVerified || !res.anchorFingerprint || !res.leafIssuerName) {
+      return false;
+    }
+    return (
+      res.anchorFingerprint === verifiedCredentialAnchorFingerprint &&
+      bytesEqual(res.leafIssuerName, verifiedCredentialLeafIssuerName)
+    );
+  };
+
   const mdocResult = await verifyMdocDeviceResponse(vpToken, {
     expectedDocType: options.expectedDocType,
     handover: {
@@ -684,6 +705,8 @@ async function verifyMdocPresentation(
       const chainRes = await evaluateMdocChain(chainDer);
       issuerTrusted = chainRes.trusted;
       trustChainVerified = chainRes.trustChainVerified;
+      verifiedCredentialAnchorFingerprint = chainRes.anchorFingerprint;
+      verifiedCredentialLeafIssuerName = chainRes.leafIssuerName;
       if (policy.requireTrustChain && !trustChainVerified) return false;
       return policy.requireIssuerTrust ? issuerTrusted : true;
     },
@@ -760,7 +783,7 @@ async function verifyMdocPresentation(
       doc.statusList.idx,
       doc.x5chainDer[0],
       now,
-      verifyTrustedMdocChain
+      verifyRotatedListSignerChain
     );
     if (!cwtResult.valid) {
       statusValid = false;
@@ -779,7 +802,7 @@ async function verifyMdocPresentation(
       doc.identifierList.id,
       doc.x5chainDer[0],
       now,
-      verifyTrustedMdocChain
+      verifyRotatedListSignerChain
     );
     if (!idListResult.valid) {
       statusValid = false;
