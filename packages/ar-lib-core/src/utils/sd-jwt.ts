@@ -822,8 +822,17 @@ export function processNestedDisclosures(
   // Use Map for O(1) lookups if not already provided
   const disclosureMap = disclosures instanceof Map ? disclosures : buildDisclosureMap(disclosures);
 
-  // Get _sd array at this level
-  const sdHashes = Array.isArray(claims._sd) ? (claims._sd as string[]) : [];
+  // Validate and read _sd array at this level (distinguish absent from malformed)
+  let sdHashes: string[] = [];
+  if (claims._sd !== undefined) {
+    if (
+      !Array.isArray(claims._sd) ||
+      !claims._sd.every((entry): entry is string => typeof entry === 'string')
+    ) {
+      throw new Error('Malformed _sd claim: expected an array of digest strings');
+    }
+    sdHashes = claims._sd;
+  }
   const existingClaimNames = new Set(
     Object.keys(claims).filter((k) => k !== '_sd' && k !== '_sd_alg')
   );

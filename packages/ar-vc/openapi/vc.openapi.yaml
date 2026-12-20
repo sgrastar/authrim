@@ -1327,6 +1327,12 @@ components:
           enum:
             - direct_post
           default: direct_post
+        request_uri_method:
+          type: string
+          enum:
+            - get
+            - post
+          description: Optional OpenID4VP 1.0 `request_uri_method` hint for the wallet URI.
         presentation_definition:
           type: object
           description: Presentation Exchange definition requested from the wallet.
@@ -1424,6 +1430,10 @@ components:
           type: string
           format: uri
           example: https://auth.example.com/vp/request/g1:apac:3:vp_550e8400-e29b-41d4-a716-446655440000
+        openid4vp_uri:
+          type: string
+          description: OpenID4VP authorization URI for launching or QR-scanning with a wallet.
+          example: openid4vp://?client_id=client_123&request_uri=https%3A%2F%2Fauth.example.com%2Fvp%2Frequest%2Fg1%3Aapac%3A3%3Avp_550e8400-e29b-41d4-a716-446655440000
         nonce:
           type: string
           example: nonce_123

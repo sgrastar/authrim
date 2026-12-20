@@ -152,8 +152,12 @@ export async function vpAuthorizeRoute(c: Context<{ Bindings: Env }>): Promise<R
     const nonce = await generateSecureNonce(16);
     const statusToken = await generateSecureNonce(32);
 
-    // Calculate expiry
-    const expirySeconds = parseInt(c.env.VP_REQUEST_EXPIRY_SECONDS || '300', 10);
+    // Calculate expiry (signed x509_hash JARs are bounded to 600s per haipLoginRequestShape)
+    const rawExpirySeconds = parseInt(c.env.VP_REQUEST_EXPIRY_SECONDS || '300', 10);
+    const parsedExpirySeconds =
+      Number.isFinite(rawExpirySeconds) && rawExpirySeconds > 0 ? rawExpirySeconds : 300;
+    const expirySeconds =
+      clientIdScheme === 'x509_hash' ? Math.min(parsedExpirySeconds, 600) : parsedExpirySeconds;
     const now = Date.now();
     const expiresAt = now + expirySeconds * 1000;
 
@@ -219,6 +223,9 @@ export async function vpAuthorizeRoute(c: Context<{ Bindings: Env }>): Promise<R
           ? { presentation_definition: body.presentation_definition }
           : {}),
       };
+      if (!responseUri.startsWith('https://')) {
+        return createErrorResponse(c, AR_ERROR_CODES.INTERNAL_ERROR);
+      }
       if (!haipLoginRequestShape(payload, Math.floor(now / 1000))) {
         return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_VALUE);
       }
