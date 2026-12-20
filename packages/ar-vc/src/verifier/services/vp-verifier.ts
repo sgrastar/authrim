@@ -575,10 +575,12 @@ async function verifyMdocPresentation(
   await addAnchors(parseConfiguredMdocAnchors(env.VC_MDOC_TRUST_ANCHORS));
 
   const localCaFingerprints = parseTrustedCaFingerprints(env.VC_X5C_ISSUING_CA_SHA256);
-  for (const localCa of parseConfiguredMdocAnchors(env.VC_ISSUING_CA_CERTIFICATE)) {
-    const fp = await sha256Hex(localCa.der);
-    if (!localCaFingerprints || localCaFingerprints.has(fp)) {
-      pinnedAnchorCerts.push({ cert: localCa, fingerprint: fp });
+  if (localCaFingerprints) {
+    for (const localCa of parseConfiguredMdocAnchors(env.VC_ISSUING_CA_CERTIFICATE)) {
+      const fp = await sha256Hex(localCa.der);
+      if (localCaFingerprints.has(fp)) {
+        pinnedAnchorCerts.push({ cert: localCa, fingerprint: fp });
+      }
     }
   }
 

@@ -422,7 +422,7 @@ function isHaipLoginDcqlQuery(value: unknown): boolean {
   const dcqlIdPattern = /^[A-Za-z0-9_-]+$/u;
   const isPermittedDcqlScalar = (v: unknown): boolean =>
     typeof v === 'string' ||
-    (typeof v === 'number' && Number.isInteger(v)) ||
+    (typeof v === 'number' && Number.isSafeInteger(v)) ||
     typeof v === 'boolean';
   const claimIds = new Set<string>();
   let allClaimsHaveIds = true;

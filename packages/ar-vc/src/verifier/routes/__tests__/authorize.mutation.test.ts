@@ -162,7 +162,32 @@ describe('vpAuthorizeRoute: validation', () => {
 
 describe('vpAuthorizeRoute: the request', () => {
   it('rejects an empty or malformed dcql_query without storing anything', async () => {
-    for (const badDcql of [{ credentials: [] }, { credentials: {} }, { credentials: [null] }]) {
+    for (const badDcql of [
+      { credentials: [] },
+      { credentials: {} },
+      { credentials: [null] },
+      { credentials: [{}] },
+      { credentials: [{ id: 'c1', format: 'unknown_fmt' }] },
+      { credentials: [{ id: 'bad id!', format: 'dc+sd-jwt' }] },
+      { credentials: [{ id: 'pid', format: 'dc+sd-jwt', claims: {} }] },
+      { credentials: [{ id: 'pid', format: 'dc+sd-jwt', claims: [] }] },
+      {
+        credentials: [
+          {
+            id: 'mdl',
+            format: 'mso_mdoc',
+            meta: { doctype_value: 'org.iso.18013.5.1.mDL' },
+            claims: [
+              {
+                id: 'age',
+                path: ['org.iso.18013.5.1', 'age_in_years'],
+                values: [Number.MAX_SAFE_INTEGER + 2],
+              },
+            ],
+          },
+        ],
+      },
+    ]) {
       expect(await post({ ...valid, dcql_query: badDcql })).toMatchObject(
         failure(AR_ERROR_CODES.VALIDATION_INVALID_VALUE)
       );

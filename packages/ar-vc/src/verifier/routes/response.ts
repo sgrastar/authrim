@@ -100,21 +100,72 @@ export function extractRequestedMdocClaims(
   if (!cred || typeof cred !== 'object' || Array.isArray(cred)) {
     return { ok: false, error: 'Malformed DCQL credential query' };
   }
+  const dcqlIdPattern = /^[A-Za-z0-9_-]+$/u;
   if (cred.format !== 'mso_mdoc') {
+    if (cred.format !== 'dc+sd-jwt') {
+      return {
+        ok: false,
+        error: 'Unsupported DCQL credential format (expected dc+sd-jwt or mso_mdoc)',
+      };
+    }
+    if (typeof cred.id !== 'string' || !dcqlIdPattern.test(cred.id)) {
+      return {
+        ok: false,
+        error: 'dc+sd-jwt DCQL credential query requires a valid id ([A-Za-z0-9_-]+)',
+      };
+    }
+    if (cred.meta !== undefined) {
+      if (!cred.meta || typeof cred.meta !== 'object' || Array.isArray(cred.meta)) {
+        return { ok: false, error: 'Malformed dc+sd-jwt DCQL meta object' };
+      }
+      if (cred.meta.vct_values !== undefined) {
+        if (
+          !Array.isArray(cred.meta.vct_values) ||
+          cred.meta.vct_values.length === 0 ||
+          !cred.meta.vct_values.every((v) => typeof v === 'string' && v.length > 0)
+        ) {
+          return { ok: false, error: 'Malformed dc+sd-jwt DCQL meta.vct_values' };
+        }
+      }
+    }
     if (cred.claim_sets !== undefined) {
       return { ok: false, error: 'DCQL claim_sets is only supported for mso_mdoc credentials' };
     }
-    if (
-      Array.isArray(cred.claims) &&
-      cred.claims.some(
-        (cl) => cl && typeof cl === 'object' && (cl as { values?: unknown }).values !== undefined
-      )
-    ) {
-      return { ok: false, error: 'DCQL claim values is only supported for mso_mdoc credentials' };
+    if (cred.claims !== undefined) {
+      if (!Array.isArray(cred.claims) || cred.claims.length === 0) {
+        return { ok: false, error: 'Malformed or empty DCQL claims array for dc+sd-jwt' };
+      }
+      const sdJwtClaimIds = new Set<string>();
+      for (const cl of cred.claims) {
+        if (!cl || typeof cl !== 'object' || Array.isArray(cl)) {
+          return { ok: false, error: 'Malformed DCQL claim entry for dc+sd-jwt' };
+        }
+        if ((cl as { values?: unknown }).values !== undefined) {
+          return {
+            ok: false,
+            error: 'DCQL claim values is only supported for mso_mdoc credentials',
+          };
+        }
+        if (
+          !Array.isArray(cl.path) ||
+          cl.path.length === 0 ||
+          !cl.path.every((seg) => typeof seg === 'string' && seg.length > 0)
+        ) {
+          return { ok: false, error: 'Malformed dc+sd-jwt DCQL claim path' };
+        }
+        if (cl.id !== undefined) {
+          if (typeof cl.id !== 'string' || !dcqlIdPattern.test(cl.id)) {
+            return { ok: false, error: 'Malformed DCQL claim ID for dc+sd-jwt' };
+          }
+          if (sdJwtClaimIds.has(cl.id)) {
+            return { ok: false, error: 'Duplicate DCQL claim ID for dc+sd-jwt' };
+          }
+          sdJwtClaimIds.add(cl.id);
+        }
+      }
     }
     return { ok: true };
   }
-  const dcqlIdPattern = /^[A-Za-z0-9_-]+$/u;
   if (typeof cred.id !== 'string' || !dcqlIdPattern.test(cred.id)) {
     return {
       ok: false,
@@ -143,7 +194,7 @@ export function extractRequestedMdocClaims(
   let allClaimsHaveIds = true;
   const isPermittedDcqlScalar = (v: unknown): boolean =>
     typeof v === 'string' ||
-    (typeof v === 'number' && Number.isInteger(v)) ||
+    (typeof v === 'number' && Number.isSafeInteger(v)) ||
     typeof v === 'boolean';
   for (const claim of cred.claims) {
     if (!claim || typeof claim !== 'object') {

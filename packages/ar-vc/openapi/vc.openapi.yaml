@@ -1043,11 +1043,11 @@ components:
       oneOf:
         - $ref: '#/components/schemas/VPAuthorizePreRegisteredRequest'
         - $ref: '#/components/schemas/VPAuthorizeX509HashRequest'
-    VPAuthorizeDCQLQuery:
+    VPAuthorizePreRegisteredDCQLQuery:
       type: object
       description: >-
-        Digital Credentials Query Language (OpenID4VP 1.0) query. Currently supports a single
-        credential query (`credentials` maxItems: 1).
+        Digital Credentials Query Language (OpenID4VP 1.0) query for `pre-registered`
+        authorization requests. Supports a single credential query (`credentials` maxItems: 1).
       required:
         - credentials
       properties:
@@ -1057,9 +1057,84 @@ components:
           maxItems: 1
           items:
             oneOf:
-              - $ref: '#/components/schemas/VPAuthorizeSDJWTDCQLCredential'
+              - $ref: '#/components/schemas/VPAuthorizePreRegisteredSDJWTDCQLCredential'
               - $ref: '#/components/schemas/VPAuthorizeMdocDCQLCredential'
-    VPAuthorizeSDJWTDCQLCredential:
+    VPAuthorizeX509HashDCQLQuery:
+      type: object
+      description: >-
+        Digital Credentials Query Language (OpenID4VP 1.0) query for HAIP signed `x509_hash`
+        authorization requests. Supports a single credential query (`credentials` maxItems: 1).
+      required:
+        - credentials
+      properties:
+        credentials:
+          type: array
+          minItems: 1
+          maxItems: 1
+          items:
+            oneOf:
+              - $ref: '#/components/schemas/VPAuthorizeX509HashSDJWTDCQLCredential'
+              - $ref: '#/components/schemas/VPAuthorizeMdocDCQLCredential'
+    VPAuthorizePreRegisteredSDJWTDCQLCredential:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - format
+      properties:
+        id:
+          type: string
+          pattern: '^[A-Za-z0-9_-]+$'
+        format:
+          type: string
+          enum:
+            - dc+sd-jwt
+        meta:
+          type: object
+          properties:
+            vct_values:
+              type: array
+              minItems: 1
+              items:
+                type: string
+                minLength: 1
+        claims:
+          type: array
+          minItems: 1
+          items:
+            type: object
+            additionalProperties: false
+            required:
+              - path
+            properties:
+              id:
+                type: string
+                pattern: '^[A-Za-z0-9_-]+$'
+              path:
+                type: array
+                minItems: 1
+                items:
+                  type: string
+                  minLength: 1
+        trusted_authorities:
+          type: array
+          minItems: 1
+          maxItems: 1
+          description: Optional authority key identifier filter.
+          items:
+            type: object
+            required:
+              - type
+            properties:
+              type:
+                type: string
+                enum:
+                  - aki
+              values:
+                type: array
+                items:
+                  type: string
+    VPAuthorizeX509HashSDJWTDCQLCredential:
       type: object
       additionalProperties: false
       required:
@@ -1085,6 +1160,7 @@ components:
               maxItems: 1
               items:
                 type: string
+                minLength: 1
         claims:
           type: array
           minItems: 1
@@ -1102,6 +1178,7 @@ components:
                 minItems: 1
                 items:
                   type: string
+                  minLength: 1
         trusted_authorities:
           type: array
           minItems: 1
@@ -1127,6 +1204,18 @@ components:
         - id
         - format
         - meta
+      if:
+        required:
+          - claim_sets
+      then:
+        required:
+          - claims
+        properties:
+          claims:
+            items:
+              required:
+                - id
+                - path
       properties:
         id:
           type: string
@@ -1168,10 +1257,16 @@ components:
                   oneOf:
                     - type: string
                     - type: integer
+                      minimum: -9007199254740991
+                      maximum: 9007199254740991
                     - type: boolean
         claim_sets:
           type: array
           minItems: 1
+          description: >-
+            Alternative sets of claim IDs that satisfy the query. When present, `claims` is
+            required, every entry in `claims` must specify a unique `id`, and each claim set must
+            contain unique references to defined claim IDs.
           items:
             type: array
             minItems: 1
@@ -1226,7 +1321,7 @@ components:
           type: object
           description: Presentation Exchange definition requested from the wallet.
         dcql_query:
-          $ref: '#/components/schemas/VPAuthorizeDCQLQuery'
+          $ref: '#/components/schemas/VPAuthorizePreRegisteredDCQLQuery'
         user_id:
           type: string
           example: user_123
@@ -1255,7 +1350,7 @@ components:
             - post
           description: Optional OpenID4VP 1.0 `request_uri_method` hint for the wallet URI.
         dcql_query:
-          $ref: '#/components/schemas/VPAuthorizeDCQLQuery'
+          $ref: '#/components/schemas/VPAuthorizeX509HashDCQLQuery'
         user_id:
           type: string
           example: user_123

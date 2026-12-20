@@ -334,6 +334,19 @@ describe('verifyVPToken (mso_mdoc)', () => {
       b.toString(16).padStart(2, '0')
     ).join('');
 
+    // Unset / empty VC_X5C_ISSUING_CA_SHA256 -> local CA is NOT trusted without explicit fingerprint
+    const emptyListEnv = createBaseEnv(adapter, { haipPolicyVersion: 'final-1.0' });
+    emptyListEnv.VC_ISSUING_CA_CERTIFICATE = bytesToBase64(fx.iacaCertDer);
+    emptyListEnv.VC_X5C_ISSUING_CA_SHA256 = '';
+    const rejectedEmpty = await verifyVPToken(emptyListEnv, fx.vpToken, {
+      tenantId: 'tenant-1',
+      audience: fx.clientId,
+      nonce: fx.nonce,
+      expectedDocType: fx.docType,
+      responseUri: fx.responseUri,
+    });
+    expect(rejectedEmpty.verified).toBe(false);
+
     // Removed from VC_X5C_ISSUING_CA_SHA256 -> local CA rejected
     const removedEnv = createBaseEnv(adapter, { haipPolicyVersion: 'final-1.0' });
     removedEnv.VC_ISSUING_CA_CERTIFICATE = bytesToBase64(fx.iacaCertDer);
