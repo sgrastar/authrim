@@ -1114,8 +1114,13 @@ components:
                 type: array
                 minItems: 1
                 items:
-                  type: string
-                  minLength: 1
+                  oneOf:
+                    - type: string
+                      minLength: 1
+                    - type: integer
+                      minimum: 0
+                      maximum: 9007199254740991
+                    - type: 'null'
         trusted_authorities:
           type: array
           minItems: 1
@@ -1123,8 +1128,10 @@ components:
           description: Optional authority key identifier filter.
           items:
             type: object
+            additionalProperties: false
             required:
               - type
+              - values
             properties:
               type:
                 type: string
@@ -1132,8 +1139,10 @@ components:
                   - aki
               values:
                 type: array
+                minItems: 1
                 items:
                   type: string
+                  minLength: 1
     VPAuthorizeX509HashSDJWTDCQLCredential:
       type: object
       additionalProperties: false
@@ -1177,8 +1186,13 @@ components:
                 type: array
                 minItems: 1
                 items:
-                  type: string
-                  minLength: 1
+                  oneOf:
+                    - type: string
+                      minLength: 1
+                    - type: integer
+                      minimum: 0
+                      maximum: 9007199254740991
+                    - type: 'null'
         trusted_authorities:
           type: array
           minItems: 1
@@ -1186,8 +1200,10 @@ components:
           description: Optional authority key identifier filter (signed HAIP requests accept a single `aki` entry).
           items:
             type: object
+            additionalProperties: false
             required:
               - type
+              - values
             properties:
               type:
                 type: string
@@ -1195,8 +1211,10 @@ components:
                   - aki
               values:
                 type: array
+                minItems: 1
                 items:
                   type: string
+                  minLength: 1
     VPAuthorizeMdocDCQLCredential:
       type: object
       additionalProperties: false
@@ -1281,8 +1299,10 @@ components:
           description: Optional authority key identifier filter (signed HAIP requests accept a single `aki` entry).
           items:
             type: object
+            additionalProperties: false
             required:
               - type
+              - values
             properties:
               type:
                 type: string
@@ -1290,8 +1310,10 @@ components:
                   - aki
               values:
                 type: array
+                minItems: 1
                 items:
                   type: string
+                  minLength: 1
     VPAuthorizePreRegisteredRequest:
       type: object
       required:

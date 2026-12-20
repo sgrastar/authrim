@@ -118,12 +118,11 @@ export function extractRequestedMdocClaims(
       return { ok: false, error: 'Unsupported DCQL trusted_authorities entry (expected aki)' };
     }
     if (
-      entryObj.values !== undefined &&
-      (!Array.isArray(entryObj.values) ||
-        entryObj.values.length === 0 ||
-        !entryObj.values.every((v) => typeof v === 'string' && v.length > 0))
+      !Array.isArray(entryObj.values) ||
+      entryObj.values.length === 0 ||
+      !entryObj.values.every((v) => typeof v === 'string' && v.length > 0)
     ) {
-      return { ok: false, error: 'Malformed DCQL trusted_authorities values' };
+      return { ok: false, error: 'DCQL trusted_authorities requires a non-empty values array' };
     }
   }
   if (cred.format !== 'mso_mdoc') {
@@ -180,7 +179,12 @@ export function extractRequestedMdocClaims(
         if (
           !Array.isArray(cl.path) ||
           cl.path.length === 0 ||
-          !cl.path.every((seg) => typeof seg === 'string' && seg.length > 0)
+          !cl.path.every(
+            (seg) =>
+              (typeof seg === 'string' && seg.length > 0) ||
+              (typeof seg === 'number' && Number.isSafeInteger(seg) && seg >= 0) ||
+              seg === null
+          )
         ) {
           return { ok: false, error: 'Malformed dc+sd-jwt DCQL claim path' };
         }

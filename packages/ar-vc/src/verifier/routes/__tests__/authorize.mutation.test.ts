@@ -192,6 +192,15 @@ describe('vpAuthorizeRoute: the request', () => {
       {
         credentials: [
           {
+            id: 'pid',
+            format: 'dc+sd-jwt',
+            trusted_authorities: [{ type: 'aki' }],
+          },
+        ],
+      },
+      {
+        credentials: [
+          {
             id: 'mdl',
             format: 'mso_mdoc',
             meta: { doctype_value: 'org.iso.18013.5.1.mDL' },
@@ -231,6 +240,7 @@ describe('vpAuthorizeRoute: the request', () => {
           id: 'pid',
           format: 'dc+sd-jwt',
           meta: { vct_values: ['urn:eudi:pid:1'] },
+          claims: [{ path: ['addresses', 0, 'country'] }, { path: ['nationalities', null] }],
         },
       ],
     };

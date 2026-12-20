@@ -527,12 +527,11 @@ function isHaipLoginDcqlQuery(value: unknown): boolean {
       Object.keys(authorities[0] as Record<string, unknown>).every(
         (k) => k === 'type' || k === 'values'
       ) &&
-      ((authorities[0] as { values?: unknown }).values === undefined ||
-        (Array.isArray((authorities[0] as { values?: unknown }).values) &&
-          (authorities[0] as { values: unknown[] }).values.length > 0 &&
-          (authorities[0] as { values: unknown[] }).values.every(
-            (v) => typeof v === 'string' && v.length > 0
-          ))));
+      Array.isArray((authorities[0] as { values?: unknown }).values) &&
+      (authorities[0] as { values: unknown[] }).values.length > 0 &&
+      (authorities[0] as { values: unknown[] }).values.every(
+        (v) => typeof v === 'string' && v.length > 0
+      ));
   return (
     typeof credential.id === 'string' &&
     dcqlIdPattern.test(credential.id) &&
