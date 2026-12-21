@@ -418,7 +418,7 @@ function wrapResponseBodyWithTimeout(
       }
       if (controller.signal.aborted) {
         cleanup();
-        void reader.cancel().catch(() => {});
+        void reader.cancel?.()?.catch?.(() => {});
         throw didTimeout()
           ? new Error(`Request timeout after ${timeoutMs}ms`)
           : (controller.signal.reason ?? new Error('Aborted'));
@@ -443,7 +443,7 @@ function wrapResponseBodyWithTimeout(
         const { done, value } = await Promise.race([reader.read(), abortPromise]);
         if (done) {
           cleanup();
-          reader.releaseLock();
+          reader.releaseLock?.();
           reader = null;
           streamController.close();
           return;
@@ -454,9 +454,9 @@ function wrapResponseBodyWithTimeout(
       } catch (err) {
         cleanup();
         if (reader) {
-          void reader.cancel().catch(() => {});
+          void reader.cancel?.()?.catch?.(() => {});
           try {
-            reader.releaseLock();
+            reader.releaseLock?.();
           } catch {
             // Ignore lock release failure after cancel
           }
@@ -476,26 +476,30 @@ function wrapResponseBodyWithTimeout(
       cleanup();
       if (reader) {
         try {
-          await reader.cancel(reason);
+          await reader.cancel?.(reason);
         } finally {
           try {
-            reader.releaseLock();
+            reader.releaseLock?.();
           } catch {
             // Ignore
           }
           reader = null;
         }
       } else {
-        await sourceBody.cancel(reason);
+        await sourceBody.cancel?.(reason);
       }
     },
   });
 
-  return new Response(timedStream, {
-    status: response.status,
-    statusText: response.statusText,
+  const wrapped = new Response(timedStream, {
+    status: response.status ?? (response.ok ? 200 : 500),
+    statusText: response.statusText ?? '',
     headers: response.headers,
   });
+  if (typeof response.url === 'string' && response.url.length > 0) {
+    Object.defineProperty(wrapped, 'url', { value: response.url, configurable: true });
+  }
+  return wrapped;
 }
 
 export async function safeFetch(url: string, options: SafeFetchOptions = {}): Promise<Response> {

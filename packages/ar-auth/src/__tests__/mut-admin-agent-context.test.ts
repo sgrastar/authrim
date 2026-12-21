@@ -376,7 +376,16 @@ describe('existing CIMD registrations', () => {
       const [sql, params] = fx.coreExecute.mock.calls[0];
       expect(sql).toContain("agent_access_registration_mode = 'cimd' AND client_metadata_hash = ?");
       expect(Number(params[0]) - Number(params[1])).toBe(30 * 24 * 60 * 60 * 1000);
-      expect(params.slice(2)).toEqual(['tenant-1', CIMD, hash]);
+      expect(params.slice(2)).toEqual([
+        'tenant-1',
+        CIMD,
+        hash,
+        params[1],
+        'tenant-1',
+        CIMD,
+        params[1],
+        20,
+      ]);
       fx.coreExecute.mockResolvedValueOnce({ rowsAffected: 0 });
       expect((await consent(CIMD)).body).toMatchObject({ error: 'unauthorized_client' });
     }

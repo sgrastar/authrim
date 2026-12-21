@@ -917,6 +917,7 @@ export const SAML_DR_KEY_MANAGER_SURFACE = {
     'provisionMappingHashKeyRpc',
     'rotateMappingHashKeyRpc',
     'getOrCreateSecretRpc',
+    'adoptDefaultIdentifierSaltIfAbsentRpc',
     'rotateSecretRpc',
     'importSecretRpc',
     'identifierValueHmacsRpc',

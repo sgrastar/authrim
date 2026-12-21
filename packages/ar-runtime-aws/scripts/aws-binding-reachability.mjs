@@ -44,9 +44,9 @@ export const NARROWED = Object.freeze({
   'packages/ar-management/src/index.ts': {
     mount: 'packages/ar-management/src/aws-token-management.ts',
     routes: ['/revoke', '/revoke/batch', '/introspect'],
-    follow: ['./revoke', './introspect'],
+    follow: ['./revoke', './introspect', './admin-body-limit'],
     reason:
-      'aws-token-management.ts hands only POST and OPTIONS of /revoke, /revoke/batch and /introspect to the Management app; their handlers come from revoke.ts and introspect.ts, and the middleware those paths pass through is defined in index.ts itself or comes from @authrim/ar-lib-core',
+      'aws-token-management.ts hands only POST and OPTIONS of /revoke, /revoke/batch and /introspect to the Management app; their handlers and body-limit middleware come from revoke.ts, introspect.ts and admin-body-limit.ts, and the remaining middleware those paths pass through is defined in index.ts itself or comes from @authrim/ar-lib-core',
   },
 });
 

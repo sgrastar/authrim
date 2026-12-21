@@ -1,5 +1,5 @@
 import type { Context } from 'hono';
-import type { Env } from '@authrim/ar-lib-core';
+import type { ClientMetadata, Env } from '@authrim/ar-lib-core';
 import {
   deleteRefreshToken,
   getRefreshToken,
@@ -27,6 +27,7 @@ import { findRoutedDeviceSecret } from './device-secret-account';
 import {
   authenticateTokenManagementClient,
   portStoreUnavailable,
+  verifyPortJsonBasicHeaderSyntax,
 } from './token-management-client-authentication';
 import { getRequestAwareIssuerUrl } from './request-issuer';
 import {
@@ -494,17 +495,26 @@ export async function batchRevokeHandler(c: Context<{ Bindings: Env }>) {
   // Client Authentication (before buffering/parsing JSON body)
   // =========================================================================
   // The credentials are in the Authorization header (the body is JSON), and checked as the single
-  // revocation checks them. A bearer token is not client authentication.
-  const authHeader = c.req.header('Authorization');
-  if (authHeader && authHeader.startsWith('Bearer ')) {
-    return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_VALUE);
+  // revocation checks them. A bearer token is not client authentication. On a runtime with ports,
+  // reject missing/non-Basic headers syntactically with 401 before reading the body, and defer the
+  // database lookup until after batch shape/limit checks in batchRevokeWithPorts.
+  let preAuthenticated: { clientId: string; client: ClientMetadata } | null = null;
+  if (c.env.AUTH_RUNTIME_PORTS) {
+    const headerRefusal = verifyPortJsonBasicHeaderSyntax(c);
+    if (headerRefusal) return headerRefusal;
+  } else {
+    const authHeader = c.req.header('Authorization');
+    if (authHeader && authHeader.startsWith('Bearer ')) {
+      return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_VALUE);
+    }
+    const auth = await authenticateTokenManagementClient(c, {
+      form: {},
+      endpointPath: '/revoke/batch',
+      allowPublicClient: false,
+    });
+    if (!auth.ok) return auth.response;
+    preAuthenticated = { clientId: auth.clientId, client: auth.client };
   }
-  const auth = await authenticateTokenManagementClient(c, {
-    form: {},
-    endpointPath: '/revoke/batch',
-    allowPublicClient: false,
-  });
-  if (!auth.ok) return auth.response;
 
   // Parse JSON body
   let body: BatchRevokeRequest;
@@ -557,10 +567,13 @@ export async function batchRevokeHandler(c: Context<{ Bindings: Env }>) {
   }
 
   // A runtime with ports revokes through its stores (see batchRevokeWithPorts).
-  if (c.env.AUTH_RUNTIME_PORTS) return batchRevokeWithPorts(c, body.tokens, auth.clientId);
+  if (c.env.AUTH_RUNTIME_PORTS) return batchRevokeWithPorts(c, body.tokens);
+  if (!preAuthenticated) {
+    return createErrorResponse(c, AR_ERROR_CODES.CLIENT_AUTH_FAILED);
+  }
 
-  const client_id = auth.clientId;
-  const clientMetadata = auth.client;
+  const client_id = preAuthenticated.clientId;
+  const clientMetadata = preAuthenticated.client;
   const tenantId = getTenantIdFromContext(c);
   const issuerUrl = getRequestAwareIssuerUrl(c, tenantId);
 

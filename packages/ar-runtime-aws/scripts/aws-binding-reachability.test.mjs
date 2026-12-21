@@ -62,10 +62,22 @@ test('narrows a module only where its mount reaches it, for the routes it serves
       for (const name of match[1].split(',')) imported.set(name.trim(), match[2]);
     for (const route of narrowing.routes) {
       const registered = [
-        ...source.matchAll(new RegExp(String.raw`app\.post\('${route}',\s*(\w+)\)`, 'gu')),
+        ...source.matchAll(new RegExp(String.raw`app\.post\('${route}',\s*([^;\n]+)\)`, 'gu')),
       ];
       assert.equal(registered.length, 1, route);
-      assert.ok(narrowing.follow.includes(imported.get(registered[0][1])), route);
+      const args = registered[0][1]
+        .replace(/\([^()]*\)/gu, '')
+        .split(',')
+        .map((arg) => arg.trim())
+        .filter(Boolean);
+      assert.ok(args.length >= 1, route);
+      for (const name of args) {
+        assert.match(name, /^\w+$/u, route);
+        if (imported.has(name)) {
+          assert.ok(narrowing.follow.includes(imported.get(name)), `${route}: ${name}`);
+        }
+      }
+      assert.ok(narrowing.follow.includes(imported.get(args[args.length - 1])), route);
     }
     // No other handler is registered on these routes (any method).
     for (const route of narrowing.routes)

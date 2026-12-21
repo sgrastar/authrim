@@ -58,7 +58,7 @@ export function isLoginUIThemeColorName(name: unknown): name is LoginUIThemeColo
  * `#rrggbbaa`: its label colour is chosen against it, so it must be solid.
  */
 export function isValidLoginUIThemeColor(name: LoginUIThemeColorName, value: unknown): boolean {
-  if (typeof value !== 'string') return false;
+  if (typeof value !== 'string' || value.length > MAX_STORED_LENGTH) return false;
   const colour = value.trim();
   if ((name === 'accent' ? SOLID_HEX : HEX).test(colour)) return true;
   const rgb = RGB.exec(colour);
@@ -129,11 +129,11 @@ export const LEGACY_LOGIN_UI_COLOR_SETTING_KEYS: ReadonlySet<string> = new Set([
   'login-ui.login_panel_background_gradient_color',
 ]);
 
-const SAFE_LEGACY_RGB = /^rgba?\(\s*[0-9.,%\s/]+\)$/iu;
+const SAFE_LEGACY_RGB = /^rgba?\([0-9.,%\s/]{1,64}\)$/iu;
 const SAFE_COLOR_KEYWORD = /^[a-z]{3,20}$/iu;
 
 export function isSafeLegacyLoginUIColor(value: unknown): boolean {
-  if (typeof value !== 'string') return false;
+  if (typeof value !== 'string' || value.length > MAX_STORED_LENGTH) return false;
   const colour = value.trim();
   if (colour === '') return true;
   return HEX.test(colour) || SAFE_LEGACY_RGB.test(colour) || SAFE_COLOR_KEYWORD.test(colour);
