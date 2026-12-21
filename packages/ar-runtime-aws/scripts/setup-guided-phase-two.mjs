@@ -46,10 +46,10 @@ export const FINALIZE_WRITES = [
   'none',
 ];
 /**
- * What `finalize` enables when `--writes` is not given: `clients`, not the widest set (`users`
- * stays an explicit choice until it has been verified on a real AWS environment).
+ * What `finalize` enables when `--writes` is not given: `users` (full console management for a
+ * new environment; narrower write sets remain available via `--writes`).
  */
-export const DEFAULT_FINALIZE_WRITES = 'clients';
+export const DEFAULT_FINALIZE_WRITES = 'users';
 /** The phase-two stages; everything else is carried over from phase one. */
 export const PHASE_TWO_STAGES = ['database', 'initialize', 'manifest', 'workload', 'complete'];
 const same = (left, right) => canonicalSetupJson(left) === canonicalSetupJson(right);

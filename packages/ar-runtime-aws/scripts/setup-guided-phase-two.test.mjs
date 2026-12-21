@@ -107,7 +107,7 @@ test('phase two changes only the admin database profile and the Admin API', () =
   });
 });
 
-test('finalize offers every write set and defaults to clients', () => {
+test('finalize offers every write set and defaults to users', () => {
   assert.deepEqual(FINALIZE_WRITES, [
     'users',
     'clients',
@@ -116,7 +116,7 @@ test('finalize offers every write set and defaults to clients', () => {
     'settings',
     'none',
   ]);
-  assert.equal(DEFAULT_FINALIZE_WRITES, 'clients');
+  assert.equal(DEFAULT_FINALIZE_WRITES, 'users');
 });
 
 test('phase two with users deploys m5_users with the users grant profile, in a new environment only', () => {

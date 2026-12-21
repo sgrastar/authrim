@@ -1050,26 +1050,26 @@ describe('which Admin API writes are enabled', () => {
 
   it('saves the --writes of a new environment at configure, and a resume without it keeps it', async () => {
     const h = harness(root);
-    expect(await h.execute({ writes: 'users' })).toBe(0);
+    expect(await h.execute({ writes: 'clients' })).toBe(0);
     expect(h.calls.find((call) => call.sub === 'configure')?.args.slice(-2)).toEqual([
       '--writes',
-      'users',
+      'clients',
     ]);
     const resumed = harness(root, {
       steps: { ...done, closed: false, finalized: 'absent' },
-      requestedWrites: 'users',
+      requestedWrites: 'clients',
     });
     expect(await resumed.execute({ writes: undefined })).toBe(0);
     expect(resumed.calls.find((call) => call.sub === 'finalize')?.args).toEqual([
       '--name',
       'prod',
       '--writes',
-      'users',
+      'clients',
     ]);
-    // Without a saved choice (an environment configured before), the default as before.
+    // Without a saved choice (an environment configured before), the default is used.
     const older = harness(root, { steps: { ...done, closed: false, finalized: 'absent' } });
     expect(await older.execute({ writes: undefined })).toBe(0);
-    expect(older.calls.find((call) => call.sub === 'finalize')?.args.at(-1)).toBe('clients');
+    expect(older.calls.find((call) => call.sub === 'finalize')?.args.at(-1)).toBe('users');
   });
 
   it('a finalize that already started keeps its writes', async () => {

@@ -100,7 +100,7 @@ describe('guided AWS setup: shared steps', () => {
     expect(readGuidedProgress({ steps: { tenant: 'blocked' } })).toMatchObject({
       tenant: 'blocked',
     });
-    expect(resolveFinalizeWrites(progress())).toBe('clients');
+    expect(resolveFinalizeWrites(progress())).toBe('users');
     expect(resolveFinalizeWrites(progress(), 'directory')).toBe('directory');
     expect(resolveFinalizeWrites(progress({ writes: 'none' }), 'settings')).toBe('none');
     // An environment finalized before the default changed keeps its write set.
@@ -109,11 +109,11 @@ describe('guided AWS setup: shared steps', () => {
     expect(readGuidedProgress({ writes: 'directory' }).writes).toBe('directory');
     // The choice saved at configure: after one already started and an explicit one, before the
     // default.
-    const saved = readGuidedProgress({ requestedWrites: 'users' });
-    expect(saved.requestedWrites).toBe('users');
-    expect(resolveFinalizeWrites(saved)).toBe('users');
-    expect(resolveFinalizeWrites(saved, 'clients')).toBe('clients');
-    expect(resolveFinalizeWrites({ ...saved, writes: 'settings' }, 'clients')).toBe('settings');
+    const saved = readGuidedProgress({ requestedWrites: 'clients' });
+    expect(saved.requestedWrites).toBe('clients');
+    expect(resolveFinalizeWrites(saved)).toBe('clients');
+    expect(resolveFinalizeWrites(saved, 'users')).toBe('users');
+    expect(resolveFinalizeWrites({ ...saved, writes: 'settings' }, 'users')).toBe('settings');
     expect(readGuidedProgress({ requestedWrites: 'everything' })).not.toHaveProperty(
       'requestedWrites'
     );
@@ -521,7 +521,7 @@ describe('guided AWS setup: shared steps', () => {
     // The management features the console will have once setup finishes, in plain words.
     expect(table.rows).toContainEqual({
       label: 'awsWeb.summary.writes',
-      valueKey: 'awsGuided.final.writes.clients',
+      valueKey: 'awsGuided.final.writes.users',
     });
     expect(table.rows).toContainEqual({
       label: 'awsWeb.summary.caDigest',
