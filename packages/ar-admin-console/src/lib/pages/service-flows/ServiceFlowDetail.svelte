@@ -98,15 +98,19 @@
 	}: Props = $props();
 	let mappingDirty = $state(false);
 	let mappingPending = $state(false);
+	let mappingUnavailable = $state(false);
 	let loginDirty = $state(false),
 		loginPending = $state(false),
-		loginConfigured = $state(false);
+		loginConfigured = $state(false),
+		loginUnavailable = $state(false);
 	let registrationDirty = $state(false),
 		registrationPending = $state(false),
-		registrationConfigured = $state(false);
+		registrationConfigured = $state(false),
+		registrationUnavailable = $state(false);
 	const serviceDirty = $derived(loginDirty || registrationDirty);
 	const servicePending = $derived(loginPending || registrationPending);
 	const serviceConfigured = $derived(loginConfigured || registrationConfigured);
+	const serviceUnavailable = $derived(loginUnavailable && registrationUnavailable);
 	let settingsDirty = $state(false);
 	let settingsPending = $state(false);
 	let liveName = $state('');
@@ -142,7 +146,9 @@
 	const allGroups = $derived(
 		mappingResources
 			? [
-					...(settingsResources?.kind === 'rp' && settingsResources.serviceFlow
+					...(settingsResources?.kind === 'rp' &&
+					settingsResources.serviceFlow &&
+					!serviceUnavailable
 						? [
 								{
 									id: 'authentication',
@@ -151,7 +157,9 @@
 								}
 							]
 						: []),
-					...FLOW_GROUPS[kind].filter((group) => canReadMapping && group.id === 'mapping')
+					...FLOW_GROUPS[kind].filter(
+						(group) => canReadMapping && !mappingUnavailable && group.id === 'mapping'
+					)
 				]
 			: FLOW_GROUPS[kind]
 	);
@@ -176,6 +184,11 @@
 	let current = $state('');
 	const serviceSelected = $derived(current === 'service-login');
 	const mappingSelected = $derived(current.startsWith('mapping-'));
+	$effect(() => {
+		if ((serviceSelected && serviceUnavailable) || (mappingSelected && mappingUnavailable)) {
+			current = '';
+		}
+	});
 	/** The node open on a live connection: the output source, or the mapping, never both. */
 	const mappingSection = $derived(current === 'mapping-schemas' ? 'output' : 'mapping');
 	let panel = $state<HTMLElement | null>(null);
@@ -484,6 +497,7 @@
 							bind:dirty={loginDirty}
 							bind:pending={loginPending}
 							bind:configured={loginConfigured}
+							bind:unavailable={loginUnavailable}
 						/>
 						<RpServiceFlowEditor
 							kind="registration"
@@ -495,6 +509,7 @@
 							bind:dirty={registrationDirty}
 							bind:pending={registrationPending}
 							bind:configured={registrationConfigured}
+							bind:unavailable={registrationUnavailable}
 						/>
 					</div>
 				{/if}
@@ -517,6 +532,7 @@
 							readonly={!canEditMapping}
 							disabled={settingsPending || servicePending}
 							bind:pending={mappingPending}
+							bind:unavailable={mappingUnavailable}
 							bind:dirty={mappingDirty}
 							bind:bound={mappingBound}
 							bind:outputChosen

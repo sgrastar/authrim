@@ -42,6 +42,7 @@
 		readonly?: boolean;
 		disabled?: boolean;
 		pending?: boolean;
+		unavailable?: boolean;
 		guardNavigation?: boolean;
 		connectionDirty?: boolean;
 		/** Whether an output source is chosen (the set's own, or the one a new mapping starts with). */
@@ -86,6 +87,7 @@
 		readonly = false,
 		disabled = false,
 		pending = $bindable(false),
+		unavailable = $bindable(false),
 		guardNavigation = true,
 		connectionDirty = false,
 		explain = true,
@@ -98,6 +100,7 @@
 	$effect(() => {
 		dirty = (shared?.dirty ?? false) || editorState.dirty;
 		pending = shared?.phase === 'saving' || shared?.phase === 'impact' || editorState.saving;
+		unavailable = shared?.phase === 'unavailable';
 		bound = shared?.bound ?? '';
 		outputChosen = !!(shared?.form.value.profileId || shared?.chosenProfileId);
 		// While an output source is made or changed, what its table holds now is what it can send.

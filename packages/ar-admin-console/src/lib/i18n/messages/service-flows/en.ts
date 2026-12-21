@@ -200,6 +200,10 @@ export const enServiceFlows: Record<keyof typeof jaServiceFlows, string> = {
 	'sf.error.wildcard': 'No wildcards or fragments.',
 	'sf.error.redirect':
 		'Use https://, http://localhost, or an app scheme such as com.example.app:/callback.',
+	'sf.error.redirectHttpsOnly':
+		'Web and single-page apps require https:// redirect URIs. To use http://localhost or http://127.0.0.1, register a native app or turn off HTTPS-only redirect URIs in tenant security settings.',
+	'sf.rp.httpLoopbackHint':
+		'For this app type, http://localhost and http://127.0.0.1 are refused by default when HTTPS-only redirect URIs is enabled. Use https:// or register a native app.',
 	'sf.error.https': 'Use an https:// address.',
 	'sf.error.entityId': 'Use an https:// address or a urn:.',
 

@@ -137,18 +137,18 @@ test('the console-only host lists the static files, the Admin API and readiness,
 
 test('stage B1 per layout: the login UI on its host, the public reads forwarded from a separate login host', () => {
   const expected = {
-    allEqual: [['id.test', 'api', 17]],
+    allEqual: [['id.test', 'api', 18]],
     issuerIsLogin: [
-      ['id.test', 'api', 10],
+      ['id.test', 'api', 11],
       ['console.test', 'console-lambda', 3],
     ],
     issuerIsAdmin: [
       ['id.test', 'api', 7],
-      ['login.test', 'login-lambda', 14],
+      ['login.test', 'login-lambda', 5],
     ],
     allSeparate: [
       ['id.test', 'api', 0],
-      ['login.test', 'login-lambda', 14],
+      ['login.test', 'login-lambda', 5],
       ['console.test', 'console-lambda', 3],
     ],
   };
@@ -166,18 +166,18 @@ test('stage B1 per layout: the login UI on its host, the public reads forwarded 
 
 test('stage B2 per layout: the enrolment page on the login host, its API calls forwarded from a separate login host', () => {
   const expected = {
-    allEqual: [['id.test', 'api', 18]],
+    allEqual: [['id.test', 'api', 19]],
     issuerIsLogin: [
-      ['id.test', 'api', 11],
+      ['id.test', 'api', 12],
       ['console.test', 'console-lambda', 3],
     ],
     issuerIsAdmin: [
       ['id.test', 'api', 7],
-      ['login.test', 'login-lambda', 16],
+      ['login.test', 'login-lambda', 6],
     ],
     allSeparate: [
       ['id.test', 'api', 0],
-      ['login.test', 'login-lambda', 16],
+      ['login.test', 'login-lambda', 6],
       ['console.test', 'console-lambda', 3],
     ],
   };
@@ -222,6 +222,13 @@ test('an API path a broader behaviour of the same origin covers gets none of its
   assert.deepEqual(run([entry('/api/*', 'prefix', 'api'), entry('/api/a', 'exact', 'api')]), [
     '/api/*',
   ]);
+  assert.deepEqual(run([entry('/api/*', 'prefix', 'api'), entry('/api/x', 'exact', 'api')]), [
+    '/api/*',
+  ]);
+  assert.deepEqual(
+    run([entry('/api/*', 'prefix', 'api'), entry('/api/x', 'exact', 'login-lambda', 'login-ui')]),
+    ['/api/x', '/api/*']
+  );
   // Without its own behaviour `/api/a/b` would go to the login UI's `/api/a*`: it is kept.
   assert.deepEqual(
     run([
@@ -231,18 +238,29 @@ test('an API path a broader behaviour of the same origin covers gets none of its
     ]),
     ['/api/a/b', '/api/a*', '/api/*']
   );
+  // On a login-only host `login-lambda` is the default origin, so an uncovered login path needs no
+  // behaviour of its own while one sitting under `/api/*` is kept ahead of it.
+  assert.deepEqual(
+    run([
+      entry('/api/*', 'prefix', 'api'),
+      entry('/api/set-language', 'exact', 'login-lambda', 'login-ui'),
+      entry('/login', 'prefix', 'login-lambda', 'login-ui'),
+      entry('/', 'exact', 'login-lambda', 'login-ui'),
+    ]),
+    ['/api/set-language', '/api/*']
+  );
 });
 
-test('stage D end-state totals: 18 on the busiest host, 15 on a separate login host, 3 on a console-only host', () => {
+test('stage D end-state totals: 19 on the busiest host, 6 on a separate login host, 3 on a console-only host', () => {
   const total = (layout, host) =>
     generateEdgeBehaviours({ layout, stage: 'D' }).find((item) => item.host === host).behaviours
       .length;
-  assert.equal(total(LAYOUTS.allEqual, 'id.test'), 18);
-  assert.equal(total(LAYOUTS.issuerIsAdmin, 'login.test'), 15);
-  assert.equal(total(LAYOUTS.allSeparate, 'login.test'), 15);
+  assert.equal(total(LAYOUTS.allEqual, 'id.test'), 19);
+  assert.equal(total(LAYOUTS.issuerIsAdmin, 'login.test'), 6);
+  assert.equal(total(LAYOUTS.allSeparate, 'login.test'), 6);
   assert.equal(total(LAYOUTS.issuerIsLogin, 'console.test'), 3);
   assert.equal(total(LAYOUTS.allSeparate, 'console.test'), 3);
-  assert.equal(total(LAYOUTS.issuerIsLogin, 'id.test'), 11);
+  assert.equal(total(LAYOUTS.issuerIsLogin, 'id.test'), 12);
   assert.equal(total(LAYOUTS.issuerIsAdmin, 'id.test'), 7);
   assert.equal(total(LAYOUTS.allSeparate, 'id.test'), 0);
   const login = generateEdgeBehaviours({ layout: LAYOUTS.allSeparate, stage: 'D' }).find(
@@ -276,17 +294,21 @@ test('the login origins appear with their stage: none before B1, the enrolment p
       .sort();
   // Before B1 there is no login origin, so no layout with a login host of its own.
   assert.throws(() => patterns('A'), { code: 'aws_edge_login_origin_unavailable' });
-  assert.equal(patterns('B1').length, 14);
-  assert.ok(!patterns('B1').some((item) => item.pathPattern === '/enroll*'));
-  assert.ok(patterns('B2').some((item) => item.pathPattern === '/enroll*'));
+  assert.equal(patterns('B1').length, 5);
+  const sharedPatterns = (stage) =>
+    generateEdgeBehaviours({ layout: LAYOUTS.issuerIsLogin, stage }).find(
+      (item) => item.host === 'id.test'
+    ).behaviours ?? [];
+  assert.ok(!sharedPatterns('B1').some((item) => item.pathPattern === '/enroll*'));
+  assert.ok(sharedPatterns('B2').some((item) => item.pathPattern === '/enroll*'));
   // Before C the login host forwards only the login UI's own API calls to the API.
   assert.deepEqual(apiPatterns('B1'), [...BOOTSTRAP_API].sort());
   // From B2 it also forwards the passkey enrolment calls.
   assert.deepEqual(apiPatterns('B2'), [...BOOTSTRAP_API, ENROLMENT_API].sort());
-  assert.equal(patterns('B2').length, 16);
+  assert.equal(patterns('B2').length, 6);
   // From C the broader API patterns cover them, so they need no behaviour of their own.
   assert.deepEqual(apiPatterns('C'), ['/api/*', '/auth/*', '/authorize', '/logout']);
-  assert.equal(patterns('C').length, 15);
+  assert.equal(patterns('C').length, 6);
   for (const [name, layout] of Object.entries(LAYOUTS))
     for (const host of name === 'allEqual' || name === 'issuerIsLogin'
       ? generateEdgeBehaviours({ layout, stage: 'A' })
@@ -297,12 +319,12 @@ test('the login origins appear with their stage: none before B1, the enrolment p
 
 test('the quota refuses a host above it, and 25 is the default', () => {
   const busiest = { layout: LAYOUTS.allEqual, stage: 'D' };
-  assert.equal(generateEdgeBehaviours({ ...busiest, quota: 18 })[0].behaviours.length, 18);
-  assert.throws(() => generateEdgeBehaviours({ ...busiest, quota: 17 }), {
+  assert.equal(generateEdgeBehaviours({ ...busiest, quota: 19 })[0].behaviours.length, 19);
+  assert.throws(() => generateEdgeBehaviours({ ...busiest, quota: 18 }), {
     code: 'aws_edge_behaviour_quota_exceeded',
   });
   // An inventory with enough supported entries to reach 26 behaviours on one host.
-  const extra = Array.from({ length: 8 }, (_, index) => ({
+  const extra = Array.from({ length: 7 }, (_, index) => ({
     pattern: `/extra-${index}/*`,
     match: 'prefix',
     role: 'admin',
@@ -400,12 +422,18 @@ test('no behaviour shadows a more specific one after it, and nothing repeats', (
 });
 
 test('the path-or-below login patterns are one wildcard pattern each', () => {
+  const shared = generateEdgeBehaviours({ layout: LAYOUTS.issuerIsLogin, stage: 'D' }).find(
+    (item) => item.host === 'id.test'
+  );
+  const sharedPatterns = shared.behaviours.map((item) => item.pathPattern);
+  assert.ok(sharedPatterns.includes('/'));
+  assert.ok(sharedPatterns.includes('/login*'));
+  assert.ok(!sharedPatterns.includes('/login') && !sharedPatterns.includes('/login/*'));
   const login = generateEdgeBehaviours({ layout: LAYOUTS.allSeparate, stage: 'D' }).find(
     (item) => item.host === 'login.test'
   );
   const patterns = login.behaviours.map((item) => item.pathPattern);
-  assert.ok(patterns.includes('/login*'));
-  assert.ok(!patterns.includes('/login') && !patterns.includes('/login/*'));
+  assert.ok(!patterns.includes('/') && !patterns.includes('/login*'));
   assert.ok(patterns.includes('/api/set-language'));
   assert.ok(patterns.indexOf('/api/set-language') < patterns.indexOf('/api/*'));
 });

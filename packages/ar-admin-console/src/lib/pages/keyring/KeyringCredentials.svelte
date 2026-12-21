@@ -45,7 +45,7 @@
 	let { client, returnPath, refreshKey = 0, title, description, actions }: Props = $props();
 
 	let credentials = $state<WalletCredential[]>([]);
-	let loadState = $state<'loading' | 'ready' | 'failed'>('loading');
+	let loadState = $state<'loading' | 'ready' | 'unavailable' | 'failed'>('loading');
 	let revoking = $state<WalletCredential | null>(null);
 	let busy = $state(false);
 	let revokeError = $state<MessageKey | null>(null);
@@ -60,8 +60,12 @@
 			if (mine !== generation) return;
 			credentials = list;
 			loadState = 'ready';
-		} catch {
+		} catch (error) {
 			if (mine !== generation) return;
+			if (!background && error instanceof WalletCredentialError && error.status === 404) {
+				loadState = 'unavailable';
+				return;
+			}
 			// A failed refresh keeps the list that is on screen.
 			if (!background || loadState !== 'ready') loadState = 'failed';
 		}
@@ -120,66 +124,68 @@
 	}
 </script>
 
-<Card
-	title={title ?? t('keyring.credentials.title')}
-	description={description ?? t('keyring.credentials.desc')}
-	{actions}
->
-	{#if revokeError}
-		<div class="credentials__error">
-			<Callout tone="danger" live>{t(revokeError)}</Callout>
-			{#if needsFreshAuth}
-				<Button size="sm" variant="primary" onclick={signInAgain}
-					>{t('keyring.reauth.button')}</Button
-				>
-			{/if}
-		</div>
-	{/if}
-	{#if loadState === 'loading'}
-		<LoadingState label={t('common.loading')} />
-	{:else if loadState === 'failed'}
-		<EmptyState icon="warningCircle" title={t('keyring.credentials.loadFailed')}>
-			{#snippet action()}
-				<Button size="sm" onclick={() => load()}>{t('common.retry')}</Button>
-			{/snippet}
-		</EmptyState>
-	{:else if credentials.length === 0}
-		<EmptyState icon="key" title={t('keyring.credentials.empty')} />
-	{:else}
-		<ItemGrid label={title ?? t('keyring.credentials.title')}>
-			{#each credentials as credential (credential.id)}
-				<ItemCard title={codeOf(credential)} icon="key">
-					{#snippet meta()}
-						<Badge tone={statusTone(credential.status)}>{statusLabel(credential.status)}</Badge>
-						{#if credential.secondFactor && credential.status !== 'revoked'}
-							<Badge tone="info">{t('keyring.credentials.secondFactor')}</Badge>
-						{/if}
-					{/snippet}
-					<DetailList size="sm">
-						<DetailItem label={t('keyring.credentials.issued')}>
-							<DateTime value={credential.issuedAt} />
-						</DetailItem>
-						<DetailItem label={t('keyring.credentials.expires')}>
-							{#if credential.expiresAt !== null}
-								<DateTime value={credential.expiresAt} />
-							{:else}
-								{t('keyring.credentials.noExpiry')}
+{#if loadState !== 'unavailable'}
+	<Card
+		title={title ?? t('keyring.credentials.title')}
+		description={description ?? t('keyring.credentials.desc')}
+		{actions}
+	>
+		{#if revokeError}
+			<div class="credentials__error">
+				<Callout tone="danger" live>{t(revokeError)}</Callout>
+				{#if needsFreshAuth}
+					<Button size="sm" variant="primary" onclick={signInAgain}
+						>{t('keyring.reauth.button')}</Button
+					>
+				{/if}
+			</div>
+		{/if}
+		{#if loadState === 'loading'}
+			<LoadingState label={t('common.loading')} />
+		{:else if loadState === 'failed'}
+			<EmptyState icon="warningCircle" title={t('keyring.credentials.loadFailed')}>
+				{#snippet action()}
+					<Button size="sm" onclick={() => load()}>{t('common.retry')}</Button>
+				{/snippet}
+			</EmptyState>
+		{:else if credentials.length === 0}
+			<EmptyState icon="key" title={t('keyring.credentials.empty')} />
+		{:else}
+			<ItemGrid label={title ?? t('keyring.credentials.title')}>
+				{#each credentials as credential (credential.id)}
+					<ItemCard title={codeOf(credential)} icon="key">
+						{#snippet meta()}
+							<Badge tone={statusTone(credential.status)}>{statusLabel(credential.status)}</Badge>
+							{#if credential.secondFactor && credential.status !== 'revoked'}
+								<Badge tone="info">{t('keyring.credentials.secondFactor')}</Badge>
 							{/if}
-						</DetailItem>
-					</DetailList>
-					{#snippet footer()}
-						{#if credential.status !== 'revoked'}
-							<Button size="sm" icon="trash" onclick={() => openRevoke(credential)}>
-								{t('keyring.credentials.revoke')}
-								<span class="sr-only">: {codeOf(credential)}</span>
-							</Button>
-						{/if}
-					{/snippet}
-				</ItemCard>
-			{/each}
-		</ItemGrid>
-	{/if}
-</Card>
+						{/snippet}
+						<DetailList size="sm">
+							<DetailItem label={t('keyring.credentials.issued')}>
+								<DateTime value={credential.issuedAt} />
+							</DetailItem>
+							<DetailItem label={t('keyring.credentials.expires')}>
+								{#if credential.expiresAt !== null}
+									<DateTime value={credential.expiresAt} />
+								{:else}
+									{t('keyring.credentials.noExpiry')}
+								{/if}
+							</DetailItem>
+						</DetailList>
+						{#snippet footer()}
+							{#if credential.status !== 'revoked'}
+								<Button size="sm" icon="trash" onclick={() => openRevoke(credential)}>
+									{t('keyring.credentials.revoke')}
+									<span class="sr-only">: {codeOf(credential)}</span>
+								</Button>
+							{/if}
+						{/snippet}
+					</ItemCard>
+				{/each}
+			</ItemGrid>
+		{/if}
+	</Card>
+{/if}
 
 <ConfirmDialog
 	open={revoking !== null}

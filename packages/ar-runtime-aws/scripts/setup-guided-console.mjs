@@ -588,6 +588,13 @@ async function runStage(stage, context) {
   };
   // Every public host's domain record (guided.json), the console host's first.
   const domains = guidedDomains(record);
+  const operatorPropagationWait =
+    stage === 'console' || stage === 'login-ui'
+      ? {
+          ...(dependencies.now ? { now: dependencies.now } : {}),
+          ...(dependencies.sleep ? { sleep: dependencies.sleep } : {}),
+        }
+      : undefined;
   const stack = async (kind, parameters, aws, roleArn, resourceTypes) =>
     executeSetupStack({
       aws,
@@ -599,6 +606,7 @@ async function runStage(stage, context) {
       parameters,
       roleArn,
       resourceTypes,
+      propagationWait: operatorPropagationWait,
     });
 
   if (stage === 'domain') {

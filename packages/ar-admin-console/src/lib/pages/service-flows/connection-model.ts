@@ -614,11 +614,32 @@ export function tokenTargetProblem(
 	return undefined;
 }
 
+const HTTP_LOOPBACK_REDIRECT_RE = /^http:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?(\/|$)/i;
+
+export function isHttpLoopbackRedirectUri(value: string): boolean {
+	return HTTP_LOOPBACK_REDIRECT_RE.test(value.trim());
+}
+
+/** True when the Admin API refused `http://` loopback redirect URIs under `security.https_redirect_only`. */
+export function isRedirectHttpsOnlyPolicyError(error: {
+	status: number;
+	code: string;
+	message: string;
+}): boolean {
+	return (
+		error.status === 400 &&
+		error.code === 'invalid_request' &&
+		/security\.https_redirect_only|http redirect_uris are allowed only on a loopback host/i.test(
+			error.message
+		)
+	);
+}
+
 /** A problem with one redirect URI, or nothing. */
 export function redirectUriProblem(value: string): string | undefined {
 	if (/[*#]/.test(value)) return t('sf.error.wildcard');
 	if (/^https:\/\/[^/\s]+/.test(value)) return undefined;
-	if (/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?(\/|$)/.test(value)) return undefined;
+	if (HTTP_LOOPBACK_REDIRECT_RE.test(value)) return undefined;
 	if (/^[a-z][a-z0-9+.-]*\.[a-z0-9+.-]*:\/[^\s]*$/i.test(value)) return undefined;
 	return t('sf.error.redirect');
 }

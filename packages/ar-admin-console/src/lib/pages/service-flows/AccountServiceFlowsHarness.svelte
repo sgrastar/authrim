@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { ApiError } from '#lib/api/api-error.js';
 	import type { FlowRecord, FlowsClient } from '#lib/api/flows.js';
 	import { createFakeAuthenticationMethodProfiles } from '#lib/api/fake/authentication-method-profiles-fake.js';
 	import {
@@ -30,7 +31,7 @@
 	 * sign-in, answered only when `control.release()` is called); a retry reads the current one.
 	 */
 	interface Props {
-		answer: 'seeded' | 'failed' | 'race' | 'no-completion';
+		answer: 'seeded' | 'failed' | 'unexposed' | 'race' | 'no-completion';
 		saves?: { kind: string; editor: unknown }[];
 		control?: { release?: () => void };
 		/** With the tenant's connections listed under the flows (the live console's page). */
@@ -74,6 +75,7 @@
 	};
 	const flows: FlowsClient = {
 		async tenantFlow(kind) {
+			if (answer === 'unexposed') throw new ApiError(404, 'not_found', 'Not found');
 			if (answer === 'failed') throw new Error('unavailable');
 			if (answer === 'race' && reads++ < 2) {
 				if (kind === 'registration') throw new Error('unavailable');
@@ -96,20 +98,36 @@
 	// The fake is built once from the story's clients, on purpose.
 	// svelte-ignore state_referenced_locally
 	provideFlowResources({
-		connectionCreation: federationSources
-			? {
-					clients: { create: async () => ({ id: 'unused' }) },
-					samlProviders: { createServiceProvider: async () => ({ id: 'unused' }) },
-					federationSources,
-					canList: () => true,
-					canCreate: () => false
-				}
-			: undefined,
+		connectionCreation:
+			answer === 'unexposed'
+				? {
+						clients: { create: async () => ({ id: 'unused' }) },
+						samlProviders: { createServiceProvider: async () => ({ id: 'unused' }) },
+						canList: () => true,
+						canCreate: () => true
+					}
+				: federationSources
+					? {
+							clients: { create: async () => ({ id: 'unused' }) },
+							samlProviders: { createServiceProvider: async () => ({ id: 'unused' }) },
+							federationSources,
+							canList: () => true,
+							canCreate: () => false
+						}
+					: undefined,
 		methodProfiles: createFakeAuthenticationMethodProfiles(),
 		sessionProfiles: createFakeSessionProfiles(),
 		screens: createFakeScreens({ screens: MOCK_SCREENS }),
 		clients: createFakeClients(clients),
-		samlProviders: createFakeSamlProviders(samlServiceProviders),
+		samlProviders:
+			answer === 'unexposed'
+				? {
+						...createFakeSamlProviders([]),
+						async listServiceProviders() {
+							throw new ApiError(404, 'not_found', 'Not found');
+						}
+					}
+				: createFakeSamlProviders(samlServiceProviders),
 		consentStatements: createFakeConsentStatements(MOCK_CONSENT_STATEMENTS),
 		flows,
 		canCreateProfile: () => false

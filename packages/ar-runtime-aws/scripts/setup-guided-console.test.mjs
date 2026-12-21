@@ -1713,3 +1713,70 @@ test('derive with issuer and login hosts: each host looked up in its own scope, 
     []
   );
 });
+
+test('waits for newly attached operator IAM policies on console and login-ui stacks before failing', async (t) => {
+  const { fake, command, refused, answersPath, calls } = await environment(t);
+  await command(['configure', '--answers', answersPath]);
+  // Simulate ~24 s (8 attempts x 3 s) of IAM policy propagation lag right after console-bind and
+  // login-ui-bind attach inline policies to OperatorRole.
+  let consoleLag = 8;
+  let loginLag = 8;
+  fake.world.failIf = (call) => {
+    if (
+      call.profile === undefined &&
+      call.service === 'cloudformation' &&
+      call.input?.StackName === `${NAME}-console` &&
+      consoleLag > 0
+    ) {
+      consoleLag -= 1;
+      return true;
+    }
+    if (
+      call.profile === undefined &&
+      call.service === 'cloudformation' &&
+      call.input?.StackName === `${NAME}-login` &&
+      loginLag > 0
+    ) {
+      loginLag -= 1;
+      return true;
+    }
+    return false;
+  };
+  assert.equal((await command(['run', '--name', NAME])).status, 'complete');
+  assert.equal(consoleLag, 0);
+  assert.equal(loginLag, 0);
+  assert.ok(
+    calls('cloudformation/describe-stacks').filter(
+      (call) => call.input?.StackName === `${NAME}-console`
+    ).length > 8
+  );
+
+  // A permanent permission denial still surfaces aws_setup_access_denied after one 60 s window
+  // shared across pre-change-set calls (even if describe-stacks passes near the end and
+  // create-change-set is permanently denied).
+  const denied = await environment(t);
+  await denied.command(['configure', '--answers', denied.answersPath]);
+  let describeLag = 19; // 19 x 3 s = 57 s on describe-stacks, then create-change-set is denied
+  denied.fake.world.failIf = (call) => {
+    if (
+      call.profile === undefined &&
+      call.service === 'cloudformation' &&
+      call.input?.StackName === `${NAME}-console`
+    ) {
+      if (call.action === 'describe-stacks' && describeLag > 0) {
+        describeLag -= 1;
+        return true;
+      }
+      if (call.action === 'create-change-set') return true;
+    }
+    return false;
+  };
+  await denied.refused(['run', '--name', NAME], 'aws_setup_access_denied');
+  // Only the remaining 3 s of the shared 60 s budget was available for create-change-set (2 tries).
+  assert.equal(
+    denied
+      .calls('cloudformation/create-change-set')
+      .filter((call) => call.input?.StackName === `${NAME}-console`).length,
+    2
+  );
+});

@@ -110,6 +110,7 @@ export function createFakeAws(root, { bootstrap = 'role', zone = true } = {}) {
     historyChecks: [],
     admin: { enrolled: false, pending: null, grant: undefined, keysRevision: 0 },
     failOnce: undefined,
+    failIf: undefined,
     sourceChanged: false,
     bootstrapPrincipalArn: bootstrap === 'role' ? bootstrapRole : bootstrapUser,
     assumeRequests: [],
@@ -435,6 +436,9 @@ export function createFakeAws(root, { bootstrap = 'role', zone = true } = {}) {
     if (world.failOnce?.(world.calls.at(-1))) {
       world.failOnce = undefined;
       return { exitCode: 255, stderr: 'AccessDenied: injected interruption' };
+    }
+    if (world.failIf?.(world.calls.at(-1))) {
+      return { exitCode: 255, stderr: 'AccessDenied: injected policy propagation lag' };
     }
     if (asOperator && env.AWS_SESSION_TOKEN !== SESSION_TOKEN)
       return { exitCode: 255, stderr: 'InvalidClientTokenId' };

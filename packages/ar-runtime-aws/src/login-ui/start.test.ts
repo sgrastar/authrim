@@ -120,7 +120,6 @@ describe('login UI request gate', () => {
       '/health/ready',
       '/enrollx',
       '/loginx',
-      '/',
       '/favicon.ico',
     ])
       expect(answer(ask(path)), path).toEqual({ status: 404, body: { error: 'not_found' } });
@@ -138,6 +137,8 @@ describe('login UI request gate', () => {
 
   it('lets the supported login paths, the app directory and set-language through', () => {
     for (const path of [
+      '/',
+      '/?prompt=login',
       '/login',
       '/login/passkey?x=1',
       '/statements/terms',
@@ -148,6 +149,8 @@ describe('login UI request gate', () => {
       '/api/set-language',
     ])
       expect(ask(path).kind, path).toBe('forward');
+    expect(routeLoginUiPath('/', 'A')).toBe('unknown');
+    expect(routeLoginUiPath('/', 'B1')).toBe('serve');
     expect(routeLoginUiPath('/api/set-language')).toBe('serve');
     expect(routeLoginUiPath('/api/set-language/x')).toBe('unknown');
     // The enrolment link's page, from the stage that serves its calls on.
