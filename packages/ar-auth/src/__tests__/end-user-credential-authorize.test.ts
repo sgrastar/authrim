@@ -6,7 +6,11 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { Hono } from 'hono';
-import type { Env } from '@authrim/ar-lib-core';
+import {
+  MDL_CREDENTIAL_CONFIGURATION_ID,
+  MDL_CREDENTIAL_SCOPE,
+  type Env,
+} from '@authrim/ar-lib-core';
 
 const mocks = vi.hoisted(() => ({
   prepare: vi.fn(),
@@ -479,5 +483,24 @@ describe('back from the screen: the code', () => {
     expect(errorOf(await run(input({ confirmation: confirmation() }))).params.get('error')).toBe(
       'server_error'
     );
+  });
+
+  it('passes the mDL configurationId to writeCredentialConsentAudit on grant', async () => {
+    const mdlConfirmation = confirmation(
+      confirmedBlock({ configuration_id: MDL_CREDENTIAL_CONFIGURATION_ID })
+    );
+    const response = await run(
+      input({
+        scope: MDL_CREDENTIAL_SCOPE,
+        confirmation: mdlConfirmation,
+      })
+    );
+    expect(response.status).toBe(302);
+    const grantAudit = mocks.audit.mock.calls.at(-1)?.[1] as {
+      event: string;
+      configurationId?: string;
+    };
+    expect(grantAudit.event).toBe('credential.consent.granted');
+    expect(grantAudit.configurationId).toBe(MDL_CREDENTIAL_CONFIGURATION_ID);
   });
 });

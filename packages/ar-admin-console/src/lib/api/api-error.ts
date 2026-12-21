@@ -143,3 +143,18 @@ export async function errorFromResponse(response: Response): Promise<ApiError> {
 		return new RejectedError(message, body);
 	return new ApiError(response.status, code, message, body);
 }
+
+/**
+ * True when an outer ingress allowlist (AWS Admin API profile) answered `404 { error: 'not_found' }`
+ * before the route handler ran. Handler-generated 404s for missing resources include `message` or
+ * `error_description` in the JSON body (`Client not found`, `Tenant not found`, etc.).
+ */
+export function isUnexposedRouteError(error: unknown): error is ApiError {
+	return (
+		error instanceof ApiError &&
+		error.status === 404 &&
+		error.code === 'not_found' &&
+		typeof error.body.message !== 'string' &&
+		typeof error.body.error_description !== 'string'
+	);
+}

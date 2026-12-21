@@ -334,6 +334,7 @@ export async function credentialConsentPost(
           event: 'credential.consent.denied',
           userId: consumed.userId,
           walletClientId: block.wallet_client_id,
+          configurationId: block.configuration_id,
           payload: {
             configuration_id: block.configuration_id,
             round: block.round,

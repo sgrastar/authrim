@@ -5,7 +5,7 @@
 	 * are handled inside the client.
 	 */
 	import { withStepUp } from '#lib/api/admin-step-up.js';
-	import { ApiError } from '#lib/api/api-error.js';
+	import { ApiError, isUnexposedRouteError } from '#lib/api/api-error.js';
 	import { httpKeyringFactor, type KeyringFactorClient } from '#lib/api/keyring-factor.js';
 	import KeyringPresentationDialog from '#lib/keyring/KeyringPresentationDialog.svelte';
 	import {
@@ -99,7 +99,11 @@
 	async function load() {
 		loadState = 'loading';
 		try {
-			[keyState, recovery] = await Promise.all([client.list(), client.getRecovery()]);
+			const recoveryOrNull = client.getRecovery().catch((error: unknown) => {
+				if (isUnexposedRouteError(error)) return null;
+				throw error;
+			});
+			[keyState, recovery] = await Promise.all([client.list(), recoveryOrNull]);
 			loadState = 'ready';
 		} catch {
 			loadState = 'failed';

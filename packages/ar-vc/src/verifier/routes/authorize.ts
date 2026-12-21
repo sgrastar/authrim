@@ -22,9 +22,11 @@ import {
   getTenantIdFromContext,
   resolveAuthCorePersistenceAdapterFromEnv,
   ClientRepository,
+  haipLoginRequestShape,
 } from '@authrim/ar-lib-core';
 import { getRequestIssuerUrl } from '../../request-identifiers';
 import { HAIP_LOGIN_RESPONSE_ENC_VALUES } from '../haip-login/haip-login-protocol';
+import { extractRequestedMdocClaims } from './response';
 
 /** Supported client_id_scheme values per OID4VP 1.0 Final / HAIP 1.0 */
 type ClientIdScheme = 'pre-registered' | 'x509_hash';
@@ -127,10 +129,21 @@ export async function vpAuthorizeRoute(c: Context<{ Bindings: Env }>): Promise<R
     if (body.response_uri || body.state) {
       return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_VALUE);
     }
+    // Validate DCQL claim paths, IDs, values, trusted_authorities, and claim_sets at the
+    // authorization boundary so client errors return HTTP 400 before signing or storing a request.
+    if (body.dcql_query !== undefined) {
+      const mdocCheck = extractRequestedMdocClaims(body.dcql_query as VPRequestState['dcqlQuery']);
+      if (!mdocCheck.ok) {
+        return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_VALUE);
+      }
+    }
 
     const responseMode: 'direct_post' | 'direct_post.jwt' =
       body.response_mode ?? (clientIdScheme === 'x509_hash' ? 'direct_post.jwt' : 'direct_post');
-    if (responseMode !== 'direct_post' && responseMode !== 'direct_post.jwt') {
+    if (
+      (clientIdScheme === 'x509_hash' && responseMode !== 'direct_post.jwt') ||
+      (clientIdScheme === 'pre-registered' && responseMode !== 'direct_post')
+    ) {
       return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_VALUE);
     }
 
@@ -139,8 +152,12 @@ export async function vpAuthorizeRoute(c: Context<{ Bindings: Env }>): Promise<R
     const nonce = await generateSecureNonce(16);
     const statusToken = await generateSecureNonce(32);
 
-    // Calculate expiry
-    const expirySeconds = parseInt(c.env.VP_REQUEST_EXPIRY_SECONDS || '300', 10);
+    // Calculate expiry (signed x509_hash JARs are bounded to 600s per haipLoginRequestShape)
+    const rawExpirySeconds = parseInt(c.env.VP_REQUEST_EXPIRY_SECONDS || '300', 10);
+    const parsedExpirySeconds =
+      Number.isFinite(rawExpirySeconds) && rawExpirySeconds > 0 ? rawExpirySeconds : 300;
+    const expirySeconds =
+      clientIdScheme === 'x509_hash' ? Math.min(parsedExpirySeconds, 600) : parsedExpirySeconds;
     const now = Date.now();
     const expiresAt = now + expirySeconds * 1000;
 
@@ -201,11 +218,17 @@ export async function vpAuthorizeRoute(c: Context<{ Bindings: Env }>): Promise<R
             },
           },
         },
-        ...(body.dcql_query ? { dcql_query: body.dcql_query } : {}),
+        ...(body.dcql_query !== undefined ? { dcql_query: body.dcql_query } : {}),
         ...(body.presentation_definition
           ? { presentation_definition: body.presentation_definition }
           : {}),
       };
+      if (!responseUri.startsWith('https://')) {
+        return createErrorResponse(c, AR_ERROR_CODES.INTERNAL_ERROR);
+      }
+      if (!haipLoginRequestShape(payload, Math.floor(now / 1000))) {
+        return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_VALUE);
+      }
       requestObjectPayload = payload;
       const signed = await keyManagerStub.signHaipLoginRequestRpc(payload);
       signedRequestObject = signed.token;

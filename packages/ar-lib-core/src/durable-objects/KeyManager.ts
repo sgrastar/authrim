@@ -155,6 +155,11 @@ interface StoredECKey {
    * registered. `x5c` is sent only while this CA is still in the configured allowlist.
    */
   certificateCaSha256?: string;
+  /** Separate ISO 18013-5 mDL Document Signer certificate chain (EKU `1.0.18013.5.1.2`). */
+  mdocCertificateChain?: string[];
+  mdocCertificateNotAfter?: number;
+  mdocCertificateIssuerHost?: string;
+  mdocCertificateCaSha256?: string;
 }
 
 /**
@@ -235,6 +240,10 @@ export interface VcSigningCertificateState {
   chainNotAfter: number | null;
   /** Whether the stored leaf certificate includes a CRL Distribution Points extension. */
   leafHasCrlDistributionPoints?: boolean;
+  mdocIssuerHost?: string | null;
+  mdocCaSha256?: string | null;
+  mdocChainNotAfter?: number | null;
+  mdocLeafHasCrlDistributionPoints?: boolean;
 }
 
 /** Options of the two VC signing RPCs. */
@@ -279,6 +288,8 @@ export interface SetVcIssuerKeyCertificateChainInput {
   chain: string[];
   /** The credential issuer host the leaf must name. */
   issuerHost: string;
+  /** Certificate slot: `'sd_jwt'` (default) or `'mdoc'` (ISO 18013-5 DS with mDL EKU). */
+  purpose?: 'sd_jwt' | 'mdoc';
 }
 
 /**
@@ -294,6 +305,10 @@ function withoutVcCertificateChains(
     delete key.certificateNotAfter;
     delete key.certificateIssuerHost;
     delete key.certificateCaSha256;
+    delete key.mdocCertificateChain;
+    delete key.mdocCertificateNotAfter;
+    delete key.mdocCertificateIssuerHost;
+    delete key.mdocCertificateCaSha256;
   }
   return snapshot;
 }
@@ -325,24 +340,29 @@ function x5cHeader(
   key: StoredECKey,
   now: number,
   payload: JWTPayload,
-  trustedCas: string[]
+  trustedCas: string[],
+  purpose: 'sd_jwt' | 'mdoc' = 'sd_jwt'
 ): { x5c: string[] } | undefined {
   const host = issuerHostOf(payload.iss);
+  const chain = purpose === 'mdoc' ? key.mdocCertificateChain : key.certificateChain;
+  const notAfter = purpose === 'mdoc' ? key.mdocCertificateNotAfter : key.certificateNotAfter;
+  const issuerHost = purpose === 'mdoc' ? key.mdocCertificateIssuerHost : key.certificateIssuerHost;
+  const caSha256 = purpose === 'mdoc' ? key.mdocCertificateCaSha256 : key.certificateCaSha256;
   if (
-    !key.certificateChain ||
-    key.certificateChain.length === 0 ||
-    typeof key.certificateNotAfter !== 'number' ||
-    key.certificateNotAfter <= now ||
-    !key.certificateIssuerHost ||
-    host !== key.certificateIssuerHost ||
-    !key.certificateCaSha256 ||
-    !trustedCas.includes(key.certificateCaSha256)
+    !chain ||
+    chain.length === 0 ||
+    typeof notAfter !== 'number' ||
+    notAfter <= now ||
+    !issuerHost ||
+    host !== issuerHost ||
+    !caSha256 ||
+    !trustedCas.includes(caSha256)
   ) {
     return undefined;
   }
   if (typeof payload.exp !== 'number' || !Number.isFinite(payload.exp)) return undefined;
-  if (payload.exp * 1000 > key.certificateNotAfter) return undefined;
-  return { x5c: key.certificateChain };
+  if (payload.exp * 1000 > notAfter) return undefined;
+  return { x5c: chain };
 }
 
 export interface SignVCIAccessTokenInput {
@@ -413,25 +433,181 @@ function isHaipLoginDcqlQuery(value: unknown): boolean {
   if (query.credentials.length !== 1) return false;
   const credential = query.credentials[0] as Record<string, unknown> | null;
   if (typeof credential !== 'object' || credential === null) return false;
-  const allowed = new Set(['id', 'format', 'meta', 'claims', 'trusted_authorities']);
+  const allowed = new Set(['id', 'format', 'meta', 'claims', 'claim_sets', 'trusted_authorities']);
   if (!Object.keys(credential).every((key) => allowed.has(key))) return false;
   const meta = credential.meta as { vct_values?: unknown; doctype_value?: unknown } | undefined;
   const authorities = credential.trusted_authorities;
+  const claims = credential.claims;
+  const claimSets = credential.claim_sets;
+  if (claims !== undefined && (!Array.isArray(claims) || claims.length === 0)) return false;
+  const dcqlIdPattern = /^[A-Za-z0-9_-]+$/u;
+  const isPermittedDcqlScalar = (v: unknown): boolean =>
+    typeof v === 'string' ||
+    (typeof v === 'number' && Number.isSafeInteger(v)) ||
+    typeof v === 'boolean';
+  const claimIds = new Set<string>();
+  let allClaimsHaveIds = true;
+  if (Array.isArray(claims)) {
+    const allowedClaimKeys =
+      credential.format === 'mso_mdoc'
+        ? new Set(['id', 'path', 'values', 'intent_to_retain'])
+        : new Set(['id', 'path']);
+    for (const c of claims) {
+      if (typeof c !== 'object' || c === null || Array.isArray(c)) return false;
+      if (!Object.keys(c as Record<string, unknown>).every((k) => allowedClaimKeys.has(k))) {
+        return false;
+      }
+      const claimObj = c as {
+        id?: unknown;
+        path?: unknown;
+        values?: unknown;
+        intent_to_retain?: unknown;
+      };
+      if (
+        claimObj.intent_to_retain !== undefined &&
+        typeof claimObj.intent_to_retain !== 'boolean'
+      ) {
+        return false;
+      }
+      if (claimObj.id !== undefined) {
+        if (typeof claimObj.id !== 'string' || !dcqlIdPattern.test(claimObj.id)) return false;
+        if (claimIds.has(claimObj.id)) return false;
+        claimIds.add(claimObj.id);
+      } else {
+        allClaimsHaveIds = false;
+      }
+      if (claimObj.values !== undefined) {
+        // Only mso_mdoc evaluates claim value constraints in verifyVPToken.
+        if (credential.format !== 'mso_mdoc') return false;
+        if (
+          !Array.isArray(claimObj.values) ||
+          claimObj.values.length === 0 ||
+          !claimObj.values.every(isPermittedDcqlScalar)
+        ) {
+          return false;
+        }
+      }
+      if (credential.format === 'mso_mdoc') {
+        if (
+          !Array.isArray(claimObj.path) ||
+          claimObj.path.length !== 2 ||
+          typeof claimObj.path[0] !== 'string' ||
+          !/^[A-Za-z0-9_.:-]{1,128}$/u.test(claimObj.path[0]) ||
+          typeof claimObj.path[1] !== 'string' ||
+          !/^[A-Za-z0-9_.:-]{1,128}$/u.test(claimObj.path[1])
+        ) {
+          return false;
+        }
+      } else if (credential.format === 'dc+sd-jwt') {
+        if (
+          !Array.isArray(claimObj.path) ||
+          claimObj.path.length === 0 ||
+          typeof claimObj.path[0] !== 'string' ||
+          claimObj.path[0].length === 0 ||
+          !claimObj.path
+            .slice(1)
+            .every(
+              (seg) =>
+                (typeof seg === 'string' && seg.length > 0) ||
+                (typeof seg === 'number' && Number.isSafeInteger(seg) && seg >= 0) ||
+                seg === null
+            )
+        ) {
+          return false;
+        }
+      }
+    }
+  }
+  if (credential.format === 'mso_mdoc' && Array.isArray(claims)) {
+    const elemNamespaces = new Map<string, Set<string>>();
+    const pairs: Array<[string, string]> = [];
+    for (const c of claims) {
+      const path = (c as { path: [string, string] }).path;
+      pairs.push([path[0], path[1]]);
+      let nsSet = elemNamespaces.get(path[1]);
+      if (!nsSet) {
+        nsSet = new Set<string>();
+        elemNamespaces.set(path[1], nsSet);
+      }
+      nsSet.add(path[0]);
+    }
+    const flattenedKeys = new Set<string>();
+    const seenPairs = new Set<string>();
+    for (const [ns, elem] of pairs) {
+      const pairKey = `${ns}\0${elem}`;
+      if (seenPairs.has(pairKey)) continue;
+      seenPairs.add(pairKey);
+      const flatKey = (elemNamespaces.get(elem)?.size ?? 0) > 1 ? `${ns}.${elem}` : elem;
+      if (!/^[A-Za-z0-9_.:-]{1,128}$/u.test(flatKey)) return false;
+      if (flattenedKeys.has(flatKey)) return false;
+      flattenedKeys.add(flatKey);
+    }
+  }
+  if (claimSets !== undefined) {
+    // Only mso_mdoc verifies claim_sets in verifyVPToken; reject claim_sets for other formats.
+    if (credential.format !== 'mso_mdoc') return false;
+    if (!Array.isArray(claims) || claims.length === 0 || !allClaimsHaveIds) return false;
+    if (
+      !Array.isArray(claimSets) ||
+      claimSets.length === 0 ||
+      !claimSets.every(
+        (set) =>
+          Array.isArray(set) &&
+          set.length > 0 &&
+          set.every((id) => typeof id === 'string' && claimIds.has(id)) &&
+          new Set(set).size === set.length
+      )
+    ) {
+      return false;
+    }
+  }
   const formatValid =
     (credential.format === 'dc+sd-jwt' &&
-      Array.isArray(meta?.vct_values) &&
+      meta !== undefined &&
+      meta !== null &&
+      typeof meta === 'object' &&
+      !Array.isArray(meta) &&
+      Object.keys(meta).every((k) => k === 'vct_values') &&
+      Array.isArray(meta.vct_values) &&
       meta.vct_values.length === 1 &&
-      typeof meta.vct_values[0] === 'string') ||
+      typeof meta.vct_values[0] === 'string' &&
+      meta.vct_values[0].length > 0) ||
     (credential.format === 'mso_mdoc' &&
-      typeof meta?.doctype_value === 'string' &&
+      meta !== undefined &&
+      meta !== null &&
+      typeof meta === 'object' &&
+      !Array.isArray(meta) &&
+      Object.keys(meta).every((k) => k === 'doctype_value') &&
+      typeof meta.doctype_value === 'string' &&
       meta.doctype_value.length > 0);
+  const isCanonicalBase64Url = (v: unknown): v is string => {
+    if (typeof v !== 'string' || v.length === 0 || v.length % 4 === 1) return false;
+    if (!/^[A-Za-z0-9_-]+$/u.test(v)) return false;
+    const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+    const lastVal = alphabet.indexOf(v[v.length - 1]);
+    if (v.length % 4 === 2 && (lastVal & 0x0f) !== 0) return false;
+    if (v.length % 4 === 3 && (lastVal & 0x03) !== 0) return false;
+    return true;
+  };
+  const authoritiesValid =
+    authorities === undefined ||
+    (Array.isArray(authorities) &&
+      authorities.length === 1 &&
+      typeof authorities[0] === 'object' &&
+      authorities[0] !== null &&
+      !Array.isArray(authorities[0]) &&
+      (authorities[0] as { type?: unknown }).type === 'aki' &&
+      Object.keys(authorities[0] as Record<string, unknown>).every(
+        (k) => k === 'type' || k === 'values'
+      ) &&
+      Array.isArray((authorities[0] as { values?: unknown }).values) &&
+      (authorities[0] as { values: unknown[] }).values.length > 0 &&
+      (authorities[0] as { values: unknown[] }).values.every(isCanonicalBase64Url));
   return (
     typeof credential.id === 'string' &&
+    dcqlIdPattern.test(credential.id) &&
     formatValid &&
-    (authorities === undefined ||
-      (Array.isArray(authorities) &&
-        authorities.length === 1 &&
-        (authorities[0] as { type?: unknown }).type === 'aki'))
+    authoritiesValid
   );
 }
 
@@ -1742,12 +1918,11 @@ export class KeyManager extends DurableObject<Env> {
           iss: input.iss.trim(),
           ...(typeof input.exp === 'number' ? { exp: input.exp } : {}),
         };
-        const x5c = x5cHeader(
-          activeKey,
-          Date.now(),
-          payloadForX5c,
-          trustedIssuingCaFingerprints(this.env.VC_X5C_ISSUING_CA_SHA256)
-        );
+        const trustedCas = trustedIssuingCaFingerprints(this.env.VC_X5C_ISSUING_CA_SHA256);
+        const nowMs = Date.now();
+        const x5c =
+          x5cHeader(activeKey, nowMs, payloadForX5c, trustedCas, 'mdoc') ??
+          x5cHeader(activeKey, nowMs, payloadForX5c, trustedCas, 'sd_jwt');
         if (requireX5c && !x5c) return { refused: 'x5c_required' };
         const privateKey = await importPKCS8(activeKey.privatePEM, 'ES256');
         const unprotectedHeaders = new Map<number, unknown>();
@@ -1820,12 +1995,11 @@ export class KeyManager extends DurableObject<Env> {
           iss: input.iss.trim(),
           ...(typeof input.exp === 'number' ? { exp: input.exp } : {}),
         };
-        const x5c = x5cHeader(
-          activeKey,
-          Date.now(),
-          payloadForX5c,
-          trustedIssuingCaFingerprints(this.env.VC_X5C_ISSUING_CA_SHA256)
-        );
+        const trustedCas = trustedIssuingCaFingerprints(this.env.VC_X5C_ISSUING_CA_SHA256);
+        const nowMs = Date.now();
+        const x5c =
+          x5cHeader(activeKey, nowMs, payloadForX5c, trustedCas, 'mdoc') ??
+          x5cHeader(activeKey, nowMs, payloadForX5c, trustedCas, 'sd_jwt');
         if (requireX5c && !x5c) return { refused: 'x5c_required' };
         const privateKey = await importPKCS8(activeKey.privatePEM, 'ES256');
         // ISO/IEC 18013-5 §12.3.6.3 requires x5chain (label 33) in the protected header.
@@ -2185,6 +2359,7 @@ export class KeyManager extends DurableObject<Env> {
         const trusted = trustedIssuingCaFingerprints(this.env.VC_X5C_ISSUING_CA_SHA256);
         if (trusted.length === 0) return { refused: 'vc_x5c_trust_anchor_not_configured' };
 
+        const isMdoc = input.purpose === 'mdoc';
         // Only a failed save (an unknown outcome) throws from inside the permit.
         let info: Awaited<ReturnType<typeof validateVcSigningChain>>;
         try {
@@ -2194,6 +2369,7 @@ export class KeyManager extends DurableObject<Env> {
             now: Date.now(),
             expectedLength: 2,
             authrimProfile: true,
+            mdocDocumentSigner: isMdoc,
             trustedFinalCertificateSha256: trusted,
           });
         } catch (error) {
@@ -2215,11 +2391,22 @@ export class KeyManager extends DurableObject<Env> {
           certificateNotAfter: key.certificateNotAfter,
           certificateIssuerHost: key.certificateIssuerHost,
           certificateCaSha256: key.certificateCaSha256,
+          mdocCertificateChain: key.mdocCertificateChain,
+          mdocCertificateNotAfter: key.mdocCertificateNotAfter,
+          mdocCertificateIssuerHost: key.mdocCertificateIssuerHost,
+          mdocCertificateCaSha256: key.mdocCertificateCaSha256,
         };
-        key.certificateChain = info.x5c;
-        key.certificateNotAfter = info.chainNotAfter;
-        key.certificateIssuerHost = host;
-        key.certificateCaSha256 = info.finalCertificateSha256;
+        if (isMdoc) {
+          key.mdocCertificateChain = info.x5c;
+          key.mdocCertificateNotAfter = info.chainNotAfter;
+          key.mdocCertificateIssuerHost = host;
+          key.mdocCertificateCaSha256 = info.finalCertificateSha256;
+        } else {
+          key.certificateChain = info.x5c;
+          key.certificateNotAfter = info.chainNotAfter;
+          key.certificateIssuerHost = host;
+          key.certificateCaSha256 = info.finalCertificateSha256;
+        }
         try {
           await this.#saveECState();
         } catch (error) {
@@ -2264,6 +2451,17 @@ export class KeyManager extends DurableObject<Env> {
             leafHasCrlDistributionPoints = false;
           }
         }
+        let mdocLeafHasCrlDistributionPoints = false;
+        const mdocLeafBase64 = key.mdocCertificateChain?.[0];
+        if (mdocLeafBase64) {
+          try {
+            mdocLeafHasCrlDistributionPoints = parseCertificate(base64ToBytes(mdocLeafBase64), {
+              profile: 'mdoc',
+            }).hasCrlDistributionPoints;
+          } catch {
+            mdocLeafHasCrlDistributionPoints = false;
+          }
+        }
         return {
           kid: key.kid,
           publicJWK: { kty: 'EC', crv: 'P-256', x: jwk.x, y: jwk.y },
@@ -2271,6 +2469,10 @@ export class KeyManager extends DurableObject<Env> {
           caSha256: key.certificateCaSha256 ?? null,
           chainNotAfter: key.certificateNotAfter ?? null,
           leafHasCrlDistributionPoints,
+          mdocIssuerHost: key.mdocCertificateIssuerHost ?? null,
+          mdocCaSha256: key.mdocCertificateCaSha256 ?? null,
+          mdocChainNotAfter: key.mdocCertificateNotAfter ?? null,
+          mdocLeafHasCrlDistributionPoints,
         };
       }
     );

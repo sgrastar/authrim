@@ -2,7 +2,7 @@
 	import { untrack } from 'svelte';
 	import type { TeamAccess } from '#lib/access/access.js';
 	import type { AdminTeamClient, TeamInvitation } from '#lib/api/admin-team.js';
-	import { ApiError } from '#lib/api/api-error.js';
+	import { ApiError, isUnexposedRouteError } from '#lib/api/api-error.js';
 	import { t, type MessageKey } from '#lib/i18n/i18n.svelte.js';
 	import Card from '#lib/ui/patterns/Card.svelte';
 	import CellText from '#lib/ui/patterns/CellText.svelte';
@@ -50,7 +50,10 @@
 			phase = 'ready';
 		} catch (error) {
 			if (mine !== request) return;
-			phase = error instanceof ApiError && error.status === 403 ? 'forbidden' : 'failed';
+			phase =
+				(error instanceof ApiError && error.status === 403) || isUnexposedRouteError(error)
+					? 'forbidden'
+					: 'failed';
 		}
 	}
 

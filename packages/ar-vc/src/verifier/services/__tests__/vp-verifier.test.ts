@@ -14,7 +14,8 @@ vi.mock('../issuer-trust', () => ({
   getIssuerPublicKey: vi.fn(),
 }));
 
-vi.mock('@authrim/ar-lib-core', () => {
+vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@authrim/ar-lib-core')>();
   const mockLoggerInstance = {
     info: vi.fn(),
     warn: vi.fn(),
@@ -27,6 +28,7 @@ vi.mock('@authrim/ar-lib-core', () => {
   return {
     parseSDJWTVC: vi.fn(),
     verifySDJWTVC: vi.fn(),
+    processNestedDisclosures: actual.processNestedDisclosures,
     HaipPolicyEvaluator: class {
       validateVerificationResult() {
         return {
@@ -70,6 +72,7 @@ import { checkIssuerTrust, getIssuerPublicKey } from '../issuer-trust';
 import {
   getCredentialStatusValue,
   getHaipPolicy,
+  HaipPolicyEvaluator,
   parseSDJWTVC,
   verifySDJWTVC,
 } from '@authrim/ar-lib-core';
@@ -77,7 +80,7 @@ import {
 // Create mock environment
 const createMockEnv = (): Env => ({
   DB: {} as D1Database,
-  AUTHRIM_CONFIG: {} as KVNamespace,
+  AUTHRIM_CONFIG: { get: vi.fn().mockResolvedValue(null) } as unknown as KVNamespace,
   VP_REQUEST_STORE: {} as DurableObjectNamespace,
   CREDENTIAL_OFFER_STORE: {} as DurableObjectNamespace,
   KEY_MANAGER: {} as DurableObjectNamespace,
@@ -1149,6 +1152,144 @@ describe('verifyVPToken', () => {
 
       expect(result.verified).toBe(false);
       expect(result.errors.length).toBeGreaterThan(0);
+    });
+  });
+
+  describe('SD-JWT DCQL Claims Path Pointers & HAIP flow compliance', () => {
+    it('evaluates nested indexed and wildcard paths and reports haipCompliant from full request metadata', async () => {
+      vi.mocked(parseSDJWTVC).mockResolvedValue({
+        payload: {
+          iss: 'did:web:issuer.com',
+          vct: 'https://authrim.com/credentials/identity/v1',
+        },
+        disclosures: [],
+        kbJwt: 'kb-jwt',
+      } as never);
+      vi.mocked(checkIssuerTrust).mockResolvedValue({
+        trusted: true,
+        issuer: {
+          id: 'issuer-1',
+          tenantId: 'tenant-1',
+          issuerDid: 'did:web:issuer.com',
+          credentialTypes: [],
+          trustLevel: 'standard',
+          status: 'active',
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+        },
+      });
+      vi.mocked(getIssuerPublicKey).mockResolvedValue({} as CryptoKey);
+
+      const env = createMockEnv();
+      const evalSpy = vi
+        .spyOn(HaipPolicyEvaluator.prototype, 'validateVerificationResult')
+        .mockImplementation((input: { usedRequestObject?: boolean; clientIdScheme?: string }) => {
+          const flowOk =
+            input.usedRequestObject !== false && input.clientIdScheme !== 'pre-registered';
+          return {
+            valid: flowOk,
+            haipCompliant: flowOk,
+            errors: flowOk ? [] : ['HAIP flow policy mismatch'],
+            warnings: [],
+          };
+        });
+
+      try {
+        // 1. Disclosed nested country with signed x509_hash -> verified: true, haipCompliant: true
+        vi.mocked(parseSDJWTVC).mockResolvedValue({
+          payload: {
+            iss: 'did:web:issuer.com',
+            vct: 'https://authrim.com/credentials/identity/v1',
+            addresses: [{ country: 'JP' }],
+          },
+          disclosures: [],
+          kbJwt: 'kb-jwt',
+        } as never);
+        vi.mocked(verifySDJWTVC).mockResolvedValue({
+          verified: true,
+          disclosedClaims: { addresses: [{ country: 'JP' }] },
+          holderBindingVerified: true,
+        } as never);
+        const signedRes = await verifyVPToken(env, 'vp-token', {
+          ...defaultOptions,
+          usedRequestObject: true,
+          clientIdScheme: 'x509_hash',
+          requestedSdJwtClaimPaths: [
+            ['addresses', 0, 'country'],
+            ['addresses', null, 'country'],
+          ],
+        });
+        expect(signedRes.verified).toBe(true);
+        expect(signedRes.haipCompliant).toBe(true);
+
+        // 2. Disclosed nested country with unsigned pre-registered -> verified: true, haipCompliant: false
+        const unsignedRes = await verifyVPToken(env, 'vp-token', {
+          ...defaultOptions,
+          usedRequestObject: false,
+          clientIdScheme: 'pre-registered',
+          requestedSdJwtClaimPaths: [['addresses', 0, 'country']],
+        });
+        expect(unsignedRes.verified).toBe(true);
+        expect(unsignedRes.haipCompliant).toBe(false);
+
+        // 3. Zero disclosures with undisclosed index 0 and visible index 1 -> index 1 passes, index 0 fails
+        vi.mocked(parseSDJWTVC).mockResolvedValue({
+          payload: {
+            iss: 'did:web:issuer.com',
+            vct: 'https://authrim.com/credentials/identity/v1',
+            addresses: [{ '...': 'undisclosed-hash-0' }, { country: 'JP' }],
+          },
+          disclosures: [],
+          kbJwt: 'kb-jwt',
+        } as never);
+        const index1Res = await verifyVPToken(env, 'vp-token', {
+          ...defaultOptions,
+          usedRequestObject: true,
+          clientIdScheme: 'x509_hash',
+          requestedSdJwtClaimPaths: [['addresses', 1, 'country']],
+        });
+        expect(index1Res.verified).toBe(true);
+        expect((index1Res.disclosedClaims?.addresses as unknown[])?.[0]).toBeUndefined();
+        expect((index1Res.disclosedClaims?.addresses as Array<{ country?: string }>)?.[1]).toEqual({
+          country: 'JP',
+        });
+        const index0Res = await verifyVPToken(env, 'vp-token', {
+          ...defaultOptions,
+          usedRequestObject: true,
+          clientIdScheme: 'x509_hash',
+          requestedSdJwtClaimPaths: [['addresses', 0, 'country']],
+        });
+        expect(index0Res.verified).toBe(false);
+
+        // 4. Missing nested country inside address object -> fails verification
+        vi.mocked(parseSDJWTVC).mockResolvedValue({
+          payload: {
+            iss: 'did:web:issuer.com',
+            vct: 'https://authrim.com/credentials/identity/v1',
+            addresses: [{ locality: 'Tokyo' }],
+          },
+          disclosures: [],
+          kbJwt: 'kb-jwt',
+        } as never);
+        vi.mocked(verifySDJWTVC).mockResolvedValue({
+          verified: true,
+          disclosedClaims: { addresses: [{ locality: 'Tokyo' }] },
+          holderBindingVerified: true,
+        } as never);
+        const missingRes = await verifyVPToken(env, 'vp-token', {
+          ...defaultOptions,
+          usedRequestObject: true,
+          clientIdScheme: 'x509_hash',
+          requestedSdJwtClaimPaths: [['addresses', 0, 'country']],
+        });
+        expect(missingRes.verified).toBe(false);
+        expect(missingRes.haipCompliant).toBe(false);
+        expect(
+          missingRes.errors.some((e) => e.includes('Missing requested SD-JWT claim path'))
+        ).toBe(true);
+      } finally {
+        evalSpy.mockRestore();
+      }
     });
   });
 });

@@ -80,14 +80,14 @@ paths:
       tags:
         - OpenID4VP
       operationId: postVpResponseById
-      summary: Receive a wallet VP response for a specific request ID.
+      summary: Receive a wallet VP response (direct_post or encrypted direct_post.jwt) for a specific request ID.
       parameters:
         - $ref: '#/components/parameters/Id'
       requestBody:
-        $ref: '#/components/requestBodies/VPResponse'
+        $ref: '#/components/requestBodies/VPResponseById'
       responses:
         '200':
-          $ref: '#/components/responses/VPResponse'
+          $ref: '#/components/responses/VPResponseById'
         '400':
           $ref: '#/components/responses/Error'
         '500':
@@ -743,6 +743,15 @@ components:
         application/x-www-form-urlencoded:
           schema:
             $ref: '#/components/schemas/VPResponseRequest'
+    VPResponseById:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/VPResponseByIdRequest'
+        application/x-www-form-urlencoded:
+          schema:
+            $ref: '#/components/schemas/VPResponseByIdRequest'
     VCIToken:
       required: true
       content:
@@ -798,6 +807,12 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/VPResponseResult'
+    VPResponseById:
+      description: Verified VP response (direct_post result or direct_post.jwt redirect_uri).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/VPResponseByIdResult'
     VPRequestStatus:
       description: VP request status.
       content:
@@ -812,6 +827,10 @@ components:
             type: string
           description: Always no-store.
       content:
+        application/oauth-authz-req+jwt:
+          schema:
+            type: string
+            description: Signed OpenID4VP 1.0 JAR request object (compact JWS).
         application/json:
           schema:
             $ref: '#/components/schemas/VPAuthorizationRequestObject'
@@ -863,12 +882,17 @@ components:
           schema:
             $ref: '#/components/schemas/DIDResolutionResult'
     StatusListCredential:
-      description: JWT status list credential.
+      description: Status list credential in JWT or CWT format (negotiated via Accept header).
       content:
         application/statuslist+jwt:
           schema:
             type: string
             description: JWT-formatted status list credential.
+        application/statuslist+cwt:
+          schema:
+            type: string
+            format: binary
+            description: CBOR/COSE CWT-formatted status list credential (ISO/IEC 18013-5).
     StatusListJson:
       description: Status list record.
       content:
@@ -1012,9 +1036,280 @@ components:
             - ES384
             - ES512
     VPAuthorizeRequest:
+      description: >-
+        VP authorization initiation request. Supports either `pre-registered` with `direct_post`
+        (requiring `client_id`) or HAIP `x509_hash` with `direct_post.jwt` (signed JAR request
+        object with an ephemeral encryption key).
+      oneOf:
+        - $ref: '#/components/schemas/VPAuthorizePreRegisteredRequest'
+        - $ref: '#/components/schemas/VPAuthorizeX509HashRequest'
+    VPAuthorizeCanonicalBase64Url:
+      type: string
+      minLength: 2
+      pattern: '^(?:[A-Za-z0-9_-]{4})*(?:[A-Za-z0-9_-]{4}|[A-Za-z0-9_-][AQgw]|[A-Za-z0-9_-]{2}[AEIMQUYcgkosw048])$'
+      description: Canonical unpadded base64url-encoded byte string (RFC 4648 §5, zero unused trailing bits).
+    VPAuthorizeTrustedAuthorities:
+      type: array
+      minItems: 1
+      maxItems: 1
+      description: Optional authority key identifier filter (single `aki` entry with canonical base64url values).
+      items:
+        type: object
+        additionalProperties: false
+        required:
+          - type
+          - values
+        properties:
+          type:
+            type: string
+            enum:
+              - aki
+          values:
+            type: array
+            minItems: 1
+            items:
+              $ref: '#/components/schemas/VPAuthorizeCanonicalBase64Url'
+    VPAuthorizePreRegisteredDCQLQuery:
+      type: object
+      additionalProperties: false
+      description: >-
+        Digital Credentials Query Language (OpenID4VP 1.0) query for `pre-registered`
+        authorization requests. Supports a single credential query (`credentials` maxItems: 1).
+      required:
+        - credentials
+      properties:
+        credentials:
+          type: array
+          minItems: 1
+          maxItems: 1
+          items:
+            oneOf:
+              - $ref: '#/components/schemas/VPAuthorizePreRegisteredSDJWTDCQLCredential'
+              - $ref: '#/components/schemas/VPAuthorizeMdocDCQLCredential'
+    VPAuthorizeX509HashDCQLQuery:
+      type: object
+      additionalProperties: false
+      description: >-
+        Digital Credentials Query Language (OpenID4VP 1.0) query for HAIP signed `x509_hash`
+        authorization requests. Supports a single credential query (`credentials` maxItems: 1).
+      required:
+        - credentials
+      properties:
+        credentials:
+          type: array
+          minItems: 1
+          maxItems: 1
+          items:
+            oneOf:
+              - $ref: '#/components/schemas/VPAuthorizeX509HashSDJWTDCQLCredential'
+              - $ref: '#/components/schemas/VPAuthorizeMdocDCQLCredential'
+    VPAuthorizePreRegisteredSDJWTDCQLCredential:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - format
+      properties:
+        id:
+          type: string
+          pattern: '^[A-Za-z0-9_-]+$'
+        format:
+          type: string
+          enum:
+            - dc+sd-jwt
+        meta:
+          type: object
+          additionalProperties: false
+          properties:
+            vct_values:
+              type: array
+              minItems: 1
+              items:
+                type: string
+                minLength: 1
+        claims:
+          type: array
+          minItems: 1
+          items:
+            type: object
+            additionalProperties: false
+            required:
+              - path
+            properties:
+              id:
+                type: string
+                pattern: '^[A-Za-z0-9_-]+$'
+              path:
+                type: array
+                minItems: 1
+                prefixItems:
+                  - type: string
+                    minLength: 1
+                items:
+                  oneOf:
+                    - type: string
+                      minLength: 1
+                    - type: integer
+                      minimum: 0
+                      maximum: 9007199254740991
+                    - type: 'null'
+        trusted_authorities:
+          $ref: '#/components/schemas/VPAuthorizeTrustedAuthorities'
+    VPAuthorizeX509HashSDJWTDCQLCredential:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - format
+        - meta
+      properties:
+        id:
+          type: string
+          pattern: '^[A-Za-z0-9_-]+$'
+        format:
+          type: string
+          enum:
+            - dc+sd-jwt
+        meta:
+          type: object
+          additionalProperties: false
+          required:
+            - vct_values
+          properties:
+            vct_values:
+              type: array
+              minItems: 1
+              maxItems: 1
+              items:
+                type: string
+                minLength: 1
+        claims:
+          type: array
+          minItems: 1
+          items:
+            type: object
+            additionalProperties: false
+            required:
+              - path
+            properties:
+              id:
+                type: string
+                pattern: '^[A-Za-z0-9_-]+$'
+              path:
+                type: array
+                minItems: 1
+                prefixItems:
+                  - type: string
+                    minLength: 1
+                items:
+                  oneOf:
+                    - type: string
+                      minLength: 1
+                    - type: integer
+                      minimum: 0
+                      maximum: 9007199254740991
+                    - type: 'null'
+        trusted_authorities:
+          $ref: '#/components/schemas/VPAuthorizeTrustedAuthorities'
+    VPAuthorizeMdocDCQLCredential:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - format
+        - meta
+      if:
+        required:
+          - claim_sets
+      then:
+        required:
+          - claims
+        properties:
+          claims:
+            items:
+              required:
+                - id
+                - path
+      properties:
+        id:
+          type: string
+          pattern: '^[A-Za-z0-9_-]+$'
+        format:
+          type: string
+          enum:
+            - mso_mdoc
+        meta:
+          type: object
+          additionalProperties: false
+          required:
+            - doctype_value
+          properties:
+            doctype_value:
+              type: string
+              minLength: 1
+        claims:
+          type: array
+          minItems: 1
+          items:
+            type: object
+            additionalProperties: false
+            required:
+              - path
+            properties:
+              id:
+                type: string
+                pattern: '^[A-Za-z0-9_-]+$'
+              path:
+                type: array
+                minItems: 2
+                maxItems: 2
+                description: >-
+                  Two-element `[namespace, elementIdentifier]` path. When the same
+                  `elementIdentifier` appears in multiple namespaces, it is flattened as
+                  `namespace.elementIdentifier`; every resulting flattened claim name must match
+                  `^[A-Za-z0-9_.:-]{1,128}$` and be unique (no collisions after flattening).
+                items:
+                  type: string
+                  minLength: 1
+                  maxLength: 128
+                  pattern: '^[A-Za-z0-9_.:-]{1,128}$'
+              values:
+                type: array
+                minItems: 1
+                items:
+                  oneOf:
+                    - type: string
+                    - type: integer
+                      minimum: -9007199254740991
+                      maximum: 9007199254740991
+                    - type: boolean
+              intent_to_retain:
+                type: boolean
+        claim_sets:
+          type: array
+          minItems: 1
+          description: >-
+            Alternative sets of claim IDs that satisfy the query. When present, `claims` is
+            required, every entry in `claims` must specify a unique `id`, and each claim set must
+            contain unique references to defined claim IDs.
+          items:
+            type: array
+            minItems: 1
+            uniqueItems: true
+            items:
+              type: string
+              pattern: '^[A-Za-z0-9_-]+$'
+        trusted_authorities:
+          $ref: '#/components/schemas/VPAuthorizeTrustedAuthorities'
+    VPAuthorizePreRegisteredRequest:
       type: object
       required:
         - client_id
+      anyOf:
+        - required:
+            - presentation_definition
+        - required:
+            - dcql_query
       properties:
         tenant_id:
           type: string
@@ -1026,22 +1321,59 @@ components:
           type: string
           enum:
             - pre-registered
-          example: pre-registered
+          default: pre-registered
+        response_mode:
+          type: string
+          enum:
+            - direct_post
+          default: direct_post
+        request_uri_method:
+          type: string
+          enum:
+            - get
+            - post
+          description: Optional OpenID4VP 1.0 `request_uri_method` hint for the wallet URI.
         presentation_definition:
           type: object
           description: Presentation Exchange definition requested from the wallet.
         dcql_query:
-          type: object
-          description: Digital Credentials Query Language query.
+          $ref: '#/components/schemas/VPAuthorizePreRegisteredDCQLQuery'
         user_id:
           type: string
           example: user_123
-      example:
-        client_id: client_123
-        client_id_scheme: pre-registered
-        presentation_definition:
-          id: pd_identity
-          input_descriptors: []
+    VPAuthorizeX509HashRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - client_id_scheme
+        - dcql_query
+      properties:
+        tenant_id:
+          type: string
+          example: tenant_123
+        client_id:
+          type: string
+          description: Optional; ignored for `x509_hash` requests because the server derives `x509_hash:<sha256>` from the signing certificate.
+        client_id_scheme:
+          type: string
+          enum:
+            - x509_hash
+        response_mode:
+          type: string
+          enum:
+            - direct_post.jwt
+          default: direct_post.jwt
+        request_uri_method:
+          type: string
+          enum:
+            - get
+            - post
+          description: Optional OpenID4VP 1.0 `request_uri_method` hint for the wallet URI.
+        dcql_query:
+          $ref: '#/components/schemas/VPAuthorizeX509HashDCQLQuery'
+        user_id:
+          type: string
+          example: user_123
     VPAuthorizationRequestObject:
       type: object
       required:
@@ -1098,6 +1430,10 @@ components:
           type: string
           format: uri
           example: https://auth.example.com/vp/request/g1:apac:3:vp_550e8400-e29b-41d4-a716-446655440000
+        openid4vp_uri:
+          type: string
+          description: OpenID4VP authorization URI for launching or QR-scanning with a wallet.
+          example: openid4vp://?client_id=client_123&request_uri=https%3A%2F%2Fauth.example.com%2Fvp%2Frequest%2Fg1%3Aapac%3A3%3Avp_550e8400-e29b-41d4-a716-446655440000
         nonce:
           type: string
           example: nonce_123
@@ -1113,14 +1449,40 @@ components:
         - state
       properties:
         vp_token:
-          type: string
-          description: Wallet presentation token, typically an SD-JWT VC with key binding.
+          description: >-
+            Wallet presentation token (SD-JWT VC or base64url CBOR DeviceResponse). In JSON
+            requests, may be either a single token string or a DCQL presentation object keyed by
+            credential query ID whose value is a token string or a single-element array of a token
+            string. In `application/x-www-form-urlencoded` requests, a DCQL object is passed as its
+            JSON-serialized string form.
+          oneOf:
+            - type: string
+            - type: object
+              minProperties: 1
+              additionalProperties:
+                oneOf:
+                  - type: string
+                  - type: array
+                    minItems: 1
+                    maxItems: 1
+                    items:
+                      type: string
         state:
           type: string
           description: The VP request id returned as state.
           example: g1:apac:3:vp_550e8400-e29b-41d4-a716-446655440000
         presentation_submission:
           type: object
+    VPResponseByIdRequest:
+      oneOf:
+        - $ref: '#/components/schemas/VPResponseRequest'
+        - type: object
+          required:
+            - response
+          properties:
+            response:
+              type: string
+              description: Encrypted JWE response for direct_post.jwt (OID4VP 1.0 / HAIP 1.0).
     VPResponseResult:
       type: object
       required:
@@ -1137,12 +1499,20 @@ components:
           type: array
           items:
             type: string
-          example:
-            email: user@example.com
-            age_over_18: true
         haip_compliant:
           type: boolean
           example: true
+    VPResponseByIdResult:
+      oneOf:
+        - $ref: '#/components/schemas/VPResponseResult'
+        - type: object
+          required:
+            - redirect_uri
+          properties:
+            redirect_uri:
+              type: string
+              format: uri
+              description: Redirect URI returned for direct_post.jwt (OID4VP 1.0 §8.2).
     VPRequestStatus:
       type: object
       required:
@@ -1249,7 +1619,6 @@ components:
       required:
         - format
         - scope
-        - vct
       properties:
         format:
           type: string
@@ -1259,7 +1628,12 @@ components:
           example: authrim_age_verification
         vct:
           type: string
-          example: https://authrim.com/credentials/age-verification/v1
+          description: Verifiable Credential Type (present for dc+sd-jwt).
+          example: urn:authrim:credentials:identity:v1
+        doctype:
+          type: string
+          description: ISO/IEC 18013-5 document type (present for mso_mdoc).
+          example: org.iso.18013.5.1.mDL
         cryptographic_binding_methods_supported:
           type: array
           items:
@@ -1269,7 +1643,9 @@ components:
         credential_signing_alg_values_supported:
           type: array
           items:
-            type: string
+            oneOf:
+              - type: string
+              - type: integer
           example:
             - ES256
         proof_types_supported:

@@ -131,6 +131,7 @@ beforeEach(() => {
   h.validate.mockReturnValue({ valid: true, haipCompliant: true, errors: [], warnings: [] });
   vi.mocked(createVCConfigManager).mockReturnValue({
     getHaipPolicyVersion: vi.fn().mockResolvedValue('final-1.0'),
+    getHaipPolicyVersionStrict: vi.fn().mockResolvedValue('final-1.0'),
   } as never);
   vi.mocked(resolveAuthCorePersistenceAdapterFromEnv).mockResolvedValue({ adapter: 1 } as never);
   vi.mocked(getCredentialStatusValue).mockResolvedValue(0);

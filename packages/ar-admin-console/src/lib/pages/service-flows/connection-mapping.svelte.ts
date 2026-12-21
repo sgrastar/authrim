@@ -25,7 +25,7 @@ import {
 	withProfileExamples
 } from './connection-mapping-fields.js';
 import { setChangePreviewOf } from './connection-mapping-preview.js';
-import { ApiError, ReleasePausedError } from '#lib/api/api-error.js';
+import { ApiError, isUnexposedRouteError, ReleasePausedError } from '#lib/api/api-error.js';
 import type { DestinationProfilesClient } from '#lib/api/destination-profiles.js';
 
 /** The catalog every tenant has: Authrim's own attributes. */
@@ -53,6 +53,7 @@ export interface MappingForm {
 type Phase =
 	| 'ready'
 	| 'loading'
+	| 'unavailable'
 	| 'failed'
 	| 'saving'
 	| 'impact'
@@ -151,8 +152,8 @@ export class ConnectionMappingState {
 			this.bound = binding.setId;
 			this.pinned = binding.pinned;
 			await this.select(binding.setId);
-		} catch {
-			this.phase = 'failed';
+		} catch (error) {
+			this.phase = isUnexposedRouteError(error) ? 'unavailable' : 'failed';
 		}
 	}
 

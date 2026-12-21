@@ -39,7 +39,7 @@ export interface FakeNoticeDeliveryOptions {
 	/** Milliseconds each call takes. */
 	delay?: number;
 	/** Fail every call with this status. */
-	fail?: 403 | 500 | 503;
+	fail?: 403 | 404 | 500 | 503;
 	/** Fail only these calls (the list loads, an action fails). */
 	failOn?: Partial<Record<Call, 400 | 403 | 404 | 500 | 503>>;
 	/** The signed-in admin holds platform authority (read on each call when a function). */
@@ -160,7 +160,12 @@ export function createFakeNoticeDelivery(
 			throw new ApiError(400, 'invalid_request', 'Invalid', { field: 'webhook_url' });
 		}
 		if (status === 503) throw new ApiError(503, 'temporarily_unavailable', 'Unavailable');
-		if (status) throw new ApiError(status, status === 403 ? 'forbidden' : 'error', `${status}`);
+		if (status)
+			throw new ApiError(
+				status,
+				status === 403 ? 'forbidden' : status === 404 ? 'not_found' : 'error',
+				`${status}`
+			);
 		if (write && !canWrite) throw new ApiError(403, 'forbidden', 'Forbidden');
 	}
 

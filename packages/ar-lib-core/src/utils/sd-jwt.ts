@@ -742,7 +742,8 @@ export async function processArrayForSD(
  */
 export function reconstructArrayFromDisclosures(
   arr: unknown[],
-  disclosures: SDJWTDisclosure[] | Map<string, SDJWTDisclosure>
+  disclosures: SDJWTDisclosure[] | Map<string, SDJWTDisclosure>,
+  options?: { preserveArrayPositions?: boolean }
 ): { result: unknown[]; undisclosedCount: number } {
   const result: unknown[] = [];
   let undisclosedCount = 0;
@@ -751,19 +752,40 @@ export function reconstructArrayFromDisclosures(
   const disclosureMap = disclosures instanceof Map ? disclosures : buildDisclosureMap(disclosures);
 
   for (const element of arr) {
+    let resolved: unknown;
+    let hasElement = true;
     if (isArrayDisclosureMarker(element)) {
       const hash = element['...'];
       const matchingDisclosure = disclosureMap.get(hash);
 
       if (matchingDisclosure) {
-        result.push(matchingDisclosure.claimValue);
+        resolved = matchingDisclosure.claimValue;
       } else {
-        // Element not disclosed - skip it
+        // Element not disclosed - omit by default, or keep positional hole for indexed DCQL paths
         undisclosedCount++;
+        hasElement = false;
+        if (options?.preserveArrayPositions) {
+          result.push(undefined);
+        }
       }
     } else {
-      result.push(element);
+      resolved = element;
     }
+    if (!hasElement) continue;
+    if (resolved && typeof resolved === 'object' && !Array.isArray(resolved)) {
+      const nested = processNestedDisclosures(
+        resolved as Record<string, unknown>,
+        disclosureMap,
+        options
+      );
+      resolved = nested.result;
+      undisclosedCount += nested.undisclosedCount;
+    } else if (Array.isArray(resolved)) {
+      const nested = reconstructArrayFromDisclosures(resolved, disclosureMap, options);
+      resolved = nested.result;
+      undisclosedCount += nested.undisclosedCount;
+    }
+    result.push(resolved);
   }
 
   return { result, undisclosedCount };
@@ -783,16 +805,34 @@ export function reconstructArrayFromDisclosures(
  */
 export function processNestedDisclosures(
   claims: Record<string, unknown>,
-  disclosures: SDJWTDisclosure[] | Map<string, SDJWTDisclosure>
+  disclosures: SDJWTDisclosure[] | Map<string, SDJWTDisclosure>,
+  options?: { preserveArrayPositions?: boolean }
 ): { result: Record<string, unknown>; undisclosedCount: number } {
   const result: Record<string, unknown> = {};
+  const setOwn = (target: Record<string, unknown>, key: string, val: unknown): void => {
+    Object.defineProperty(target, key, {
+      value: val,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  };
   let totalUndisclosed = 0;
 
   // Use Map for O(1) lookups if not already provided
   const disclosureMap = disclosures instanceof Map ? disclosures : buildDisclosureMap(disclosures);
 
-  // Get _sd array at this level
-  const sdHashes = (claims._sd as string[]) || [];
+  // Validate and read _sd array at this level (distinguish absent from malformed)
+  let sdHashes: string[] = [];
+  if (claims._sd !== undefined) {
+    if (
+      !Array.isArray(claims._sd) ||
+      !claims._sd.every((entry): entry is string => typeof entry === 'string')
+    ) {
+      throw new Error('Malformed _sd claim: expected an array of digest strings');
+    }
+    sdHashes = claims._sd;
+  }
   const existingClaimNames = new Set(
     Object.keys(claims).filter((k) => k !== '_sd' && k !== '_sd_alg')
   );
@@ -805,21 +845,25 @@ export function processNestedDisclosures(
         // Add disclosed claim
         let value = matchingDisclosure.claimValue;
 
-        // Recursively process if value is an object with _sd
-        if (value && typeof value === 'object' && !Array.isArray(value) && '_sd' in value) {
-          const nested = processNestedDisclosures(value, disclosureMap);
+        // Recursively process nested plain objects (even when `_sd` lives deeper inside)
+        if (value && typeof value === 'object' && !Array.isArray(value)) {
+          const nested = processNestedDisclosures(
+            value as Record<string, unknown>,
+            disclosureMap,
+            options
+          );
           value = nested.result;
           totalUndisclosed += nested.undisclosedCount;
         }
 
         // Process arrays with disclosure markers
         if (Array.isArray(value)) {
-          const processed = reconstructArrayFromDisclosures(value, disclosureMap);
+          const processed = reconstructArrayFromDisclosures(value, disclosureMap, options);
           value = processed.result;
           totalUndisclosed += processed.undisclosedCount;
         }
 
-        result[matchingDisclosure.claimName] = value;
+        setOwn(result, matchingDisclosure.claimName, value);
       }
     } else {
       totalUndisclosed++;
@@ -832,30 +876,31 @@ export function processNestedDisclosures(
       continue; // Skip SD-JWT metadata
     }
 
-    if (key in result) {
+    if (Object.prototype.hasOwnProperty.call(result, key)) {
       continue; // Already added from disclosure
     }
 
     let processedValue = value;
 
-    // Recursively process nested objects with _sd
+    // Recursively process nested plain objects (even when `_sd` lives deeper inside)
     if (value && typeof value === 'object' && !Array.isArray(value)) {
-      const objValue = value as Record<string, unknown>;
-      if ('_sd' in objValue) {
-        const nested = processNestedDisclosures(objValue, disclosureMap);
-        processedValue = nested.result;
-        totalUndisclosed += nested.undisclosedCount;
-      }
+      const nested = processNestedDisclosures(
+        value as Record<string, unknown>,
+        disclosureMap,
+        options
+      );
+      processedValue = nested.result;
+      totalUndisclosed += nested.undisclosedCount;
     }
 
     // Process arrays with disclosure markers
     if (Array.isArray(value)) {
-      const processed = reconstructArrayFromDisclosures(value, disclosureMap);
+      const processed = reconstructArrayFromDisclosures(value, disclosureMap, options);
       processedValue = processed.result;
       totalUndisclosed += processed.undisclosedCount;
     }
 
-    result[key] = processedValue;
+    setOwn(result, key, processedValue);
   }
 
   return { result, undisclosedCount: totalUndisclosed };

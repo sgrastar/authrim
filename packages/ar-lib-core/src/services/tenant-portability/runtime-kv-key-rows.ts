@@ -389,6 +389,26 @@ export const RUNTIME_KV_KEY_ROWS: readonly RuntimeKvKeyRow[] = [
     existing: 'L',
     note: 'Shared, platform-wide.',
   }),
+  one(
+    'vc-mdoc-trust-anchors-tenant',
+    'vc:mdoc:trust_anchors:{t}',
+    A,
+    'P',
+    'ar-vc/verifier/services/vp-verifier.ts',
+    {
+      note: 'Tenant-scoped X.509 trust anchor PEM bundle for mdoc/x5c verification.',
+    }
+  ),
+  one(
+    'vc-mdoc-trust-anchors',
+    'vc:mdoc:trust_anchors',
+    A,
+    'P',
+    'ar-vc/verifier/services/vp-verifier.ts',
+    {
+      note: 'Shared, platform-wide X.509 trust anchor PEM bundle for mdoc/x5c verification.',
+    }
+  ),
   one('consent-config', 'consent:{id}', A, 'P', 'ar-lib-core/utils/consent-config.ts', {
     existing: 'L',
     note: 'Shared, platform-wide.',

@@ -1,5 +1,6 @@
 <script lang="ts">
 	import type { FlowEditorState } from '@authrim/ar-lib-core';
+	import { isUnexposedRouteError } from '#lib/api/api-error.js';
 	import type { RpServiceFlowClient, RpServiceFlowDefinition } from '#lib/api/rp-service-flow.js';
 	import { MAX_FLOW_CONSENT_STEPS } from '@authrim/ar-lib-core/types/flow-step-condition';
 	import { t } from '#lib/i18n/i18n.svelte.js';
@@ -47,7 +48,8 @@
 		disabled = false,
 		dirty = $bindable(false),
 		pending = $bindable(false),
-		configured = $bindable(false)
+		configured = $bindable(false),
+		unavailable = $bindable(false)
 	}: {
 		clientId: string;
 		kind?: 'login' | 'registration';
@@ -58,6 +60,7 @@
 		dirty?: boolean;
 		pending?: boolean;
 		configured?: boolean;
+		unavailable?: boolean;
 	} = $props();
 	const draft = new Draft({ form: initialState('login'), screen: '' });
 	let askingReload = $state(false);
@@ -84,6 +87,7 @@
 		const abort = new AbortController();
 		loading = readable;
 		failed = false;
+		unavailable = false;
 		source = null;
 		editor = null;
 		unsupported = false;
@@ -121,8 +125,14 @@
 						});
 					} else draft.reset({ form: initialState(kind), screen: '' });
 				})
-				.catch(() => {
-					if (!abort.signal.aborted) failed = true;
+				.catch((error: unknown) => {
+					if (!abort.signal.aborted) {
+						if (isUnexposedRouteError(error)) {
+							unavailable = true;
+						} else {
+							failed = true;
+						}
+					}
 				})
 				.finally(() => {
 					if (!abort.signal.aborted) loading = false;
@@ -193,113 +203,119 @@
 	}
 </script>
 
-<Card
-	title={t(kind === 'registration' ? 'cs.serviceFlow.registrationTitle' : 'cs.serviceFlow.title')}
->
-	<p>{t(kind === 'registration' ? 'cs.serviceFlow.registrationHelp' : 'cs.serviceFlow.help')}</p>
-	{#if !canRead}<Callout tone="warning">{t('cs.serviceFlow.noAccess')}</Callout>
-	{:else if loading}<LoadingState label={t('common.loading')} />
-	{:else if failed}<Callout tone="warning"
-			>{t('mc.loadFailed')} <Button onclick={() => revision++}>{t('common.retry')}</Button></Callout
-		>
-	{:else if unsupported}<Callout tone="warning">{t('cs.serviceFlow.unsupported')}</Callout>
-	{:else}
-		<SaveScope
-			{draft}
-			onsave={save}
-			bar={false}
-			guardNavigation={false}
-			onstate={(value) => (saving = value.saving)}
-		>
-			{#snippet children(controls)}
-				{#if !source?.active}<Callout tone="warning"
-						>{t(
-							kind === 'registration'
-								? 'cs.serviceFlow.registrationMissing'
-								: 'cs.serviceFlow.missing'
-						)}</Callout
-					>{/if}
-				{#if saveFailed}<Callout tone="warning" live
-						>{t('cs.serviceFlow.saveFailed')}
-						<Button onclick={requestReload}>{t('sf.live.reload')}</Button></Callout
-					>{/if}
-				{#if saved && !draft.dirty}<Callout tone="info" live>{t('sf.live.saved')}</Callout>{/if}
-				{#if source?.readOnly}<Callout tone="info">{t('af.live.readOnly')}</Callout>{/if}
-				{#if source?.canManageProtection && source.flowId && client.setProtection && canEdit}
-					<Button
-						size="sm"
-						disabled={protecting || draft.dirty || disabled}
-						onclick={toggleProtection}
-						>{t(source.readOnly ? 'af.live.unlock' : 'af.live.lock')}</Button
-					>
-				{/if}
-				{#if protectionError}<Callout tone="warning">{t('af.live.protectionFailed')}</Callout>{/if}
-				<fieldset disabled={!canEdit || source?.readOnly || disabled || saving || protecting}>
-					<legend class="sr-only"
-						>{t(
-							kind === 'registration' ? 'cs.serviceFlow.registrationTitle' : 'cs.serviceFlow.title'
-						)}</legend
-					>
-					{#if kind === 'login'}
-						<ScreenField
-							label={t('cs.serviceFlow.screen')}
-							screenKinds={[kind]}
-							required
-							value={draft.value.screen}
-							onchange={(value) => (draft.value.screen = value)}
-						/>
-					{/if}
-					{#each groups as group (group.id)}
-						<Disclosure title={groupLabel(group)} open>
-							{#each group.parts as part (part)}<AccountFlowStep
-									{part}
-									flow={kind}
-									bind:form={draft.value.form}
-								/>{/each}
-							{#if group.optional}<Button
-									variant="secondary"
-									onclick={() => removeConsent(group.id, group.parts)}
-									>{t('flow.remove', { name: groupLabel(group) })}</Button
-								>{/if}
-						</Disclosure>
-					{/each}
-					{#each generalParts(kind) as part (part)}<AccountFlowStep
-							{part}
-							flow={kind}
-							bind:form={draft.value.form}
-						/>{/each}
-					<Button
-						variant="secondary"
-						onclick={addConsent}
-						disabled={draft.value.form.added.length >= MAX_FLOW_CONSENT_STEPS}
-						>{t('cs.serviceFlow.addConsent')}</Button
-					>
-				</fieldset>
-				{#if canEdit}<div>
+{#if !unavailable}
+	<Card
+		title={t(kind === 'registration' ? 'cs.serviceFlow.registrationTitle' : 'cs.serviceFlow.title')}
+	>
+		<p>{t(kind === 'registration' ? 'cs.serviceFlow.registrationHelp' : 'cs.serviceFlow.help')}</p>
+		{#if !canRead}<Callout tone="warning">{t('cs.serviceFlow.noAccess')}</Callout>
+		{:else if loading}<LoadingState label={t('common.loading')} />
+		{:else if failed}<Callout tone="warning"
+				>{t('mc.loadFailed')}
+				<Button onclick={() => revision++}>{t('common.retry')}</Button></Callout
+			>
+		{:else if unsupported}<Callout tone="warning">{t('cs.serviceFlow.unsupported')}</Callout>
+		{:else}
+			<SaveScope
+				{draft}
+				onsave={save}
+				bar={false}
+				guardNavigation={false}
+				onstate={(value) => (saving = value.saving)}
+			>
+				{#snippet children(controls)}
+					{#if !source?.active}<Callout tone="warning"
+							>{t(
+								kind === 'registration'
+									? 'cs.serviceFlow.registrationMissing'
+									: 'cs.serviceFlow.missing'
+							)}</Callout
+						>{/if}
+					{#if saveFailed}<Callout tone="warning" live
+							>{t('cs.serviceFlow.saveFailed')}
+							<Button onclick={requestReload}>{t('sf.live.reload')}</Button></Callout
+						>{/if}
+					{#if saved && !draft.dirty}<Callout tone="info" live>{t('sf.live.saved')}</Callout>{/if}
+					{#if source?.readOnly}<Callout tone="info">{t('af.live.readOnly')}</Callout>{/if}
+					{#if source?.canManageProtection && source.flowId && client.setProtection && canEdit}
 						<Button
-							onclick={controls.save}
-							loading={saving}
-							disabled={source?.readOnly ||
-								protecting ||
-								(!controls.dirty && source?.active === true) ||
-								!valid ||
-								disabled ||
-								saving}>{t('common.save')}</Button
+							size="sm"
+							disabled={protecting || draft.dirty || disabled}
+							onclick={toggleProtection}
+							>{t(source.readOnly ? 'af.live.unlock' : 'af.live.lock')}</Button
 						>
+					{/if}
+					{#if protectionError}<Callout tone="warning">{t('af.live.protectionFailed')}</Callout
+						>{/if}
+					<fieldset disabled={!canEdit || source?.readOnly || disabled || saving || protecting}>
+						<legend class="sr-only"
+							>{t(
+								kind === 'registration'
+									? 'cs.serviceFlow.registrationTitle'
+									: 'cs.serviceFlow.title'
+							)}</legend
+						>
+						{#if kind === 'login'}
+							<ScreenField
+								label={t('cs.serviceFlow.screen')}
+								screenKinds={[kind]}
+								required
+								value={draft.value.screen}
+								onchange={(value) => (draft.value.screen = value)}
+							/>
+						{/if}
+						{#each groups as group (group.id)}
+							<Disclosure title={groupLabel(group)} open>
+								{#each group.parts as part (part)}<AccountFlowStep
+										{part}
+										flow={kind}
+										bind:form={draft.value.form}
+									/>{/each}
+								{#if group.optional}<Button
+										variant="secondary"
+										onclick={() => removeConsent(group.id, group.parts)}
+										>{t('flow.remove', { name: groupLabel(group) })}</Button
+									>{/if}
+							</Disclosure>
+						{/each}
+						{#each generalParts(kind) as part (part)}<AccountFlowStep
+								{part}
+								flow={kind}
+								bind:form={draft.value.form}
+							/>{/each}
 						<Button
 							variant="secondary"
-							onclick={() => {
-								controls.discard();
-								saveFailed = false;
-								saved = false;
-							}}
-							disabled={!controls.dirty || disabled || saving}>{t('common.cancel')}</Button
+							onclick={addConsent}
+							disabled={draft.value.form.added.length >= MAX_FLOW_CONSENT_STEPS}
+							>{t('cs.serviceFlow.addConsent')}</Button
 						>
-					</div>{/if}
-			{/snippet}
-		</SaveScope>
-	{/if}
-</Card>
+					</fieldset>
+					{#if canEdit}<div>
+							<Button
+								onclick={controls.save}
+								loading={saving}
+								disabled={source?.readOnly ||
+									protecting ||
+									(!controls.dirty && source?.active === true) ||
+									!valid ||
+									disabled ||
+									saving}>{t('common.save')}</Button
+							>
+							<Button
+								variant="secondary"
+								onclick={() => {
+									controls.discard();
+									saveFailed = false;
+									saved = false;
+								}}
+								disabled={!controls.dirty || disabled || saving}>{t('common.cancel')}</Button
+							>
+						</div>{/if}
+				{/snippet}
+			</SaveScope>
+		{/if}
+	</Card>
+{/if}
 <ConfirmDialog
 	open={askingReload}
 	title={t('sf.live.reloadTitle')}

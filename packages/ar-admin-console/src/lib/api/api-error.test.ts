@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { ConflictError, ReleasePausedError, errorFromResponse } from './api-error';
+import {
+	ConflictError,
+	ReleasePausedError,
+	errorFromResponse,
+	isUnexposedRouteError
+} from './api-error';
 
 const respond = (status: number, body: unknown, headers: Record<string, string> = {}) =>
 	errorFromResponse(
@@ -76,5 +81,20 @@ describe('errorFromResponse', () => {
 		expect(await respond(503, { error: 'ADMIN_MUTATION_PAUSED_FOR_RELEASE' })).not.toBeInstanceOf(
 			ReleasePausedError
 		);
+	});
+
+	it('distinguishes outer allowlist 404s from handler resource-missing 404s', async () => {
+		expect(isUnexposedRouteError(await respond(404, { error: 'not_found' }))).toBe(true);
+		expect(
+			isUnexposedRouteError(
+				await respond(404, { error: 'not_found', error_description: 'Client not found' })
+			)
+		).toBe(false);
+		expect(
+			isUnexposedRouteError(
+				await respond(404, { error: 'not_found', message: 'Client "portal" not found' })
+			)
+		).toBe(false);
+		expect(isUnexposedRouteError(await respond(500, { error: 'internal_error' }))).toBe(false);
 	});
 });

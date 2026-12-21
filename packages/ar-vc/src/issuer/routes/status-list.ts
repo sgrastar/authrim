@@ -389,6 +389,7 @@ export async function statusListRoute(c: Context<{ Bindings: Env }>): Promise<Re
       return c.body(null, 304, {
         ETag: etag,
         'Cache-Control': cacheControl,
+        Vary: 'Accept',
       });
     }
 
@@ -420,6 +421,7 @@ export async function statusListRoute(c: Context<{ Bindings: Env }>): Promise<Re
       'Content-Type': 'application/statuslist+jwt',
       'Cache-Control': cacheControl,
       ETag: etag,
+      Vary: 'Accept',
     });
   } catch (err) {
     // Allowlist unreadable: retry later; nothing was signed. The log tells a failed read (transient)

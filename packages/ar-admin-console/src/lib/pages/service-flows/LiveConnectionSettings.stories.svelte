@@ -136,6 +136,7 @@
 		]
 	});
 	const concurrent = fixture({ mapping: false });
+	const httpLoopbackRefused = fixture({ redirects: [] });
 	const back = fn();
 	type Canvas = ReturnType<typeof within>;
 	async function rename(canvas: Canvas, value: string) {
@@ -833,5 +834,25 @@
 			default_resource: null,
 			expected_updated_at: 1000
 		});
+	}}
+/>
+
+<Story
+	name="Web app http:// loopback callback shows hint and policy refusal"
+	args={{ ...httpLoopbackRefused }}
+	play={async ({ canvas, userEvent }) => {
+		httpLoopbackRefused.clients.updateBasics.mockRejectedValueOnce(
+			new ApiError(
+				400,
+				'invalid_request',
+				'http redirect_uris are allowed only on a loopback host for native clients, or when security.https_redirect_only is disabled'
+			)
+		);
+		await userEvent.click(await canvas.findByRole('button', { name: t('sf.rp.addRedirect') }));
+		const field = canvas.getByPlaceholderText('https://app.example.com/callback');
+		await userEvent.type(field, 'http://127.0.0.1:8976/callback');
+		await expect(canvas.getByText(t('sf.rp.httpLoopbackHint'))).toBeVisible();
+		await userEvent.click(canvas.getByRole('button', { name: t('common.save') }));
+		await canvas.findByText(t('sf.error.redirectHttpsOnly'));
 	}}
 />

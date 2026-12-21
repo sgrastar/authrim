@@ -65,11 +65,16 @@ export interface VcCertificateKeyManager {
     caSha256: string | null;
     chainNotAfter: number | null;
     leafHasCrlDistributionPoints?: boolean;
+    mdocIssuerHost?: string | null;
+    mdocCaSha256?: string | null;
+    mdocChainNotAfter?: number | null;
+    mdocLeafHasCrlDistributionPoints?: boolean;
   }>;
   setVcIssuerKeyCertificateChainRpc(input: {
     kid: string;
     chain: string[];
     issuerHost: string;
+    purpose?: 'sd_jwt' | 'mdoc';
   }): Promise<unknown>;
 }
 
@@ -254,9 +259,11 @@ export async function ensureVcSigningCertificate(
   issuerUrl: string,
   cacheKey: string,
   now: number = Date.now(),
-  requiredUntil?: number
+  requiredUntil?: number,
+  purpose: 'sd_jwt' | 'mdoc' = 'sd_jwt'
 ): Promise<EnsureCertificateResult> {
-  let backoffKey = `${cacheKey}|`;
+  const isMdoc = purpose === 'mdoc';
+  let backoffKey = `${cacheKey}|${purpose}|`;
   const fail = (reason: string): EnsureCertificateResult => {
     rememberFailure(backoffKey, now);
     log.warn('No issuer certificate for the VC signing key', { reason });
@@ -266,7 +273,7 @@ export async function ensureVcSigningCertificate(
     const loadedCa = await loadIssuingCa(env, now);
     if (loadedCa === null) return 'disabled';
     const host = issuerHost(issuerUrl);
-    backoffKey = `${cacheKey}|${host ?? ''}`;
+    backoffKey = `${cacheKey}|${purpose}|${host ?? ''}`;
     const waiting = failedUntil.get(backoffKey);
     if (waiting !== undefined && now < waiting) return 'failed';
     if ('error' in loadedCa) return fail(loadedCa.error);
@@ -278,7 +285,7 @@ export async function ensureVcSigningCertificate(
     if (!hostAllowed(host, env.VC_X5C_ALLOWED_ISSUER_HOSTS)) return fail('issuer_host_not_allowed');
 
     const state = await keyManager.getVcSigningCertificateStateRpc();
-    backoffKey = `${cacheKey}|${host}|${state.kid}`;
+    backoffKey = `${cacheKey}|${purpose}|${host}|${state.kid}`;
     const keyWaiting = failedUntil.get(backoffKey);
     if (keyWaiting !== undefined && now < keyWaiting) return 'failed';
 
@@ -291,14 +298,19 @@ export async function ensureVcSigningCertificate(
     // The longest chain a new leaf could give: never past the issuing CA.
     const bestNotAfter = Math.min(now + lifetimeMs, ca.certificate.notAfter.getTime() - DAY_MS);
 
-    const have = state.chainNotAfter;
-    const live = have !== null && have > now && state.caSha256 === ca.sha256;
+    const have = isMdoc ? (state.mdocChainNotAfter ?? null) : state.chainNotAfter;
+    const storedCaSha256 = isMdoc ? (state.mdocCaSha256 ?? null) : state.caSha256;
+    const storedIssuerHost = isMdoc ? (state.mdocIssuerHost ?? null) : state.issuerHost;
+    const hasCrlDp = isMdoc
+      ? state.mdocLeafHasCrlDistributionPoints
+      : state.leafHasCrlDistributionPoints;
+    const live = have !== null && have > now && storedCaSha256 === ca.sha256;
     // A key's certificate is for the first host it signed for. Another host (a second name of the
     // same tenant) must not replace it on every alternate request; that host is signed without
     // `x5c` until the key's certificate ends or the CA changes.
-    if (live && state.issuerHost !== host) return 'current';
-    const sameChain = live && state.issuerHost === host;
-    if (sameChain && have !== null && state.leafHasCrlDistributionPoints !== false) {
+    if (live && storedIssuerHost !== host) return 'current';
+    const sameChain = live && storedIssuerHost === host;
+    if (sameChain && have !== null && hasCrlDp !== false) {
       const covers = requiredUntil === undefined || have >= requiredUntil;
       if (!covers) {
         // The credential outlives the leaf: a new leaf helps only if it reaches that far.
@@ -325,6 +337,7 @@ export async function ensureVcSigningCertificate(
         dnsNames: [host],
         isCA: false,
         crlDistributionPointUri: `https://${host}/vci/crl`,
+        ...(isMdoc ? { extendedKeyUsageOids: { oids: ['1.0.18013.5.1.2'], critical: true } } : {}),
       },
       async (tbs) =>
         new Uint8Array(
@@ -332,7 +345,10 @@ export async function ensureVcSigningCertificate(
         )
     );
     // A leaf the CA certificate cannot verify must never be registered.
-    if (!(await verifyCertificateSignature(parseCertificate(leaf), ca.certificate.publicPoint))) {
+    const parsedLeaf = isMdoc
+      ? parseCertificate(leaf, { profile: 'mdoc' })
+      : parseCertificate(leaf);
+    if (!(await verifyCertificateSignature(parsedLeaf, ca.certificate.publicPoint))) {
       return fail('issued_leaf_does_not_verify');
     }
 
@@ -340,6 +356,7 @@ export async function ensureVcSigningCertificate(
       kid: state.kid,
       chain: [bytesToBase64(leaf), ca.certificateBase64],
       issuerHost: host,
+      ...(isMdoc ? { purpose: 'mdoc' as const } : {}),
     });
     failedUntil.delete(backoffKey);
     log.info('Issued the issuer certificate of the VC signing key', {
@@ -364,14 +381,18 @@ export async function buildIssuerCrlDer(
   const loadedCa = await loadIssuingCa(env, now);
   if (!loadedCa || 'error' in loadedCa) return null;
   const { ca } = loadedCa;
+  // Deterministic 1-hour publication window (clamped to CA notBefore) and strictly monotonic CRL number (RFC 5280 §5.2.3).
+  const windowMs = 3_600_000;
+  const windowIndex = Math.floor(now / windowMs);
+  const thisUpdateMs = Math.max(windowIndex * windowMs, ca.certificate.notBefore.getTime());
   return buildEmptyCrl(
     {
       issuerNameDer: ca.certificate.subjectName,
       issuerPublicKey: ca.publicJwk,
       issuerKeyIdentifier: ca.certificate.subjectKeyIdentifier,
-      thisUpdate: new Date(now - 5 * 60_000),
-      nextUpdate: new Date(now + 7 * DAY_MS),
-      crlNumber: 1,
+      thisUpdate: new Date(thisUpdateMs),
+      nextUpdate: new Date(thisUpdateMs + 7 * DAY_MS),
+      crlNumber: Math.max(1, windowIndex),
     },
     async (tbs) =>
       new Uint8Array(

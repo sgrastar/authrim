@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { ApiError } from '#lib/api/api-error.js';
+	import { ApiError, isUnexposedRouteError } from '#lib/api/api-error.js';
 	import {
 		SEVERITIES,
 		type NoticeDeliveryClient,
@@ -29,7 +29,7 @@
 
 	let { client }: Props = $props();
 
-	let phase = $state<'loading' | 'ready' | 'forbidden' | 'failed'>('loading');
+	let phase = $state<'loading' | 'ready' | 'forbidden' | 'unavailable' | 'failed'>('loading');
 	let draft = $state<Draft<NoticePreferencesInput>>();
 
 	async function load() {
@@ -42,7 +42,12 @@
 			});
 			phase = 'ready';
 		} catch (error) {
-			phase = error instanceof ApiError && error.status === 403 ? 'forbidden' : 'failed';
+			phase =
+				error instanceof ApiError && error.status === 403
+					? 'forbidden'
+					: isUnexposedRouteError(error)
+						? 'unavailable'
+						: 'failed';
 		}
 	}
 
@@ -60,7 +65,9 @@
 	}
 </script>
 
-{#if phase === 'loading'}
+{#if phase === 'unavailable'}
+	<!-- Endpoint not exposed on this deployment: nothing shown. -->
+{:else if phase === 'loading'}
 	<Card title={t('nt.mail.title')}><LoadingState label={t('common.loading')} /></Card>
 {:else if phase === 'forbidden'}
 	<Card title={t('nt.mail.title')}>

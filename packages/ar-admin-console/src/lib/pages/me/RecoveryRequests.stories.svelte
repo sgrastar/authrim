@@ -67,3 +67,14 @@
 		/>
 	{/snippet}
 </Story>
+
+<Story
+	name="Endpoint unexposed"
+	play={async ({ canvasElement }) => {
+		await expect(within(canvasElement).queryByText(t('sk.others.loadFailed'))).toBeNull();
+	}}
+>
+	{#snippet template()}
+		<RecoveryRequests client={createFakeSecondFactors({ fail: 404 })} />
+	{/snippet}
+</Story>

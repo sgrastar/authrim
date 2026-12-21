@@ -119,7 +119,13 @@ export const HAIP_DRAFT_06: HaipPolicy = {
   requireRequestObject: true,
   requireNonceInKBJWT: true,
   requireAudienceInKBJWT: true,
-  allowedClientIdSchemes: ['x509_san_dns', 'verifier_attestation', 'did', 'x509_san_uri'],
+  allowedClientIdSchemes: [
+    'x509_san_dns',
+    'verifier_attestation',
+    'did',
+    'x509_san_uri',
+    'x509_hash',
+  ],
   requireJwkInCnf: true,
   requireTypHeader: true,
   maxClockSkew: 300, // 5 minutes

@@ -36,6 +36,7 @@
 	import {
 		entityIdProblem,
 		httpsUrlProblem,
+		isRedirectHttpsOnlyPolicyError,
 		redirectUriProblem,
 		rpRelatedOriginsReady,
 		scopesProblem,
@@ -223,12 +224,15 @@
 			saved = true;
 		} catch (error) {
 			conflict = error instanceof ApiError && error.status === 409;
+			const httpsRedirectOnly = error instanceof ApiError && isRedirectHttpsOnlyPolicyError(error);
 			failure = t(
 				error instanceof StepUpCancelledError
 					? 'settings.stepUpCancelled'
 					: conflict
 						? 'sf.live.conflict'
-						: 'common.saveFailed'
+						: httpsRedirectOnly
+							? 'sf.error.redirectHttpsOnly'
+							: 'common.saveFailed'
 			);
 			throw new SaveStopped();
 		}
@@ -339,7 +343,14 @@
 							>{client?.applicationType ?? t('sf.live.unset')}</DetailItem
 						></DetailList
 					>
-					<RpSteps step="rp-redirect" live editing allowIncomplete bind:form={draft.value.rp} />
+					<RpSteps
+						step="rp-redirect"
+						live
+						editing
+						allowIncomplete
+						storedAppType={client?.applicationType}
+						bind:form={draft.value.rp}
+					/>
 					{#if draft.value.rp.scopeText !== undefined}
 						<TextRow
 							label={t('sf.row.scopes')}

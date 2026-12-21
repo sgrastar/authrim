@@ -201,7 +201,17 @@ export async function verifyCoseSign1WithKey(
   if (parsed.protectedHeaders.get(COSE_HEADER_ALG) !== COSE_ALG_ES256) {
     return false;
   }
-  const signedPayload = parsed.payload ?? detachedPayload;
+  // When a detached payload is expected (e.g. ISO 18013-5 DeviceSignature over SessionTranscript),
+  // require payload === null and always verify the caller-reconstructed bytes.
+  let signedPayload: Uint8Array | null;
+  if (detachedPayload !== undefined) {
+    if (parsed.payload !== null) {
+      return false;
+    }
+    signedPayload = detachedPayload;
+  } else {
+    signedPayload = parsed.payload;
+  }
   if (!signedPayload) return false;
   const sigStructure = buildCoseSign1SigStructure(parsed.protectedBytes, signedPayload);
   return crypto.subtle.verify(

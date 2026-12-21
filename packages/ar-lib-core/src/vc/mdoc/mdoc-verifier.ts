@@ -240,6 +240,14 @@ export async function verifyMdocDeviceResponse(
     const nameSpacesRaw = cborMapGet(issuerSigned, 'nameSpaces');
     const namespaces: Record<string, Record<string, unknown>> = {};
     const claims: Record<string, unknown> = {};
+    const setOwn = <T>(target: Record<string, T>, key: string, value: T): void => {
+      Object.defineProperty(target, key, {
+        value,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    };
 
     if (nameSpacesRaw instanceof Map) {
       for (const [nsKey, itemsRaw] of nameSpacesRaw.entries()) {
@@ -260,7 +268,13 @@ export async function verifyMdocDeviceResponse(
           const digestId = cborMapGet(item, 'digestID');
           const elementIdentifier = cborMapGet(item, 'elementIdentifier');
           const elementValue = cborMapGet(item, 'elementValue');
-          if (typeof digestId !== 'number' || typeof elementIdentifier !== 'string') {
+          if (
+            !(item instanceof Map) ||
+            typeof digestId !== 'number' ||
+            typeof elementIdentifier !== 'string' ||
+            !item.has('elementValue') ||
+            elementValue === undefined
+          ) {
             return { valid: false, error: 'Malformed IssuerSignedItem' };
           }
           const expectedDigest: unknown = nsDigests.get(digestId);
@@ -272,10 +286,10 @@ export async function verifyMdocDeviceResponse(
             return { valid: false, error: `Digest mismatch for ${nsKey}.${elementIdentifier}` };
           }
           const normalized = normalizeClaimValue(elementValue);
-          nsClaims[elementIdentifier] = normalized;
-          claims[elementIdentifier] = normalized;
+          setOwn(nsClaims, elementIdentifier, normalized);
+          setOwn(claims, elementIdentifier, normalized);
         }
-        namespaces[nsKey] = nsClaims;
+        setOwn(namespaces, nsKey, nsClaims);
       }
     }
 
@@ -381,6 +395,20 @@ async function zlibDecompress(compressed: Uint8Array): Promise<Uint8Array> {
   return out;
 }
 
+async function isAuthorizedListSigner(
+  listChainDer: Uint8Array[],
+  credentialCertDer?: Uint8Array,
+  verifyListSignerChain?: (chainDer: Uint8Array[]) => Promise<boolean>
+): Promise<boolean> {
+  const listCertDer = listChainDer[0];
+  if (!listCertDer) return false;
+  if (credentialCertDer && bytesEqual(listCertDer, credentialCertDer)) return true;
+  if (verifyListSignerChain) {
+    return verifyListSignerChain(listChainDer);
+  }
+  return !credentialCertDer;
+}
+
 /**
  * Fetch and verify a CWT Token Status List (draft-ietf-oauth-status-list §5.2, `application/statuslist+cwt`).
  * Returns `{ valid: true, status }` where `status === 0` means VALID, `1` = INVALID/REVOKED, `2` = SUSPENDED.
@@ -389,7 +417,8 @@ export async function fetchAndVerifyCwtStatusList(
   uri: string,
   idx: number,
   fallbackCertDer?: Uint8Array,
-  now: Date = new Date()
+  now: Date = new Date(),
+  verifyListSignerChain?: (chainDer: Uint8Array[]) => Promise<boolean>
 ): Promise<{ valid: boolean; status?: number; error?: string }> {
   try {
     const res = await fetch(uri, {
@@ -406,9 +435,17 @@ export async function fetchAndVerifyCwtStatusList(
       decoded = decoded.value;
     }
     const cose = parseCoseSign1(decoded);
-    const certDer = cose.x5chain[0] ?? fallbackCertDer;
+    const listChain =
+      cose.x5chain.length > 0 ? cose.x5chain : fallbackCertDer ? [fallbackCertDer] : [];
+    const certDer = listChain[0];
     if (!certDer) {
       return { valid: false, error: 'CWT status list missing signing certificate' };
+    }
+    if (!(await isAuthorizedListSigner(listChain, fallbackCertDer, verifyListSignerChain))) {
+      return {
+        valid: false,
+        error: 'CWT status list signer is not authorized by a trusted certificate chain',
+      };
     }
     const pubKey = await importX509(derToPem(certDer), 'ES256');
     const sigOk = await verifyCoseSign1WithKey(cose, pubKey);
@@ -416,6 +453,10 @@ export async function fetchAndVerifyCwtStatusList(
       return { valid: false, error: 'CWT status list signature invalid' };
     }
     const claims = cborDecode(cose.payload);
+    const sub = cborMapGet(claims, 2);
+    if (typeof sub !== 'string' || sub !== uri) {
+      return { valid: false, error: 'CWT status list sub does not match requested URI' };
+    }
     const exp = cborMapGet(claims, 4);
     if (typeof exp === 'number' && exp * 1000 < now.getTime()) {
       return { valid: false, error: 'CWT status list has expired' };
@@ -452,7 +493,8 @@ export async function fetchAndVerifyCwtIdentifierList(
   uri: string,
   id: Uint8Array,
   fallbackCertDer?: Uint8Array,
-  now: Date = new Date()
+  now: Date = new Date(),
+  verifyListSignerChain?: (chainDer: Uint8Array[]) => Promise<boolean>
 ): Promise<{ valid: boolean; revoked?: boolean; error?: string }> {
   try {
     const res = await fetch(uri, {
@@ -468,9 +510,17 @@ export async function fetchAndVerifyCwtIdentifierList(
       decoded = decoded.value;
     }
     const cose = parseCoseSign1(decoded);
-    const certDer = cose.x5chain[0] ?? fallbackCertDer;
+    const listChain =
+      cose.x5chain.length > 0 ? cose.x5chain : fallbackCertDer ? [fallbackCertDer] : [];
+    const certDer = listChain[0];
     if (!certDer) {
       return { valid: false, error: 'Identifier list missing signing certificate' };
+    }
+    if (!(await isAuthorizedListSigner(listChain, fallbackCertDer, verifyListSignerChain))) {
+      return {
+        valid: false,
+        error: 'Identifier list signer is not authorized by a trusted certificate chain',
+      };
     }
     const pubKey = await importX509(derToPem(certDer), 'ES256');
     const sigOk = await verifyCoseSign1WithKey(cose, pubKey);
@@ -478,36 +528,49 @@ export async function fetchAndVerifyCwtIdentifierList(
       return { valid: false, error: 'Identifier list signature invalid' };
     }
     const claims = cborDecode(cose.payload);
+    const sub = cborMapGet(claims, 2);
+    if (sub !== undefined && (typeof sub !== 'string' || sub !== uri)) {
+      return { valid: false, error: 'Identifier list sub does not match requested URI' };
+    }
     const exp = cborMapGet(claims, 4);
     if (typeof exp === 'number' && exp * 1000 < now.getTime()) {
       return { valid: false, error: 'Identifier list has expired' };
     }
-    // ISO/IEC 18013-5 §12.3.6.3: identifier_list claim is a map { [bstr_id]: revocationDate | ... }
-    // or located under claim key -65537 / 65534 / 'identifier_list' / 'identifiers'.
+    // ISO/IEC 18013-5 §12.3.6.3: explicit identifier_list claim (-65537 / 'identifier_list' / 'identifiers').
     const candidateContainer =
       cborMapGet(claims, -65537) ??
-      cborMapGet(claims, 65534) ??
       cborMapGet(claims, 'identifier_list') ??
-      cborMapGet(claims, 'identifiers') ??
-      claims;
+      cborMapGet(claims, 'identifiers');
+    let entries: unknown = candidateContainer;
+    if (
+      candidateContainer instanceof Map &&
+      cborMapGet(candidateContainer, 'identifiers') !== undefined
+    ) {
+      entries = cborMapGet(candidateContainer, 'identifiers');
+    }
 
     let revoked = false;
-    const checkCollection = (col: unknown): boolean => {
-      if (col instanceof Map) {
-        for (const [k, v] of col.entries()) {
-          if (k instanceof Uint8Array && bytesEqual(k, id)) return true;
-          if (v instanceof Map || Array.isArray(v)) {
-            if (checkCollection(v)) return true;
-          }
+    if (entries instanceof Map) {
+      for (const [k] of entries.entries()) {
+        if (!(k instanceof Uint8Array)) {
+          return { valid: false, error: 'Malformed CWT identifier_list map keys' };
         }
-      } else if (Array.isArray(col)) {
-        for (const item of col) {
-          if (item instanceof Uint8Array && bytesEqual(item, id)) return true;
+        if (bytesEqual(k, id)) {
+          revoked = true;
         }
       }
-      return false;
-    };
-    revoked = checkCollection(candidateContainer);
+    } else if (Array.isArray(entries)) {
+      for (const item of entries) {
+        if (!(item instanceof Uint8Array)) {
+          return { valid: false, error: 'Malformed CWT identifier_list array entries' };
+        }
+        if (bytesEqual(item, id)) {
+          revoked = true;
+        }
+      }
+    } else {
+      return { valid: false, error: 'Malformed CWT identifier_list claim' };
+    }
     return { valid: true, revoked };
   } catch (err) {
     return {
