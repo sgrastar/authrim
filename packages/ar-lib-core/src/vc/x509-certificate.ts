@@ -28,7 +28,11 @@ const textDecoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 const OID_EC_PUBLIC_KEY = '1.2.840.10045.2.1';
 const OID_PRIME256V1 = '1.2.840.10045.3.1.7';
+const OID_SECP384R1 = '1.3.132.0.34';
+const OID_SECP521R1 = '1.3.132.0.35';
 const OID_ECDSA_SHA256 = '1.2.840.10045.4.3.2';
+const OID_ECDSA_SHA384 = '1.2.840.10045.4.3.3';
+const OID_ECDSA_SHA512 = '1.2.840.10045.4.3.4';
 const OID_COMMON_NAME = '2.5.4.3';
 const OID_ORGANIZATION = '2.5.4.10';
 const OID_SUBJECT_KEY_IDENTIFIER = '2.5.29.14';
@@ -199,15 +203,24 @@ export function ecdsaRawToDer(raw: Bytes): Bytes {
   return sequence(derInteger(raw.slice(0, 32)), derInteger(raw.slice(32)));
 }
 
-export function ecdsaDerToRaw(der: Bytes): Bytes {
+function integerToFixed(bytes: Bytes, size: number): Bytes {
+  if (bytes.length > size || bytes.every((byte) => byte === 0)) {
+    throw new Error('invalid_ecdsa_signature');
+  }
+  const out = new Uint8Array(size);
+  out.set(bytes, size - bytes.length);
+  return out;
+}
+
+export function ecdsaDerToRaw(der: Bytes, coordSize = 32): Bytes {
   try {
     const outer = expectTag(readTlv(der, 0), 0x30);
     if (outer.end !== der.length) throw new Error('invalid_der');
     const parts = readChildren(der, outer);
     if (parts.length !== 2) throw new Error('invalid_der');
-    const out = new Uint8Array(64);
-    out.set(integerTo32(unsignedInteger(der, parts[0])), 0);
-    out.set(integerTo32(unsignedInteger(der, parts[1])), 32);
+    const out = new Uint8Array(coordSize * 2);
+    out.set(integerToFixed(unsignedInteger(der, parts[0]), coordSize), 0);
+    out.set(integerToFixed(unsignedInteger(der, parts[1]), coordSize), coordSize);
     return out;
   } catch {
     throw new Error('invalid_ecdsa_signature');
@@ -261,6 +274,8 @@ export interface BuildCertificateInput {
   issuerKeyIdentifier?: Bytes;
   /** Optional HTTP/HTTPS CRL Distribution Point URI (RFC 5280 4.2.1.13, ISO 18013-5 Table B.3). */
   crlDistributionPointUri?: string;
+  /** Optional Extended Key Usage OIDs (RFC 5280 4.2.1.12, ISO 18013-5 Table B.3). */
+  extendedKeyUsageOids?: { oids: string[]; critical?: boolean };
 }
 
 /** Minimal DER BIT STRING content (unused-bits octet, then the data octets) for key usage bits. */
@@ -405,6 +420,15 @@ export async function buildCertificate(
           ),
         ]
       : []),
+    ...(input.extendedKeyUsageOids && input.extendedKeyUsageOids.oids.length > 0
+      ? [
+          extension(
+            OID_EXTENDED_KEY_USAGE,
+            input.extendedKeyUsageOids.critical === true,
+            sequence(...input.extendedKeyUsageOids.oids.map((oid) => derOid(oid)))
+          ),
+        ]
+      : []),
     ...(input.extraExtensions ?? []).map((extra) =>
       extension(extra.oid, extra.critical, extra.value)
     ),
@@ -532,14 +556,6 @@ function unsignedInteger(buffer: Bytes, tlv: Tlv): Bytes {
   return bytes.length > 1 && bytes[0] === 0 ? bytes.slice(1) : bytes;
 }
 
-function integerTo32(value: Bytes): Bytes {
-  if (value.length > 32 || value.every((byte) => byte === 0))
-    throw new Error('invalid_ecdsa_signature');
-  const out = new Uint8Array(32);
-  out.set(value, 32 - value.length);
-  return out;
-}
-
 function parseTime(tlv: Tlv, buffer: Bytes): Date {
   const text = asciiText(content(buffer, tlv));
   const match =
@@ -568,7 +584,35 @@ function parseTime(tlv: Tlv, buffer: Bytes): Date {
 }
 
 const ECDSA_SHA256_ALGORITHM = sequence(derOid(OID_ECDSA_SHA256));
+const ECDSA_SHA384_ALGORITHM = sequence(derOid(OID_ECDSA_SHA384));
+const ECDSA_SHA512_ALGORITHM = sequence(derOid(OID_ECDSA_SHA512));
 const EC_P256_KEY_ALGORITHM = sequence(derOid(OID_EC_PUBLIC_KEY), derOid(OID_PRIME256V1));
+const EC_P384_KEY_ALGORITHM = sequence(derOid(OID_EC_PUBLIC_KEY), derOid(OID_SECP384R1));
+const EC_P521_KEY_ALGORITHM = sequence(derOid(OID_EC_PUBLIC_KEY), derOid(OID_SECP521R1));
+
+function matchSignatureHash(
+  algBytes: Bytes,
+  isMdocProfile: boolean
+): 'SHA-256' | 'SHA-384' | 'SHA-512' | null {
+  if (equalBytes(algBytes, ECDSA_SHA256_ALGORITHM)) return 'SHA-256';
+  if (isMdocProfile) {
+    if (equalBytes(algBytes, ECDSA_SHA384_ALGORITHM)) return 'SHA-384';
+    if (equalBytes(algBytes, ECDSA_SHA512_ALGORITHM)) return 'SHA-512';
+  }
+  return null;
+}
+
+function matchEcKeyCurve(
+  algBytes: Bytes,
+  isMdocProfile: boolean
+): { curve: 'P-256' | 'P-384' | 'P-521'; pointLength: number } | null {
+  if (equalBytes(algBytes, EC_P256_KEY_ALGORITHM)) return { curve: 'P-256', pointLength: 65 };
+  if (isMdocProfile) {
+    if (equalBytes(algBytes, EC_P384_KEY_ALGORITHM)) return { curve: 'P-384', pointLength: 97 };
+    if (equalBytes(algBytes, EC_P521_KEY_ALGORITHM)) return { curve: 'P-521', pointLength: 133 };
+  }
+  return null;
+}
 
 export interface ParsedCertificate {
   der: Bytes;
@@ -589,8 +633,10 @@ export interface ParsedCertificate {
   subjectName: Bytes;
   notBefore: Date;
   notAfter: Date;
-  /** Uncompressed P-256 point `04 || X || Y`. */
+  /** Uncompressed EC point `04 || X || Y` (P-256 for authrim profile; P-256/P-384/P-521 for mdoc). */
   publicPoint: Bytes;
+  publicKeyCurve?: 'P-256' | 'P-384' | 'P-521';
+  signatureHash?: 'SHA-256' | 'SHA-384' | 'SHA-512';
   signatureDer: Bytes;
   isCA: boolean;
   pathLength?: number;
@@ -604,6 +650,18 @@ export interface ParsedCertificate {
   authorityKeyIdentifier?: Bytes;
   authorityKeyIdentifierCritical: boolean;
   hasCrlDistributionPoints: boolean;
+  /** Parsed OIDs from Extended Key Usage (2.5.29.37), populated when parsed under `mdoc` profile. */
+  extendedKeyUsageOids?: string[];
+}
+
+export interface ParseCertificateOptions {
+  /**
+   * Certificate profile to enforce:
+   * - `'authrim'` (default): strict Authrim SD-JWT VC profile (rejects critical EKU).
+   * - `'mdoc'`: ISO/IEC 18013-5 mDL Document Signer / IACA compatible profile (understands
+   *   critical Extended Key Usage 2.5.29.37 and full Authority Key Identifier sequences).
+   */
+  profile?: 'authrim' | 'mdoc';
 }
 
 function equalBytes(a: Bytes, b: Bytes): boolean {
@@ -638,18 +696,22 @@ const SUPPORTED_EXTENSIONS = new Set([
 ]);
 
 /**
- * Reads a certificate of the Authrim profile. Anything outside it (other key types, other
- * signature algorithms, non-minimal DER, trailing or missing elements, unknown critical
- * extensions) is rejected.
+ * Reads a certificate. Under the default `'authrim'` profile, anything outside the Authrim VC
+ * profile (other key types, other signature algorithms, non-minimal DER, trailing or missing
+ * elements, unknown critical extensions) is rejected. Under `'mdoc'`, critical Extended Key Usage
+ * (2.5.29.37) and full Authority Key Identifier sequences are also understood.
  */
-export function parseCertificate(der: Bytes): ParsedCertificate {
+export function parseCertificate(der: Bytes, options?: ParseCertificateOptions): ParsedCertificate {
+  const isMdocProfile = options?.profile === 'mdoc';
   const cert = expectTag(readTlv(der, 0), 0x30);
   if (cert.end !== der.length) throw new Error('invalid_certificate');
   const top = readChildren(der, cert);
   if (top.length !== 3) throw new Error('invalid_certificate');
   const [tbsTlv, algTlv, sigTlv] = top;
   expectTag(tbsTlv, 0x30);
-  if (!equalBytes(der.slice(algTlv.start, algTlv.end), ECDSA_SHA256_ALGORITHM)) {
+  const outerAlgBytes = der.slice(algTlv.start, algTlv.end);
+  const signatureHash = matchSignatureHash(outerAlgBytes, isMdocProfile);
+  if (!signatureHash) {
     throw new Error('unsupported_signature_algorithm');
   }
   expectTag(sigTlv, 0x03);
@@ -683,7 +745,7 @@ export function parseCertificate(der: Bytes): ParsedCertificate {
     throw new Error('invalid_certificate');
   }
   const tbsAlg = next();
-  if (!equalBytes(der.slice(tbsAlg.start, tbsAlg.end), ECDSA_SHA256_ALGORITHM)) {
+  if (!equalBytes(der.slice(tbsAlg.start, tbsAlg.end), outerAlgBytes)) {
     throw new Error('signature_algorithm_mismatch');
   }
   const issuerTlv = expectTag(next(), 0x30);
@@ -698,13 +760,14 @@ export function parseCertificate(der: Bytes): ParsedCertificate {
 
   const spki = readChildren(der, spkiTlv);
   if (spki.length !== 2) throw new Error('invalid_certificate');
-  if (!equalBytes(der.slice(spki[0].start, spki[0].end), EC_P256_KEY_ALGORITHM)) {
+  const curveMatch = matchEcKeyCurve(der.slice(spki[0].start, spki[0].end), isMdocProfile);
+  if (!curveMatch) {
     throw new Error('unsupported_public_key');
   }
   expectTag(spki[1], 0x03);
   if (der[spki[1].contentStart] !== 0) throw new Error('invalid_certificate');
   const publicPoint = der.slice(spki[1].contentStart + 1, spki[1].end);
-  if (publicPoint.length !== 65 || publicPoint[0] !== 0x04) {
+  if (publicPoint.length !== curveMatch.pointLength || publicPoint[0] !== 0x04) {
     throw new Error('unsupported_public_key');
   }
 
@@ -724,6 +787,7 @@ export function parseCertificate(der: Bytes): ParsedCertificate {
   let authorityKeyIdentifier: Bytes | undefined;
   let authorityKeyIdentifierCritical = false;
   let hasCrlDistributionPoints = false;
+  let extendedKeyUsageOids: string[] | undefined;
 
   if (at < fields.length) {
     const extWrapper = expectTag(next(), 0xa3);
@@ -748,7 +812,18 @@ export function parseCertificate(der: Bytes): ParsedCertificate {
       if (seen.has(oid)) throw new Error('duplicate_extension');
       seen.add(oid);
       // A restricted extended key usage applies whether or not it is marked critical.
-      if (oid === OID_EXTENDED_KEY_USAGE) hasExtendedKeyUsage = true;
+      if (oid === OID_EXTENDED_KEY_USAGE) {
+        hasExtendedKeyUsage = true;
+        if (isMdocProfile) {
+          const ekuValue = content(der, valueTlv);
+          const ekuBody = expectTag(readTlv(ekuValue, 0), 0x30);
+          if (ekuBody.end !== ekuValue.length) throw new Error('invalid_certificate');
+          extendedKeyUsageOids = readChildren(ekuValue, ekuBody).map((item) =>
+            decodeOid(content(ekuValue, expectTag(item, 0x06)))
+          );
+          continue;
+        }
+      }
       if (oid === OID_CRL_DISTRIBUTION_POINTS) hasCrlDistributionPoints = true;
       if (!SUPPORTED_EXTENSIONS.has(oid)) {
         if (critical) throw new Error('unsupported_critical_extension');
@@ -807,11 +882,19 @@ export function parseCertificate(der: Bytes): ParsedCertificate {
         subjectKeyIdentifierCritical = critical;
       } else if (oid === OID_AUTHORITY_KEY_IDENTIFIER) {
         expectTag(body, 0x30);
-        // The profile uses the keyIdentifier form only.
         const items = readChildren(value, body);
-        if (items.length !== 1 || items[0].tag !== 0x80) throw new Error('invalid_certificate');
-        authorityKeyIdentifier = content(value, items[0]);
-        authorityKeyIdentifierCritical = critical;
+        if (isMdocProfile) {
+          const keyIdItem = items.find((item) => item.tag === 0x80);
+          if (keyIdItem) {
+            authorityKeyIdentifier = content(value, keyIdItem);
+          }
+          authorityKeyIdentifierCritical = critical;
+        } else {
+          // The profile uses the keyIdentifier form only.
+          if (items.length !== 1 || items[0].tag !== 0x80) throw new Error('invalid_certificate');
+          authorityKeyIdentifier = content(value, items[0]);
+          authorityKeyIdentifierCritical = critical;
+        }
       }
     }
   }
@@ -838,6 +921,8 @@ export function parseCertificate(der: Bytes): ParsedCertificate {
     notBefore,
     notAfter,
     publicPoint,
+    publicKeyCurve: curveMatch.curve,
+    signatureHash,
     signatureDer,
     isCA,
     pathLength,
@@ -850,6 +935,7 @@ export function parseCertificate(der: Bytes): ParsedCertificate {
     authorityKeyIdentifier,
     authorityKeyIdentifierCritical,
     hasCrlDistributionPoints,
+    ...(extendedKeyUsageOids ? { extendedKeyUsageOids } : {}),
   };
 }
 
@@ -864,6 +950,18 @@ export interface BuildCrlInput {
   nextUpdate: Date;
   /** Positive CRL number (default 1). */
   crlNumber?: number;
+}
+
+function positiveBigIntToBytes(value: number): Bytes {
+  if (!Number.isInteger(value) || value < 0) throw new Error('invalid_integer');
+  if (value === 0) return Uint8Array.of(0);
+  const bytes: number[] = [];
+  let rest = BigInt(value);
+  while (rest > 0n) {
+    bytes.unshift(Number(rest & 0xffn));
+    rest >>= 8n;
+  }
+  return Uint8Array.from(bytes);
 }
 
 /**
@@ -882,7 +980,7 @@ export async function buildEmptyCrl(input: BuildCrlInput, sign: TbsSigner): Prom
   const signatureAlgorithm = sequence(derOid(OID_ECDSA_SHA256));
   const crlExtensions = [
     extension(OID_AUTHORITY_KEY_IDENTIFIER, false, sequence(tlv(0x80, aki))),
-    extension(OID_CRL_NUMBER, false, smallInteger(crlNumber)),
+    extension(OID_CRL_NUMBER, false, derInteger(positiveBigIntToBytes(crlNumber))),
   ];
   const tbsCertList = sequence(
     smallInteger(1), // v2
@@ -896,23 +994,33 @@ export async function buildEmptyCrl(input: BuildCrlInput, sign: TbsSigner): Prom
   return sequence(tbsCertList, signatureAlgorithm, bitString(signature));
 }
 
-/** Verifies the ECDSA P-256 / SHA-256 signature of `certificate` with the issuer's public point. */
+/** Verifies the ECDSA signature of `certificate` with the issuer's uncompressed public point. */
 export async function verifyCertificateSignature(
   certificate: ParsedCertificate,
   issuerPublicPoint: Bytes
 ): Promise<boolean> {
   try {
+    const namedCurve =
+      issuerPublicPoint.length === 65
+        ? 'P-256'
+        : issuerPublicPoint.length === 97
+          ? 'P-384'
+          : issuerPublicPoint.length === 133
+            ? 'P-521'
+            : null;
+    if (!namedCurve) return false;
+    const coordSize = namedCurve === 'P-256' ? 32 : namedCurve === 'P-384' ? 48 : 66;
     const key = await crypto.subtle.importKey(
       'raw',
       issuerPublicPoint,
-      { name: 'ECDSA', namedCurve: 'P-256' },
+      { name: 'ECDSA', namedCurve },
       false,
       ['verify']
     );
     return await crypto.subtle.verify(
-      { name: 'ECDSA', hash: 'SHA-256' },
+      { name: 'ECDSA', hash: certificate.signatureHash ?? 'SHA-256' },
       key,
-      ecdsaDerToRaw(certificate.signatureDer),
+      ecdsaDerToRaw(certificate.signatureDer, coordSize),
       certificate.tbs
     );
   } catch {
@@ -939,6 +1047,11 @@ export interface VcSigningChainCheck {
    * usage; the issuing CA has `pathLen 0`. Requires a chain of leaf plus issuing CA.
    */
   authrimProfile?: boolean;
+  /**
+   * When true alongside `authrimProfile`, validate the leaf under the ISO/IEC 18013-5 mDL Document
+   * Signer profile (requiring Extended Key Usage `1.0.18013.5.1.2` on the leaf only).
+   */
+  mdocDocumentSigner?: boolean;
   /**
    * When set, the last certificate of the chain must be one of these (lower-case hex SHA-256 of the
    * DER). This ties the chain to the CA the wallets are configured to trust.
@@ -993,7 +1106,7 @@ export async function validateVcSigningChain(
   }
 
   let totalBytes = 0;
-  const certificates: ParsedCertificate[] = chain.map((entry) => {
+  const certificates: ParsedCertificate[] = chain.map((entry, index) => {
     if (typeof entry !== 'string' || entry.length > MAX_CERTIFICATE_DER_BYTES * 2) {
       throw new Error('invalid_certificate_chain');
     }
@@ -1002,7 +1115,9 @@ export async function validateVcSigningChain(
     if (der.length > MAX_CERTIFICATE_DER_BYTES || totalBytes > MAX_CHAIN_DER_BYTES) {
       throw new Error('certificate_chain_too_large');
     }
-    return parseCertificate(der);
+    return index === 0 && check.mdocDocumentSigner
+      ? parseCertificate(der, { profile: 'mdoc' })
+      : parseCertificate(der);
   });
 
   const leaf = certificates[0];
@@ -1050,7 +1165,18 @@ export async function validateVcSigningChain(
       throw new Error('leaf_subject_mismatch');
     }
     if (issuingCa.pathLength !== 0) throw new Error('issuing_ca_path_length');
-    if (certificates.some((certificate) => certificate.hasExtendedKeyUsage)) {
+    if (check.mdocDocumentSigner) {
+      if (
+        !leaf.extendedKeyUsageOids ||
+        leaf.extendedKeyUsageOids.length !== 1 ||
+        leaf.extendedKeyUsageOids[0] !== '1.0.18013.5.1.2'
+      ) {
+        throw new Error('leaf_mdl_eku_required');
+      }
+      if (certificates.slice(1).some((certificate) => certificate.hasExtendedKeyUsage)) {
+        throw new Error('extended_key_usage_not_allowed');
+      }
+    } else if (certificates.some((certificate) => certificate.hasExtendedKeyUsage)) {
       throw new Error('extended_key_usage_not_allowed');
     }
     // The leaf names its issuer's key: path builders (OpenSSL) match AKI against SKI.

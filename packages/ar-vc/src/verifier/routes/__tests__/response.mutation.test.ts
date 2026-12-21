@@ -207,12 +207,14 @@ describe('vpResponseRoute: reserving the request', () => {
 });
 
 describe('vpResponseRoute: verification outcome', () => {
-  it('verifies against the nonce, audience and tenant of the stored request', async () => {
+  it('verifies against the nonce, audience, tenant, and request metadata of the stored request', async () => {
     await post({ json: valid });
     expect(h.verify).toHaveBeenCalledWith(env, 'a.b.c~d~', {
       nonce: 'n-1',
       audience: 'verifier-1',
       tenantId: 'tenant-1',
+      usedRequestObject: false,
+      clientIdScheme: 'pre-registered',
     });
   });
 

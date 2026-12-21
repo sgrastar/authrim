@@ -239,6 +239,7 @@ export async function writeCredentialConsentAudit(
     userId: string;
     walletClientId: string;
     requestId?: string;
+    configurationId?: string;
     payload: Record<string, unknown>;
   }
 ): Promise<void> {
@@ -259,7 +260,7 @@ export async function writeCredentialConsentAudit(
       input.userId,
       input.walletClientId,
       input.requestId ?? null,
-      IDENTITY_CREDENTIAL_CONFIGURATION_ID,
+      input.configurationId ?? IDENTITY_CREDENTIAL_CONFIGURATION_ID,
       JSON.stringify(input.payload),
       now,
       now,

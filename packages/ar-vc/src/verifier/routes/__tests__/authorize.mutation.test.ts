@@ -161,8 +161,115 @@ describe('vpAuthorizeRoute: validation', () => {
 });
 
 describe('vpAuthorizeRoute: the request', () => {
+  it('rejects an empty or malformed dcql_query without storing anything', async () => {
+    for (const badDcql of [
+      null,
+      false,
+      0,
+      '',
+      { credentials: [] },
+      { credentials: {} },
+      { credentials: [null] },
+      { credentials: [{}] },
+      { credentials: [{ id: 'c1', format: 'unknown_fmt' }] },
+      { credentials: [{ id: 'bad id!', format: 'dc+sd-jwt' }] },
+      { credentials: [{ id: 'pid', format: 'dc+sd-jwt', claims: {} }] },
+      { credentials: [{ id: 'pid', format: 'dc+sd-jwt', claims: [] }] },
+      { credentials: [{ id: 'pid', format: 'dc+sd-jwt', claims: [{ path: [0, 'country'] }] }] },
+      { credentials: [{ id: 'pid', format: 'dc+sd-jwt', claims: [{ path: [null] }] }] },
+      {
+        credentials: [
+          {
+            id: 'pid',
+            format: 'dc+sd-jwt',
+            meta: { vct_value: ['urn:eudi:pid:1'] },
+          },
+        ],
+      },
+      {
+        credentials: [
+          {
+            id: 'pid',
+            format: 'dc+sd-jwt',
+            meta: { vct_values: ['urn:eudi:pid:1'], doctype_value: 'org.iso.18013.5.1.mDL' },
+          },
+        ],
+      },
+      {
+        credentials: [
+          {
+            id: 'pid',
+            format: 'dc+sd-jwt',
+            trusted_authorities: [null],
+          },
+        ],
+      },
+      {
+        credentials: [
+          {
+            id: 'pid',
+            format: 'dc+sd-jwt',
+            trusted_authorities: [{ type: 'aki' }],
+          },
+        ],
+      },
+      {
+        credentials: [
+          {
+            id: 'mdl',
+            format: 'mso_mdoc',
+            meta: { doctype_value: 'org.iso.18013.5.1.mDL' },
+            claims: [{ id: 'c1', path: ['org.iso.18013.5.1 invalid', 'family_name'] }],
+          },
+        ],
+      },
+      {
+        credentials: [
+          {
+            id: 'mdl',
+            format: 'mso_mdoc',
+            meta: { doctype_value: 'org.iso.18013.5.1.mDL' },
+            claims: [{ id: 'age', path: ['org.iso.18013.5.1', 'age_in_years'] }],
+            claim_sets: [['age', 'age']],
+          },
+        ],
+      },
+      {
+        credentials: [
+          {
+            id: 'mdl',
+            format: 'mso_mdoc',
+            meta: { doctype_value: 'org.iso.18013.5.1.mDL' },
+            claims: [
+              {
+                id: 'age',
+                path: ['org.iso.18013.5.1', 'age_in_years'],
+                values: [Number.MAX_SAFE_INTEGER + 2],
+              },
+            ],
+          },
+        ],
+      },
+    ]) {
+      expect(await post({ ...valid, dcql_query: badDcql })).toMatchObject(
+        failure(AR_ERROR_CODES.VALIDATION_INVALID_VALUE)
+      );
+    }
+    expect(stub.fetch).not.toHaveBeenCalled();
+  });
+
   it('stores the request with a hashed status capability and the response endpoint', async () => {
-    await post({ ...valid, dcql_query: { credentials: [] } });
+    const dcql = {
+      credentials: [
+        {
+          id: 'pid',
+          format: 'dc+sd-jwt',
+          meta: { vct_values: ['urn:eudi:pid:1'] },
+          claims: [{ path: ['addresses', 0, 'country'] }, { path: ['nationalities', null] }],
+        },
+      ],
+    };
+    await post({ ...valid, dcql_query: dcql });
     expect(h.sha).toHaveBeenCalledWith('status-token');
     expect(h.newStore).toHaveBeenCalledWith(env, 'tenant-1', 'client-1', expect.any(String));
     const request = stub.fetch.mock.calls[0][0] as Request;
@@ -177,7 +284,7 @@ describe('vpAuthorizeRoute: the request', () => {
       state: 'g1:apac:1:vp_1',
       statusTokenHash: 'status-hash',
       presentationDefinition: definition,
-      dcqlQuery: { credentials: [] },
+      dcqlQuery: dcql,
       responseUri: 'https://verifier.example.com/vp/response',
       responseMode: 'direct_post',
       status: 'pending',

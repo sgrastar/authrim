@@ -366,6 +366,7 @@ function setup(options: { allowlist?: string | null } = {}) {
       get: vi.fn().mockReturnValue({
         getAllOIDCPublicKeysRpc: vi.fn(async () => [fx.op.publicJwk]),
         signSDJWTIssuerRpc,
+        signMdocIssuerRpc: vi.fn().mockResolvedValue({ issuerAuthBase64Url: 'hECg9kA' }),
       }),
     },
     TOKEN_REVOCATION_STORE: {
@@ -1426,6 +1427,29 @@ describe('end-user identity credential issuance (1C C6)', () => {
     expect(harness.signSDJWTIssuerRpc).toHaveBeenCalledWith(expect.anything(), {
       requireX5c: true,
     });
+    expect(core.reserveCredentialStatusSlot).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ format: 'dc+sd-jwt' })
+    );
+  });
+
+  it('reserves credential status slot with format mso_mdoc when issuing an mDL configuration', async () => {
+    const { env } = setup();
+    const mdlToken = await identityToken({
+      scope: 'authrim_mdl_credential',
+    });
+    const response = await call(env, {
+      token: mdlToken,
+      configuration: 'org.iso.18013.5.1.mDL',
+    });
+    expect(response.status).toBe(200);
+    expect(core.reserveCredentialStatusSlot).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        credentialType: 'org.iso.18013.5.1.mDL',
+        format: 'mso_mdoc',
+      })
+    );
   });
 
   it('reserves the slot with the full issuance record, then activates with replacement', async () => {

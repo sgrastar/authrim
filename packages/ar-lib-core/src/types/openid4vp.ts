@@ -157,6 +157,12 @@ export interface DCQLCredential {
   /** Claim sets for alternative claim combinations */
   claim_sets?: DCQLClaimSet[];
 
+  /** Trusted authorities filter (OpenID4VP 1.0 §6.1.1, e.g. `aki`) */
+  trusted_authorities?: Array<{
+    type: string;
+    values: string[];
+  }>;
+
   /** Trust frameworks */
   trust_frameworks?: string[];
 }
@@ -176,23 +182,23 @@ export interface DCQLCredentialMeta {
  * DCQL Claim Query
  */
 export interface DCQLClaimQuery {
-  /** Claim path (e.g., 'given_name', 'address.country') */
-  path: string[];
+  /** Claim path pointer (OpenID4VP 1.0 §7.1: string key, non-negative integer index, or null wildcard) */
+  path: Array<string | number | null>;
 
   /** Claim ID (for mapping in response) */
   id?: string;
 
   /** Expected values */
   values?: unknown[];
+
+  /** Whether the verifier intends to retain the claim value (ISO/IEC 18013-5 mdoc) */
+  intent_to_retain?: boolean;
 }
 
 /**
- * DCQL Claim Set
+ * DCQL Claim Set (OpenID4VP 1.0 §6.1: array of claim IDs referencing entries in `claims`)
  */
-export interface DCQLClaimSet {
-  /** Claim set options */
-  options: DCQLClaimQuery[][];
-}
+export type DCQLClaimSet = string[];
 
 /**
  * DCQL Credential Set

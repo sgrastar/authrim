@@ -399,6 +399,7 @@ export async function handleEndUserCredentialAuthorize(
       userId: input.userId,
       walletClientId: input.clientId,
       requestId: input.requestId,
+      configurationId: target.configurationId,
       payload: {
         consent_id: confirmed.consent_id,
         configuration_id: target.configurationId,

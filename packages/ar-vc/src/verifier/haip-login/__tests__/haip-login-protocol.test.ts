@@ -271,7 +271,7 @@ describe('the signed request object', () => {
       now: NOW,
       vct: VCT,
       encryptionKey,
-      issuingCaAki: 'AKIAKIAKI',
+      issuingCaAki: 'AKIAKIAK',
     });
     expect(payload).toMatchObject({
       aud: 'https://self-issued.me/v2',
@@ -293,7 +293,7 @@ describe('the signed request object', () => {
           id: 'admin',
           format: 'dc+sd-jwt',
           meta: { vct_values: [VCT] },
-          trusted_authorities: [{ type: 'aki', values: ['AKIAKIAKI'] }],
+          trusted_authorities: [{ type: 'aki', values: ['AKIAKIAK'] }],
         },
       ],
     });

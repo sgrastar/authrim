@@ -283,6 +283,37 @@ export class VCConfigManager {
   }
 
   /**
+   * Strict variant of `getHaipPolicyVersion` that propagates KV read failures instead of
+   * silently falling back to env/default (preserves retryability on transient KV outages).
+   */
+  async getHaipPolicyVersionStrict(): Promise<'draft-06' | 'final-1.0'> {
+    const name = 'HAIP_POLICY_VERSION';
+
+    const cached = this.cache.get(name);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.value as 'draft-06' | 'final-1.0';
+    }
+
+    if (this.kv) {
+      const kvValue = await this.kv.get(`${KV_PREFIX}${name}`);
+      if (kvValue === 'draft-06' || kvValue === 'final-1.0') {
+        this.cache.set(name, { value: kvValue, expiresAt: Date.now() + this.cacheTTL });
+        return kvValue;
+      }
+    }
+
+    const envValue = this.envValues.HAIP_POLICY_VERSION as string | undefined;
+    if (envValue === 'draft-06' || envValue === 'final-1.0') {
+      this.cache.set(name, { value: envValue, expiresAt: Date.now() + this.cacheTTL });
+      return envValue;
+    }
+
+    const defaultValue = DEFAULT_VC_CONFIG.HAIP_POLICY_VERSION;
+    this.cache.set(name, { value: defaultValue, expiresAt: Date.now() + this.cacheTTL });
+    return defaultValue;
+  }
+
+  /**
    * Get a numeric configuration value
    * Priority: Cache > KV > Environment > Default
    */

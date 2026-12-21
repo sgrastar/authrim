@@ -58,6 +58,11 @@ export interface VcSigningCertificateStateView {
   chainNotAfter: number | null;
   /** Whether the stored leaf certificate includes a CRL Distribution Points extension. */
   leafHasCrlDistributionPoints?: boolean;
+  /** Separate ISO 18013-5 mDL Document Signer certificate chain state (when registered). */
+  mdocIssuerHost?: string | null;
+  mdocCaSha256?: string | null;
+  mdocChainNotAfter?: number | null;
+  mdocLeafHasCrlDistributionPoints?: boolean;
 }
 
 export interface HaipLoginVerifierView {
@@ -72,6 +77,8 @@ export interface VcCertificateChainInput {
   issuerHost: string;
   /** Base64 DER certificates, leaf first, trust anchor excluded. */
   chain: string[];
+  /** Target certificate slot: `'sd_jwt'` (default) or `'mdoc'` (ISO 18013-5 DS with mDL EKU). */
+  purpose?: 'sd_jwt' | 'mdoc';
 }
 
 export interface VcCertificateChainRegistered {
