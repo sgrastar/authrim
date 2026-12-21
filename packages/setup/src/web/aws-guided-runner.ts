@@ -10,6 +10,7 @@
  * lines (phases, engine subcommand names and codes, validated stage lines) and the build output,
  * every line through redactLogLine, which drops anything shaped like a setup link.
  */
+import { spawn } from 'node:child_process';
 import { lookup } from 'node:dns/promises';
 import { join, resolve } from 'node:path';
 import {
@@ -95,6 +96,9 @@ export const LOG_LINES = 2000;
 const LOG_LINE_LENGTH = 500;
 /** How long the console host may take to resolve before the check counts it as not resolving. */
 const HOST_LOOKUP_TIMEOUT_MS = 10_000;
+const PROFILE_LIST_TIMEOUT_MS = 5_000;
+const PROFILE_LIST_MAX_BYTES = 256 * 1024;
+const MAX_PROFILES = 200;
 
 // eslint-disable-next-line no-control-regex
 const ANSI_CODE = /\u001b\[[0-9;?]*[A-Za-z]/gu;
@@ -266,6 +270,8 @@ export interface AwsGuidedRunnerOptions {
    * and miss a negative answer the system still holds.
    */
   resolveHost?: (host: string) => Promise<boolean>;
+  /** Configured AWS CLI profile names on this computer (defaults to `aws configure list-profiles`). */
+  listAwsProfiles?: () => Promise<string[]>;
 }
 
 /** What /issue-admin answers: the link (once), a DNS wait, or a refusal. */
@@ -297,6 +303,48 @@ async function systemResolves(host: string): Promise<boolean> {
   } finally {
     clearTimeout(timer);
   }
+}
+
+/** Configured AWS CLI profile names (`aws configure list-profiles`); empty on any failure. */
+function systemAwsProfiles(): Promise<string[]> {
+  return new Promise<string[]>((resolveProfiles) => {
+    let settled = false;
+    let output = '';
+    let bytes = 0;
+    const finish = (profiles: string[]) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolveProfiles(profiles);
+    };
+    const child = spawn('aws', ['configure', 'list-profiles'], {
+      stdio: ['ignore', 'pipe', 'ignore'],
+      shell: false,
+      windowsHide: true,
+    });
+    const timer = setTimeout(() => {
+      child.kill('SIGKILL');
+      finish([]);
+    }, PROFILE_LIST_TIMEOUT_MS);
+    timer.unref();
+    child.stdout?.on('data', (chunk: Buffer) => {
+      bytes += chunk.byteLength;
+      if (bytes > PROFILE_LIST_MAX_BYTES) {
+        child.kill('SIGKILL');
+        finish([]);
+        return;
+      }
+      output += chunk.toString('utf8');
+    });
+    child.once('error', () => finish([]));
+    child.once('close', (code) => {
+      if (code !== 0) {
+        finish([]);
+        return;
+      }
+      finish(output.split(/\r?\n/u));
+    });
+  });
 }
 
 type Blocked = { status: 'blocked'; code: string; group?: string; signInRequired: boolean };
@@ -401,6 +449,28 @@ export class AwsGuidedWebRunner {
     if (this.current.state === 'running') this.current.state = 'stopping';
     this.interrupt();
     return this.snapshot();
+  }
+
+  // ---- profile discovery (local config only; never blocks a running job) -----------------------
+
+  async listProfiles(): Promise<{ profiles: string[] }> {
+    if (this.closing) throw new AwsGuidedWebError('aws_web_shutting_down');
+    try {
+      const raw = await (this.options.listAwsProfiles ?? systemAwsProfiles)();
+      const seen = new Set<string>();
+      const profiles: string[] = [];
+      for (const entry of raw) {
+        if (typeof entry !== 'string') continue;
+        const trimmed = entry.trim();
+        if (!GUIDED_PROFILE.test(trimmed) || seen.has(trimmed)) continue;
+        seen.add(trimmed);
+        profiles.push(trimmed);
+        if (profiles.length >= MAX_PROFILES) break;
+      }
+      return { profiles };
+    } catch {
+      return { profiles: [] };
+    }
   }
 
   // ---- short calls (one at a time, refused while a job runs) -----------------------------------

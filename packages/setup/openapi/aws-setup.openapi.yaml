@@ -16,6 +16,42 @@ servers:
 security:
   - SetupSession: []
 paths:
+  /aws/profiles:
+    post:
+      operationId: listAwsSetupProfiles
+      summary: List configured AWS CLI profile names on the setup computer
+      description: |
+        Reads configured AWS CLI profile names locally (`aws configure list-profiles`) without
+        contacting AWS or reading credentials. Returns an empty list if the AWS CLI is unavailable
+        or profile discovery fails.
+      parameters:
+        - $ref: '#/components/parameters/Origin'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+      responses:
+        '200':
+          description: Configured AWS CLI profile names accepted by the guided setup wizard.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                  - profiles
+                properties:
+                  profiles:
+                    type: array
+                    maxItems: 200
+                    items:
+                      type: string
+                      pattern: ^[A-Za-z0-9_+=,.@][A-Za-z0-9_+=,.@-]{0,127}$
+        default:
+          $ref: '#/components/responses/Error'
   /aws/check:
     post:
       operationId: checkAwsSetupConnection
