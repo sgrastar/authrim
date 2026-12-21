@@ -93,3 +93,14 @@
 		<NoticeEmail client={createFakeNoticeDelivery({ fail: 403 })} />
 	{/snippet}
 </Story>
+
+<Story
+	name="Endpoint unexposed"
+	play={async ({ canvasElement }) => {
+		await waitFor(() => expect(within(canvasElement).queryByText(t('nt.mail.title'))).toBeNull());
+	}}
+>
+	{#snippet template()}
+		<NoticeEmail client={createFakeNoticeDelivery({ fail: 404 })} />
+	{/snippet}
+</Story>

@@ -144,7 +144,7 @@ const ME = '/api/admin/me';
  *
  * Not here, each for a named reason: invitations (creating one sends an e-mail), TOTP (its rate
  * limiter and secret sealing key), Keyring factors and wallet credential revocation (the issuer
- * service and the Core database), second-factor recovery and notice channels (e-mail, an
+ * service and the Core database), second-factor recovery writes and notice channels (e-mail, an
  * encryption key), announcements, machine principals, and every tenant, client and user write.
  */
 const M2_ADMIN: AwsAdminApiProfile = {
@@ -165,6 +165,7 @@ const M2_ADMIN: AwsAdminApiProfile = {
     `POST ${ME}/passkeys/options`,
     `POST ${ME}/passkeys/complete`,
     `GET ${ME}/second-factors`,
+    `GET ${ME}/second-factor-recovery`,
     `POST ${ME}/second-factors/webauthn/options`,
     `POST ${ME}/second-factors/webauthn/verify`,
     `POST ${ME}/reauth/passkey/options`,

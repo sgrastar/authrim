@@ -201,6 +201,10 @@ export const jaServiceFlows = {
 	'sf.error.wildcard': 'ワイルドカードとフラグメントは使えません。',
 	'sf.error.redirect':
 		'https://、http://localhost、または com.example.app:/callback のようなアプリのスキームを使ってください。',
+	'sf.error.redirectHttpsOnly':
+		'Web アプリとシングルページアプリでは https:// のリダイレクト URI が必要です。http://localhost や http://127.0.0.1 を使う場合はネイティブアプリとして作成するか、テナントのセキュリティ設定で HTTPS 限定を解除してください。',
+	'sf.rp.httpLoopbackHint':
+		'このアプリの種類では、既定の設定だと http://localhost や http://127.0.0.1 は保存時に拒否されます。https:// を使うか、ネイティブアプリとして登録してください。',
 	'sf.error.https': 'https:// のアドレスを入力してください。',
 	'sf.error.entityId': 'https:// のアドレスか urn: を入力してください。',
 

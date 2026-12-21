@@ -9,6 +9,29 @@ const complete = (status) =>
 const pending = (status) => typeof status === 'string' && status.endsWith('_IN_PROGRESS');
 /** How often one stage sends its stack again after AWS failed on its own side. */
 export const STACK_RETRY_LIMIT = 2;
+/**
+ * How long an operator stage waits before its first change set when AWS IAM has not yet finished
+ * propagating a policy attached to OperatorRole by an immediately preceding bind stage (~20–30 s).
+ */
+export const OPERATOR_POLICY_PROPAGATION_TIMEOUT_MS = 60_000;
+export const OPERATOR_POLICY_PROPAGATION_INTERVAL_MS = 3_000;
+
+export async function withOperatorPolicyPropagation(propagationWait, action) {
+  if (!propagationWait) return action();
+  const now = propagationWait.now ?? Date.now;
+  const sleep = propagationWait.sleep ?? ((ms) => new Promise((done) => setTimeout(done, ms)));
+  const timeoutMs = propagationWait.timeoutMs ?? OPERATOR_POLICY_PROPAGATION_TIMEOUT_MS;
+  const intervalMs = propagationWait.intervalMs ?? OPERATOR_POLICY_PROPAGATION_INTERVAL_MS;
+  const deadline = propagationWait.deadline ?? now() + timeoutMs;
+  for (;;) {
+    try {
+      return await action();
+    } catch (error) {
+      if (error?.code !== 'aws_setup_access_denied' || now() >= deadline) throw error;
+      await sleep(Math.min(intervalMs, Math.max(1, deadline - now())));
+    }
+  }
+}
 // The reasons CloudFormation gives for a failure that is the service's, not the template's: the
 // resource handler's own class of error, an HTTP 5xx from the service, or throttling.
 const TRANSIENT_REASON =
@@ -160,6 +183,7 @@ export async function executeSetupStack({
   allowUpdate = false,
   expectedStackId,
   resourceTypes,
+  propagationWait,
 }) {
   if (
     resourceTypes !== undefined &&
@@ -237,7 +261,22 @@ export async function executeSetupStack({
     await save();
     return record;
   }
-  let stack = await stackOrMissing(aws, record?.stackId ?? expectedStackId ?? spec.name);
+  const sharedPropagationWait = propagationWait
+    ? {
+        ...propagationWait,
+        deadline:
+          propagationWait.deadline ??
+          (propagationWait.now ?? Date.now)() +
+            (propagationWait.timeoutMs ?? OPERATOR_POLICY_PROPAGATION_TIMEOUT_MS),
+      }
+    : undefined;
+  const waitBeforeChangeSet = (action) =>
+    state.stages[stage]?.changeSetId === undefined && state.stages[stage]?.retries === undefined
+      ? withOperatorPolicyPropagation(sharedPropagationWait, action)
+      : action();
+  let stack = await waitBeforeChangeSet(() =>
+    stackOrMissing(aws, record?.stackId ?? expectedStackId ?? spec.name)
+  );
   if (!record) {
     if (stack && (!allowUpdate || !expectedStackId || stack.StackId !== expectedStackId))
       fail('stack_already_exists');
@@ -258,32 +297,38 @@ export async function executeSetupStack({
   let change;
   let executionFailed = false;
   try {
-    change = await aws('cloudformation', 'describe-change-set', {
-      StackName: record.stackId ?? spec.name,
-      ChangeSetName: record.changeSetId ?? record.changeSetName,
-    });
+    change = await waitBeforeChangeSet(() =>
+      aws('cloudformation', 'describe-change-set', {
+        StackName: record.stackId ?? spec.name,
+        ChangeSetName: record.changeSetId ?? record.changeSetName,
+      })
+    );
   } catch (error) {
     if (error.code !== 'aws_setup_not_found') throw error;
     if (record.status !== 'preparing') fail('change_set_missing');
-    await aws('cloudformation', 'validate-template', { TemplateBody: body });
-    const result = await aws('cloudformation', 'create-change-set', {
-      StackName: record.stackId ?? spec.name,
-      ChangeSetName: record.changeSetName,
-      ChangeSetType: record.changeSetType,
-      ClientToken: record.requestId,
-      TemplateBody: body,
-      Parameters: Object.entries(parameters)
-        .sort(([a], [b]) => a.localeCompare(b))
-        .map(([ParameterKey, ParameterValue]) => ({ ParameterKey, ParameterValue })),
-      // One or the other: CloudFormation accepts only one of Capabilities and ResourceTypes. With
-      // ResourceTypes it refuses a template with any other type (IAM can require the list), and a
-      // template sent that way holds no IAM resource, so it needs no capability.
-      ...(resourceTypes === undefined
-        ? { Capabilities: ['CAPABILITY_NAMED_IAM'] }
-        : { ResourceTypes: resourceTypes }),
-      ...(roleArn ? { RoleARN: roleArn } : {}),
-      Description: `Authrim ${stage}; pinned input ${inputHash}`,
-    });
+    await waitBeforeChangeSet(() =>
+      aws('cloudformation', 'validate-template', { TemplateBody: body })
+    );
+    const result = await waitBeforeChangeSet(() =>
+      aws('cloudformation', 'create-change-set', {
+        StackName: record.stackId ?? spec.name,
+        ChangeSetName: record.changeSetName,
+        ChangeSetType: record.changeSetType,
+        ClientToken: record.requestId,
+        TemplateBody: body,
+        Parameters: Object.entries(parameters)
+          .sort(([a], [b]) => a.localeCompare(b))
+          .map(([ParameterKey, ParameterValue]) => ({ ParameterKey, ParameterValue })),
+        // One or the other: CloudFormation accepts only one of Capabilities and ResourceTypes. With
+        // ResourceTypes it refuses a template with any other type (IAM can require the list), and a
+        // template sent that way holds no IAM resource, so it needs no capability.
+        ...(resourceTypes === undefined
+          ? { Capabilities: ['CAPABILITY_NAMED_IAM'] }
+          : { ResourceTypes: resourceTypes }),
+        ...(roleArn ? { RoleARN: roleArn } : {}),
+        Description: `Authrim ${stage}; pinned input ${inputHash}`,
+      })
+    );
     if (typeof result.StackId !== 'string' || typeof result.Id !== 'string')
       fail('change_set_response_invalid');
     record.stackId = result.StackId;

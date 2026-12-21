@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { isUnexposedRouteError } from '#lib/api/api-error.js';
 	import { t } from '#lib/i18n/i18n.svelte.js';
 	import Button from '#lib/ui/primitives/Button.svelte';
 	import Card from '#lib/ui/patterns/Card.svelte';
@@ -55,11 +56,14 @@
 	} from './login-flow-mapping';
 
 	let { showConnections = false }: { showConnections?: boolean } = $props();
+	type ConnectionKind = 'rp' | 'sp' | 'op' | 'idp' | 'federation';
+	const isRouteUnexposed = isUnexposedRouteError;
 	let clients = $state<ClientOption[]>([]);
 	let serviceProviders = $state<SamlServiceProviderOption[]>([]);
 	let externalProviders = $state<ExternalProvider[]>([]);
 	let identityProviders = $state<SamlIdentityProvider[]>([]);
 	let federations = $state<FederationSource[]>([]);
+	let unexposedKinds = $state<readonly ConnectionKind[]>([]);
 	let connectionsFailed = $state(false);
 	let connectionsLoading = $state(false);
 	const resources = useFlowResources();
@@ -67,22 +71,37 @@
 		if (!showConnections) return;
 		connectionsLoading = true;
 		connectionsFailed = false;
+		const missing: ConnectionKind[] = [];
+		async function optionalList<T>(kind: ConnectionKind, read: () => Promise<T[]>): Promise<T[]> {
+			try {
+				return await read();
+			} catch (error) {
+				if (isRouteUnexposed(error)) {
+					missing.push(kind);
+					return [];
+				}
+				throw error;
+			}
+		}
 		try {
 			const creation = resources.connectionCreation;
 			[clients, serviceProviders, externalProviders, identityProviders, federations] =
 				await Promise.all([
 					creation?.canList?.('rp') === false ? [] : resources.clients.list(),
-					creation?.canList?.('sp') === false ? [] : resources.samlProviders.listServiceProviders(),
+					creation?.canList?.('sp') === false
+						? []
+						: optionalList('sp', () => resources.samlProviders.listServiceProviders()),
 					creation?.externalProviders && creation.canList?.('op') !== false
-						? creation.externalProviders.list()
+						? optionalList('op', () => creation.externalProviders!.list())
 						: [],
 					creation?.samlIdentityProviders && creation.canList?.('idp') !== false
-						? creation.samlIdentityProviders.listIdentityProviders()
+						? optionalList('idp', () => creation.samlIdentityProviders!.listIdentityProviders())
 						: [],
 					creation?.federationSources && creation.canList?.('federation') !== false
-						? creation.federationSources.list()
+						? optionalList('federation', () => creation.federationSources!.list())
 						: []
 				]);
+			unexposedKinds = missing;
 		} catch {
 			connectionsFailed = true;
 		} finally {
@@ -90,7 +109,6 @@
 		}
 	}
 	onMount(() => void loadConnections());
-	type ConnectionKind = 'rp' | 'sp' | 'op' | 'idp' | 'federation';
 	interface ConnectionRow {
 		id: string;
 		kind: ConnectionKind;
@@ -241,7 +259,7 @@
 		registration: { loaded: !flows, id: null, editable: true, editor: null },
 		login: { loaded: !flows, id: null, editable: true, editor: null }
 	});
-	let phase = $state<'loading' | 'ready' | 'failed'>(flows ? 'loading' : 'ready');
+	let phase = $state<'loading' | 'ready' | 'unavailable' | 'failed'>(flows ? 'loading' : 'ready');
 	// One spinner for the whole page: the flows and the connections are read side by side.
 	const loading = $derived(phase === 'loading' || connectionsLoading);
 	/** The preset flows are rows only once they were read; connections stand on their own. */
@@ -300,8 +318,8 @@
 		try {
 			await Promise.all(ACCOUNT_FLOW_IDS.map((flow) => loadFlow(flow, turn)));
 			if (turn === generation) phase = 'ready';
-		} catch {
-			if (turn === generation) phase = 'failed';
+		} catch (error) {
+			if (turn === generation) phase = isRouteUnexposed(error) ? 'unavailable' : 'failed';
 		}
 	}
 	onMount(() => void loadFlows());
@@ -404,8 +422,13 @@
 		/>
 	{:else if adding}
 		{#if resources.connectionCreation}
+			{@const creation = resources.connectionCreation}
 			<LiveAddConnection
-				resources={resources.connectionCreation}
+				resources={{
+					...creation,
+					canCreate: (kind) => !unexposedKinds.includes(kind) && creation.canCreate(kind)
+				}}
+				allowAccountFlows={phase !== 'unavailable'}
 				bind:dirty
 				oncancel={leaveWizard}
 				ondone={leaveWizard}
@@ -429,7 +452,7 @@
 				</Callout>
 			{/if}
 			<!-- Connections that were read are listed even when the flows could not be: they open on their own. -->
-			{#if phase === 'ready' || appConnections.length > 0}
+			{#if phase === 'ready' || (phase === 'unavailable' && showConnections) || appConnections.length > 0}
 				<Card title={t('sf.mock.connections')} flush>
 					<DataTable
 						{columns}

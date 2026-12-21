@@ -103,6 +103,14 @@ export function patternMatches(pattern, path) {
   return path.startsWith(pattern.slice(0, -1));
 }
 
+/** Whether every path matched by `narrower` is also matched by `broader`. */
+function patternCovers(broader, narrower) {
+  if (!broader.includes('*')) return broader === narrower;
+  const prefix = broader.slice(0, -1);
+  const target = narrower.includes('*') ? narrower.slice(0, -1) : narrower;
+  return target.startsWith(prefix);
+}
+
 function defaultOriginFor(roles) {
   if (roles.has('issuer')) return 'api';
   return roles.has('login') ? 'login-lambda' : 'console-lambda';
@@ -141,27 +149,29 @@ export function behavioursForRoles(roles, stage, inventory = readInventory()) {
       found.push({ pathPattern: cloudFrontPattern(entry), origin: entry.origin, role: entry.role });
   }
   found.sort(bySpecificity);
-  // An API path that a broader behaviour of the same origin already sends to the API needs no
-  // behaviour of its own: it would only use up the quota. It is kept when the behaviour that
-  // would otherwise take its paths goes to another origin.
-  const behaviours = found
-    .filter((item) => {
-      if (item.role !== 'api') return true;
-      const sample = item.pathPattern.replace(/\*$/u, 'x');
-      const next = found.find(
-        (other) => other !== item && patternMatches(other.pathPattern, sample)
-      );
-      return !(next && next.pathPattern.includes('*') && next.origin === item.origin);
-    })
-    .map(({ pathPattern, origin }) => ({ pathPattern, origin }));
-  if (new Set(behaviours.map((item) => item.pathPattern)).size !== behaviours.length)
+  if (new Set(found.map((item) => item.pathPattern)).size !== found.length)
     fail('aws_edge_behaviour_duplicate');
   // A later behaviour that an earlier one already matches would never be reached.
-  behaviours.forEach((later, index) => {
-    const sample = later.pathPattern.replace(/\*$/u, 'x');
-    for (const earlier of behaviours.slice(0, index))
-      if (patternMatches(earlier.pathPattern, sample)) fail('aws_edge_behaviour_shadowed');
+  found.forEach((later, index) => {
+    for (const earlier of found.slice(0, index))
+      if (patternCovers(earlier.pathPattern, later.pathPattern))
+        fail('aws_edge_behaviour_shadowed');
   });
+  // On a host without the issuer role, a behaviour whose paths already fall through to a broader
+  // behaviour of the same origin — or to the distribution's default origin — needs no behaviour of
+  // its own: it would only spend the quota and inline template budget. It is kept when a broader
+  // behaviour of another origin would otherwise take its paths (such as `/api/set-language` ahead
+  // of `/api/*`).
+  const behaviours = [];
+  for (let index = found.length - 1; index >= 0; index -= 1) {
+    const item = found[index];
+    if (!roles.has('issuer') && item.pathPattern !== READINESS_PATH) {
+      const next = behaviours.find((later) => patternCovers(later.pathPattern, item.pathPattern));
+      const fallbackOrigin = next ? next.origin : defaultOrigin;
+      if (fallbackOrigin === item.origin) continue;
+    }
+    behaviours.unshift({ pathPattern: item.pathPattern, origin: item.origin });
+  }
   return { defaultOrigin, behaviours };
 }
 

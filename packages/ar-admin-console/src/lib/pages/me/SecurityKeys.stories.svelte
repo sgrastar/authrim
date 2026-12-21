@@ -1,6 +1,7 @@
 <script module lang="ts">
 	import { defineMeta } from '@storybook/sveltekit';
 	import { expect, userEvent, waitFor, within } from 'storybook/test';
+	import { ApiError } from '#lib/api/api-error.js';
 	import { createFakeKeyringFactor } from '#lib/api/fake/keyring-factor-fake.js';
 	import { createFakeSecondFactors } from '#lib/api/fake/second-factors-fake.js';
 	import { t } from '#lib/i18n/i18n.svelte.js';
@@ -324,6 +325,27 @@
 <Story name="Load failed">
 	{#snippet template()}
 		<SecurityKeys client={createFakeSecondFactors({ fail: 500 })} />
+	{/snippet}
+</Story>
+
+<Story
+	name="Recovery endpoint unexposed"
+	play={async ({ canvasElement }) => {
+		const canvas = within(canvasElement);
+		await canvas.findByText('YubiKey 5C (blue)');
+		await expect(canvas.queryByText(t('sk.loadFailed'))).toBeNull();
+	}}
+>
+	{#snippet template()}
+		{@const base = createFakeSecondFactors({ keys: [{ label: 'YubiKey 5C (blue)' }] })}
+		<SecurityKeys
+			client={{
+				...base,
+				async getRecovery() {
+					throw new ApiError(404, 'not_found', 'Not found');
+				}
+			}}
+		/>
 	{/snippet}
 </Story>
 

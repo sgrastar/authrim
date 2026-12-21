@@ -481,3 +481,26 @@
 		</div>
 	{/snippet}
 </Story>
+
+<Story
+	name="Account page box hidden when endpoint unexposed"
+	play={async ({ canvasElement }) => {
+		await waitFor(() =>
+			expect(within(canvasElement).queryByRole('heading', { name: t('me.keyring') })).toBeNull()
+		);
+	}}
+>
+	{#snippet template()}
+		<KeyringCredentials
+			client={{
+				async listCredentials() {
+					throw new WalletCredentialError('not_found', 404);
+				},
+				async revokeCredential() {}
+			}}
+			returnPath="/admin/me/keyring"
+			title={t('me.keyring')}
+			description={t('me.keyringDesc')}
+		/>
+	{/snippet}
+</Story>

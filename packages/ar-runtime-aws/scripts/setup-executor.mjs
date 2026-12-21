@@ -2,7 +2,11 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, unlink } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { AwsSetupError, createAwsSetupCli, notExecuted } from './setup-aws-cli.mjs';
-import { assertSetupIdentity, executeSetupStack } from './setup-cloudformation.mjs';
+import {
+  assertSetupIdentity,
+  executeSetupStack,
+  withOperatorPolicyPropagation,
+} from './setup-cloudformation.mjs';
 import { normalizeSetupAuthState } from './setup-auth-state.mjs';
 import { adminDatabaseEnvironment, adminDatabaseStackParameters } from './setup-admin-database.mjs';
 import {
@@ -572,6 +576,13 @@ export async function executeAwsSetup(
         roleArn,
         allowUpdate: Boolean(update),
         expectedStackId: update,
+        propagationWait:
+          identity === 'operator'
+            ? {
+                ...(dependencies.now ? { now: dependencies.now } : {}),
+                ...(dependencies.sleep ? { sleep: dependencies.sleep } : {}),
+              }
+            : undefined,
       });
     }
     async function run(stage) {
@@ -679,16 +690,23 @@ export async function executeAwsSetup(
         };
       if (stage === 'upload')
         return {
-          receipt: await uploadExecutionArtifacts({
-            aws: await client('operator'),
-            config,
-            state,
-            save,
-            directory,
-            bucket: foundation('AssetsBucketName'),
-            origin: origin(),
-            inputSecretArn: inputSecret(),
-          }),
+          receipt: await withOperatorPolicyPropagation(
+            {
+              ...(dependencies.now ? { now: dependencies.now } : {}),
+              ...(dependencies.sleep ? { sleep: dependencies.sleep } : {}),
+            },
+            async () =>
+              uploadExecutionArtifacts({
+                aws: await client('operator'),
+                config,
+                state,
+                save,
+                directory,
+                bucket: foundation('AssetsBucketName'),
+                origin: origin(),
+                inputSecretArn: inputSecret(),
+              })
+          ),
         };
       if (stage === 'database') {
         // `users` without the schedule role is refused before the first stack update of the

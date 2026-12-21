@@ -277,6 +277,27 @@ describe('AWS Admin API M1 (settings) surface', () => {
   });
 });
 
+describe('AWS Admin API M2 (admin) second-factor recovery read', () => {
+  it('exposes reading own recovery status from m2_admin on, while keeping recovery writes closed', () => {
+    for (const profile of ['m0', 'm1_settings'] as const)
+      expect(isAwsAdminApiRoute('GET', '/api/admin/me/second-factor-recovery', profile)).toBe(
+        false
+      );
+    for (const profile of ['m2_admin', 'm3_directory', 'm4_clients', 'm5_users'] as const) {
+      expect(isAwsAdminApiRoute('GET', '/api/admin/me/second-factor-recovery', profile)).toBe(true);
+      expect(
+        isAwsAdminApiRoute('POST', '/api/admin/me/second-factor-recovery/complete', profile)
+      ).toBe(false);
+      expect(
+        isAwsAdminApiRoute('POST', '/api/admin/me/second-factor-recovery/cancel', profile)
+      ).toBe(false);
+      expect(isAwsAdminApiRoute('GET', '/api/admin/admin-second-factor-recoveries', profile)).toBe(
+        false
+      );
+    }
+  });
+});
+
 describe('AWS Admin API M3 (directory) surface', () => {
   const DIRECTORY: ReadonlyArray<[string, string]> = [
     ['PATCH', '/api/admin/tenants/tenant-1'],

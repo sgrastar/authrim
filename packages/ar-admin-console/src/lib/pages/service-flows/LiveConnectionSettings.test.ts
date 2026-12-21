@@ -253,6 +253,27 @@ describe('live connection completeness', { timeout: 15_000 }, () => {
 		});
 		expect(view.queryByText(t('sf.live.saved'))).toBeNull();
 	});
+
+	it('explains http:// loopback redirect URIs on web apps and surfaces the HTTPS-only policy refusal', async () => {
+		const view = fixture([]);
+		view.updateBasics.mockRejectedValueOnce(
+			new ApiError(
+				400,
+				'invalid_request',
+				'http redirect_uris are allowed only on a loopback host for native clients, or when security.https_redirect_only is disabled'
+			)
+		);
+		const addButton = view.getByRole('button', { name: t('sf.rp.addRedirect') });
+		await fireEvent.click(addButton);
+		const input = view.getByPlaceholderText('https://app.example.com/callback');
+		await fireEvent.input(input, { target: { value: 'http://127.0.0.1:8976/callback' } });
+		expect(view.getByText(t('sf.rp.httpLoopbackHint'))).toBeVisible();
+		const save = view.getByRole('button', { name: t('common.save') });
+		expect(save).toBeEnabled();
+		await fireEvent.click(save);
+		await view.findByText(t('sf.error.redirectHttpsOnly'));
+		expect(view.queryByText(t('common.saveFailed'))).toBeNull();
+	});
 });
 
 function liveStory(options: LiveClientFixtureOptions = {}) {

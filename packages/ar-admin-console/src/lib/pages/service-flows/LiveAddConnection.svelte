@@ -10,6 +10,7 @@
 	const kinds: ConnectionKind[] = ['rp', 'sp', 'op', 'idp', 'federation'];
 	let {
 		resources,
+		allowAccountFlows = true,
 		dirty = $bindable(false),
 		oncancel,
 		ondone,
@@ -17,6 +18,7 @@
 		onnavigate = goto
 	}: {
 		resources: ConnectionCreationResources;
+		allowAccountFlows?: boolean;
 		dirty?: boolean;
 		oncancel?: () => void;
 		ondone?: () => void;
@@ -26,6 +28,7 @@
 </script>
 
 <AddConnection
+	{allowAccountFlows}
 	bind:dirty
 	{oncancel}
 	{ondone}

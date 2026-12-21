@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { tick, untrack } from 'svelte';
 	import { StepUpCancelledError } from '#lib/api/admin-step-up.js';
+	import { ApiError } from '#lib/api/api-error.js';
 	import { t } from '#lib/i18n/i18n.svelte.js';
 	import { provideBusy } from '#lib/ui/busy/busy.js';
 	import Button from '#lib/ui/primitives/Button.svelte';
@@ -46,6 +47,7 @@
 		labelOf,
 		emptyAnswers,
 		isPristine,
+		isRedirectHttpsOnlyPolicyError,
 		kindProtocol,
 		KINDS_OF,
 		leaveDialog,
@@ -79,6 +81,8 @@
 	interface Props {
 		/** Only offer sign-up and sign-in flows (the first live service-flow slice). */
 		accountOnly?: boolean;
+		/** Whether sign-up and sign-in flows are exposed on this deployment (default true). */
+		allowAccountFlows?: boolean;
 		/** Explicit real outgoing creation; absent in prototype stories. */
 		live?: LiveConnectionCreation;
 		prefill?: ConnectionKind;
@@ -99,6 +103,7 @@
 
 	let {
 		accountOnly = false,
+		allowAccountFlows = true,
 		live,
 		prefill,
 		prefillMetadataUrl,
@@ -226,9 +231,11 @@
 			failure =
 				error instanceof StepUpCancelledError
 					? t('settings.stepUpCancelled')
-					: error instanceof Error
-						? error.message
-						: t('sf.create.failed');
+					: error instanceof ApiError && isRedirectHttpsOnlyPolicyError(error)
+						? t('sf.error.redirectHttpsOnly')
+						: error instanceof Error
+							? error.message
+							: t('sf.create.failed');
 		} finally {
 			pending = false;
 		}
@@ -310,7 +317,7 @@
 	function canNext(id: string): boolean {
 		if (id === 'where')
 			return live
-				? where === 'account' ||
+				? (allowAccountFlows && where === 'account') ||
 						((where === 'out' || where === 'in') &&
 							live.kinds.some((kind) => KINDS_OF[where === 'in' ? 'in' : 'out'].includes(kind)))
 				: where !== '';
@@ -481,7 +488,7 @@
 					options={live
 						? directions.filter(
 								(option) =>
-									option.value === 'account' ||
+									(allowAccountFlows && option.value === 'account') ||
 									(option.value === 'out' &&
 										live.kinds.some((kind) => KINDS_OF.out.includes(kind))) ||
 									(option.value === 'in' && live.kinds.some((kind) => KINDS_OF.in.includes(kind)))

@@ -206,6 +206,10 @@ export const deServiceFlows: Record<keyof typeof jaServiceFlows, string> = {
 	'sf.error.wildcard': 'Keine Platzhalter und keine Fragmente.',
 	'sf.error.redirect':
 		'Verwenden Sie https://, http://localhost oder ein App-Schema wie com.example.app:/callback.',
+	'sf.error.redirectHttpsOnly':
+		'Web- und Single-Page-Apps erfordern https://-Weiterleitungs-URIs. Für http://localhost oder http://127.0.0.1 registrieren Sie eine native App oder deaktivieren Sie „Nur HTTPS“ in den Sicherheitseinstellungen des Mandanten.',
+	'sf.rp.httpLoopbackHint':
+		'Für diesen App-Typ werden http://localhost und http://127.0.0.1 standardmäßig abgelehnt, solange nur HTTPS-Weiterleitungs-URIs erlaubt sind. Verwenden Sie https:// oder registrieren Sie eine native App.',
 	'sf.error.https': 'Verwenden Sie eine https://-Adresse.',
 	'sf.error.entityId': 'Verwenden Sie eine https://-Adresse oder eine urn:.',
 
