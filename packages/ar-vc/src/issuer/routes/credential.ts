@@ -1117,7 +1117,15 @@ async function signMdocIssuer(
       options?: { requireX5c: boolean }
     ): Promise<{ issuerAuthBase64Url: string }>;
   };
-  await ensureVcSigningCertificate(env, stub, issuer, tenantId, Date.now(), expiresAtSec * 1000);
+  await ensureVcSigningCertificate(
+    env,
+    stub,
+    issuer,
+    tenantId,
+    Date.now(),
+    expiresAtSec * 1000,
+    'mdoc'
+  );
   const signer = env.KEY_MANAGER.get(doId) as unknown as typeof stub;
   const input = {
     msoBytesBase64Url: bytesToBase64Url(msoBytes),

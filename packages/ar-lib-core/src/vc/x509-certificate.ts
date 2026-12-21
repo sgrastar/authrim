@@ -274,6 +274,8 @@ export interface BuildCertificateInput {
   issuerKeyIdentifier?: Bytes;
   /** Optional HTTP/HTTPS CRL Distribution Point URI (RFC 5280 4.2.1.13, ISO 18013-5 Table B.3). */
   crlDistributionPointUri?: string;
+  /** Optional Extended Key Usage OIDs (RFC 5280 4.2.1.12, ISO 18013-5 Table B.3). */
+  extendedKeyUsageOids?: { oids: string[]; critical?: boolean };
 }
 
 /** Minimal DER BIT STRING content (unused-bits octet, then the data octets) for key usage bits. */
@@ -415,6 +417,15 @@ export async function buildCertificate(
                 )
               )
             )
+          ),
+        ]
+      : []),
+    ...(input.extendedKeyUsageOids && input.extendedKeyUsageOids.oids.length > 0
+      ? [
+          extension(
+            OID_EXTENDED_KEY_USAGE,
+            input.extendedKeyUsageOids.critical === true,
+            sequence(...input.extendedKeyUsageOids.oids.map((oid) => derOid(oid)))
           ),
         ]
       : []),
@@ -1037,6 +1048,11 @@ export interface VcSigningChainCheck {
    */
   authrimProfile?: boolean;
   /**
+   * When true alongside `authrimProfile`, validate the leaf under the ISO/IEC 18013-5 mDL Document
+   * Signer profile (requiring Extended Key Usage `1.0.18013.5.1.2` on the leaf only).
+   */
+  mdocDocumentSigner?: boolean;
+  /**
    * When set, the last certificate of the chain must be one of these (lower-case hex SHA-256 of the
    * DER). This ties the chain to the CA the wallets are configured to trust.
    */
@@ -1090,7 +1106,7 @@ export async function validateVcSigningChain(
   }
 
   let totalBytes = 0;
-  const certificates: ParsedCertificate[] = chain.map((entry) => {
+  const certificates: ParsedCertificate[] = chain.map((entry, index) => {
     if (typeof entry !== 'string' || entry.length > MAX_CERTIFICATE_DER_BYTES * 2) {
       throw new Error('invalid_certificate_chain');
     }
@@ -1099,7 +1115,9 @@ export async function validateVcSigningChain(
     if (der.length > MAX_CERTIFICATE_DER_BYTES || totalBytes > MAX_CHAIN_DER_BYTES) {
       throw new Error('certificate_chain_too_large');
     }
-    return parseCertificate(der);
+    return index === 0 && check.mdocDocumentSigner
+      ? parseCertificate(der, { profile: 'mdoc' })
+      : parseCertificate(der);
   });
 
   const leaf = certificates[0];
@@ -1147,7 +1165,18 @@ export async function validateVcSigningChain(
       throw new Error('leaf_subject_mismatch');
     }
     if (issuingCa.pathLength !== 0) throw new Error('issuing_ca_path_length');
-    if (certificates.some((certificate) => certificate.hasExtendedKeyUsage)) {
+    if (check.mdocDocumentSigner) {
+      if (
+        !leaf.extendedKeyUsageOids ||
+        leaf.extendedKeyUsageOids.length !== 1 ||
+        leaf.extendedKeyUsageOids[0] !== '1.0.18013.5.1.2'
+      ) {
+        throw new Error('leaf_mdl_eku_required');
+      }
+      if (certificates.slice(1).some((certificate) => certificate.hasExtendedKeyUsage)) {
+        throw new Error('extended_key_usage_not_allowed');
+      }
+    } else if (certificates.some((certificate) => certificate.hasExtendedKeyUsage)) {
       throw new Error('extended_key_usage_not_allowed');
     }
     // The leaf names its issuer's key: path builders (OpenSSL) match AKI against SKI.

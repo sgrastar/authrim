@@ -154,6 +154,11 @@ interface StoredECKey {
    * registered. `x5c` is sent only while this CA is still in the configured allowlist.
    */
   certificateCaSha256?: string;
+  /** Separate ISO 18013-5 mDL Document Signer certificate chain (EKU `1.0.18013.5.1.2`). */
+  mdocCertificateChain?: string[];
+  mdocCertificateNotAfter?: number;
+  mdocCertificateIssuerHost?: string;
+  mdocCertificateCaSha256?: string;
 }
 
 /**
@@ -234,6 +239,10 @@ export interface VcSigningCertificateState {
   chainNotAfter: number | null;
   /** Whether the stored leaf certificate includes a CRL Distribution Points extension. */
   leafHasCrlDistributionPoints?: boolean;
+  mdocIssuerHost?: string | null;
+  mdocCaSha256?: string | null;
+  mdocChainNotAfter?: number | null;
+  mdocLeafHasCrlDistributionPoints?: boolean;
 }
 
 /** Options of the two VC signing RPCs. */
@@ -278,6 +287,8 @@ export interface SetVcIssuerKeyCertificateChainInput {
   chain: string[];
   /** The credential issuer host the leaf must name. */
   issuerHost: string;
+  /** Certificate slot: `'sd_jwt'` (default) or `'mdoc'` (ISO 18013-5 DS with mDL EKU). */
+  purpose?: 'sd_jwt' | 'mdoc';
 }
 
 /**
@@ -293,6 +304,10 @@ function withoutVcCertificateChains(
     delete key.certificateNotAfter;
     delete key.certificateIssuerHost;
     delete key.certificateCaSha256;
+    delete key.mdocCertificateChain;
+    delete key.mdocCertificateNotAfter;
+    delete key.mdocCertificateIssuerHost;
+    delete key.mdocCertificateCaSha256;
   }
   return snapshot;
 }
@@ -324,24 +339,29 @@ function x5cHeader(
   key: StoredECKey,
   now: number,
   payload: JWTPayload,
-  trustedCas: string[]
+  trustedCas: string[],
+  purpose: 'sd_jwt' | 'mdoc' = 'sd_jwt'
 ): { x5c: string[] } | undefined {
   const host = issuerHostOf(payload.iss);
+  const chain = purpose === 'mdoc' ? key.mdocCertificateChain : key.certificateChain;
+  const notAfter = purpose === 'mdoc' ? key.mdocCertificateNotAfter : key.certificateNotAfter;
+  const issuerHost = purpose === 'mdoc' ? key.mdocCertificateIssuerHost : key.certificateIssuerHost;
+  const caSha256 = purpose === 'mdoc' ? key.mdocCertificateCaSha256 : key.certificateCaSha256;
   if (
-    !key.certificateChain ||
-    key.certificateChain.length === 0 ||
-    typeof key.certificateNotAfter !== 'number' ||
-    key.certificateNotAfter <= now ||
-    !key.certificateIssuerHost ||
-    host !== key.certificateIssuerHost ||
-    !key.certificateCaSha256 ||
-    !trustedCas.includes(key.certificateCaSha256)
+    !chain ||
+    chain.length === 0 ||
+    typeof notAfter !== 'number' ||
+    notAfter <= now ||
+    !issuerHost ||
+    host !== issuerHost ||
+    !caSha256 ||
+    !trustedCas.includes(caSha256)
   ) {
     return undefined;
   }
   if (typeof payload.exp !== 'number' || !Number.isFinite(payload.exp)) return undefined;
-  if (payload.exp * 1000 > key.certificateNotAfter) return undefined;
-  return { x5c: key.certificateChain };
+  if (payload.exp * 1000 > notAfter) return undefined;
+  return { x5c: chain };
 }
 
 export interface SignVCIAccessTokenInput {
@@ -1896,12 +1916,11 @@ export class KeyManager extends DurableObject<Env> {
           iss: input.iss.trim(),
           ...(typeof input.exp === 'number' ? { exp: input.exp } : {}),
         };
-        const x5c = x5cHeader(
-          activeKey,
-          Date.now(),
-          payloadForX5c,
-          trustedIssuingCaFingerprints(this.env.VC_X5C_ISSUING_CA_SHA256)
-        );
+        const trustedCas = trustedIssuingCaFingerprints(this.env.VC_X5C_ISSUING_CA_SHA256);
+        const nowMs = Date.now();
+        const x5c =
+          x5cHeader(activeKey, nowMs, payloadForX5c, trustedCas, 'mdoc') ??
+          x5cHeader(activeKey, nowMs, payloadForX5c, trustedCas, 'sd_jwt');
         if (requireX5c && !x5c) return { refused: 'x5c_required' };
         const privateKey = await importPKCS8(activeKey.privatePEM, 'ES256');
         const unprotectedHeaders = new Map<number, unknown>();
@@ -1974,12 +1993,11 @@ export class KeyManager extends DurableObject<Env> {
           iss: input.iss.trim(),
           ...(typeof input.exp === 'number' ? { exp: input.exp } : {}),
         };
-        const x5c = x5cHeader(
-          activeKey,
-          Date.now(),
-          payloadForX5c,
-          trustedIssuingCaFingerprints(this.env.VC_X5C_ISSUING_CA_SHA256)
-        );
+        const trustedCas = trustedIssuingCaFingerprints(this.env.VC_X5C_ISSUING_CA_SHA256);
+        const nowMs = Date.now();
+        const x5c =
+          x5cHeader(activeKey, nowMs, payloadForX5c, trustedCas, 'mdoc') ??
+          x5cHeader(activeKey, nowMs, payloadForX5c, trustedCas, 'sd_jwt');
         if (requireX5c && !x5c) return { refused: 'x5c_required' };
         const privateKey = await importPKCS8(activeKey.privatePEM, 'ES256');
         // ISO/IEC 18013-5 §12.3.6.3 requires x5chain (label 33) in the protected header.
@@ -2339,6 +2357,7 @@ export class KeyManager extends DurableObject<Env> {
         const trusted = trustedIssuingCaFingerprints(this.env.VC_X5C_ISSUING_CA_SHA256);
         if (trusted.length === 0) return { refused: 'vc_x5c_trust_anchor_not_configured' };
 
+        const isMdoc = input.purpose === 'mdoc';
         // Only a failed save (an unknown outcome) throws from inside the permit.
         let info: Awaited<ReturnType<typeof validateVcSigningChain>>;
         try {
@@ -2348,6 +2367,7 @@ export class KeyManager extends DurableObject<Env> {
             now: Date.now(),
             expectedLength: 2,
             authrimProfile: true,
+            mdocDocumentSigner: isMdoc,
             trustedFinalCertificateSha256: trusted,
           });
         } catch (error) {
@@ -2369,11 +2389,22 @@ export class KeyManager extends DurableObject<Env> {
           certificateNotAfter: key.certificateNotAfter,
           certificateIssuerHost: key.certificateIssuerHost,
           certificateCaSha256: key.certificateCaSha256,
+          mdocCertificateChain: key.mdocCertificateChain,
+          mdocCertificateNotAfter: key.mdocCertificateNotAfter,
+          mdocCertificateIssuerHost: key.mdocCertificateIssuerHost,
+          mdocCertificateCaSha256: key.mdocCertificateCaSha256,
         };
-        key.certificateChain = info.x5c;
-        key.certificateNotAfter = info.chainNotAfter;
-        key.certificateIssuerHost = host;
-        key.certificateCaSha256 = info.finalCertificateSha256;
+        if (isMdoc) {
+          key.mdocCertificateChain = info.x5c;
+          key.mdocCertificateNotAfter = info.chainNotAfter;
+          key.mdocCertificateIssuerHost = host;
+          key.mdocCertificateCaSha256 = info.finalCertificateSha256;
+        } else {
+          key.certificateChain = info.x5c;
+          key.certificateNotAfter = info.chainNotAfter;
+          key.certificateIssuerHost = host;
+          key.certificateCaSha256 = info.finalCertificateSha256;
+        }
         try {
           await this.#saveECState();
         } catch (error) {
@@ -2418,6 +2449,17 @@ export class KeyManager extends DurableObject<Env> {
             leafHasCrlDistributionPoints = false;
           }
         }
+        let mdocLeafHasCrlDistributionPoints = false;
+        const mdocLeafBase64 = key.mdocCertificateChain?.[0];
+        if (mdocLeafBase64) {
+          try {
+            mdocLeafHasCrlDistributionPoints = parseCertificate(base64ToBytes(mdocLeafBase64), {
+              profile: 'mdoc',
+            }).hasCrlDistributionPoints;
+          } catch {
+            mdocLeafHasCrlDistributionPoints = false;
+          }
+        }
         return {
           kid: key.kid,
           publicJWK: { kty: 'EC', crv: 'P-256', x: jwk.x, y: jwk.y },
@@ -2425,6 +2467,10 @@ export class KeyManager extends DurableObject<Env> {
           caSha256: key.certificateCaSha256 ?? null,
           chainNotAfter: key.certificateNotAfter ?? null,
           leafHasCrlDistributionPoints,
+          mdocIssuerHost: key.mdocCertificateIssuerHost ?? null,
+          mdocCaSha256: key.mdocCertificateCaSha256 ?? null,
+          mdocChainNotAfter: key.mdocCertificateNotAfter ?? null,
+          mdocLeafHasCrlDistributionPoints,
         };
       }
     );
