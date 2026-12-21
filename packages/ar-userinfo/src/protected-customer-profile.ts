@@ -1137,26 +1137,58 @@ export function createProtectedCustomerProfileRouter(
         typeof update.phone_number === 'string' && update.phone_number.trim().length > 0
           ? update.phone_number.trim()
           : undefined;
-      const verificationTargets: StepUpVerificationTargets | undefined =
-        targetEmail || targetPhone
-          ? {
-              ...(targetEmail ? { email: targetEmail } : {}),
-              ...(targetPhone ? { phone_number: targetPhone } : {}),
-            }
-          : undefined;
-      const acceptableMethods = {
-        methods:
-          targetEmail && targetPhone
-            ? ['email_otp', 'sms_otp', 'reauth']
-            : targetEmail
-              ? ['email_otp', 'reauth']
-              : targetPhone
-                ? ['sms_otp', 'reauth']
-                : ['reauth', 'email_otp'],
-      };
 
       const receipt = c.req.header('Authrim-Step-Up-Receipt');
       if (!receipt) {
+        let emailRequiresVerification = targetEmail !== undefined;
+        let phoneRequiresVerification = targetPhone !== undefined;
+        if (targetEmail !== undefined || targetPhone !== undefined) {
+          const profileLoader =
+            options.loadProfile ??
+            (options.updateProfile ? undefined : loadProtectedCustomerProfileFromEnv);
+          if (profileLoader) {
+            const currentProfile = await profileLoader({
+              c,
+              tenantId,
+              userId: subjectUserId,
+            });
+            if (currentProfile) {
+              emailRequiresVerification =
+                targetEmail !== undefined &&
+                targetEmail !== (currentProfile.email?.trim().toLowerCase() ?? null);
+              phoneRequiresVerification =
+                targetPhone !== undefined &&
+                targetPhone !== (currentProfile.phoneNumber?.trim() ?? null);
+            }
+          }
+        }
+
+        if (emailRequiresVerification && phoneRequiresVerification) {
+          markIdempotentResponseRetryable(c);
+          return noStoreJson(
+            {
+              error: 'invalid_request',
+              code: 'multiple_contact_changes_not_supported',
+              error_description:
+                'Changing both email and phone_number in a single request is not supported; update and verify each contact separately.',
+            },
+            400
+          );
+        }
+
+        const verificationTargets: StepUpVerificationTargets | undefined = emailRequiresVerification
+          ? { email: targetEmail }
+          : phoneRequiresVerification
+            ? { phone_number: targetPhone }
+            : undefined;
+        const acceptableMethods = {
+          methods: emailRequiresVerification
+            ? ['email_otp']
+            : phoneRequiresVerification
+              ? ['sms_otp']
+              : ['reauth', 'email_otp'],
+        };
+
         const stepUp = await issueStepUpToken(c.env, {
           tenantId,
           actorId: actor.actorId,
@@ -1230,6 +1262,9 @@ export function createProtectedCustomerProfileRouter(
         verifiedTargets: consumedReceipt?.verified_targets,
       });
       if (updated instanceof Response) {
+        // A pre-write refusal (for example, contact_verification_required) writes nothing; keep
+        // the Idempotency-Key retryable so a subsequent target-verified receipt can apply the write.
+        markIdempotentResponseRetryable(c);
         return updated;
       }
       if (!updated) {

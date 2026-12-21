@@ -52,7 +52,7 @@ import {
   adminAuthMiddleware,
   adminWriteRateLimitMiddleware,
   adminApiReadOnlyMiddleware,
-  releaseRolloutMutationFenceMiddleware,
+  createReleaseRolloutMutationFenceMiddleware,
   rateLimitMiddleware,
   getRateLimitProfileAsync,
   requestContextMiddleware,
@@ -259,7 +259,14 @@ app.get('/saml/sp/slo', handleSPSLO);
 // read. Ordinary deployments pass straight through.
 app.use('/api/admin/*', adminApiReadOnlyMiddleware());
 app.use('/api/admin/*', adminAuthMiddleware({ plane: 'tenant' }));
-app.use('/api/admin/*', releaseRolloutMutationFenceMiddleware());
+app.use(
+  '/api/admin/*',
+  createReleaseRolloutMutationFenceMiddleware({
+    shouldBypassBeforeStatusCheck: (c) =>
+      // Certificate preview parses or inspects a trust certificate in memory and persists nothing.
+      c.req.method === 'POST' && c.req.path === '/api/admin/saml-metadata/certificate-preview',
+  })
+);
 // The same Admin API write limit (rate_limit.admin_write, per authenticated principal and tenant)
 // ar-management applies: ar-router sends these routes here directly. Same class, same counter.
 app.use('/api/admin/*', adminWriteRateLimitMiddleware());

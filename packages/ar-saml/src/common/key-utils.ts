@@ -233,6 +233,32 @@ export async function getKeyManagerSecret(
     }
     const keyManagerId = env.KEY_MANAGER.idFromName(`${resolvedTenantId}-v3`);
     const keyManager = env.KEY_MANAGER.get(keyManagerId);
+    const primaryTenantId =
+      env.PRIMARY_TENANT_ID?.trim() || env.DEFAULT_TENANT_ID?.trim() || 'default';
+    if (
+      resolvedTenantId === primaryTenantId &&
+      typeof keyManager.getExistingSecretRpc === 'function'
+    ) {
+      const existingTenantSecret = await keyManager.getExistingSecretRpc(
+        DEFAULT_IDENTIFIER_SALT_REF
+      );
+      if (existingTenantSecret) {
+        return existingTenantSecret;
+      }
+      const legacyKeyManager = env.KEY_MANAGER.get(
+        env.KEY_MANAGER.idFromName(DEFAULT_IDENTIFIER_SALT_REF)
+      );
+      const legacySecret =
+        typeof legacyKeyManager.getExistingSecretRpc === 'function'
+          ? await legacyKeyManager.getExistingSecretRpc(DEFAULT_IDENTIFIER_SALT_REF)
+          : null;
+      if (legacySecret) {
+        if (typeof keyManager.adoptDefaultIdentifierSaltIfAbsentRpc === 'function') {
+          return await keyManager.adoptDefaultIdentifierSaltIfAbsentRpc(legacySecret);
+        }
+        return legacySecret;
+      }
+    }
     return await keyManager.getOrCreateSecretRpc(DEFAULT_IDENTIFIER_SALT_REF);
   }
 

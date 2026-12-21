@@ -212,10 +212,22 @@ describe('Admin API write limit on the SAML admin routes', () => {
     });
     expect([...counters.keys()]).toEqual([]);
 
-    // Safe reads bypass the rollout fence without requiring a write slot.
+    // Safe reads and read-only certificate inspection bypass the rollout fence.
     const readResponse = await call(env, 'GET', admin);
     expect(readResponse.status).not.toBe(409);
     expect(readResponse.status).not.toBe(503);
+
+    const certPreviewResponse = await app.request(
+      '/api/admin/saml-metadata/certificate-preview',
+      {
+        method: 'POST',
+        headers: { ...admin, 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      },
+      env,
+      executionCtx
+    );
+    expect(certPreviewResponse.status).toBe(400);
   });
 
   it('fails closed with 503 when release rollout status cannot be verified on SAML Admin mutations', async () => {

@@ -12,6 +12,9 @@ const PREVIEW_TTL_MS = 30 * 60 * 1000;
 const BATCH_TTL_MS = 60 * 60 * 1000;
 const MAX_PREVIEWS_PER_TENANT = 10;
 const MAX_BATCHES_PER_TENANT = 25;
+const PREVIEW_MANIFEST_PREFIX = 'preview_manifest:';
+const LEGACY_PREVIEW_MANIFEST_SUFFIX = ':manifest';
+
 const CHUNK_SIZE = 60 * 1024;
 
 type StoredBatchStatus = SAMLMetadataBatchStatusResponse & {
@@ -80,16 +83,19 @@ export class SAMLAggregateMetadataStore extends DurableObject<Env> {
       JSON.stringify(preview.entities)
     );
 
-    await this.state.storage.put<StoredPreviewManifest>(`preview:${input.previewId}:manifest`, {
-      previewId: input.previewId,
-      tenantId: input.tenantId,
-      metadataUrl: input.metadataUrl,
-      verification: input.verification,
-      createdAt: preview.createdAt,
-      expiresAt: preview.expiresAt,
-      metadataXmlChunks,
-      entitiesChunks,
-    });
+    await this.state.storage.put<StoredPreviewManifest>(
+      `${PREVIEW_MANIFEST_PREFIX}${input.previewId}`,
+      {
+        previewId: input.previewId,
+        tenantId: input.tenantId,
+        metadataUrl: input.metadataUrl,
+        verification: input.verification,
+        createdAt: preview.createdAt,
+        expiresAt: preview.expiresAt,
+        metadataXmlChunks,
+        entitiesChunks,
+      }
+    );
     await this.scheduleNextExpirationAlarm();
 
     return preview;
@@ -98,9 +104,7 @@ export class SAMLAggregateMetadataStore extends DurableObject<Env> {
   async getPreviewSummary(
     previewId: string
   ): Promise<Omit<SAMLAggregatePreviewState, 'metadataXml' | 'entities'> | null> {
-    const manifest = await this.state.storage.get<StoredPreviewManifest>(
-      `preview:${previewId}:manifest`
-    );
+    const manifest = await this.getStoredManifest(previewId);
     if (!manifest) {
       return null;
     }
@@ -119,9 +123,7 @@ export class SAMLAggregateMetadataStore extends DurableObject<Env> {
   }
 
   async getPreview(previewId: string): Promise<SAMLAggregatePreviewState | null> {
-    const manifest = await this.state.storage.get<StoredPreviewManifest>(
-      `preview:${previewId}:manifest`
-    );
+    const manifest = await this.getStoredManifest(previewId);
     if (!manifest) {
       return null;
     }
@@ -157,9 +159,7 @@ export class SAMLAggregateMetadataStore extends DurableObject<Env> {
     entities: SAMLMetadataEntitySummary[];
     keywordFacets: SAMLMetadataKeywordFacet[];
   }> {
-    const manifest = await this.state.storage.get<StoredPreviewManifest>(
-      `preview:${previewId}:manifest`
-    );
+    const manifest = await this.getStoredManifest(previewId);
     if (!manifest) {
       throw new Error('preview_not_found');
     }
@@ -215,10 +215,13 @@ export class SAMLAggregateMetadataStore extends DurableObject<Env> {
     tenantId: string
   ): Promise<SAMLMetadataBatchStatusResponse> {
     const now = Date.now();
-    await this.pruneStorage(now, {
+    const pruned = await this.pruneStorage(now, {
       maxPreviews: MAX_PREVIEWS_PER_TENANT,
       maxBatches: MAX_BATCHES_PER_TENANT - 1,
     });
+    if (pruned.activeBatches >= MAX_BATCHES_PER_TENANT) {
+      throw new Error('batch_limit_exceeded');
+    }
     const status: SAMLMetadataBatchStatusResponse = {
       batchId,
       tenantId,
@@ -311,32 +314,48 @@ export class SAMLAggregateMetadataStore extends DurableObject<Env> {
     return stored;
   }
 
+  private async getStoredManifest(previewId: string): Promise<StoredPreviewManifest | null> {
+    const manifest = await this.state.storage.get<StoredPreviewManifest>(
+      `${PREVIEW_MANIFEST_PREFIX}${previewId}`
+    );
+    if (manifest) {
+      return manifest;
+    }
+    return (
+      (await this.state.storage.get<StoredPreviewManifest>(
+        `preview:${previewId}${LEGACY_PREVIEW_MANIFEST_SUFFIX}`
+      )) ?? null
+    );
+  }
+
   private async pruneStorage(
     now: number,
     limits: { maxPreviews: number; maxBatches: number }
-  ): Promise<void> {
-    const entries = await this.state.storage.list();
+  ): Promise<{ activePreviews: number; activeBatches: number }> {
+    const [previewEntries, batchEntries] = await Promise.all([
+      this.state.storage.list<StoredPreviewManifest>({ prefix: PREVIEW_MANIFEST_PREFIX }),
+      this.state.storage.list<StoredBatchStatus>({ prefix: 'batch:' }),
+    ]);
     const activePreviews: StoredPreviewManifest[] = [];
     const activeBatches: Array<{ key: string; value: StoredBatchStatus }> = [];
 
-    for (const [key, rawValue] of entries.entries()) {
-      if (key.startsWith('preview:') && key.endsWith(':manifest')) {
-        const manifest = rawValue as StoredPreviewManifest;
-        if (now > manifest.expiresAt) {
-          await this.deletePreview(manifest.previewId);
-        } else {
-          activePreviews.push(manifest);
-        }
-      } else if (key.startsWith('batch:')) {
-        const batch = rawValue as StoredBatchStatus;
-        if (typeof batch.expiresAt === 'number' && now > batch.expiresAt) {
-          await this.state.storage.delete(key);
-        } else {
-          activeBatches.push({ key, value: batch });
-        }
+    for (const [, manifest] of previewEntries.entries()) {
+      if (now > manifest.expiresAt) {
+        await this.deletePreview(manifest.previewId);
+      } else {
+        activePreviews.push(manifest);
       }
     }
 
+    for (const [key, batch] of batchEntries.entries()) {
+      if (typeof batch.expiresAt === 'number' && now > batch.expiresAt) {
+        await this.state.storage.delete(key);
+      } else {
+        activeBatches.push({ key, value: batch });
+      }
+    }
+
+    let remainingPreviews = activePreviews.length;
     if (activePreviews.length > limits.maxPreviews) {
       activePreviews.sort((a, b) => a.createdAt - b.createdAt);
       const excess = activePreviews.slice(
@@ -346,33 +365,49 @@ export class SAMLAggregateMetadataStore extends DurableObject<Env> {
       for (const manifest of excess) {
         await this.deletePreview(manifest.previewId);
       }
+      remainingPreviews = activePreviews.length - excess.length;
     }
 
+    let remainingBatches = activeBatches.length;
     if (activeBatches.length > limits.maxBatches) {
-      activeBatches.sort((a, b) => {
-        const aTerminal = a.value.status === 'completed' || a.value.status === 'failed' ? 0 : 1;
-        const bTerminal = b.value.status === 'completed' || b.value.status === 'failed' ? 0 : 1;
-        return aTerminal - bTerminal || a.value.startedAt - b.value.startedAt;
-      });
-      const excessKeys = activeBatches
-        .slice(0, Math.max(0, activeBatches.length - limits.maxBatches))
-        .map((item) => item.key);
+      const terminalBatches = activeBatches
+        .filter((item) => item.value.status === 'completed' || item.value.status === 'failed')
+        .sort((a, b) => a.value.startedAt - b.value.startedAt);
+      const evictCount = Math.min(
+        terminalBatches.length,
+        Math.max(0, activeBatches.length - limits.maxBatches)
+      );
+      const excessKeys = terminalBatches.slice(0, evictCount).map((item) => item.key);
       if (excessKeys.length > 0) {
         await this.state.storage.delete(excessKeys);
+        remainingBatches = activeBatches.length - excessKeys.length;
       }
     }
+
+    return {
+      activePreviews: remainingPreviews,
+      activeBatches: remainingBatches,
+    };
   }
 
   private async scheduleNextExpirationAlarm(): Promise<void> {
-    const entries = await this.state.storage.list();
+    const [previewEntries, batchEntries] = await Promise.all([
+      this.state.storage.list<StoredPreviewManifest>({ prefix: PREVIEW_MANIFEST_PREFIX }),
+      this.state.storage.list<StoredBatchStatus>({ prefix: 'batch:' }),
+    ]);
     let earliestExpiresAt: number | null = null;
-    for (const [key, rawValue] of entries.entries()) {
-      let candidate: number | undefined;
-      if (key.startsWith('preview:') && key.endsWith(':manifest')) {
-        candidate = (rawValue as StoredPreviewManifest).expiresAt;
-      } else if (key.startsWith('batch:')) {
-        candidate = (rawValue as StoredBatchStatus).expiresAt;
+    for (const manifest of previewEntries.values()) {
+      const candidate = manifest.expiresAt;
+      if (
+        typeof candidate === 'number' &&
+        Number.isFinite(candidate) &&
+        (earliestExpiresAt === null || candidate < earliestExpiresAt)
+      ) {
+        earliestExpiresAt = candidate;
       }
+    }
+    for (const batch of batchEntries.values()) {
+      const candidate = batch.expiresAt;
       if (
         typeof candidate === 'number' &&
         Number.isFinite(candidate) &&
@@ -389,13 +424,14 @@ export class SAMLAggregateMetadataStore extends DurableObject<Env> {
   }
 
   private async deletePreview(previewId: string): Promise<void> {
-    const manifest = await this.state.storage.get<StoredPreviewManifest>(
-      `preview:${previewId}:manifest`
-    );
+    const manifest = await this.getStoredManifest(previewId);
     if (!manifest) {
       return;
     }
-    const keys = [`preview:${previewId}:manifest`];
+    const keys = [
+      `${PREVIEW_MANIFEST_PREFIX}${previewId}`,
+      `preview:${previewId}${LEGACY_PREVIEW_MANIFEST_SUFFIX}`,
+    ];
     for (let i = 0; i < manifest.metadataXmlChunks; i++) {
       keys.push(`preview:${previewId}:xml:${i}`);
     }
@@ -495,6 +531,16 @@ export class SAMLAggregateMetadataStore extends DurableObject<Env> {
       const message = error instanceof Error ? error.message : 'internal_error';
       if (message === 'preview_not_found' || message === 'batch_not_found') {
         return json({ error: message }, 404);
+      }
+      if (message === 'batch_limit_exceeded') {
+        return json(
+          {
+            error: 'batch_limit_exceeded',
+            error_description:
+              'Too many concurrent SAML metadata import batches are running for this tenant.',
+          },
+          429
+        );
       }
       return json({ error: message }, 500);
     }

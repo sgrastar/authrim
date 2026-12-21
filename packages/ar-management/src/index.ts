@@ -1583,7 +1583,8 @@ app.post('/introspect', publicBodyLimitMiddleware(), introspectHandler);
 app.post('/revoke', publicBodyLimitMiddleware(), revokeHandler);
 
 // Batch Token Revocation endpoint (RFC 7009 extension)
-app.post('/revoke/batch', publicBodyLimitMiddleware(), batchRevokeHandler);
+// Aligned with AWS token-management entry limit (1MB) so full 100+ JWT batches fit while bounding DoS payloads.
+app.post('/revoke/batch', publicBodyLimitMiddleware(1024 * 1024, '1MB'), batchRevokeHandler);
 
 // Self-service device inventory
 for (const devicePath of ['/me/devices', '/me/devices/*']) {

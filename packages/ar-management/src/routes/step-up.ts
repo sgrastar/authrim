@@ -116,22 +116,46 @@ async function resolveVerifiedSessionForReauth(
   };
 }
 
-function defaultDeliverOtpFactory(c: StepUpContext): StepUpOtpDeliverer | undefined {
-  if (!c.env.PLUGIN_RUNNER && !c.env.NOTIFICATION_INTENT_HMAC_KEY) {
-    return undefined;
+function isNotificationProviderUnavailableError(error: unknown): boolean {
+  if (!(error instanceof Error)) {
+    return false;
   }
+  return (
+    error.message === 'notification_delivery_provider_order_unavailable' ||
+    error.message === 'notification_delivery_producer_configuration_invalid' ||
+    error.message === 'notification_delivery_encryption_key_unavailable'
+  );
+}
+
+function defaultDeliverOtpFactory(c: StepUpContext): StepUpOtpDeliverer {
   return async (otpInput) => {
-    if (otpInput.method !== 'email_otp') {
+    if (
+      !c.env.PLUGIN_RUNNER ||
+      !c.env.NOTIFICATION_INTENT_HMAC_KEY ||
+      !c.env.AUTHRIM_ENVIRONMENT_NAME
+    ) {
       throw new StepUpFlowError({
         error: 'preferred_method_unavailable',
-        message: 'SMS step-up delivery is not available',
+        message: 'Out-of-band step-up delivery is not configured',
         httpStatus: 403,
         detailCode: 'preferred_method_unavailable',
       });
     }
 
-    let recipientEmail = otpInput.verificationTargets?.email;
-    if (!recipientEmail) {
+    if (otpInput.method !== 'email_otp' && otpInput.method !== 'sms_otp') {
+      throw new StepUpFlowError({
+        error: 'preferred_method_unavailable',
+        message: 'Requested step-up delivery method is not available',
+        httpStatus: 403,
+        detailCode: 'preferred_method_unavailable',
+      });
+    }
+
+    let recipient: string | undefined =
+      otpInput.method === 'sms_otp'
+        ? otpInput.verificationTargets?.phone_number
+        : otpInput.verificationTargets?.email;
+    if (!recipient) {
       try {
         await resolveAccountDataContextFromHono(c, otpInput.actorId);
         const authCtx = createAccountAuthContextFromHono(c, otpInput.tenantId);
@@ -142,18 +166,25 @@ function defaultDeliverOtpFactory(c: StepUpContext): StepUpOtpDeliverer | undefi
           tenantId: otpInput.tenantId,
         });
         const user = await runtimeUsers.findById(otpInput.actorId);
-        if (user?.email && Boolean(user.email_verified)) {
-          recipientEmail = user.email.trim().toLowerCase();
+        if (otpInput.method === 'sms_otp') {
+          if (user?.phone_number && Boolean(user.phone_number_verified)) {
+            recipient = user.phone_number.trim();
+          }
+        } else if (user?.email && Boolean(user.email_verified)) {
+          recipient = user.email.trim().toLowerCase();
         }
       } catch {
-        recipientEmail = undefined;
+        recipient = undefined;
       }
     }
 
-    if (!recipientEmail) {
+    if (!recipient) {
       throw new StepUpFlowError({
         error: 'preferred_method_unavailable',
-        message: 'No verified email address is available for step-up verification',
+        message:
+          otpInput.method === 'sms_otp'
+            ? 'No verified phone number is available for step-up verification'
+            : 'No verified email address is available for step-up verification',
         httpStatus: 403,
         detailCode: 'preferred_method_unavailable',
       });
@@ -161,27 +192,55 @@ function defaultDeliverOtpFactory(c: StepUpContext): StepUpOtpDeliverer | undefi
 
     const nowSec = Math.floor(Date.now() / 1000);
     const expiresAtSec = Math.max(nowSec + 60, Math.floor(otpInput.expiresAt / 1000));
-    const deliveryKey = `step-up-email-otp:${otpInput.actionId}:${nowSec}`;
-    const delivery = await produceNotificationDelivery(c.env, {
-      owner: { owner: 'tenant', tenantId: otpInput.tenantId },
-      intentId: deliveryKey,
-      outboxId: `notification:${otpInput.actionId}:${nowSec}`,
-      notificationKind: 'step_up.email_otp',
-      idempotencyKey: deliveryKey,
-      expiresAt: expiresAtSec,
-      accountId: otpInput.actorId,
-      payload: {
-        channel: 'email',
-        to: recipientEmail,
-        from: c.env.EMAIL_FROM || 'noreply@authrim.dev',
-        subject: 'Your verification code',
-        body: `Your verification code is ${otpInput.code}.`,
-      },
-    });
+    const channel = otpInput.method === 'sms_otp' ? 'sms' : 'email';
+    const attemptTag = `attempt-${otpInput.attempt}`;
+    const deliveryKey = `step-up-${channel}-otp:${otpInput.actionId}:${attemptTag}`;
+    let delivery;
+    try {
+      delivery = await produceNotificationDelivery(c.env, {
+        owner: { owner: 'tenant', tenantId: otpInput.tenantId },
+        intentId: deliveryKey,
+        outboxId: `notification:${otpInput.actionId}:${attemptTag}`,
+        notificationKind: otpInput.method === 'sms_otp' ? 'step_up.sms_otp' : 'step_up.email_otp',
+        idempotencyKey: deliveryKey,
+        expiresAt: expiresAtSec,
+        accountId: otpInput.actorId,
+        payload:
+          channel === 'sms'
+            ? {
+                channel: 'sms',
+                to: recipient,
+                body: `Your verification code is ${otpInput.code}.`,
+              }
+            : {
+                channel: 'email',
+                to: recipient,
+                from: c.env.EMAIL_FROM || 'noreply@authrim.dev',
+                subject: 'Your verification code',
+                body: `Your verification code is ${otpInput.code}.`,
+              },
+      });
+    } catch (error) {
+      if (isNotificationProviderUnavailableError(error)) {
+        throw new StepUpFlowError({
+          error: 'preferred_method_unavailable',
+          message:
+            channel === 'sms'
+              ? 'SMS step-up delivery is unavailable'
+              : 'Email step-up delivery is unavailable',
+          httpStatus: 403,
+          detailCode: 'preferred_method_unavailable',
+        });
+      }
+      throw error;
+    }
     if (delivery.delivery === 'permanent_failure') {
       throw new StepUpFlowError({
         error: 'preferred_method_unavailable',
-        message: 'Email step-up delivery is unavailable',
+        message:
+          channel === 'sms'
+            ? 'SMS step-up delivery is unavailable'
+            : 'Email step-up delivery is unavailable',
         httpStatus: 403,
         detailCode: 'preferred_method_unavailable',
       });

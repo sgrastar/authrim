@@ -4,6 +4,7 @@ import type { Env } from '../../types/env';
 
 class MockDurableObjectState implements Partial<DurableObjectState> {
   private readonly values = new Map<string, unknown>();
+  readonly listCalls: Array<string | null> = [];
 
   storage: DurableObjectStorage = {
     get: async <T>(keyOrKeys: string | string[]): Promise<T | Map<string, T> | undefined> => {
@@ -44,7 +45,20 @@ class MockDurableObjectState implements Partial<DurableObjectState> {
     deleteAll: async (): Promise<void> => {
       this.values.clear();
     },
-    list: async <T>(): Promise<Map<string, T>> => new Map(this.values as Map<string, T>),
+    list: async <T>(options?: DurableObjectListOptions): Promise<Map<string, T>> => {
+      this.listCalls.push(options?.prefix ?? null);
+      const prefix = options?.prefix;
+      if (!prefix) {
+        return new Map(this.values as Map<string, T>);
+      }
+      const filtered = new Map<string, T>();
+      for (const [key, value] of this.values.entries()) {
+        if (key.startsWith(prefix)) {
+          filtered.set(key, value as T);
+        }
+      }
+      return filtered;
+    },
     transaction: async <T>(closure: (txn: DurableObjectStorage) => Promise<T>): Promise<T> =>
       closure(this.storage),
     getAlarm: async (): Promise<number | null> => null,
@@ -268,5 +282,53 @@ describe('SAMLAggregateMetadataStore', () => {
     });
     await store.alarm();
     expect(await store.getBatch('expired-batch')).toBeNull();
+    // Every retention and alarm scan uses explicit manifest/batch prefixes and never scans raw XML chunks.
+    expect(
+      state.listCalls.every((prefix) => prefix === 'preview_manifest:' || prefix === 'batch:')
+    ).toBe(true);
+  });
+
+  it('evicts terminal batches first and refuses a 26th batch with 429 when all 25 slots are running', async () => {
+    const state = new MockDurableObjectState();
+    const store = new SAMLAggregateMetadataStore(state as unknown as DurableObjectState, {} as Env);
+
+    for (let i = 0; i < 25; i++) {
+      const response = await store.fetch(
+        new Request('https://saml-aggregate-metadata.local/batch', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ batchId: `running-${i}`, tenantId: 'tenant-a', total: 3 }),
+        })
+      );
+      expect(response.status).toBe(200);
+    }
+
+    const rejected = await store.fetch(
+      new Request('https://saml-aggregate-metadata.local/batch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ batchId: 'running-overflow', tenantId: 'tenant-a', total: 3 }),
+      })
+    );
+    expect(rejected.status).toBe(429);
+    expect(await rejected.json()).toMatchObject({ error: 'batch_limit_exceeded' });
+    // The oldest running batch was NOT evicted.
+    expect(await store.getBatch('running-0')).toMatchObject({
+      batchId: 'running-0',
+      status: 'running',
+    });
+
+    // Once one batch finishes, a new batch evicts that completed slot and succeeds.
+    await store.completeBatch('running-0');
+    const admitted = await store.fetch(
+      new Request('https://saml-aggregate-metadata.local/batch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ batchId: 'running-25', tenantId: 'tenant-a', total: 3 }),
+      })
+    );
+    expect(admitted.status).toBe(200);
+    expect(await store.getBatch('running-0')).toBeNull();
+    expect(await store.getBatch('running-1')).toMatchObject({ status: 'running' });
   });
 });

@@ -237,8 +237,26 @@ async function resolveAdminAgentClient(
       const result = await createAuthContextFromHono(c, tenantId).coreAdapter.execute(
         `UPDATE oauth_clients SET agent_access_expires_at = ?, client_metadata_fetched_at = ?
           WHERE tenant_id = ? AND client_id = ?
-          AND agent_access_registration_mode = 'cimd' AND client_metadata_hash = ?`,
-        [expiresAt, now, tenantId, clientId, document.hash]
+          AND agent_access_registration_mode = 'cimd' AND client_metadata_hash = ?
+          AND (agent_access_expires_at IS NULL OR agent_access_expires_at <= ?)
+          AND (
+            SELECT COUNT(*) FROM oauth_clients
+            WHERE tenant_id = ? AND agent_access_registration_mode = 'cimd'
+              AND client_id <> ?
+              AND (agent_access_expires_at IS NULL OR agent_access_expires_at > ?)
+          ) < ?`,
+        [
+          expiresAt,
+          now,
+          tenantId,
+          clientId,
+          document.hash,
+          now,
+          tenantId,
+          clientId,
+          now,
+          MAX_CIMD_CLIENTS_PER_TENANT,
+        ]
       );
       if (result.rowsAffected !== 1) return null;
       return {
@@ -292,7 +310,13 @@ async function resolveAdminAgentClient(
     const configured = await coreAdapter.execute(
       `UPDATE oauth_clients SET agent_access_registration_mode = 'cimd',
         agent_access_expires_at = ?, client_metadata_url = ?, client_metadata_hash = ?,
-        client_metadata_fetched_at = ?, updated_at = ? WHERE tenant_id = ? AND client_id = ? AND updated_at = ?`,
+        client_metadata_fetched_at = ?, updated_at = ?
+        WHERE tenant_id = ? AND client_id = ? AND updated_at = ?
+        AND (
+          SELECT COUNT(*) FROM oauth_clients
+          WHERE tenant_id = ? AND agent_access_registration_mode = 'cimd'
+            AND (agent_access_expires_at IS NULL OR agent_access_expires_at > ?)
+        ) < ?`,
       [
         now + 30 * 24 * 60 * 60 * 1000,
         clientId,
@@ -302,9 +326,21 @@ async function resolveAdminAgentClient(
         tenantId,
         clientId,
         created.updated_at,
+        tenantId,
+        now,
+        MAX_CIMD_CLIENTS_PER_TENANT,
       ]
     );
-    if (configured.rowsAffected !== 1) return null;
+    if (configured.rowsAffected !== 1) {
+      await coreAdapter
+        .execute(
+          `DELETE FROM oauth_clients
+            WHERE tenant_id = ? AND client_id = ? AND agent_access_registration_mode IS NULL`,
+          [tenantId, clientId]
+        )
+        .catch(() => {});
+      return null;
+    }
   } catch {
     return null;
   }

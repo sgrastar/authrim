@@ -619,6 +619,14 @@ describe('refreshFederationMetadataSource document recording and reconciliation'
       String(sql).includes('active_metadata_document_id = COALESCE(?, active_metadata_document_id)')
     );
     expect(pollingStateCall?.[1]?.[1]).toBeNull();
+    const savedPayload = JSON.parse(String(pollingStateCall?.[1]?.[0])) as {
+      polling?: { etag?: string; lastModified?: string; acceptedValidUntil?: string };
+    };
+    // Unverified metadata must not overwrite HTTP validators or acceptedValidUntil, otherwise a
+    // subsequent 304 Not Modified poll would skip re-verification.
+    expect(savedPayload.polling?.etag).toBeUndefined();
+    expect(savedPayload.polling?.lastModified).toBeUndefined();
+    expect(savedPayload.polling?.acceptedValidUntil).toBeUndefined();
     expect(result.providersUpdated).toBe(0);
   });
 

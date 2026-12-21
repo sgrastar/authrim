@@ -1579,7 +1579,7 @@ async function handleRegistration(
       }
       await authCtx.coreAdapter.execute(
         `UPDATE oauth_clients
-            SET agent_access_registration_slot = NULL, is_active = 0
+            SET agent_access_registration_slot = NULL, enabled = 0
           WHERE tenant_id = ? AND agent_access_registration_mode = 'restricted_dcr'
             AND agent_access_expires_at IS NOT NULL AND agent_access_expires_at <= ?
             AND agent_access_registration_slot IS NOT NULL`,

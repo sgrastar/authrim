@@ -3989,6 +3989,9 @@ export async function handleStartAggregateBatchCreate(c: AdminSAMLContext): Prom
 
     const batchId = crypto.randomUUID();
     const status = await startAggregateBatch(c.env, batchId, tenantId, entityIds.length);
+    if (!status) {
+      return createErrorResponse(c, AR_ERROR_CODES.RATE_LIMIT_EXCEEDED);
+    }
     c.executionCtx.waitUntil(
       processAggregateBatchCreate(c.env, {
         tenantId,
@@ -5114,11 +5117,14 @@ async function startAggregateBatch(
   batchId: string,
   tenantId: string,
   total: number
-): Promise<SAMLMetadataBatchStatusResponse> {
+): Promise<SAMLMetadataBatchStatusResponse | null> {
   const response = await aggregateStoreFetch(env, tenantId, '/batch', {
     method: 'POST',
     body: JSON.stringify({ batchId, tenantId, total }),
   });
+  if (response.status === 429) {
+    return null;
+  }
   if (!response.ok) {
     throw new Error('Failed to start aggregate batch');
   }

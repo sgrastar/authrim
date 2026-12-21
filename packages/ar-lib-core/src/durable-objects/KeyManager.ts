@@ -1,5 +1,6 @@
 import { MAPPING_HASH_SECRET_REF } from '../services/mapping-hash-ref';
 import {
+  DEFAULT_IDENTIFIER_SALT_REF,
   IDENTIFIER_SALT_FINGERPRINT_KEY_REF,
   IDENTIFIER_VALUE_HMAC_KEY_REF,
   IMPORTED_IDENTIFIER_SALT_PREFIX,
@@ -3055,6 +3056,73 @@ export class KeyManager extends DurableObject<Env> {
           | undefined)
       : undefined;
     return existing ? structuredClone(existing) : null;
+  }
+
+  /**
+   * Adopt a legacy default identifier salt into this tenant's KeyManager when no default salt
+   * exists here yet. Never overwrites an already-established tenant salt.
+   */
+  async adoptDefaultIdentifierSaltIfAbsentRpc(secret: StoredSecret): Promise<StoredSecret> {
+    return runSamlDrCoveredOperation(this.env, undefined, async () => {
+      if (
+        !secret ||
+        secret.secretRef !== DEFAULT_IDENTIFIER_SALT_REF ||
+        typeof secret.active?.kid !== 'string' ||
+        secret.active.kid.length === 0 ||
+        typeof secret.active?.value !== 'string' ||
+        secret.active.value.length === 0
+      ) {
+        throw new Error('invalid_default_identifier_salt');
+      }
+      await this.#initializeState();
+      const state = this.#getState();
+      state.secrets ??= {};
+      const existing = Object.getOwnPropertyDescriptor(state.secrets, DEFAULT_IDENTIFIER_SALT_REF)
+        ?.value as StoredSecret | undefined;
+      if (existing) {
+        return structuredClone(existing);
+      }
+      if (Object.keys(state.secrets).length >= MAX_PORTABLE_SECRETS) {
+        throw new Error('secret_limit');
+      }
+      const now = Date.now();
+      const adopted: StoredSecret = {
+        secretRef: DEFAULT_IDENTIFIER_SALT_REF,
+        active: {
+          kid: secret.active.kid,
+          value: secret.active.value,
+          createdAt: typeof secret.active.createdAt === 'number' ? secret.active.createdAt : now,
+        },
+        ...(secret.previous &&
+        typeof secret.previous.kid === 'string' &&
+        secret.previous.kid.length > 0 &&
+        typeof secret.previous.value === 'string' &&
+        secret.previous.value.length > 0
+          ? {
+              previous: {
+                kid: secret.previous.kid,
+                value: secret.previous.value,
+                createdAt:
+                  typeof secret.previous.createdAt === 'number' ? secret.previous.createdAt : now,
+              },
+            }
+          : {}),
+        updatedAt: typeof secret.updatedAt === 'number' ? secret.updatedAt : now,
+      };
+      Object.defineProperty(state.secrets, DEFAULT_IDENTIFIER_SALT_REF, {
+        value: adopted,
+        enumerable: true,
+        configurable: true,
+        writable: true,
+      });
+      try {
+        await this.#saveState();
+      } catch (error) {
+        delete state.secrets[DEFAULT_IDENTIFIER_SALT_REF];
+        throw error;
+      }
+      return structuredClone(adopted);
+    });
   }
 
   /**

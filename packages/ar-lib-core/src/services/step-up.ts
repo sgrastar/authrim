@@ -115,6 +115,7 @@ export type StepUpOtpDeliverer = (input: {
   actionId: string;
   method: 'email_otp' | 'sms_otp';
   code: string;
+  attempt: number;
   expiresAt: number;
   verificationTargets?: StepUpVerificationTargets;
 }) => Promise<void>;
@@ -977,6 +978,7 @@ export async function startStepUpAction(
         actionId: metadata.action_id,
         method: resolved.method,
         code: challengeValue,
+        attempt: 0,
         expiresAt: metadata.expires_at,
         verificationTargets: metadata.verification_targets,
       });
@@ -1247,6 +1249,7 @@ export async function resendStepUpAction(
   }
 
   const challengeValue = generateUnbiasedNumericCode(6);
+  const nextResendCount = metadata.resend_count + 1;
   if ((metadata.method === 'email_otp' || metadata.method === 'sms_otp') && input.deliverOtp) {
     await input.deliverOtp({
       tenantId: metadata.tenantId,
@@ -1255,13 +1258,14 @@ export async function resendStepUpAction(
       actionId: metadata.action_id,
       method: metadata.method,
       code: challengeValue,
+      attempt: nextResendCount,
       expiresAt: metadata.expires_at,
       verificationTargets: metadata.verification_targets,
     });
   }
   const updated: StepUpActionMetadata = {
     ...metadata,
-    resend_count: metadata.resend_count + 1,
+    resend_count: nextResendCount,
     last_resend_at: now,
     updated_at: now,
   };

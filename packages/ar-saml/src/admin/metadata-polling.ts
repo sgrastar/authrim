@@ -1519,12 +1519,10 @@ export async function refreshFederationMetadataSource(
         () => renewFederationRefreshLease(admin, source, jobId, Math.max(now, Date.now()))
       );
     }
-    polling = withHttpValidators(
-      markSAMLMetadataRefreshSuccess(polling, metadataUrl, now),
-      fetched,
-      metadataUrl,
-      aggregate.validUntil
-    );
+    const refreshedPolling = markSAMLMetadataRefreshSuccess(polling, metadataUrl, now);
+    polling = isVerified
+      ? withHttpValidators(refreshedPolling, fetched, metadataUrl, aggregate.validUntil)
+      : refreshedPolling;
     await updateFederationSourcePollingState(
       admin,
       source,

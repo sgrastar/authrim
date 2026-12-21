@@ -243,6 +243,62 @@ describe('getKeyManagerSecret', () => {
     expect(stub.getOrCreateSecretRpc).toHaveBeenCalledWith('identifier-salt:default');
   });
 
+  it('preserves and adopts a legacy identifier-salt:default secret for the primary tenant without sharing it across secondary tenants', async () => {
+    const legacySalt = {
+      secretRef: 'identifier-salt:default',
+      active: { kid: 'legacy-salt-kid', value: 'legacy-primary-salt', createdAt: 1_000 },
+      updatedAt: 1_000,
+    };
+    const primaryAdopt = vi.fn().mockResolvedValue(legacySalt);
+    const secondaryCreate = vi.fn().mockResolvedValue({
+      secretRef: 'identifier-salt:default',
+      active: { kid: 'tenant-b-salt-kid', value: 'tenant-b-isolated-salt', createdAt: 2_000 },
+      updatedAt: 2_000,
+    });
+    const stubs = new Map<string, Record<string, unknown>>([
+      [
+        'default-v3',
+        {
+          getExistingSecretRpc: vi.fn().mockResolvedValue(null),
+          adoptDefaultIdentifierSaltIfAbsentRpc: primaryAdopt,
+          getOrCreateSecretRpc: vi.fn(),
+        },
+      ],
+      [
+        'identifier-salt:default',
+        {
+          getExistingSecretRpc: vi.fn().mockResolvedValue(legacySalt),
+        },
+      ],
+      [
+        'tenant-b-v3',
+        {
+          getExistingSecretRpc: vi.fn().mockResolvedValue(null),
+          adoptDefaultIdentifierSaltIfAbsentRpc: vi.fn(),
+          getOrCreateSecretRpc: secondaryCreate,
+        },
+      ],
+    ]);
+    const env = {
+      KEY_MANAGER: {
+        idFromName: vi.fn((name: string) => name),
+        get: vi.fn((id: string) => stubs.get(id)),
+      },
+    };
+
+    const primarySecret = await getKeyManagerSecret(env as never, 'default', {
+      secretRef: 'identifier-salt:default',
+    });
+    expect(primarySecret.active.value).toBe('legacy-primary-salt');
+    expect(primaryAdopt).toHaveBeenCalledWith(legacySalt);
+
+    const secondarySecret = await getKeyManagerSecret(env as never, 'tenant-b', {
+      secretRef: 'identifier-salt:default',
+    });
+    expect(secondarySecret.active.value).toBe('tenant-b-isolated-salt');
+    expect(secondaryCreate).toHaveBeenCalledWith('identifier-salt:default');
+  });
+
   it('rejects cross-tenant or unscoped secretRef values', async () => {
     const { env } = createKeyManagerStub();
 

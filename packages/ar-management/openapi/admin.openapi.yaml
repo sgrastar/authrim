@@ -40179,11 +40179,16 @@ paths:
         - Step-Up Authentication
       operationId: deleteAuthStepUpActionsByActionId
       summary: Cancel step-up authentication
-      description: Cancel a step-up action and return the no-store cancellation result.
-      x-authrim-route-coverage: inferred-from-source
+      description: Cancel a pending step-up action and return the no-store cancellation result.
       responses:
         '200':
           $ref: '#/components/responses/StepUpCancel'
+        '400':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '429':
+          $ref: '#/components/responses/Error'
         default:
           $ref: '#/components/responses/Error'
       parameters:
@@ -40192,6 +40197,7 @@ paths:
           required: true
           schema:
             type: string
+            pattern: '^sua_[A-Za-z0-9_-]{16,}$'
       security: []
     get:
       tags:
@@ -40199,10 +40205,15 @@ paths:
       operationId: getAuthStepUpActionsByActionId
       summary: Get step-up action status
       description: Return no-store status for a step-up action.
-      x-authrim-route-coverage: inferred-from-source
       responses:
         '200':
           $ref: '#/components/responses/StepUpStatus'
+        '400':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '429':
+          $ref: '#/components/responses/Error'
         default:
           $ref: '#/components/responses/Error'
       parameters:
@@ -40211,6 +40222,7 @@ paths:
           required: true
           schema:
             type: string
+            pattern: '^sua_[A-Za-z0-9_-]{16,}$'
       security: []
   '/auth/step-up/actions/{actionId}/complete':
     post:
@@ -40218,11 +40230,32 @@ paths:
         - Step-Up Authentication
       operationId: postAuthStepUpActionsByActionIdComplete
       summary: Complete step-up authentication
-      description: Submit method-specific input to complete a step-up action. Requires Idempotency-Key.
-      x-authrim-route-coverage: inferred-from-source
+      description: >-
+        Submit method-specific proof to complete a step-up action and obtain a single-use
+        `step_up_receipt`. Requires `Idempotency-Key`. Out-of-band OTP methods (`email_otp`,
+        `sms_otp`) verify `input.code` without a browser session cookie. Completing `method:
+        "reauth"` requires a fresh browser `authrim_session` cookie for the same tenant and actor
+        within the tenant's re-authentication TTL, together with a same-origin (or configured
+        allowed-origin) `Origin` or `Referer` header; missing or cross-origin `Origin`/`Referer`
+        returns 403 `access_denied`, and an absent, stale, or mismatched account session counts as
+        an invalid completion attempt (400 `invalid_step_up_input`, or 409
+        `step_up_attempts_exhausted` once attempts are exhausted). Request bodies over 64KB return
+        413 `payload_too_large`.
       responses:
         '200':
           $ref: '#/components/responses/StepUpComplete'
+        '400':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+        '413':
+          $ref: '#/components/responses/Error'
+        '429':
+          $ref: '#/components/responses/Error'
         default:
           $ref: '#/components/responses/Error'
       parameters:
@@ -40231,20 +40264,62 @@ paths:
           required: true
           schema:
             type: string
+            pattern: '^sua_[A-Za-z0-9_-]{16,}$'
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 256
+          description: Operation idempotency key (cached for 300 seconds).
+        - name: Origin
+          in: header
+          required: false
+          schema:
+            type: string
+            format: uri
+          description: Required (or same-origin `Referer`) when completing `method` = `reauth`.
+        - name: Referer
+          in: header
+          required: false
+          schema:
+            type: string
+            format: uri
+          description: Accepted fallback when `Origin` is absent during `method` = `reauth`.
       requestBody:
         $ref: '#/components/requestBodies/StepUpComplete'
-      security: []
+      security:
+        - {}
+        - accountSessionCookie: []
   '/auth/step-up/actions/{actionId}/resend':
     post:
       tags:
         - Step-Up Authentication
       operationId: postAuthStepUpActionsByActionIdResend
       summary: Resend step-up challenge
-      description: Resend the active challenge for a step-up action. Requires Idempotency-Key.
-      x-authrim-route-coverage: inferred-from-source
+      description: >-
+        Rotate and resend the active out-of-band OTP challenge (`email_otp` or `sms_otp`) for a
+        pending step-up action. Requires `Idempotency-Key`. Returns 403
+        `preferred_method_unavailable` without rotating the stored code when out-of-band
+        notification delivery is not configured or unavailable for the tenant, and 429
+        `resend_limit_exceeded` (with `Retry-After` during cooldown) when cooldown or max-resend
+        limits apply.
       responses:
         '200':
           $ref: '#/components/responses/StepUpResend'
+        '400':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+        '413':
+          $ref: '#/components/responses/Error'
+        '429':
+          $ref: '#/components/responses/Error'
         default:
           $ref: '#/components/responses/Error'
       parameters:
@@ -40253,6 +40328,15 @@ paths:
           required: true
           schema:
             type: string
+            pattern: '^sua_[A-Za-z0-9_-]{16,}$'
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 256
+          description: Operation idempotency key (cached for 300 seconds).
       requestBody:
         $ref: '#/components/requestBodies/StepUpResend'
       security: []
@@ -40262,11 +40346,25 @@ paths:
         - Step-Up Authentication
       operationId: postAuthStepUpStart
       summary: Start step-up authentication
-      description: Start a step-up action from a step_up_token and optional preferred method.
-      x-authrim-route-coverage: inferred-from-source
+      description: >-
+        Start or resume a pending step-up action from a `step_up_token` and optional
+        `preferred_method`. When an OTP method (`email_otp` or `sms_otp`) is selected, the
+        notification delivery intent is committed before persisting the challenge; if notification
+        delivery is not configured or no verified recipient/target is available, the endpoint
+        returns 403 `preferred_method_unavailable` (including the current `step_up` requirement)
+        without storing an uncompletable pending action. Request bodies over 64KB return 413
+        `payload_too_large`.
       responses:
         '200':
           $ref: '#/components/responses/StepUpStart'
+        '400':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '413':
+          $ref: '#/components/responses/Error'
+        '429':
+          $ref: '#/components/responses/Error'
         default:
           $ref: '#/components/responses/Error'
       requestBody:
@@ -44117,6 +44215,11 @@ components:
       in: cookie
       name: authrim_admin_session
       description: Admin UI session cookie for browser usage.
+    accountSessionCookie:
+      type: apiKey
+      in: cookie
+      name: authrim_session
+      description: End-user account session cookie required when completing browser-based `reauth` step-up actions.
   parameters:
     AdminAuditIncludeInternal:
       name: include_internal
