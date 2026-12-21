@@ -454,6 +454,45 @@ describe('AWS web API boundary', () => {
     expect(isAwsSetupPath('/api/awsx')).toBe(false);
     expect(isAwsSetupPath('/api/deploy')).toBe(false);
   });
+
+  it('lists valid deduplicated AWS CLI profiles and falls back cleanly on error', async () => {
+    const fake = fakeEngine('/tmp');
+    const runner = new AwsGuidedWebRunner({
+      root: '/tmp',
+      engine: fake.engine,
+      listAwsProfiles: async () => [
+        ' default ',
+        'authrim-setup-bootstrap',
+        'default',
+        '',
+        '--region',
+        '<script>alert(1)</script>',
+        'team@prod_1',
+      ],
+    });
+    const { request, json } = client(runner);
+    expect((await request('/profiles', {}, { 'X-Session-Token': '' })).status).toBe(401);
+    expect((await request('/profiles', { extra: true })).status).toBe(400);
+    expect((await request('/profiles', {}, {}, 'GET')).status).toBe(405);
+    expect(await json('/profiles')).toEqual({
+      profiles: ['default', 'authrim-setup-bootstrap', 'team@prod_1'],
+    });
+
+    const failing = new AwsGuidedWebRunner({
+      root: '/tmp',
+      engine: fake.engine,
+      listAwsProfiles: async () => {
+        throw new Error('spawn aws ENOENT secret=PRIVATE');
+      },
+    });
+    const failClient = client(failing);
+    const res = await failClient.request('/profiles');
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ profiles: [] });
+
+    failing.shutdown();
+    expect((await failClient.request('/profiles')).status).toBe(503);
+  });
 });
 
 describe('AWS web runner with a fake engine', () => {

@@ -339,6 +339,8 @@ export const awsGuidedEn = {
   'awsWeb.review.inputsLost':
     'This page no longer knows the answers for the new environment. Enter them again, then review and confirm.',
   'awsWeb.prereq.profile': 'AWS CLI profile used for the build',
+  'awsWeb.prereq.customProfile': 'Enter another profile name...',
+  'awsWeb.prereq.customProfileLabel': 'Profile name',
   'awsWeb.blocked.generic': 'The setup stopped.',
   'awsWeb.domain.check': 'Look for the Route 53 zone',
   'awsWeb.domain.checkFirst': 'Look for the Route 53 zone of this host name first.',
@@ -873,6 +875,8 @@ export const awsGuidedJa: Record<AwsGuidedKey, string> = {
   'awsWeb.review.inputsLost':
     'このページでは新しい環境の入力内容が分からなくなりました。もう一度入力してから、内容を確認して確定してください。',
   'awsWeb.prereq.profile': '構築に使うAWS CLIのプロファイル',
+  'awsWeb.prereq.customProfile': 'ほかのプロファイル名を入力...',
+  'awsWeb.prereq.customProfileLabel': 'プロファイル名',
   'awsWeb.blocked.generic': 'セットアップが止まりました。',
   'awsWeb.domain.check': 'Route 53のゾーンを探す',
   'awsWeb.domain.checkFirst': '先に、このホスト名のRoute 53のゾーンを探してください。',

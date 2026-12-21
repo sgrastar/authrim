@@ -39,7 +39,9 @@ type Runner = Pick<
   | 'issueAdmin'
   | 'waitAdmin'
   | 'cancel'
->;
+> & {
+  listProfiles?: AwsGuidedWebRunner['listProfiles'];
+};
 
 export interface AwsGuidedApiOptions extends Partial<AwsGuidedRunnerOptions> {
   getToken: () => string | undefined;
@@ -271,6 +273,10 @@ export function createAwsGuidedApi(options: AwsGuidedApiOptions): Hono {
   api.post('/snapshot', async (c) => {
     await body(c, []);
     return c.json(runner.snapshot());
+  });
+  api.post('/profiles', async (c) => {
+    await body(c, []);
+    return c.json(runner.listProfiles ? await runner.listProfiles() : { profiles: [] });
   });
   api.post('/derive', async (c) => {
     const input = await body(
