@@ -597,6 +597,31 @@ Resources:
               - AllViewerExceptHostHeader
           - Ref: AWS::NoValue
         - Fn::If:
+          - IssuerHostServesLogin
+          - PathPattern: /
+            TargetOriginId: login
+            ViewerProtocolPolicy: redirect-to-https
+            AllowedMethods:
+            - GET
+            - HEAD
+            - OPTIONS
+            - PUT
+            - POST
+            - PATCH
+            - DELETE
+            Compress: true
+            CachePolicyId:
+              Fn::FindInMap:
+              - ManagedPolicies
+              - Ids
+              - CachingDisabled
+            OriginRequestPolicyId:
+              Fn::FindInMap:
+              - ManagedPolicies
+              - Ids
+              - AllViewerExceptHostHeader
+          - Ref: AWS::NoValue
+        - Fn::If:
           - IssuerHostIsAdmin
           - PathPattern: /_authrim_admin/immutable/*
             TargetOriginId: console-static
@@ -1294,6 +1319,28 @@ Resources:
             - ManagedPolicies
             - Ids
             - AllViewerAndCloudFrontHeaders
+        - PathPattern: /
+          TargetOriginId: login
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods:
+          - GET
+          - HEAD
+          - OPTIONS
+          - PUT
+          - POST
+          - PATCH
+          - DELETE
+          Compress: true
+          CachePolicyId:
+            Fn::FindInMap:
+            - ManagedPolicies
+            - Ids
+            - CachingDisabled
+          OriginRequestPolicyId:
+            Fn::FindInMap:
+            - ManagedPolicies
+            - Ids
+            - AllViewerExceptHostHeader
         - PathPattern: /_authrim_login/immutable/*
           TargetOriginId: login-static
           ViewerProtocolPolicy: redirect-to-https

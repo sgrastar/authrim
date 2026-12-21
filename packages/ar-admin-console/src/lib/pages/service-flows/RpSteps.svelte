@@ -12,6 +12,7 @@
 	import {
 		APP_TYPES,
 		defaultsForAppType,
+		isHttpLoopbackRedirectUri,
 		TENANT_ISSUER,
 		redirectUriProblem,
 		callbackOrigins,
@@ -32,6 +33,7 @@
 		/** Saved settings never change application type or credential family. */
 		editing?: boolean;
 		allowIncomplete?: boolean;
+		storedAppType?: string | null;
 		storedAuthMethod?: string | null;
 		storedPkce?: boolean | null;
 	}
@@ -42,9 +44,17 @@
 		live = false,
 		editing = false,
 		allowIncomplete = !editing,
+		storedAppType = null,
 		storedAuthMethod = null,
 		storedPkce = null
 	}: Props = $props();
+
+	const effectiveAppType = $derived(editing ? (storedAppType ?? form.appType) : form.appType);
+	const hasNonNativeHttpLoopback = $derived(
+		live &&
+			effectiveAppType !== 'native' &&
+			form.redirectUris.some((uri) => isHttpLoopbackRedirectUri(uri))
+	);
 
 	const secretless = $derived(editing ? storedAuthMethod === 'none' : form.appType !== 'web');
 	const secretAuth = $derived(
@@ -122,6 +132,9 @@
 		validate={redirectUriProblem}
 		bind:values={form.redirectUris}
 	/>
+	{#if hasNonNativeHttpLoopback}
+		<Callout tone="info">{t('sf.rp.httpLoopbackHint')}</Callout>
+	{/if}
 	<Checkbox
 		bind:checked={form.relatedOriginsEnabled}
 		description={t('sf.rp.relatedOriginsHint')}

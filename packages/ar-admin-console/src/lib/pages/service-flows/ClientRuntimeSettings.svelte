@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { isUnexposedRouteError } from '#lib/api/api-error.js';
 	import { tenantScope } from '#lib/auth/tenant-scope.svelte.js';
 	import { httpSettings, type SettingsClient } from '#lib/api/settings.js';
 	import SettingsPage from '#lib/settings/SettingsPage.svelte';
@@ -19,6 +20,37 @@
 		dirty?: boolean;
 		pending?: boolean;
 	} = $props();
+	const EXPECTED_CATEGORIES = 2;
+	let unexposedCategories = $state<readonly string[]>([]);
+	let hasExposedOrFailedCategory = $state(false);
+	$effect(() => {
+		void clientId;
+		void client;
+		unexposedCategories = [];
+		hasExposedOrFailedCategory = false;
+	});
+	const unexposed = $derived(
+		!hasExposedOrFailedCategory && unexposedCategories.length >= EXPECTED_CATEGORIES
+	);
+	const probedClient = $derived<SettingsClient>({
+		...client,
+		async get(target, category, signal) {
+			try {
+				const result = await client.get(target, category, signal);
+				hasExposedOrFailedCategory = true;
+				return result;
+			} catch (error) {
+				if (isUnexposedRouteError(error)) {
+					if (!unexposedCategories.includes(category)) {
+						unexposedCategories = [...unexposedCategories, category];
+					}
+				} else {
+					hasExposedOrFailedCategory = true;
+				}
+				throw error;
+			}
+		}
+	});
 	const page: SettingsPageDef = {
 		id: 'connection-runtime',
 		nav: 'applications/all',
@@ -39,13 +71,13 @@
 	};
 </script>
 
-{#if tenantScope.tenantId}
+{#if tenantScope.tenantId && !unexposed}
 	<Disclosure title={t('cs.live.runtime')}>
 		<fieldset {disabled}>
 			<legend class="sr-only">{t('cs.live.runtime')}</legend>
 			<SettingsPage
 				{page}
-				{client}
+				client={probedClient}
 				target={{ level: 'client', clientId, tenantId: tenantScope.tenantId }}
 				framed={false}
 				{disabled}

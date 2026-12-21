@@ -87,6 +87,15 @@
       "aws": "supported"
     },
     {
+      "pattern": "/",
+      "match": "exact",
+      "role": "login-ui",
+      "origin": "login-lambda",
+      "servedOnSeparateLoginHost": true,
+      "servedFrom": "B1",
+      "aws": "supported"
+    },
+    {
       "pattern": "/login",
       "match": "prefix",
       "role": "login-ui",

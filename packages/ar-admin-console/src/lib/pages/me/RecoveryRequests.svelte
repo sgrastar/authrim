@@ -4,7 +4,7 @@
 	 * cancel during the waiting period. Shown only while there is one; an admin who may not read
 	 * the tenant's admins sees nothing.
 	 */
-	import { ApiError } from '#lib/api/api-error.js';
+	import { ApiError, isUnexposedRouteError } from '#lib/api/api-error.js';
 	import type { SecondFactorsClient, TenantRecoveryRequest } from '#lib/api/second-factors.js';
 	import { t } from '#lib/i18n/i18n.svelte.js';
 	import Card from '#lib/ui/patterns/Card.svelte';
@@ -37,7 +37,10 @@
 			requests = await client.listTenantRecoveries();
 			loadState = 'ready';
 		} catch (error) {
-			loadState = error instanceof ApiError && error.forbidden ? 'hidden' : 'failed';
+			loadState =
+				(error instanceof ApiError && error.forbidden) || isUnexposedRouteError(error)
+					? 'hidden'
+					: 'failed';
 		}
 	}
 

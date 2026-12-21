@@ -260,3 +260,25 @@
 			})}
 		/>{/snippet}
 </Story>
+
+<!-- On deployments where Flows and non-RP endpoints answer 404 (AWS), RP clients still list cleanly with no error banner and the wizard offers RP only. -->
+<Story
+	name="Unexposed Flows and non-RP endpoints list OIDC RPs cleanly"
+	play={async ({ canvasElement }) => {
+		const canvas = within(canvasElement);
+		const flows = await canvas.findByRole('table', { name: t('sf.mock.connections') });
+		await within(flows).findByRole('button', { name: t('sf.mock.open', { name: 'Member app' }) });
+		await expect(canvas.queryByText(t('af.live.loadFailed'))).toBeNull();
+		await expect(canvas.queryByText(t('mc.loadFailed'))).toBeNull();
+		await userEvent.click(canvas.getByRole('button', { name: t('sf.wizard.title') }));
+		await expect(
+			canvas.queryByRole('radio', { name: new RegExp(t('af.wizard.account.label')) })
+		).toBeNull();
+	}}
+>
+	{#snippet template()}<AccountServiceFlowsHarness
+			answer="unexposed"
+			showConnections
+			clients={[...MOCK_CLIENTS, ...MOCK_SYSTEM_CLIENTS]}
+		/>{/snippet}
+</Story>

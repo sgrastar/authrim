@@ -248,9 +248,9 @@ describe('route inventory document', () => {
       '/api/v1/auth/passkey-enrolment/*',
     ]);
     expect(adminBehaviours).toBe(7);
-    expect(loginBehaviours).toBe(11);
-    expect(adminBehaviours + loginBehaviours).toBe(18);
-    expect(loginBehaviours + loginHostApi).toBe(15);
+    expect(loginBehaviours).toBe(12);
+    expect(adminBehaviours + loginBehaviours).toBe(19);
+    expect(loginBehaviours + loginHostApi).toBe(16);
     expect(inventoryForStage('A').some((e) => e.role === 'login-ui')).toBe(false);
   });
 });

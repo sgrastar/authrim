@@ -20,7 +20,7 @@ export interface FakeSecondFactorsOptions {
 	/** Milliseconds each call takes. */
 	delay?: number;
 	/** Fail every call with this status. */
-	fail?: 403 | 500;
+	fail?: 403 | 404 | 500;
 	keys?: Array<Partial<SecondFactor> & { label: string }>;
 	/** Whether the first-enrollment window is still open (only matters with no active key). */
 	firstEnrollmentOpen?: boolean;
@@ -98,7 +98,12 @@ export function createFakeSecondFactors(
 	const wait = () => new Promise((resolve) => setTimeout(resolve, options.delay ?? 300));
 	const call = async <T>(run: () => T): Promise<T> => {
 		await wait();
-		if (options.fail) throw new ApiError(options.fail, 'error', 'Request failed');
+		if (options.fail)
+			throw new ApiError(
+				options.fail,
+				options.fail === 404 ? 'not_found' : 'error',
+				'Request failed'
+			);
 		return run();
 	};
 	const active = () => keys.filter((key) => key.revoked_at === null);

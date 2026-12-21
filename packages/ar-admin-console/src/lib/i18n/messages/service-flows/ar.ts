@@ -191,6 +191,10 @@ export const arServiceFlows: Record<keyof typeof jaServiceFlows, string> = {
 	'sf.error.wildcard': 'لا توجد أحرف البدل أو الأجزاء.',
 	'sf.error.redirect':
 		'استخدم https://, http://localhost, أو نظام تطبيق مثل com.example.app:/callback.',
+	'sf.error.redirectHttpsOnly':
+		'تتطلب تطبيقات الويب وتطبيقات الصفحة الواحدة عناوين إعادة توجيه بصيغة https://. لاستخدام http://localhost أو http://127.0.0.1، سجّل تطبيقًا أصليًا أو أوقف اشتراط HTTPS فقط في إعدادات أمان المستأجر.',
+	'sf.rp.httpLoopbackHint':
+		'لهذا النوع من التطبيقات، يُرفض http://localhost وhttp://127.0.0.1 افتراضيًا عند تفعيل اشتراط HTTPS لعناوين إعادة التوجيه. استخدم https:// أو سجّل تطبيقًا أصليًا.',
 	'sf.error.https': 'استخدم عنوان https://.',
 	'sf.error.entityId': 'استخدم عنوانًا يبدأ بـ https:// أو معرّفًا يبدأ بـ urn:.',
 
