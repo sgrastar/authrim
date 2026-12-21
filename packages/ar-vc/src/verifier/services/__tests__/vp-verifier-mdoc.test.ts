@@ -1461,13 +1461,17 @@ describe('verifyVPToken (mso_mdoc)', () => {
       const draftKvErrorEnv = createBaseEnv(createFakeAdapter([trustedRow], []), {
         haipPolicyVersion: 'draft-06',
       });
-      const origDraftGet = draftKvErrorEnv.AUTHRIM_CONFIG!.get;
-      draftKvErrorEnv.AUTHRIM_CONFIG!.get = (async (key: string) => {
+      const draftConfig = draftKvErrorEnv.AUTHRIM_CONFIG;
+      if (!draftConfig) throw new Error('Expected AUTHRIM_CONFIG');
+      const origDraftGet = draftConfig.get.bind(draftConfig) as (
+        key: string
+      ) => Promise<string | null>;
+      draftConfig.get = (async (key: string) => {
         if (key.startsWith('vc:mdoc:trust_anchors')) {
           throw new Error('Unexpected anchor KV read under draft-06');
         }
-        return (origDraftGet as (k: string) => Promise<string | null>)(key);
-      }) as typeof draftKvErrorEnv.AUTHRIM_CONFIG.get;
+        return origDraftGet(key);
+      }) as typeof draftConfig.get;
       const draftRes = await verifyVPToken(draftKvErrorEnv, vpToken, {
         tenantId: 'tenant-1',
         audience,
@@ -1480,13 +1484,15 @@ describe('verifyVPToken (mso_mdoc)', () => {
       const kvErrorEnv = createBaseEnv(createFakeAdapter([trustedRow], []), {
         haipPolicyVersion: 'final-1.0',
       });
-      const origGet = kvErrorEnv.AUTHRIM_CONFIG!.get;
-      kvErrorEnv.AUTHRIM_CONFIG!.get = (async (key: string) => {
+      const kvConfig = kvErrorEnv.AUTHRIM_CONFIG;
+      if (!kvConfig) throw new Error('Expected AUTHRIM_CONFIG');
+      const origGet = kvConfig.get.bind(kvConfig) as (key: string) => Promise<string | null>;
+      kvConfig.get = (async (key: string) => {
         if (key.startsWith('vc:mdoc:trust_anchors')) {
           throw new Error('KV transient read failure');
         }
-        return (origGet as (k: string) => Promise<string | null>)(key);
-      }) as typeof kvErrorEnv.AUTHRIM_CONFIG.get;
+        return origGet(key);
+      }) as typeof kvConfig.get;
       await expect(
         verifyVPToken(kvErrorEnv, vpToken, {
           tenantId: 'tenant-1',

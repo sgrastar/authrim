@@ -337,9 +337,7 @@ export async function ensureVcSigningCertificate(
         dnsNames: [host],
         isCA: false,
         crlDistributionPointUri: `https://${host}/vci/crl`,
-        ...(isMdoc
-          ? { extendedKeyUsageOids: { oids: ['1.0.18013.5.1.2'], critical: true } }
-          : {}),
+        ...(isMdoc ? { extendedKeyUsageOids: { oids: ['1.0.18013.5.1.2'], critical: true } } : {}),
       },
       async (tbs) =>
         new Uint8Array(
