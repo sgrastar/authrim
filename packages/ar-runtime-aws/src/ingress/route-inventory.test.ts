@@ -240,6 +240,18 @@ describe('route inventory document', () => {
           )
       );
     const loginHostApi = loginApi.filter((e) => !covered(e)).length;
+    const separateLoginUi = full.filter(
+      (e) =>
+        e.role === 'login-ui' &&
+        (e.origin !== 'login-lambda' ||
+          loginApi.some(
+            (api) =>
+              api.pattern.endsWith('/*') &&
+              (e.pattern.endsWith('/*') ? e.pattern : `${e.pattern}/`).startsWith(
+                api.pattern.slice(0, -1)
+              )
+          ))
+    ).length;
     expect(loginApi.filter(covered).map((e) => e.pattern)).toEqual([
       '/api/auth/authentication-methods',
       '/api/auth/tenant-status',
@@ -250,7 +262,7 @@ describe('route inventory document', () => {
     expect(adminBehaviours).toBe(7);
     expect(loginBehaviours).toBe(12);
     expect(adminBehaviours + loginBehaviours).toBe(19);
-    expect(loginBehaviours + loginHostApi).toBe(16);
+    expect(separateLoginUi + loginHostApi).toBe(6);
     expect(inventoryForStage('A').some((e) => e.role === 'login-ui')).toBe(false);
   });
 });
