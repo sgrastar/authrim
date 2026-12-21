@@ -216,7 +216,7 @@ describe('getSigningKey / getSigningCertificate', () => {
 });
 
 describe('getKeyManagerSecret', () => {
-  it('reads the secret from the KeyManager named by secretRef', async () => {
+  it('reads the secret from the KeyManager named by secretRef when tenant-scoped', async () => {
     const { env, idFromName, stub } = createKeyManagerStub();
 
     const secret = await getKeyManagerSecret(env as never, 'tenant-a', {
@@ -226,6 +226,36 @@ describe('getKeyManagerSecret', () => {
     expect(idFromName).toHaveBeenCalledWith('tenant:tenant-a:saml:pairwise');
     expect(stub.getOrCreateSecretRpc).toHaveBeenCalledWith('tenant:tenant-a:saml:pairwise');
     expect(secret.active.value).toBe('secret-value');
+  });
+
+  it('routes identifier-salt:default to the per-tenant KeyManager (<tenantId>-v3)', async () => {
+    const { env, idFromName, stub } = createKeyManagerStub();
+
+    await getKeyManagerSecret(env as never, 'tenant-a', {
+      secretRef: 'identifier-salt:default',
+    });
+    await getKeyManagerSecret(env as never, 'tenant-b', {
+      secretRef: 'identifier-salt:default',
+    });
+
+    expect(idFromName).toHaveBeenNthCalledWith(1, 'tenant-a-v3');
+    expect(idFromName).toHaveBeenNthCalledWith(2, 'tenant-b-v3');
+    expect(stub.getOrCreateSecretRpc).toHaveBeenCalledWith('identifier-salt:default');
+  });
+
+  it('rejects cross-tenant or unscoped secretRef values', async () => {
+    const { env } = createKeyManagerStub();
+
+    await expect(
+      getKeyManagerSecret(env as never, 'tenant-a', {
+        secretRef: 'tenant:tenant-b:saml:pairwise',
+      })
+    ).rejects.toThrow('SAML KeyManager secret reference must be tenant-scoped');
+    await expect(
+      getKeyManagerSecret(env as never, 'tenant-a', {
+        secretRef: 'global-shared-secret',
+      })
+    ).rejects.toThrow('SAML KeyManager secret reference must be tenant-scoped');
   });
 });
 

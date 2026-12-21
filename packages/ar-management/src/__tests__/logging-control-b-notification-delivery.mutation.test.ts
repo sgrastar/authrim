@@ -68,6 +68,9 @@ function routeRow(overrides: Record<string, unknown> = {}) {
 function destinationRow(overrides: Record<string, unknown> = {}) {
   return {
     id: 'dest_1',
+    scope_type: 'platform',
+    scope_id: 'global',
+    allowed_tenant_ids: null,
     lifecycle_status: 'active',
     provider: 'http',
     provider_config: JSON.stringify({ url: 'https://hooks.example.com/notify' }),
@@ -279,6 +282,28 @@ describe('notifications/delivery/run', () => {
       destination: destinationRow({ provider: 'r2' }),
       errorClass: 'notification_provider_requires_http_destination',
       message: 'notification_provider_requires_http_destination',
+    },
+    {
+      name: 'tenant destination belongs to another tenant',
+      route: { scope_type: 'tenant', scope_id: 'tenant-a' },
+      destination: destinationRow({ scope_type: 'tenant', scope_id: 'tenant-b' }),
+      errorClass: 'notification_destination_tenant_not_allowed',
+      message: 'notification_destination_tenant_not_allowed',
+    },
+    {
+      name: 'shared destination allowlist excludes event tenant',
+      destination: destinationRow({
+        scope_type: 'shared',
+        allowed_tenant_ids: JSON.stringify(['tenant-b']),
+      }),
+      errorClass: 'notification_destination_tenant_not_allowed',
+      message: 'notification_destination_tenant_not_allowed',
+    },
+    {
+      name: 'platform route points at tenant-owned destination',
+      destination: destinationRow({ scope_type: 'tenant', scope_id: 'tenant-a' }),
+      errorClass: 'notification_destination_tenant_destination_for_platform_policy',
+      message: 'notification_destination_tenant_destination_for_platform_policy',
     },
     {
       name: 'http destination without url',

@@ -50,7 +50,12 @@ const SELF = 'user-self';
 function signInAs(sub: string) {
   mocks.introspectTokenFromContext.mockResolvedValue({
     valid: true,
-    claims: { sub, aud: 'https://tenant.example.com', client_id: 'rp-1', scope: 'openid' },
+    claims: {
+      sub,
+      aud: 'svc://op-userinfo/customer-profile',
+      client_id: 'rp-1',
+      scope: 'openid customer_profile:write',
+    },
   });
 }
 

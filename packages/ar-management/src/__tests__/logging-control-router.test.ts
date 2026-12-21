@@ -6046,6 +6046,14 @@ describe('logging control routers', () => {
   });
 
   it('creates notification delivery routes for external alert providers', async () => {
+    mockAdapter.queryOne.mockResolvedValueOnce({
+      scope_type: 'platform',
+      scope_id: 'global',
+      lifecycle_status: 'active',
+      provider: 'http',
+      provider_config: JSON.stringify({ url: 'https://hooks.example.com/ops' }),
+      allowed_tenant_ids: null,
+    });
     mockAdapter.execute.mockResolvedValue({ success: true, rowsAffected: 1 });
 
     const response = await createPlatformApp([

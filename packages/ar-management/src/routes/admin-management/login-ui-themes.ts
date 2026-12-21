@@ -32,6 +32,9 @@ import {
   getLogger,
   getRateLimitProfileAsync,
   getTenantIdFromContext,
+  isLoginUIColorSettingKey,
+  isValidLoginUIDarkColorsJson,
+  isValidLoginUISettingColor,
   rateLimitMiddleware,
   requireDedicatedAdminDatabaseAdapter,
   validateLoginUICustomCss,
@@ -206,6 +209,14 @@ function readThemeInput(
         continue;
       }
       values[key] = css.sanitizedCss ?? '';
+      continue;
+    }
+    if (isLoginUIColorSettingKey(key) && !isValidLoginUISettingColor(key, value)) {
+      rejected[key] = 'Invalid CSS color value';
+      continue;
+    }
+    if (key === 'login-ui.dark_colors' && !isValidLoginUIDarkColorsJson(value)) {
+      rejected[key] = 'Invalid dark-mode theme colors JSON';
       continue;
     }
     values[key] = value;

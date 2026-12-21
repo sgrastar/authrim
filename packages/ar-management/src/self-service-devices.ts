@@ -26,6 +26,7 @@ const MAX_DISPLAY_NAME_LENGTH = 64;
 const CURSOR_PREFIX = 'cur_';
 
 type SelfServiceAccess = {
+  authMode: 'bearer' | 'session';
   /** The account (the user's id): every lookup is by it. */
   sub: string;
   /**
@@ -36,6 +37,22 @@ type SelfServiceAccess = {
   clientId?: string;
   sessionId?: string;
   currentInstallationId?: string;
+};
+
+type DeviceVisibilityScope =
+  | { unrestricted: true }
+  | {
+      unrestricted: false;
+      trustGroupId?: string;
+      clientId: string;
+    };
+
+type ClientMetadataRepository = {
+  findByClientId(clientId: string): Promise<{
+    client_name?: string | null;
+    trust_group?: string | null;
+    trust_group_id?: string | null;
+  } | null>;
 };
 
 type DeviceInventoryItem = {
@@ -208,13 +225,25 @@ async function requireSelfServiceAccess(
     );
   }
 
+  const clientId =
+    typeof introspection.claims.client_id === 'string' ? introspection.claims.client_id.trim() : '';
+  if (!clientId) {
+    setNoStore(c);
+    c.header('WWW-Authenticate', 'Bearer error="insufficient_scope"');
+    return c.json(
+      {
+        error: 'insufficient_scope',
+        error_description: 'Access token must be bound to a client_id',
+      },
+      403
+    );
+  }
+
   return {
+    authMode: 'bearer',
     sub,
     presentedSub,
-    clientId:
-      typeof introspection.claims.client_id === 'string'
-        ? introspection.claims.client_id
-        : undefined,
+    clientId,
     sessionId: typeof introspection.claims.sid === 'string' ? introspection.claims.sid : undefined,
     currentInstallationId:
       typeof introspection.claims.authrim_installation_id === 'string'
@@ -262,6 +291,7 @@ async function requireSessionSelfServiceAccess(
     }
 
     return {
+      authMode: 'session',
       sub: session.userId,
       sessionId: session.id,
     };
@@ -427,18 +457,80 @@ function mergeInstallations(
 
 function isInstallationVisible(
   installation: DeviceInstallation,
-  input: {
-    trustGroupId?: string;
-    clientId?: string;
-  }
+  visibility: DeviceVisibilityScope
 ): boolean {
-  if (input.trustGroupId) {
-    return installation.trust_group_id === input.trustGroupId;
+  if (visibility.unrestricted) {
+    return true;
   }
-  if (input.clientId) {
-    return installation.client_id === input.clientId;
+  if (visibility.trustGroupId && installation.trust_group_id === visibility.trustGroupId) {
+    return true;
   }
-  return true;
+  return installation.client_id === visibility.clientId;
+}
+
+function isDeviceSecretVisible(device: DeviceSecret, visibility: DeviceVisibilityScope): boolean {
+  if (visibility.unrestricted) {
+    return true;
+  }
+  if (visibility.trustGroupId && device.trust_group_id === visibility.trustGroupId) {
+    return true;
+  }
+  return device.client_id === visibility.clientId;
+}
+
+async function resolveDeviceVisibility(
+  access: SelfServiceAccess,
+  clientRepo: ClientMetadataRepository | undefined,
+  installationRepo: DeviceInstallationRepository,
+  tenantId: string
+): Promise<{
+  visibility: DeviceVisibilityScope;
+  currentInstallation?: DeviceInstallation | null;
+}> {
+  if (access.authMode === 'session') {
+    return { visibility: { unrestricted: true } };
+  }
+
+  const callerClientId = access.clientId!;
+  const currentInstallation = access.currentInstallationId
+    ? await installationRepo.findById(access.currentInstallationId, tenantId)
+    : undefined;
+  const validCurrentInstallation =
+    currentInstallation &&
+    currentInstallation.user_id === access.sub &&
+    currentInstallation.is_active === 1 &&
+    !currentInstallation.revoked_at
+      ? currentInstallation
+      : null;
+
+  if (validCurrentInstallation?.trust_group_id) {
+    return {
+      visibility: {
+        unrestricted: false,
+        trustGroupId: validCurrentInstallation.trust_group_id,
+        clientId: validCurrentInstallation.client_id || callerClientId,
+      },
+      currentInstallation: validCurrentInstallation,
+    };
+  }
+
+  let clientTrustGroupId: string | undefined;
+  if (clientRepo && typeof clientRepo.findByClientId === 'function') {
+    const client = await clientRepo.findByClientId(callerClientId);
+    const rawGroup = client?.trust_group_id ?? client?.trust_group;
+    if (typeof rawGroup === 'string' && rawGroup.trim().length > 0) {
+      clientTrustGroupId = rawGroup.trim();
+    }
+  }
+
+  return {
+    visibility: {
+      unrestricted: false,
+      ...(clientTrustGroupId ? { trustGroupId: clientTrustGroupId } : {}),
+      clientId: validCurrentInstallation?.client_id || callerClientId,
+    },
+    currentInstallation: validCurrentInstallation,
+  };
 }
 
 function sortDevices(a: DeviceInventoryItem, b: DeviceInventoryItem): number {
@@ -498,7 +590,8 @@ async function accountDeviceRepositories(
 async function findOwnedDevice(
   repo: DeviceSecretRepository,
   userId: string,
-  deviceId: string
+  deviceId: string,
+  visibility: DeviceVisibilityScope
 ): Promise<DeviceSecret | null> {
   const device = await repo.findByInstallationId(deviceId);
   if (
@@ -506,7 +599,8 @@ async function findOwnedDevice(
     device.user_id !== userId ||
     device.is_active !== 1 ||
     device.revoked_at ||
-    device.expires_at <= Date.now()
+    device.expires_at <= Date.now() ||
+    !isDeviceSecretVisible(device, visibility)
   ) {
     return null;
   }
@@ -517,14 +611,16 @@ async function findOwnedInstallation(
   repo: DeviceInstallationRepository,
   userId: string,
   tenantId: string,
-  installationId: string
+  installationId: string,
+  visibility: DeviceVisibilityScope
 ): Promise<DeviceInstallation | null> {
   const installation = await repo.findById(installationId, tenantId);
   if (
     !installation ||
     installation.user_id !== userId ||
     installation.is_active !== 1 ||
-    installation.revoked_at
+    installation.revoked_at ||
+    !isInstallationVisible(installation, visibility)
   ) {
     return null;
   }
@@ -554,23 +650,28 @@ export async function listMyDevicesHandler(c: Context<{ Bindings: Env }>): Promi
   const repositories = await accountDeviceRepositories(c, tenantId, access.sub);
   if (repositories instanceof Response) return repositories;
   const { repo, installationRepo } = repositories;
-  const legacySecrets = await repo.findByUserId(access.sub, tenantId, true);
+  const { visibility } = await resolveDeviceVisibility(
+    access,
+    authCtx.repositories.client,
+    installationRepo,
+    tenantId
+  );
+  const allLegacySecrets = await repo.findByUserId(access.sub, tenantId, true);
+  const legacySecrets = allLegacySecrets.filter((device) =>
+    isDeviceSecretVisible(device, visibility)
+  );
   const migratedInstallations = await samlDrAll(
     legacySecrets.map((device) => installationRepo.ensureForDeviceSecret(device))
   );
-  const currentInstallation = access.currentInstallationId
-    ? await installationRepo.findById(access.currentInstallationId, tenantId)
-    : undefined;
-  const visibility = {
-    trustGroupId: currentInstallation?.trust_group_id,
-    clientId: currentInstallation?.trust_group_id ? undefined : currentInstallation?.client_id,
-  };
   const canonicalInstallations = await installationRepo.findByUserId(access.sub, tenantId, {
     validOnly: true,
-    trustGroupId: visibility.trustGroupId,
-    clientId: visibility.clientId,
+    trustGroupId: visibility.unrestricted ? undefined : visibility.trustGroupId,
+    clientId: visibility.unrestricted || visibility.trustGroupId ? undefined : visibility.clientId,
   });
-  const installations = mergeInstallations([...canonicalInstallations, ...migratedInstallations]);
+  const installations = mergeInstallations([
+    ...canonicalInstallations,
+    ...migratedInstallations,
+  ]).filter((installation) => isInstallationVisible(installation, visibility));
   const appDisplayNames = await buildAppDisplayNameMap(authCtx.repositories.client, [
     ...installations.map((installation) => getInstallationInventoryClientId(installation, access)),
     ...legacySecrets.map((device) => getDeviceSecretInventoryClientId(device, access)),
@@ -578,7 +679,6 @@ export async function listMyDevicesHandler(c: Context<{ Bindings: Env }>): Promi
   const devices =
     installations.length > 0
       ? installations
-          .filter((installation) => isInstallationVisible(installation, visibility))
           .map((installation) => {
             const clientId = getInstallationInventoryClientId(installation, access);
             return toInstallationInventoryItem(
@@ -651,11 +751,18 @@ export async function updateMyDeviceHandler(c: Context<{ Bindings: Env }>): Prom
   const repositories = await accountDeviceRepositories(c, tenantId, access.sub);
   if (repositories instanceof Response) return repositories;
   const { repo, installationRepo } = repositories;
+  const { visibility } = await resolveDeviceVisibility(
+    access,
+    authCtx.repositories.client,
+    installationRepo,
+    tenantId
+  );
   const existingInstallation = await findOwnedInstallation(
     installationRepo,
     access.sub,
     tenantId,
-    deviceId
+    deviceId,
+    visibility
   );
   if (existingInstallation) {
     const updated =
@@ -682,7 +789,7 @@ export async function updateMyDeviceHandler(c: Context<{ Bindings: Env }>): Prom
     });
   }
 
-  const existing = await findOwnedDevice(repo, access.sub, deviceId);
+  const existing = await findOwnedDevice(repo, access.sub, deviceId, visibility);
   if (!existing) {
     return c.json({ error: 'not_found', error_description: 'Device was not found' }, 404);
   }
@@ -724,11 +831,18 @@ export async function deleteMyDeviceHandler(c: Context<{ Bindings: Env }>): Prom
   const repositories = await accountDeviceRepositories(c, tenantId, access.sub);
   if (repositories instanceof Response) return repositories;
   const { repo, installationRepo } = repositories;
+  const { visibility } = await resolveDeviceVisibility(
+    access,
+    authCtx.repositories.client,
+    installationRepo,
+    tenantId
+  );
   const existingInstallation = await findOwnedInstallation(
     installationRepo,
     access.sub,
     tenantId,
-    deviceId
+    deviceId,
+    visibility
   );
   if (existingInstallation) {
     const isCurrent =
@@ -764,7 +878,7 @@ export async function deleteMyDeviceHandler(c: Context<{ Bindings: Env }>): Prom
     });
   }
 
-  const existing = await findOwnedDevice(repo, access.sub, deviceId);
+  const existing = await findOwnedDevice(repo, access.sub, deviceId, visibility);
   if (!existing) {
     return c.json({ error: 'not_found', error_description: 'Device was not found' }, 404);
   }

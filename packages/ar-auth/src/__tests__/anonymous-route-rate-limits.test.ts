@@ -155,14 +155,28 @@ describe('limits on the anonymous entry points that create state', () => {
   });
 });
 
-describe('sign-in starts and ceremonies stay unlimited by these budgets', () => {
-  it('does not count the legacy passkey login options or the unauthenticated admin ceremonies', async () => {
+describe('sign-in starts and admin bootstrap rate limits', () => {
+  it('leaves legacy end-user passkey login options off these counters', async () => {
     const { env, counters } = createEnv();
 
     await post(env, '/api/auth/passkeys/login/options');
-    await post(env, '/api/admin/setup-token/verify');
-    await post(env, '/api/admin/auth/passkey/options');
 
     expect([...counters.keys()]).toEqual([]);
+  });
+
+  it.each([
+    ['/api/admin/auth/passkey/options', 'admin_passkey_auth', 10],
+    ['/api/admin/auth/passkey/verify', 'admin_passkey_auth', 10],
+    ['/api/admin/setup-token/verify', 'admin_setup_token', 10],
+    ['/api/admin/setup-token/passkey/options', 'admin_setup_token', 10],
+    ['/api/admin-init-setup/initialize', 'admin_init_setup', 10],
+  ] as const)('%s: enforces strict global atomic rate limit (%s)', async (path, cls, max) => {
+    const { env, counters } = createEnv();
+
+    const { allowed, response } = await allowedBeforeRefusal(env, path);
+
+    expect(allowed).toBe(max);
+    expect(response.headers.get('X-RateLimit-Limit')).toBe(String(max));
+    expect([...counters.keys()]).toEqual([`rate-limit:${cls}:192.0.2.10`]);
   });
 });

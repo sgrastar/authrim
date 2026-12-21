@@ -7,7 +7,7 @@ import type {
   StoreChallengeRequest,
 } from '@authrim/ar-lib-core';
 import { consumeStepUpReceipt, issueStepUpToken } from '@authrim/ar-lib-core';
-import { stepUpRouter } from '../routes/step-up';
+import { createStepUpRouter, stepUpRouter } from '../routes/step-up';
 
 class InMemoryChallengeStore {
   readonly challenges = new Map<string, Challenge>();
@@ -396,5 +396,136 @@ describe('/auth/step-up router', () => {
     expect(payload.error).toBe('resend_limit_exceeded');
     expect(payload.error_details?.code).toBe('resend_limit_exceeded');
     expect(payload.input_state?.retry_after_seconds).toBe(60);
+  });
+
+  it('rejects malformed action_id before idempotency persistence and requires same-origin verified session for reauth', async () => {
+    const { env } = createEnv();
+    const malformed = await createApp().request(
+      '/auth/step-up/actions/not_an_action_id/complete',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Idempotency-Key': 'malformed-action-key',
+        },
+        body: JSON.stringify({ method: 'reauth', input: {} }),
+      },
+      env
+    );
+    expect(malformed.status).toBe(400);
+    expect(await malformed.json()).toMatchObject({ error: 'invalid_request' });
+
+    const requirement = await issueStepUpToken(env, binding);
+    expect(requirement.acceptable_methods).toEqual({ methods: ['reauth', 'email_otp'] });
+
+    const start = await createApp().request(
+      '/auth/step-up/start',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ step_up_token: requirement.step_up_token }),
+      },
+      env
+    );
+    const { action_id } = await start.json<{ action_id: string }>();
+
+    // Missing Origin/Referer on reauth -> 403
+    const noOrigin = await createApp().request(
+      `/auth/step-up/actions/${action_id}/complete`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Idempotency-Key': 'reauth-no-origin',
+        },
+        body: JSON.stringify({ method: 'reauth', input: { confirmed: true } }),
+      },
+      env
+    );
+    expect(noOrigin.status).toBe(403);
+
+    // Same-origin but no authrim_session cookie -> 400 invalid_step_up_input (never completes on JSON alone)
+    const noSession = await createApp().request(
+      `http://localhost/auth/step-up/actions/${action_id}/complete`,
+      {
+        method: 'POST',
+        headers: {
+          Origin: 'http://localhost',
+          'Content-Type': 'application/json',
+          'Idempotency-Key': 'reauth-no-cookie',
+        },
+        body: JSON.stringify({ method: 'reauth', input: { confirmed: true } }),
+      },
+      env
+    );
+    expect(noSession.status).toBe(400);
+  });
+
+  it('invokes deliverOtp on email_otp start and resend and records verified_targets on the receipt', async () => {
+    const { env } = createEnv();
+    const delivered: Array<{ code: string; email?: string }> = [];
+    const app = new Hono<{ Bindings: Env }>();
+    app.use('*', async (c, next) => {
+      const context = c as unknown as { set: (key: string, value: unknown) => void };
+      context.set('tenantId', 'tenant-a');
+      context.set('tenantMetadataContext', {
+        tenantId: 'tenant-a',
+        coreDb: c.env.DB,
+        route: {},
+      });
+      await next();
+    });
+    app.route(
+      '/auth/step-up',
+      createStepUpRouter({
+        deliverOtp: () => async (otp) => {
+          delivered.push({ code: otp.code, email: otp.verificationTargets?.email });
+        },
+      })
+    );
+
+    const requirement = await issueStepUpToken(env, {
+      ...binding,
+      acceptableMethods: { methods: ['email_otp'] },
+      verificationTargets: { email: 'NewOwner@Example.com' },
+    });
+    const startRes = await app.request(
+      '/auth/step-up/start',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ step_up_token: requirement.step_up_token }),
+      },
+      env
+    );
+    expect(startRes.status).toBe(200);
+    expect(delivered).toHaveLength(1);
+    const firstDelivery = delivered[0] ?? { code: '', email: '' };
+    expect(firstDelivery.code).toMatch(/^\d{6}$/);
+    expect(firstDelivery.email).toBe('newowner@example.com');
+
+    const { action_id } = await startRes.json<{ action_id: string }>();
+    const completeRes = await app.request(
+      `/auth/step-up/actions/${action_id}/complete`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Idempotency-Key': 'otp-complete-1',
+        },
+        body: JSON.stringify({
+          method: 'email_otp',
+          input: { code: firstDelivery.code },
+        }),
+      },
+      env
+    );
+    expect(completeRes.status).toBe(200);
+    const { step_up_receipt } = await completeRes.json<{ step_up_receipt: string }>();
+    const consumed = await consumeStepUpReceipt(env, {
+      ...binding,
+      receipt: step_up_receipt,
+    });
+    expect(consumed.verified_targets).toEqual({ email: 'newowner@example.com' });
   });
 });

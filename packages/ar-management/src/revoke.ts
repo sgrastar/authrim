@@ -490,6 +490,22 @@ export async function batchRevokeHandler(c: Context<{ Bindings: Env }>) {
     return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_VALUE);
   }
 
+  // =========================================================================
+  // Client Authentication (before buffering/parsing JSON body)
+  // =========================================================================
+  // The credentials are in the Authorization header (the body is JSON), and checked as the single
+  // revocation checks them. A bearer token is not client authentication.
+  const authHeader = c.req.header('Authorization');
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_VALUE);
+  }
+  const auth = await authenticateTokenManagementClient(c, {
+    form: {},
+    endpointPath: '/revoke/batch',
+    allowPublicClient: false,
+  });
+  if (!auth.ok) return auth.response;
+
   // Parse JSON body
   let body: BatchRevokeRequest;
   try {
@@ -541,24 +557,8 @@ export async function batchRevokeHandler(c: Context<{ Bindings: Env }>) {
   }
 
   // A runtime with ports revokes through its stores (see batchRevokeWithPorts).
-  if (c.env.AUTH_RUNTIME_PORTS) return batchRevokeWithPorts(c, body.tokens);
+  if (c.env.AUTH_RUNTIME_PORTS) return batchRevokeWithPorts(c, body.tokens, auth.clientId);
 
-  // =========================================================================
-  // Client Authentication (same as single revoke)
-  // =========================================================================
-
-  // The credentials are in the Authorization header (the body is JSON), and checked as the single
-  // revocation checks them. A bearer token is not client authentication.
-  const authHeader = c.req.header('Authorization');
-  if (authHeader && authHeader.startsWith('Bearer ')) {
-    return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_VALUE);
-  }
-  const auth = await authenticateTokenManagementClient(c, {
-    form: {},
-    endpointPath: '/revoke/batch',
-    allowPublicClient: false,
-  });
-  if (!auth.ok) return auth.response;
   const client_id = auth.clientId;
   const clientMetadata = auth.client;
   const tenantId = getTenantIdFromContext(c);
@@ -1008,24 +1008,29 @@ async function revokeWithPorts(
  */
 async function batchRevokeWithPorts(
   c: Context<{ Bindings: Env }>,
-  items: BatchRevokeTokenItem[]
+  items: BatchRevokeTokenItem[],
+  authenticatedClientId?: string
 ): Promise<Response> {
   if (items.some((item) => item.token_type_hint === 'device_secret')) {
     return unsupportedTokenType(c);
   }
-  const auth = await authenticateTokenManagementClient(c, {
-    form: {},
-    endpointPath: '/revoke/batch',
-    allowPublicClient: false,
-  });
-  if (!auth.ok) return auth.response;
+  let clientId = authenticatedClientId;
+  if (!clientId) {
+    const auth = await authenticateTokenManagementClient(c, {
+      form: {},
+      endpointPath: '/revoke/batch',
+      allowPublicClient: false,
+    });
+    if (!auth.ok) return auth.response;
+    clientId = auth.clientId;
+  }
 
   const log = getLogger(c).module('REVOKE');
   const tenantId = getTenantIdFromContext(c);
   const issuerUrl = getRequestAwareIssuerUrl(c, tenantId);
   let accessLifetime: number;
   try {
-    accessLifetime = await accessTokenLifetime(c.env, tenantId, auth.clientId);
+    accessLifetime = await accessTokenLifetime(c.env, tenantId, clientId);
   } catch (error) {
     log.error('Token settings are unavailable', { action: 'batch_revoke' }, error as Error);
     return portStoreUnavailable(c, 'Token settings are unavailable');
@@ -1047,7 +1052,7 @@ async function batchRevokeWithPorts(
         return { token_hint: tokenHint, status: 'invalid' };
       }
       const jti = typeof payload.jti === 'string' ? payload.jti : '';
-      if (!jti || payload.client_id !== auth.clientId) {
+      if (!jti || payload.client_id !== clientId) {
         return { token_hint: tokenHint, status: 'invalid' };
       }
       const presented = await verifyPresentedToken(c, tenantId, issuerUrl, item.token);
@@ -1056,7 +1061,7 @@ async function batchRevokeWithPorts(
       try {
         const revoked = await revokePresentedToken(c.env, {
           tenantId,
-          clientId: auth.clientId,
+          clientId,
           jti,
           payload: presented.payload,
           hint: item.token_type_hint,
@@ -1083,7 +1088,7 @@ async function batchRevokeWithPorts(
   publishEvent(c, {
     type: TOKEN_EVENTS.BATCH_REVOKED,
     tenantId,
-    data: { clientId: auth.clientId, ...summary } satisfies BatchRevokeEventData,
+    data: { clientId, ...summary } satisfies BatchRevokeEventData,
   }).catch((err: unknown) => {
     log.error(
       'Failed to publish batch revocation event',
@@ -1093,7 +1098,7 @@ async function batchRevokeWithPorts(
   });
   log.info('Batch revocation completed', {
     action: 'batch_revoke',
-    clientId: auth.clientId,
+    clientId,
     ...summary,
   });
   const response: BatchRevokeResponse = { results, summary };

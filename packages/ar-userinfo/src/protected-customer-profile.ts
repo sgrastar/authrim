@@ -5,6 +5,7 @@ import {
   ACCESS_TOKEN_SUBJECT_ISSUER_CLAIM,
   buildRequestIssuerUrl,
   consumeStepUpReceipt,
+  CUSTOMER_PROFILE_WRITE_SCOPE,
   createDelegatedWriteEnvelopeErrorResponse,
   createAccountAuthContextFromHono,
   createDownstreamGrantProtectedResourceMiddleware,
@@ -37,6 +38,7 @@ import {
   type DownstreamGrantProtectedResourceProjector,
   type DownstreamGrantServiceAuthorizer,
   type ApprovalRedactionLevel,
+  type StepUpVerificationTargets,
   verifyToken,
   getClientCached,
   admitPresentedAccessToken,
@@ -50,6 +52,7 @@ import { getTenantIdFromContext } from '@authrim/ar-lib-core';
 
 export const USERINFO_CUSTOMER_PROFILE_RESOURCE_CLASS = 'customer_profile';
 export const USERINFO_CUSTOMER_PROFILE_DETAIL_CLASS = 'profile_export';
+export { CUSTOMER_PROFILE_WRITE_SCOPE };
 export const DEFAULT_USERINFO_PROTECTED_AUDIENCE =
   getProductProtectedResourceDefinition(USERINFO_CUSTOMER_PROFILE_RESOURCE_CLASS)
     ?.defaultAudience ?? 'svc://op-userinfo/customer-profile';
@@ -180,7 +183,8 @@ export interface ProtectedCustomerProfileRouteOptions {
     actor: DelegatedWriteActorContext;
     update: CustomerProfileUpdateInput;
     audit?: DelegatedWriteAudit;
-  }) => Promise<ProtectedCustomerProfileResource | null>;
+    verifiedTargets?: StepUpVerificationTargets;
+  }) => Promise<ProtectedCustomerProfileResource | Response | null>;
 }
 
 export interface DelegatedWriteActorContext {
@@ -528,10 +532,32 @@ export function createCustomerProfileDelegatedWriteOperation(
   };
 }
 
+function claimsHasAudience(aud: unknown, expectedAudience: string): boolean {
+  if (typeof aud === 'string') {
+    return aud === expectedAudience;
+  }
+  if (Array.isArray(aud)) {
+    return aud.some((item) => item === expectedAudience);
+  }
+  return false;
+}
+
+function claimsHasScope(scopeClaim: unknown, requiredScope: string): boolean {
+  if (typeof scopeClaim === 'string') {
+    return scopeClaim.split(/\s+/u).filter(Boolean).includes(requiredScope);
+  }
+  if (Array.isArray(scopeClaim)) {
+    return scopeClaim.some((item) => item === requiredScope);
+  }
+  return false;
+}
+
 async function validateDelegatedWriteActorFromContext(input: {
   c: Context<{ Bindings: Env }>;
+  audience?: string;
 }): Promise<DelegatedWriteActorContext | Response> {
-  const introspection = await introspectTokenFromContext(input.c);
+  const expectedAudience = resolveProtectedCustomerProfileAudience(input.c.env, input.audience);
+  const introspection = await introspectTokenFromContext(input.c, { audience: expectedAudience });
   if (!introspection.valid) {
     const error = introspection.error;
     const response = noStoreJson(
@@ -559,7 +585,11 @@ async function validateDelegatedWriteActorFromContext(input: {
       401
     );
   }
-  if (!tokenSubjectIsLocalAccountId(actorId, claims)) {
+  if (
+    !tokenSubjectIsLocalAccountId(actorId, claims) ||
+    !claimsHasAudience(claims.aud, expectedAudience) ||
+    !claimsHasScope(claims.scope, CUSTOMER_PROFILE_WRITE_SCOPE)
+  ) {
     return customerProfileWriteDenied();
   }
   return { actorId, claims };
@@ -629,7 +659,8 @@ async function updateProtectedCustomerProfileFromEnv(input: {
   tenantId: string;
   subjectUserId: string;
   update: CustomerProfileUpdateInput;
-}): Promise<ProtectedCustomerProfileResource | null> {
+  verifiedTargets?: StepUpVerificationTargets;
+}): Promise<ProtectedCustomerProfileResource | Response | null> {
   await resolveAccountDataContextFromHono(input.c, input.subjectUserId);
   // The account's own Core database, with its PII database: the account just resolved.
   const authCtx = createAccountAuthContextFromHono(input.c, input.tenantId);
@@ -713,16 +744,44 @@ async function updateProtectedCustomerProfileFromEnv(input: {
     return field === 'email' ? next !== previous.trim().toLowerCase() : next !== previous;
   };
 
+  const emailChanged = contactValueChanged('email');
+  const phoneChanged = contactValueChanged('phone_number');
+  const nextEmail = typeof sensitiveValues.email === 'string' ? sensitiveValues.email : null;
+  const nextPhone =
+    typeof sensitiveValues.phone_number === 'string' ? sensitiveValues.phone_number : null;
+
+  if (emailChanged && nextEmail !== null && input.verifiedTargets?.email !== nextEmail) {
+    return noStoreJson(
+      {
+        error: 'invalid_request',
+        code: 'contact_verification_required',
+        field: 'input.email',
+        error_description:
+          'Changing email requires ownership verification of the new email address.',
+      },
+      400
+    );
+  }
+  if (phoneChanged && nextPhone !== null && input.verifiedTargets?.phone_number !== nextPhone) {
+    return noStoreJson(
+      {
+        error: 'invalid_request',
+        code: 'contact_verification_required',
+        field: 'input.phone_number',
+        error_description:
+          'Changing phone_number requires ownership verification of the new phone number.',
+      },
+      400
+    );
+  }
+
   await runtimeUsers.syncUser({
     userId: input.subjectUserId,
     email: current.email,
     name: current.name,
     active: current.active === 1,
-    // A verification belongs to the value it was proven for: a changed (or removed) contact value
-    // starts unverified. The update carries no proof of ownership of a new value.
-    emailVerified: Boolean(current.email_verified) && !contactValueChanged('email'),
-    phoneNumberVerified:
-      Boolean(current.phone_number_verified) && !contactValueChanged('phone_number'),
+    emailVerified: emailChanged ? nextEmail !== null : Boolean(current.email_verified),
+    phoneNumberVerified: phoneChanged ? nextPhone !== null : Boolean(current.phone_number_verified),
     userType: current.account_type === 'admin' ? 'admin' : 'end_user',
     piiFields,
     sensitiveValues,
@@ -993,11 +1052,15 @@ export function createProtectedCustomerProfileRouter(
       return next();
     }
     const subjectUserId = c.req.param('userId');
-    const validator = options.validateDelegatedWriteActor ?? validateDelegatedWriteActorFromContext;
-    const actorResult = await validator({
-      c,
-      subjectUserId,
-    });
+    const actorResult = options.validateDelegatedWriteActor
+      ? await options.validateDelegatedWriteActor({
+          c,
+          subjectUserId,
+        })
+      : await validateDelegatedWriteActorFromContext({
+          c,
+          audience: options.audience,
+        });
     if (actorResult instanceof Response) {
       return actorResult;
     }
@@ -1041,7 +1104,7 @@ export function createProtectedCustomerProfileRouter(
       if (subjectRejection) {
         return subjectRejection;
       }
-      const body = await c.req.json().catch(() => null);
+      const body: unknown = await c.req.json<unknown>().catch(() => null);
       let envelope;
       try {
         envelope = parseDelegatedWriteEnvelope(body);
@@ -1066,6 +1129,32 @@ export function createProtectedCustomerProfileRouter(
         })
       );
       const tenantId = getTenantIdFromContext(c);
+      const targetEmail =
+        typeof update.email === 'string' && update.email.trim().length > 0
+          ? update.email.trim().toLowerCase()
+          : undefined;
+      const targetPhone =
+        typeof update.phone_number === 'string' && update.phone_number.trim().length > 0
+          ? update.phone_number.trim()
+          : undefined;
+      const verificationTargets: StepUpVerificationTargets | undefined =
+        targetEmail || targetPhone
+          ? {
+              ...(targetEmail ? { email: targetEmail } : {}),
+              ...(targetPhone ? { phone_number: targetPhone } : {}),
+            }
+          : undefined;
+      const acceptableMethods = {
+        methods:
+          targetEmail && targetPhone
+            ? ['email_otp', 'sms_otp', 'reauth']
+            : targetEmail
+              ? ['email_otp', 'reauth']
+              : targetPhone
+                ? ['sms_otp', 'reauth']
+                : ['reauth', 'email_otp'],
+      };
+
       const receipt = c.req.header('Authrim-Step-Up-Receipt');
       if (!receipt) {
         const stepUp = await issueStepUpToken(c.env, {
@@ -1074,6 +1163,8 @@ export function createProtectedCustomerProfileRouter(
           subjectId: subjectUserId,
           operationHash,
           ...(idempotencyKey ? { idempotencyKey } : {}),
+          acceptableMethods,
+          ...(verificationTargets ? { verificationTargets } : {}),
         });
         // Nothing was written: the client completes step-up and retries with this
         // Idempotency-Key, so the idempotency middleware must not replay this response to it.
@@ -1089,8 +1180,9 @@ export function createProtectedCustomerProfileRouter(
         );
       }
 
+      let consumedReceipt;
       try {
-        await consumeStepUpReceipt(c.env, {
+        consumedReceipt = await consumeStepUpReceipt(c.env, {
           tenantId,
           actorId: actor.actorId,
           subjectId: subjectUserId,
@@ -1114,6 +1206,19 @@ export function createProtectedCustomerProfileRouter(
         );
       }
 
+      if (consumedReceipt?.method === 'portal_confirm') {
+        markIdempotentResponseRetryable(c);
+        return createStepUpErrorResponse(
+          {
+            error: 'step_up_required',
+            error_description:
+              'Self-asserted portal confirmation is not accepted for customer profile updates.',
+            code: 'step_up_required',
+          },
+          403
+        );
+      }
+
       const updater = options.updateProfile ?? updateProtectedCustomerProfileFromEnv;
       const updated = await updater({
         c,
@@ -1122,7 +1227,11 @@ export function createProtectedCustomerProfileRouter(
         actor,
         update,
         audit: envelope.audit,
+        verifiedTargets: consumedReceipt?.verified_targets,
       });
+      if (updated instanceof Response) {
+        return updated;
+      }
       if (!updated) {
         return noStoreJson(
           {

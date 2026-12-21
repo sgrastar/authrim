@@ -601,7 +601,10 @@ describe('apiProxy', () => {
 		const event = {
 			url: new URL('https://mt-ar-admin-ui.pages.dev/api/admin/stats'),
 			request: new Request('https://mt-ar-admin-ui.pages.dev/api/admin/stats', {
-				method: 'GET'
+				method: 'GET',
+				headers: {
+					Cookie: 'authrim_admin_session=session-123'
+				}
 			}),
 			platform: {
 				env: {
@@ -633,7 +636,10 @@ describe('apiProxy', () => {
 		const event = {
 			url: new URL('https://mt-ar-admin-ui.pages.dev/api/admin/stats'),
 			request: new Request('https://mt-ar-admin-ui.pages.dev/api/admin/stats', {
-				method: 'GET'
+				method: 'GET',
+				headers: {
+					Cookie: 'authrim_admin_session=session-123'
+				}
 			}),
 			platform: {
 				env: {
@@ -719,6 +725,7 @@ describe('apiProxy', () => {
 		const tokenRequest = fetch.mock.calls[0][0] as Request;
 		expect(tokenRequest.url).toBe('https://api.authrim.example/token');
 		expect(tokenRequest.headers.get('X-Tenant-Id')).toBe('first');
+		expect(tokenRequest.headers.get('X-Forwarded-For')).toBe('203.0.113.10');
 		const tokenBody = new URLSearchParams(await tokenRequest.clone().text());
 		expect(tokenBody.get('grant_type')).toBe('client_credentials');
 		expect(tokenBody.get('client_id')).toBe('admin-ui-bff');
@@ -1059,6 +1066,7 @@ describe('apiProxy', () => {
 				headers: {
 					Origin: 'https://mt-ar-admin-ui.pages.dev',
 					Referer: 'https://mt-ar-admin-ui.pages.dev/api/admin/settings',
+					Cookie: 'authrim_admin_session=session-123',
 					'Content-Type': 'application/json'
 				},
 				body: '{}'
@@ -1188,7 +1196,10 @@ describe('apiProxy', () => {
 		const event = {
 			url: new URL('https://mt-ar-admin-ui.pages.dev/api/admin/stats'),
 			request: new Request('https://mt-ar-admin-ui.pages.dev/api/admin/stats', {
-				method: 'GET'
+				method: 'GET',
+				headers: {
+					Cookie: 'authrim_admin_session=session-123'
+				}
 			}),
 			platform: {
 				env: {
@@ -1240,6 +1251,7 @@ describe('apiProxy', () => {
 			request: new Request('https://mt-ar-admin-ui.pages.dev/api/admin/stats?range=24h', {
 				method: 'GET',
 				headers: {
+					Cookie: 'authrim_admin_session=session-123',
 					'X-Request-Id': 'req-admin-1',
 					'X-Tenant-Id': 'first'
 				}
@@ -1262,6 +1274,8 @@ describe('apiProxy', () => {
 		expect(await response.text()).toBe('proxied');
 		expect(tokenRequest.url).toBe('https://api.authrim.example/token');
 		expect(tokenRequest.headers.get('X-Tenant-Id')).toBe('first');
+		expect(tokenRequest.headers.get('CF-Connecting-IP')).toBe('203.0.113.10');
+		expect(tokenRequest.headers.get('X-Forwarded-For')).toBe('203.0.113.10');
 		expect(proxiedRequest.url).toBe('https://api.authrim.example/api/admin/stats?range=24h');
 		expect(proxiedRequest.headers.get('X-Request-Id')).toBe('req-admin-1');
 		expect(proxiedRequest.headers.get('X-Tenant-Id')).toBe('first');
@@ -1283,7 +1297,10 @@ describe('apiProxy', () => {
 		const event = {
 			url: new URL('https://mt-ar-admin-ui.pages.dev/api/admin/stats'),
 			request: new Request('https://mt-ar-admin-ui.pages.dev/api/admin/stats', {
-				method: 'GET'
+				method: 'GET',
+				headers: {
+					Cookie: 'authrim_admin_session=session-123'
+				}
 			}),
 			platform: {
 				env: {
@@ -1338,6 +1355,37 @@ describe('apiProxy', () => {
 		const response = await apiProxy({ event, resolve });
 
 		expect(response.status).toBe(413);
+		expect(fetch).not.toHaveBeenCalled();
+		expect(resolve).not.toHaveBeenCalled();
+	});
+
+	it('refuses unauthenticated protected Admin API requests before fetching a BFF token', async () => {
+		vi.spyOn(console, 'warn').mockImplementation(() => {});
+		const bffEnv = await createBffEnv();
+		const fetch = vi.fn();
+		const resolve = vi.fn(async () => new Response('resolved'));
+		const event = {
+			url: new URL('https://mt-ar-admin-ui.pages.dev/api/admin/me/session'),
+			request: new Request('https://mt-ar-admin-ui.pages.dev/api/admin/me/session', {
+				method: 'GET',
+				headers: {
+					'X-Tenant-Id': 'unauthenticated-tenant-spam'
+				}
+			}),
+			platform: {
+				env: {
+					AR_ROUTER: { fetch },
+					PUBLIC_AUTHRIM_ISSUER: 'https://api.authrim.example',
+					...bffEnv
+				}
+			},
+			getClientAddress: () => '203.0.113.10'
+		} as unknown as Parameters<typeof apiProxy>[0]['event'];
+
+		const response = await apiProxy({ event, resolve });
+
+		expect(response.status).toBe(401);
+		expect(await response.json()).toMatchObject({ error: 'unauthorized' });
 		expect(fetch).not.toHaveBeenCalled();
 		expect(resolve).not.toHaveBeenCalled();
 	});

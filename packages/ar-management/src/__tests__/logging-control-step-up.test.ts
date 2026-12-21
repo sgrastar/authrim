@@ -920,8 +920,15 @@ describe('notification delivery routes', () => {
   beforeEach(() => {
     routeQueryOne([
       [
-        'SELECT provider_config FROM admin_destinations',
-        { provider_config: JSON.stringify({ url: 'https://hooks.example.test/x' }) },
+        'FROM admin_destinations',
+        {
+          scope_type: 'platform',
+          scope_id: 'global',
+          lifecycle_status: 'active',
+          provider: 'http',
+          provider_config: JSON.stringify({ url: 'https://hooks.example.test/x' }),
+          allowed_tenant_ids: null,
+        },
       ],
     ]);
   });

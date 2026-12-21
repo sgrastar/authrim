@@ -233,6 +233,16 @@ function authorizedCaller(props: ControlRpcProps): ControlRpcProps & { caller: '
   return props as ControlRpcProps & { caller: 'ar-management' };
 }
 
+/** SAML Admin routes read release rollout status to enforce the same mutation fence as Management. */
+function authorizedRolloutStatusCaller(
+  props: ControlRpcProps
+): ControlRpcProps & { caller: 'ar-management' | 'ar-saml' } {
+  if ((props?.caller !== 'ar-management' && props?.caller !== 'ar-saml') || !validRpcProps(props)) {
+    throw new Error('control_rpc_caller_unauthorized');
+  }
+  return props as ControlRpcProps & { caller: 'ar-management' | 'ar-saml' };
+}
+
 /** The log writer needs tenant admission, not Control's administrative RPCs. */
 function authorizedTenantMutationCaller(props: ControlRpcProps): ControlRpcProps {
   if (
@@ -1941,7 +1951,7 @@ export default class ControlWorker extends WorkerEntrypoint<ControlEnv, ControlR
 
   getReleaseMigrationRolloutStatus() {
     return rpcResult(async () => {
-      const caller = authorizedCaller(this.ctx.props);
+      const caller = authorizedRolloutStatusCaller(this.ctx.props);
       const result = await new D1ControlRepository(
         this.env.CONTROL_DB
       ).getReleaseMigrationRolloutStatus(caller.environmentId);

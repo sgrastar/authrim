@@ -212,7 +212,7 @@ describe('the policy router', () => {
 
 describe('RP service-definition permissions', () => {
   it.each([
-    ['GET', 200, 200, 200, 200],
+    ['GET', 200, 200, 403, 200],
     ['PUT', 200, 200, 403, 403],
   ] as const)('%s requires both client and settings permissions', async (method, ...expected) => {
     const app = newApp();

@@ -52,6 +52,7 @@ import {
   adminAuthMiddleware,
   adminWriteRateLimitMiddleware,
   adminApiReadOnlyMiddleware,
+  releaseRolloutMutationFenceMiddleware,
   rateLimitMiddleware,
   getRateLimitProfileAsync,
   requestContextMiddleware,
@@ -258,6 +259,7 @@ app.get('/saml/sp/slo', handleSPSLO);
 // read. Ordinary deployments pass straight through.
 app.use('/api/admin/*', adminApiReadOnlyMiddleware());
 app.use('/api/admin/*', adminAuthMiddleware({ plane: 'tenant' }));
+app.use('/api/admin/*', releaseRolloutMutationFenceMiddleware());
 // The same Admin API write limit (rate_limit.admin_write, per authenticated principal and tenant)
 // ar-management applies: ar-router sends these routes here directly. Same class, same counter.
 app.use('/api/admin/*', adminWriteRateLimitMiddleware());
@@ -315,6 +317,27 @@ app.delete('/api/admin/saml-attribute-presets/:id', handleDeleteAttributePreset)
  * Preview Metadata
  */
 app.post('/api/admin/saml-metadata/preview', handlePreviewMetadata);
+
+function samlAggregateReadRateLimit(endpoint: string, endpointClass: string) {
+  return async (c: Context<{ Bindings: Env }>, next: Next) => {
+    if (c.req.method !== 'GET') return next();
+    const profile = await getRateLimitProfileAsync(c.env, 'moderate');
+    return rateLimitMiddleware({
+      ...profile,
+      endpoints: [endpoint],
+      endpointClass,
+    })(c, next);
+  };
+}
+
+app.use(
+  '/api/admin/saml-metadata/previews/*',
+  samlAggregateReadRateLimit('/api/admin/saml-metadata/previews', 'saml_aggregate_preview_read')
+);
+app.use(
+  '/api/admin/saml-metadata/batches/*',
+  samlAggregateReadRateLimit('/api/admin/saml-metadata/batches', 'saml_aggregate_batch_read')
+);
 
 app.get(
   '/api/admin/saml-metadata/previews/:previewId/entities',

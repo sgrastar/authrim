@@ -229,6 +229,15 @@ describe('Dynamic Client Registration Handler', () => {
       });
       expect(res.status).toBe(201);
     });
+
+    it('rejects privileged customer_profile:write scope in open dynamic client registration', async () => {
+      const res = await register({
+        redirect_uris: ['https://a.example/cb'],
+        scope: 'openid profile customer_profile:write',
+      });
+      expect(res.status).toBe(400);
+      expect(await res.json()).toMatchObject({ error: 'invalid_client_metadata' });
+    });
   });
 
   describe('Successful Registration', () => {
@@ -393,6 +402,9 @@ describe('Dynamic Client Registration Handler', () => {
       expect(stored[55]).toBeNull();
       expect(stored[65]).toBe('restricted_dcr');
       expect(stored[66]).toEqual(expect.any(Number));
+      // Provisional unauthenticated TTL is 15 minutes (<= 16 minutes from now), not 30 days.
+      expect(Number(stored[66]) - Date.now()).toBeLessThanOrEqual(16 * 60 * 1000);
+      expect(Number(stored[66]) - Date.now()).toBeGreaterThan(10 * 60 * 1000);
       expect(stored[67]).toBeNull();
       expect(stored[68]).toBe(0);
       expect(stored[69]).toBe('default');

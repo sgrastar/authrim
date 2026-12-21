@@ -26,6 +26,23 @@ export function isMappingSetSavePath(path: string): boolean {
  */
 export const PUBLIC_ASSET_UPLOAD_BODY_MAX_BYTES = 5 * 1024 * 1024 + 64 * 1024;
 
+export function publicBodyLimitMiddleware(
+  maxSize = 100 * 1024,
+  maxSizeLabel = '100KB'
+): MiddlewareHandler<{ Bindings: Env }> {
+  return bodyLimit({
+    maxSize,
+    onError: (ctx) =>
+      ctx.json(
+        {
+          error: 'payload_too_large',
+          message: `Request body exceeds maximum allowed size (${maxSizeLabel})`,
+        },
+        413
+      ),
+  });
+}
+
 export function adminBodyLimitMiddleware(
   userImportMaxUploadBytes: number
 ): MiddlewareHandler<{ Bindings: Env }> {

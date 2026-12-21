@@ -233,19 +233,23 @@ paths:
     get:
       tags:
         - Devices
-      summary: List current user's remembered devices.
+      summary: List current user's remembered devices for the calling client or application group.
       security:
-        - sessionCookie: []
+        - bearerAccessToken: []
       responses:
         '200':
           $ref: '#/components/responses/Json'
+        '401':
+          $ref: '#/components/responses/OAuthError'
+        '403':
+          $ref: '#/components/responses/OAuthError'
   /me/devices/{id}:
     patch:
       tags:
         - Devices
-      summary: Update current user's remembered device metadata.
+      summary: Update current user's remembered device metadata within the calling client or application group.
       security:
-        - sessionCookie: []
+        - bearerAccessToken: []
       parameters:
         - $ref: '#/components/parameters/Id'
       requestBody:
@@ -253,17 +257,29 @@ paths:
       responses:
         '200':
           $ref: '#/components/responses/MyDevice'
+        '401':
+          $ref: '#/components/responses/OAuthError'
+        '403':
+          $ref: '#/components/responses/OAuthError'
+        '404':
+          $ref: '#/components/responses/OAuthError'
     delete:
       tags:
         - Devices
-      summary: Delete a remembered device for the current user.
+      summary: Delete a remembered device for the current user within the calling client or application group.
       security:
-        - sessionCookie: []
+        - bearerAccessToken: []
       parameters:
         - $ref: '#/components/parameters/Id'
       responses:
         '200':
           $ref: '#/components/responses/Json'
+        '401':
+          $ref: '#/components/responses/OAuthError'
+        '403':
+          $ref: '#/components/responses/OAuthError'
+        '404':
+          $ref: '#/components/responses/OAuthError'
   /clients/{client_id}/config:
     get:
       tags:
@@ -298,6 +314,11 @@ components:
       type: http
       scheme: bearer
       description: OAuth client authentication represented as bearer where applicable.
+    bearerAccessToken:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: End-user OAuth access token scoped to the calling client or application trust group.
     sessionCookie:
       type: apiKey
       in: cookie

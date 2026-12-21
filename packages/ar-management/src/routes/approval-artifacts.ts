@@ -1288,6 +1288,7 @@ approvalArtifactsRouter.post('/:artifactId/complete', async (c) => {
           },
           metadata: {
             completion_source: 'approval_artifact',
+            approver_verified: verifiedAssertion !== null,
             completion_assertion: verifiedAssertion,
           },
         },

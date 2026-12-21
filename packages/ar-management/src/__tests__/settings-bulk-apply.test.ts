@@ -1785,7 +1785,20 @@ describe('the existing tenant PATCH', () => {
 describe('the size of an answer', () => {
   /** String settings of the login UI: they exist, and the bulk apply does not give them. */
   const longKeys = Object.values(ALL_CATEGORY_META['login-ui'].settings)
-    .filter((meta) => meta.type === 'string')
+    .filter(
+      (meta) =>
+        meta.type === 'string' &&
+        meta.visibility !== 'internal' &&
+        !meta.key.endsWith('_color') &&
+        ![
+          'login-ui.dark_colors',
+          'login-ui.supported_locales',
+          'login-ui.custom_css',
+          'login-ui.custom_themes',
+          'login-ui.account_pages',
+          'login-ui.lite_logo',
+        ].includes(meta.key)
+    )
     .map((meta) => meta.key)
     .slice(0, 15);
   const big = (n: number) => 'x'.repeat(n);
@@ -2212,21 +2225,21 @@ describe('an answer is never bigger than its estimate', () => {
 
   it('does not refuse the largest request that is in order: 25 tenants and 20 settings of 254 characters', async () => {
     const t = await setup();
-    const colors = [
-      'background_color',
-      'accent_color',
-      'title_color',
-      'text_color',
-      'copy_color',
-      'login_panel_background_color',
-      'login_panel_background_gradient_color',
+    const textFields = [
+      'brand_name',
+      'header_name',
+      'brand_panel_title',
+      'brand_panel_text',
+      'header_text',
+      'footer_text',
+      'logo_url',
     ].map((name) => `login-ui.${name}`);
     const long = '#' + 'a'.repeat(253);
     const changes = [
       {
         category: 'login-ui',
         set: {
-          ...Object.fromEntries(colors.map((key) => [key, long])),
+          ...Object.fromEntries(textFields.map((key) => [key, long])),
           'login-ui.supported_locales': 'en,ja',
           'login-ui.header_enabled': true,
           'login-ui.footer_enabled': true,

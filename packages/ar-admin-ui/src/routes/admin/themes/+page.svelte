@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { accentTextColor, normalizeAccentColor } from '#lib/utils/accent-color.js';
+	import { isSafeLegacyLoginUIColor } from '@authrim/ar-lib-core/utils/login-ui-theme-colors';
 	import { onDestroy, onMount } from 'svelte';
 	import {
 		scopedSettingsAPI,
@@ -506,8 +507,17 @@
 			'comfortable'
 		)
 	);
+	function readSafePreviewColor(raw: string, fallback = ''): string {
+		const trimmed = raw.trim();
+		if (!trimmed) return fallback;
+		return isSafeLegacyLoginUIColor(trimmed) ? trimmed : fallback;
+	}
+
 	let previewBackgroundColor = $derived(
-		getStringSetting('login-ui.background_color', previewTemplate.backgroundColor)
+		readSafePreviewColor(
+			getStringSetting('login-ui.background_color', previewTemplate.backgroundColor),
+			previewTemplate.backgroundColor
+		)
 	);
 	// As the login pages apply it: opaque, or not at all (accent-color.ts).
 	let previewAccentColor = $derived(
@@ -519,9 +529,15 @@
 	let accentNotApplied = $derived(
 		Boolean(getStringSetting('login-ui.accent_color', '')) && !previewAccentColor
 	);
-	let previewTitleColor = $derived(getStringSetting('login-ui.title_color', ''));
-	let previewTextColor = $derived(getStringSetting('login-ui.text_color', ''));
-	let previewCopyColor = $derived(getStringSetting('login-ui.copy_color', ''));
+	let previewTitleColor = $derived(
+		readSafePreviewColor(getStringSetting('login-ui.title_color', ''))
+	);
+	let previewTextColor = $derived(
+		readSafePreviewColor(getStringSetting('login-ui.text_color', ''))
+	);
+	let previewCopyColor = $derived(
+		readSafePreviewColor(getStringSetting('login-ui.copy_color', ''))
+	);
 	let previewBrandPanelTitle = $derived(
 		getLocalizedThemeText(
 			textEditorLocale,
@@ -607,10 +623,10 @@
 		)
 	);
 	let previewLoginPanelBackgroundColor = $derived(
-		getStringSetting('login-ui.login_panel_background_color', '')
+		readSafePreviewColor(getStringSetting('login-ui.login_panel_background_color', ''))
 	);
 	let previewLoginPanelBackgroundGradientColor = $derived(
-		getStringSetting('login-ui.login_panel_background_gradient_color', '')
+		readSafePreviewColor(getStringSetting('login-ui.login_panel_background_gradient_color', ''))
 	);
 	let previewLoginPanelBackgroundOpacity = $derived(
 		getThemeNumberSetting('login-ui.login_panel_background_opacity', 70)
@@ -639,31 +655,12 @@
 			previewTemplate.brandAlign ?? 'left'
 		)
 	);
-	let previewStyle = $derived(
-		[
-			previewBackgroundColor ? `--preview-background-color:${previewBackgroundColor}` : '',
-			previewAccentColor ? `--preview-primary:${previewAccentColor}` : '',
-			previewAccentText ? `--preview-primary-text:${previewAccentText}` : '',
-			previewTitleColor ? `--preview-title-color:${previewTitleColor}` : '',
-			previewTextColor ? `--preview-text-color:${previewTextColor}` : '',
-			previewCopyColor ? `--preview-copy-color:${previewCopyColor}` : '',
-			backgroundImageUrl
-				? `--preview-background-image:url("${escapeCssUrl(backgroundImageUrl)}")`
-				: '',
-			loginPanelBackgroundImageUrl
-				? `--preview-login-panel-background-image:url("${escapeCssUrl(loginPanelBackgroundImageUrl)}")`
-				: '',
-			previewLoginPanelBackgroundColor
-				? `--preview-login-panel-background-fill:${
-						previewLoginPanelBackgroundGradientColor
-							? `linear-gradient(135deg, ${previewLoginPanelBackgroundColor}, ${previewLoginPanelBackgroundGradientColor})`
-							: previewLoginPanelBackgroundColor
-					}`
-				: '',
-			`--preview-login-panel-background-opacity:${Math.min(100, Math.max(0, previewLoginPanelBackgroundOpacity)) / 100}`
-		]
-			.filter(Boolean)
-			.join(';')
+	let previewLoginPanelFill = $derived(
+		previewLoginPanelBackgroundColor
+			? previewLoginPanelBackgroundGradientColor
+				? `linear-gradient(135deg, ${previewLoginPanelBackgroundColor}, ${previewLoginPanelBackgroundGradientColor})`
+				: previewLoginPanelBackgroundColor
+			: ''
 	);
 	onMount(async () => {
 		await settingsContext.initialize();
@@ -983,7 +980,10 @@
 	function themeSwatch(theme: CustomTheme): string[] {
 		const swatch = [...baseOptionOf(theme).swatch];
 		const bg = theme.values['login-ui.background_color'];
-		if (typeof bg === 'string' && bg.trim()) swatch[0] = bg;
+		if (typeof bg === 'string') {
+			const safeBg = readSafePreviewColor(bg);
+			if (safeBg) swatch[0] = safeBg;
+		}
 		return swatch;
 	}
 
@@ -1647,7 +1647,7 @@
 									<label class="custom-theme-selection" for={publishRadioId}>
 										<span class="custom-theme-swatch" aria-hidden="true">
 											{#each themeSwatch(theme) as color, index (index)}
-												<span style={`background: ${color};`}></span>
+												<span style:background={readSafePreviewColor(color) || undefined}></span>
 											{/each}
 										</span>
 										<span class="custom-theme-summary">
@@ -1716,7 +1716,7 @@
 							>
 								<span class="theme-template-preview">
 									{#each option.swatch as color (color)}
-										<span style={`background: ${color};`}></span>
+										<span style:background={readSafePreviewColor(color) || undefined}></span>
 									{/each}
 								</span>
 								<span class="theme-card-head">
@@ -1905,7 +1905,22 @@
 										data-lpignore="true"
 										data-bwignore="true"
 										data-form-type="other"
-										style={previewStyle}
+										style:--preview-background-color={previewBackgroundColor || undefined}
+										style:--preview-primary={previewAccentColor || undefined}
+										style:--preview-primary-text={previewAccentText || undefined}
+										style:--preview-title-color={previewTitleColor || undefined}
+										style:--preview-text-color={previewTextColor || undefined}
+										style:--preview-copy-color={previewCopyColor || undefined}
+										style:--preview-background-image={backgroundImageUrl
+											? `url("${escapeCssUrl(backgroundImageUrl)}")`
+											: undefined}
+										style:--preview-login-panel-background-image={loginPanelBackgroundImageUrl
+											? `url("${escapeCssUrl(loginPanelBackgroundImageUrl)}")`
+											: undefined}
+										style:--preview-login-panel-background-fill={previewLoginPanelFill || undefined}
+										style:--preview-login-panel-background-opacity={String(
+											Math.min(100, Math.max(0, previewLoginPanelBackgroundOpacity)) / 100
+										)}
 									>
 										<div class="preview-main">
 											{#if previewPageLayout === 'split_panel' && previewBrandContentMode !== 'none'}

@@ -1118,7 +1118,7 @@ adminApprovalsRouter.post('/:requestId/grants/:grantId/revoke', async (c) => {
 });
 
 adminApprovalsRouter.post('/:requestId/steps/:approvalId/artifacts', async (c) => {
-  if (!hasPermission(c as AdminContext, ADMIN_PERMISSIONS.APPROVALS_WRITE)) {
+  if (!hasPermission(c as AdminContext, ADMIN_PERMISSIONS.APPROVALS_APPROVE)) {
     return createErrorResponse(c, AR_ERROR_CODES.ADMIN_INSUFFICIENT_PERMISSIONS);
   }
 
@@ -1158,18 +1158,22 @@ adminApprovalsRouter.post('/:requestId/steps/:approvalId/artifacts', async (c) =
       );
     }
     // The artifact is handed to the approver, so it is issued only to a signed-in admin who did not
-    // file the request: never to a machine credential, which may name any requester.
+    // file the request and (when the step names an admin approver) matches that approver: never to
+    // a machine credential or another operator who could use the link to deny that approver's step.
     const issuer = c.get('adminAuth');
     if (
       !issuer?.userId ||
       issuer.authMethod !== 'session' ||
-      issuer.userId === request.requester_subject_id
+      issuer.userId === request.requester_subject_id ||
+      (approval.subject_type === 'admin_user' &&
+        Boolean(approval.subject_id) &&
+        approval.subject_id !== issuer.userId)
     ) {
       return c.json(
         {
           error: 'approval_artifact_issuer_not_allowed',
           error_description:
-            'A completion artifact is issued only to a signed-in admin other than the requester.',
+            'A completion artifact is issued only to the eligible signed-in admin approver other than the requester.',
         },
         403
       );

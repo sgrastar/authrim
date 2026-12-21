@@ -167,6 +167,8 @@ describe('handleListAggregatePreviewEntities', () => {
 
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual(result);
+    expect(s.env.SAML_AGGREGATE_METADATA_STORE.idFromName).toHaveBeenCalledWith('tenant:tenant-a');
+    expect(new URLSearchParams(s.calls[0]?.search).get('summary')).toBe('1');
     const forwarded = new URLSearchParams(s.calls[1]?.search);
     expect(forwarded.get('query')).toBe('uni');
     expect(forwarded.getAll('keyword')).toEqual(['eduGAIN', 'sp']);

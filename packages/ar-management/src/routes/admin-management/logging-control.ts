@@ -4859,6 +4859,91 @@ async function readNotificationDeliveryRouteBody(c: AdminContext): Promise<
   };
 }
 
+function notificationDestinationError(input: {
+  destination: Pick<
+    AdminDestinationRow,
+    'scope_type' | 'scope_id' | 'lifecycle_status' | 'provider' | 'allowed_tenant_ids'
+  >;
+  routeScopeType: string;
+  targetTenantId: string | null;
+}): ReturnType<typeof fieldError> | null {
+  const { destination, routeScopeType, targetTenantId } = input;
+  if (destination.lifecycle_status !== 'active') {
+    return fieldError('destination_id', 'destination_inactive', 'Destination is not active.');
+  }
+  if (destination.provider !== 'http') {
+    return fieldError(
+      'destination_id',
+      'invalid_destination_provider',
+      'Notification delivery requires an HTTP destination.'
+    );
+  }
+  if (routeScopeType === 'platform') {
+    if (destination.scope_type === 'tenant') {
+      return fieldError(
+        'destination_id',
+        'tenant_destination_for_platform_policy',
+        'Tenant-scoped destinations cannot be used for platform defaults.'
+      );
+    }
+    if (destination.scope_type !== 'platform' && destination.scope_type !== 'shared') {
+      return fieldError(
+        'destination_id',
+        'tenant_not_allowed',
+        'Destination is not eligible for platform notifications.'
+      );
+    }
+    if (
+      targetTenantId &&
+      !destinationMatchesAllowlists(destination, {
+        tenantId: targetTenantId,
+        logType: null,
+        plane: null,
+      })
+    ) {
+      return fieldError(
+        'destination_id',
+        'tenant_not_allowed',
+        'Destination is not assigned to tenant.'
+      );
+    }
+    return null;
+  }
+
+  if (destination.scope_type === 'tenant') {
+    if (!targetTenantId || destination.scope_id !== targetTenantId) {
+      return fieldError(
+        'destination_id',
+        'tenant_not_allowed',
+        'Destination is not assigned to tenant.'
+      );
+    }
+    return null;
+  }
+  if (destination.scope_type !== 'platform' && destination.scope_type !== 'shared') {
+    return fieldError(
+      'destination_id',
+      'tenant_not_allowed',
+      'Destination is not assigned to tenant.'
+    );
+  }
+  if (
+    targetTenantId &&
+    !destinationMatchesAllowlists(destination, {
+      tenantId: targetTenantId,
+      logType: null,
+      plane: null,
+    })
+  ) {
+    return fieldError(
+      'destination_id',
+      'tenant_not_allowed',
+      'Destination is not assigned to tenant.'
+    );
+  }
+  return null;
+}
+
 async function deliverNotificationViaRoute(
   c: AdminContext,
   input: {
@@ -4891,9 +4976,20 @@ async function deliverNotificationViaRoute(
     if (!destination || destination.lifecycle_status !== 'active') {
       throw new Error('notification_destination_unavailable');
     }
+    if (destination.provider !== 'http') {
+      throw new Error('notification_provider_requires_http_destination');
+    }
+    const scopeError = notificationDestinationError({
+      destination,
+      routeScopeType: input.route.scope_type,
+      targetTenantId: input.event.tenant_id,
+    });
+    if (scopeError) {
+      throw new Error(`notification_destination_${scopeError.code}`);
+    }
     const config = parseDestinationProviderConfig(destination.provider_config);
     const url = parseOptionalString(config.url);
-    if (destination.provider !== 'http' || !url) {
+    if (!url) {
       throw new Error('notification_provider_requires_http_destination');
     }
     const validation = validateUrlForSSRF(url);
@@ -10231,13 +10327,46 @@ notificationsRouter.post('/delivery-routes', async (c) => {
     const value = parsed.value;
     // Delivery goes to the route's destination whatever the provider label says (an email route
     // has no address of its own), so every provider is gated: the route decides where internal
-    // notifications are sent.
-    const routeDestination = value.destinationId
-      ? await adapter.queryOne<{ provider_config: string }>(
-          'SELECT provider_config FROM admin_destinations WHERE id = ? AND deleted_at IS NULL',
-          [value.destinationId]
-        )
-      : null;
+    // notifications are sent. Validate destination existence, active HTTP status, and scope/tenant
+    // allowlists before touching step-up or writing the route.
+    let routeDestination: Pick<
+      AdminDestinationRow,
+      | 'scope_type'
+      | 'scope_id'
+      | 'lifecycle_status'
+      | 'provider'
+      | 'provider_config'
+      | 'allowed_tenant_ids'
+    > | null = null;
+    if (value.destinationId) {
+      routeDestination = await adapter.queryOne<
+        Pick<
+          AdminDestinationRow,
+          | 'scope_type'
+          | 'scope_id'
+          | 'lifecycle_status'
+          | 'provider'
+          | 'provider_config'
+          | 'allowed_tenant_ids'
+        >
+      >(
+        `SELECT scope_type, scope_id, lifecycle_status, provider, provider_config, allowed_tenant_ids
+           FROM admin_destinations
+          WHERE id = ? AND deleted_at IS NULL`,
+        [value.destinationId]
+      );
+      if (!routeDestination) {
+        return createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND);
+      }
+      const destinationError = notificationDestinationError({
+        destination: routeDestination,
+        routeScopeType: value.scopeType,
+        targetTenantId: value.scopeType === 'tenant' ? value.scopeId : null,
+      });
+      if (destinationError) {
+        return createAdminFieldErrorResponse(c, [destinationError]);
+      }
+    }
     const routeDestinationUrl = routeDestination
       ? parseOptionalString(parseDestinationProviderConfig(routeDestination.provider_config).url)
       : null;

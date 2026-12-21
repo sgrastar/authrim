@@ -671,6 +671,31 @@ app.use('/api/admin/invitations/*', async (c, next) => {
     requireAtomic: true,
   })(c, next);
 });
+function globalStrictAtomicRateLimit(endpoint: string, endpointClass: string) {
+  return async (c: Context<{ Bindings: Env }>, next: Next) => {
+    const profile = await getRateLimitProfileAsync(c.env, 'strict');
+    return rateLimitMiddleware({
+      ...profile,
+      endpoints: [endpoint],
+      endpointClass,
+      keyScope: 'global',
+      requireAtomic: true,
+    })(c, next);
+  };
+}
+
+app.use(
+  '/api/admin/auth/passkey/*',
+  globalStrictAtomicRateLimit('/api/admin/auth/passkey', 'admin_passkey_auth')
+);
+app.use(
+  '/api/admin/setup-token/*',
+  globalStrictAtomicRateLimit('/api/admin/setup-token', 'admin_setup_token')
+);
+app.use(
+  '/api/admin-init-setup/*',
+  globalStrictAtomicRateLimit('/api/admin-init-setup', 'admin_init_setup')
+);
 // Sends codes (to the invited email only); also limited per invitation by the handler.
 app.use('/api/v1/invitations/email-verification/*', async (c, next) => {
   const profile = await getRateLimitProfileAsync(c.env, 'strict');

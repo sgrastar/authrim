@@ -331,8 +331,14 @@ describe('theme values', () => {
 		expect(draft.brandPanelBackground).toBe('');
 		expect(draft.themeToggleBackground).toBe('');
 		expect(draft.languageSelectBackground).toBe('#ffffff');
-		// The older colours keep their wider rule.
+		// The older colours keep their wider rule while dropping unsafe CSS payloads.
 		expect(draft.titleColor).toBe('red');
+		const unsafe = valuesToDraft({
+			'login-ui.form_area_color': 'url("https://attacker.example/beacon")',
+			'login-ui.background_color': 'red; position: fixed; inset: 0'
+		});
+		expect(unsafe.cardColor).toBe('');
+		expect(unsafe.background).toBe('');
 	});
 
 	it('takes over the colours of a dark theme saved before dark colours had a set of their own', () => {

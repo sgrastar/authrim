@@ -45,7 +45,12 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
     // The write actor signs in as the profile's own user.
     introspectTokenFromContext: vi.fn(async () => ({
       valid: true,
-      claims: { sub: USER, aud: 'https://tenant.example.com', client_id: 'rp-1', scope: 'openid' },
+      claims: {
+        sub: USER,
+        aud: 'svc://op-userinfo/customer-profile',
+        client_id: 'rp-1',
+        scope: 'openid customer_profile:write',
+      },
     })),
     // Lookup: the account-id route, to the account's databases where the account exists.
     resolveAccountDataContextFromHono: vi.fn(

@@ -970,6 +970,8 @@ paths:
         Exports a passphrase-encrypted disaster recovery bundle containing tenant-local SAML
         signing settings and private signing keys. The response is marked no-store.
       responses:
+        '403':
+          $ref: '#/components/responses/AdminStepUpRequired'
         '200':
           $ref: '#/components/responses/SAMLDRBundle'
       requestBody:

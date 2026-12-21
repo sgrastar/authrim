@@ -341,4 +341,24 @@ describe('existing self-service grant', () => {
     });
     expect(fx.replaceSelfServiceAuthorization).not.toHaveBeenCalled();
   });
+
+  it('extends a provisional restricted_dcr client registration to 30 days on admin approval', async () => {
+    fx.getClientCached.mockResolvedValue({
+      client_id: 'mcp-client',
+      client_name: 'Provisional CLI Agent',
+      redirect_uris: ['https://client.example.com/callback'],
+      token_endpoint_auth_method: 'none',
+      requestable_scopes: ['agent:read'],
+      agent_access_registration_mode: 'restricted_dcr',
+      agent_access_expires_at: Date.now() + 60_000,
+    });
+    const res = await approve();
+    expect(res.status).toBe(302);
+    expect(fx.coreExecute).toHaveBeenCalledWith(
+      expect.stringContaining("agent_access_registration_mode = 'restricted_dcr'"),
+      expect.arrayContaining(['tenant-1', 'mcp-client'])
+    );
+    const [, params] = fx.coreExecute.mock.calls[0] ?? ['', []];
+    expect(Number(params[0]) - Number(params[1])).toBe(30 * 24 * 60 * 60 * 1000);
+  });
 });

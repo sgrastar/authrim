@@ -804,6 +804,8 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
   // Custom Redirect URIs (Authrim Extension)
   let error_uri: string | undefined; // Redirect on error
   let cancel_uri: string | undefined; // Redirect on user cancel
+  let adminCredentialDecision: string | undefined;
+  let adminCredentialCsrfToken: string | undefined;
 
   if (c.req.method === 'POST') {
     // Parse POST body (application/x-www-form-urlencoded)
@@ -845,6 +847,8 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
       // Custom Redirect URIs (Authrim Extension)
       error_uri = typeof body.error_uri === 'string' ? body.error_uri : undefined;
       cancel_uri = typeof body.cancel_uri === 'string' ? body.cancel_uri : undefined;
+      adminCredentialDecision = typeof body.decision === 'string' ? body.decision : undefined;
+      adminCredentialCsrfToken = typeof body.csrf_token === 'string' ? body.csrf_token : undefined;
     } catch {
       return c.json(
         {
@@ -3000,6 +3004,17 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
   }
 
   const requestedScopes = splitScopes(scope);
+  if (requestedScopes.includes('customer_profile:write')) {
+    const explicitlyAuthorized =
+      getClientAllowedScopes(clientMetadata).includes('customer_profile:write') ||
+      (clientMetadata.requestable_scopes ?? []).includes('customer_profile:write');
+    if (!explicitlyAuthorized) {
+      return sendError(
+        'invalid_scope',
+        'Client is not authorized to request scope(s): customer_profile:write'
+      );
+    }
+  }
   const clientAllowedScopes = getClientAllowedScopes(clientMetadata);
   if (requestedScopes.length > 0 && clientAllowedScopes.length > 0) {
     const clientAllowedScopeSet = new Set(clientAllowedScopes);
@@ -3228,6 +3243,7 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
     return handleAdminCredentialAuthorize(c, {
       tenantId,
       clientId: validClientId,
+      ...(clientMetadata.client_name ? { clientName: clientMetadata.client_name } : {}),
       requestUri: par_request_uri as string,
       redirectUri: validRedirectUri,
       state,
@@ -3239,6 +3255,8 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
       scope: scope as string,
       resource: authorizationGrantResource,
       pushedSignedRequest: authorizationRequestSource === 'par' && requestObjectSigned,
+      ...(adminCredentialDecision !== undefined ? { decision: adminCredentialDecision } : {}),
+      ...(adminCredentialCsrfToken !== undefined ? { csrfToken: adminCredentialCsrfToken } : {}),
     });
   }
 

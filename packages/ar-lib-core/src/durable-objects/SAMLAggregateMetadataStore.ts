@@ -9,7 +9,14 @@ import type {
 import type { Env } from '../types/env';
 
 const PREVIEW_TTL_MS = 30 * 60 * 1000;
+const BATCH_TTL_MS = 60 * 60 * 1000;
+const MAX_PREVIEWS_PER_TENANT = 10;
+const MAX_BATCHES_PER_TENANT = 25;
 const CHUNK_SIZE = 60 * 1024;
+
+type StoredBatchStatus = SAMLMetadataBatchStatusResponse & {
+  expiresAt?: number;
+};
 
 export interface SAMLAggregatePreviewState {
   previewId: string;
@@ -60,6 +67,10 @@ export class SAMLAggregateMetadataStore extends DurableObject<Env> {
     };
 
     await this.deletePreview(input.previewId);
+    await this.pruneStorage(now, {
+      maxPreviews: MAX_PREVIEWS_PER_TENANT - 1,
+      maxBatches: MAX_BATCHES_PER_TENANT,
+    });
     const metadataXmlChunks = await this.putChunks(
       `preview:${input.previewId}:xml`,
       preview.metadataXml
@@ -79,8 +90,32 @@ export class SAMLAggregateMetadataStore extends DurableObject<Env> {
       metadataXmlChunks,
       entitiesChunks,
     });
+    await this.scheduleNextExpirationAlarm();
 
     return preview;
+  }
+
+  async getPreviewSummary(
+    previewId: string
+  ): Promise<Omit<SAMLAggregatePreviewState, 'metadataXml' | 'entities'> | null> {
+    const manifest = await this.state.storage.get<StoredPreviewManifest>(
+      `preview:${previewId}:manifest`
+    );
+    if (!manifest) {
+      return null;
+    }
+    if (Date.now() > manifest.expiresAt) {
+      await this.deletePreview(previewId);
+      return null;
+    }
+    return {
+      previewId,
+      tenantId: manifest.tenantId,
+      metadataUrl: manifest.metadataUrl,
+      verification: manifest.verification,
+      createdAt: manifest.createdAt,
+      expiresAt: manifest.expiresAt,
+    };
   }
 
   async getPreview(previewId: string): Promise<SAMLAggregatePreviewState | null> {
@@ -122,14 +157,25 @@ export class SAMLAggregateMetadataStore extends DurableObject<Env> {
     entities: SAMLMetadataEntitySummary[];
     keywordFacets: SAMLMetadataKeywordFacet[];
   }> {
-    const preview = await this.getPreview(previewId);
-    if (!preview) {
+    const manifest = await this.state.storage.get<StoredPreviewManifest>(
+      `preview:${previewId}:manifest`
+    );
+    if (!manifest) {
       throw new Error('preview_not_found');
     }
+    if (Date.now() > manifest.expiresAt) {
+      await this.deletePreview(previewId);
+      throw new Error('preview_not_found');
+    }
+    const entitiesJson = await this.getChunks(
+      `preview:${previewId}:entities`,
+      manifest.entitiesChunks
+    );
+    const entities = JSON.parse(entitiesJson) as SAMLMetadataEntitySummary[];
 
     const normalizedQuery = input.query?.trim().toLowerCase();
     const textFiltered = normalizedQuery
-      ? preview.entities.filter((entity) =>
+      ? entities.filter((entity) =>
           [
             entity.entityId,
             entity.role,
@@ -142,7 +188,7 @@ export class SAMLAggregateMetadataStore extends DurableObject<Env> {
             .filter((value): value is string => Boolean(value))
             .some((value) => value.toLowerCase().includes(normalizedQuery))
         )
-      : preview.entities;
+      : entities;
     const keywordFilters = Array.from(new Set(input.keywords ?? [])).filter(Boolean);
     const filtered =
       keywordFilters.length > 0
@@ -169,6 +215,10 @@ export class SAMLAggregateMetadataStore extends DurableObject<Env> {
     tenantId: string
   ): Promise<SAMLMetadataBatchStatusResponse> {
     const now = Date.now();
+    await this.pruneStorage(now, {
+      maxPreviews: MAX_PREVIEWS_PER_TENANT,
+      maxBatches: MAX_BATCHES_PER_TENANT - 1,
+    });
     const status: SAMLMetadataBatchStatusResponse = {
       batchId,
       tenantId,
@@ -180,12 +230,16 @@ export class SAMLAggregateMetadataStore extends DurableObject<Env> {
       startedAt: now,
       results: [],
     };
-    await this.state.storage.put(`batch:${batchId}`, status);
+    await this.state.storage.put<StoredBatchStatus>(`batch:${batchId}`, {
+      ...status,
+      expiresAt: now + BATCH_TTL_MS,
+    });
+    await this.scheduleNextExpirationAlarm();
     return status;
   }
 
   async recordBatchResult(batchId: string, result: SAMLMetadataBatchCreateResult): Promise<void> {
-    const status = await this.getBatch(batchId);
+    const status = await this.getStoredBatch(batchId);
     if (!status) {
       throw new Error('batch_not_found');
     }
@@ -197,34 +251,141 @@ export class SAMLAggregateMetadataStore extends DurableObject<Env> {
     status.processed = status.results.length;
     status.succeeded = status.results.filter((item) => item.success).length;
     status.failed = status.results.filter((item) => !item.success).length;
-    await this.state.storage.put(`batch:${batchId}`, status);
+    status.expiresAt = Date.now() + BATCH_TTL_MS;
+    await this.state.storage.put<StoredBatchStatus>(`batch:${batchId}`, status);
   }
 
   async completeBatch(batchId: string): Promise<void> {
-    const status = await this.getBatch(batchId);
+    const status = await this.getStoredBatch(batchId);
     if (!status) {
       return;
     }
+    const now = Date.now();
     status.status = 'completed';
-    status.completedAt = Date.now();
-    await this.state.storage.put(`batch:${batchId}`, status);
+    status.completedAt = now;
+    status.expiresAt = now + BATCH_TTL_MS;
+    await this.state.storage.put<StoredBatchStatus>(`batch:${batchId}`, status);
+    await this.scheduleNextExpirationAlarm();
   }
 
   async failBatch(batchId: string, error: string): Promise<void> {
-    const status = await this.getBatch(batchId);
+    const status = await this.getStoredBatch(batchId);
     if (!status) {
       return;
     }
+    const now = Date.now();
     status.status = 'failed';
     status.error = error;
-    status.completedAt = Date.now();
-    await this.state.storage.put(`batch:${batchId}`, status);
+    status.completedAt = now;
+    status.expiresAt = now + BATCH_TTL_MS;
+    await this.state.storage.put<StoredBatchStatus>(`batch:${batchId}`, status);
+    await this.scheduleNextExpirationAlarm();
   }
 
   async getBatch(batchId: string): Promise<SAMLMetadataBatchStatusResponse | null> {
-    return (
-      (await this.state.storage.get<SAMLMetadataBatchStatusResponse>(`batch:${batchId}`)) ?? null
-    );
+    const stored = await this.getStoredBatch(batchId);
+    if (!stored) {
+      return null;
+    }
+    const { expiresAt: _expiresAt, ...status } = stored;
+    return status;
+  }
+
+  async alarm(): Promise<void> {
+    await this.pruneStorage(Date.now(), {
+      maxPreviews: MAX_PREVIEWS_PER_TENANT,
+      maxBatches: MAX_BATCHES_PER_TENANT,
+    });
+    await this.scheduleNextExpirationAlarm();
+  }
+
+  private async getStoredBatch(batchId: string): Promise<StoredBatchStatus | null> {
+    const stored = await this.state.storage.get<StoredBatchStatus>(`batch:${batchId}`);
+    if (!stored) {
+      return null;
+    }
+    if (typeof stored.expiresAt === 'number' && Date.now() > stored.expiresAt) {
+      await this.state.storage.delete(`batch:${batchId}`);
+      return null;
+    }
+    return stored;
+  }
+
+  private async pruneStorage(
+    now: number,
+    limits: { maxPreviews: number; maxBatches: number }
+  ): Promise<void> {
+    const entries = await this.state.storage.list();
+    const activePreviews: StoredPreviewManifest[] = [];
+    const activeBatches: Array<{ key: string; value: StoredBatchStatus }> = [];
+
+    for (const [key, rawValue] of entries.entries()) {
+      if (key.startsWith('preview:') && key.endsWith(':manifest')) {
+        const manifest = rawValue as StoredPreviewManifest;
+        if (now > manifest.expiresAt) {
+          await this.deletePreview(manifest.previewId);
+        } else {
+          activePreviews.push(manifest);
+        }
+      } else if (key.startsWith('batch:')) {
+        const batch = rawValue as StoredBatchStatus;
+        if (typeof batch.expiresAt === 'number' && now > batch.expiresAt) {
+          await this.state.storage.delete(key);
+        } else {
+          activeBatches.push({ key, value: batch });
+        }
+      }
+    }
+
+    if (activePreviews.length > limits.maxPreviews) {
+      activePreviews.sort((a, b) => a.createdAt - b.createdAt);
+      const excess = activePreviews.slice(
+        0,
+        Math.max(0, activePreviews.length - limits.maxPreviews)
+      );
+      for (const manifest of excess) {
+        await this.deletePreview(manifest.previewId);
+      }
+    }
+
+    if (activeBatches.length > limits.maxBatches) {
+      activeBatches.sort((a, b) => {
+        const aTerminal = a.value.status === 'completed' || a.value.status === 'failed' ? 0 : 1;
+        const bTerminal = b.value.status === 'completed' || b.value.status === 'failed' ? 0 : 1;
+        return aTerminal - bTerminal || a.value.startedAt - b.value.startedAt;
+      });
+      const excessKeys = activeBatches
+        .slice(0, Math.max(0, activeBatches.length - limits.maxBatches))
+        .map((item) => item.key);
+      if (excessKeys.length > 0) {
+        await this.state.storage.delete(excessKeys);
+      }
+    }
+  }
+
+  private async scheduleNextExpirationAlarm(): Promise<void> {
+    const entries = await this.state.storage.list();
+    let earliestExpiresAt: number | null = null;
+    for (const [key, rawValue] of entries.entries()) {
+      let candidate: number | undefined;
+      if (key.startsWith('preview:') && key.endsWith(':manifest')) {
+        candidate = (rawValue as StoredPreviewManifest).expiresAt;
+      } else if (key.startsWith('batch:')) {
+        candidate = (rawValue as StoredBatchStatus).expiresAt;
+      }
+      if (
+        typeof candidate === 'number' &&
+        Number.isFinite(candidate) &&
+        (earliestExpiresAt === null || candidate < earliestExpiresAt)
+      ) {
+        earliestExpiresAt = candidate;
+      }
+    }
+    if (earliestExpiresAt !== null) {
+      await this.state.storage.setAlarm(earliestExpiresAt);
+    } else {
+      await this.state.storage.deleteAlarm();
+    }
   }
 
   private async deletePreview(previewId: string): Promise<void> {
@@ -285,7 +446,10 @@ export class SAMLAggregateMetadataStore extends DurableObject<Env> {
 
       if (path.startsWith('/preview/') && request.method === 'GET') {
         const previewId = path.substring('/preview/'.length);
-        const preview = await this.getPreview(previewId);
+        const preview =
+          url.searchParams.get('summary') === '1'
+            ? await this.getPreviewSummary(previewId)
+            : await this.getPreview(previewId);
         return preview ? json(preview) : json({ error: 'preview_not_found' }, 404);
       }
 
@@ -328,7 +492,11 @@ export class SAMLAggregateMetadataStore extends DurableObject<Env> {
 
       return json({ error: 'not_found' }, 404);
     } catch (error) {
-      return json({ error: error instanceof Error ? error.message : 'internal_error' }, 500);
+      const message = error instanceof Error ? error.message : 'internal_error';
+      if (message === 'preview_not_found' || message === 'batch_not_found') {
+        return json({ error: message }, 404);
+      }
+      return json({ error: message }, 500);
     }
   }
 }

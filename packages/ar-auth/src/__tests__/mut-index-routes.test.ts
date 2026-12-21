@@ -333,6 +333,28 @@ describe('auth worker rate limiting per route', () => {
     ]);
   });
 
+  it.each([
+    ['/api/admin/auth/passkey/options', '/api/admin/auth/passkey', 'admin_passkey_auth'],
+    ['/api/admin/setup-token/verify', '/api/admin/setup-token', 'admin_setup_token'],
+    ['/api/admin-init-setup/initialize', '/api/admin-init-setup', 'admin_init_setup'],
+  ] as const)(
+    'builds the %s limiter globally scoped and atomic',
+    async (path, endpoint, endpointClass) => {
+      await send('POST', path);
+      expect(coreCalls.rateLimitOptions).toEqual([
+        {
+          maxRequests: 7,
+          windowSeconds: 30,
+          profile: 'strict',
+          endpoints: [endpoint],
+          endpointClass,
+          keyScope: 'global',
+          requireAtomic: true,
+        },
+      ]);
+    }
+  );
+
   it('passes the execution context to the login interaction profiles', async () => {
     await send('POST', '/api/v1/login/interactions/start');
     await send('POST', '/api/v1/login/interactions/i-1/back');

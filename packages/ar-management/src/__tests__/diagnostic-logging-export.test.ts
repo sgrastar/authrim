@@ -5,6 +5,8 @@ import type {
 import { describe, expect, it, vi } from 'vitest';
 import { applyPrivacyModeToEntry, type Env } from '@authrim/ar-lib-core';
 
+let testAuthOverride: Record<string, unknown> | null = null;
+
 vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@authrim/ar-lib-core')>();
   return {
@@ -39,11 +41,24 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
     }),
     adminAuthMiddleware: vi.fn(
       () =>
-        async (c: { set?: (key: string, value: unknown) => void }, next: () => Promise<void>) => {
+        async (
+          c: {
+            req?: { header?: (name: string) => string | undefined };
+            set?: (key: string, value: unknown) => void;
+          },
+          next: () => Promise<void>
+        ) => {
+          const headerTenant = c.req?.header?.('X-Tenant-Id') ?? 'tenant-1';
+          c.set?.('tenantId', headerTenant);
           c.set?.('adminAuth', {
             userId: 'admin-1',
-            authMethod: 'test',
-            permissions: ['admin:diagnostics:read'],
+            authMethod: 'session',
+            tenantId: headerTenant,
+            permissions: ['admin:diagnostics:read', 'admin:logging:overview:read'],
+            roles: [],
+            globalRoles: [],
+            globalPermissions: [],
+            ...(testAuthOverride ?? {}),
           });
           await next();
         }
@@ -119,16 +134,106 @@ function authHeaders(): HeadersInit {
 }
 
 describe('Diagnostic Logs Export API', () => {
-  it('returns 400 when tenantId is missing', async () => {
+  it('defaults to the authenticated context tenant when tenantId query parameter is omitted', async () => {
     const bucket = new MockR2Bucket();
+    bucket.store.set(
+      'chk_ctx',
+      JSON.stringify({
+        id: 'tok-ctx',
+        tenantId: 'tenant-a',
+        category: 'token-validation',
+        level: 'info',
+        timestamp: Date.now() - 1000,
+        step: 'issuer-check',
+        tokenType: 'id_token',
+        result: 'pass',
+      })
+    );
     const env = createEnv(bucket);
 
-    const response = await exportLogsApp.request('/?format=json', { headers: authHeaders() }, env);
+    const response = await exportLogsApp.request(
+      '/?format=jsonl',
+      { headers: { ...authHeaders(), 'X-Tenant-Id': 'tenant-a' } },
+      env
+    );
 
-    expect(response.status).toBe(400);
-    await expect(response.json()).resolves.toMatchObject({
-      error: 'missing_tenant_id',
+    expect(response.status).toBe(200);
+    const entry = JSON.parse((await response.text()).trim()) as { event: string };
+    expect(entry.event).toBe('token_validation_issuer-check');
+  });
+
+  it('rejects cross-tenant export for tenant-scoped callers and allows global platform authority', async () => {
+    const bucket = new MockR2Bucket();
+    bucket.store.set(
+      'chk_b',
+      JSON.stringify({
+        id: 'tok-b',
+        tenantId: 'tenant-b',
+        category: 'token-validation',
+        level: 'info',
+        timestamp: Date.now() - 1000,
+        step: 'cross-tenant-check',
+        tokenType: 'id_token',
+        result: 'pass',
+      })
+    );
+    const env = createEnv(bucket);
+
+    // Tenant-scoped human caller in tenant-a asking for tenant-b -> 403
+    const deniedHuman = await exportLogsApp.request(
+      '/?tenantId=tenant-b&format=jsonl',
+      { headers: { ...authHeaders(), 'X-Tenant-Id': 'tenant-a' } },
+      env
+    );
+    expect(deniedHuman.status).toBe(403);
+    await expect(deniedHuman.json()).resolves.toMatchObject({
+      error: 'insufficient_permissions',
     });
+
+    // Tenant-scoped machine token in tenant-a asking for tenant-b -> 403
+    testAuthOverride = {
+      authMethod: 'machine_access_token',
+      tenantScope: ['tenant-a'],
+      globalPermissions: [],
+    };
+    try {
+      const deniedMachine = await exportLogsApp.request(
+        '/?tenantId=tenant-b&format=jsonl',
+        { headers: { ...authHeaders(), 'X-Tenant-Id': 'tenant-a' } },
+        env
+      );
+      expect(deniedMachine.status).toBe(403);
+
+      // Global machine token holding diagnostics + overview read globally -> 200
+      testAuthOverride = {
+        authMethod: 'machine_access_token',
+        tenantScope: ['*'],
+        globalPermissions: ['admin:diagnostics:read', 'admin:logging:overview:read'],
+      };
+      const allowedMachine = await exportLogsApp.request(
+        '/?tenantId=tenant-b&format=jsonl',
+        { headers: { ...authHeaders(), 'X-Tenant-Id': 'tenant-a' } },
+        env
+      );
+      expect(allowedMachine.status).toBe(200);
+
+      // Global Super Admin -> 200
+      testAuthOverride = {
+        authMethod: 'session',
+        tenantScope: ['*'],
+        globalRoles: ['ar_super_admin'],
+      };
+      const allowedPlatform = await exportLogsApp.request(
+        '/?tenantId=tenant-b&format=jsonl',
+        { headers: { ...authHeaders(), 'X-Tenant-Id': 'tenant-a' } },
+        env
+      );
+      expect(allowedPlatform.status).toBe(200);
+      const entry = JSON.parse((await allowedPlatform.text()).trim()) as { event: string };
+      expect(entry.event).toBe('token_validation_cross-tenant-check');
+    } finally {
+      testAuthOverride = null;
+    }
   });
 
   it('exports JSONL filtered by diagnosticSessionId and clientId', async () => {

@@ -238,7 +238,11 @@ describe('failure stage', () => {
 
     expect(response.status).toBe(200);
     expect(responseHeaders).toEqual({ 'Cache-Control': 'no-store', Pragma: 'no-cache' });
-    expect(mocks.exportDR.mock.calls[0]?.slice(1)).toEqual(['tenant-a', 'pw']);
+    expect(mocks.exportDR.mock.calls[0]?.slice(1)).toEqual([
+      'tenant-a',
+      'pw',
+      expect.any(Function),
+    ]);
     const entry = mocks.audit.mock.calls[0]?.[1] as Record<string, unknown>;
     expect(entry).toMatchObject({
       action: 'saml.local_signing.dr_bundle.exported',

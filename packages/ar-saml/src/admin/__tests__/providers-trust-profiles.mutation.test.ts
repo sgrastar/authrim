@@ -141,7 +141,7 @@ describe('listFederationTrustProfiles mapping', () => {
       metadataUrl: 'https://md.example.test/a',
       metadataUrlPatterns: ['https://md.example.test/a'],
       certificates: [],
-      policy: 'warn',
+      policy: 'strict',
       trustContextSnapshotHash: undefined,
       enabled: true,
       createdAt: 100,
@@ -178,8 +178,8 @@ describe('listFederationTrustProfiles mapping', () => {
     ['strict', 'strict'],
     ['warn', 'warn'],
     ['disabled', 'disabled'],
-    ['permissive', 'warn'],
-    [7, 'warn'],
+    ['permissive', 'strict'],
+    [7, 'strict'],
   ])('normalises policy %s to %s', async (stored, expected) => {
     const [profile] = await list([
       row({

@@ -7,8 +7,9 @@
  */
 
 import { Hono } from 'hono';
-import type { Env } from '@authrim/ar-lib-core';
+import type { AdminAuthContext, Env } from '@authrim/ar-lib-core';
 import {
+  ADMIN_PERMISSIONS,
   adminAuthMiddleware,
   createLogger,
   createSettingsManager,
@@ -16,6 +17,8 @@ import {
   formatAsJSONL,
   formatAsText,
   getLogStatistics,
+  getTenantIdFromContext,
+  hasGlobalPlatformAuthority,
   DIAGNOSTIC_LOGGING_CATEGORY_META,
   DIAGNOSTIC_LOGGING_DEFAULTS,
   applyPrivacyModeToEntry,
@@ -40,8 +43,8 @@ function safeFilenameSegment(value: string): string {
  * Export query parameters
  */
 interface ExportQuery {
-  /** Tenant ID */
-  tenantId: string;
+  /** Tenant ID (defaults to authenticated tenant context; cross-tenant requires platform authority) */
+  tenantId?: string;
   /** Client ID (optional) */
   clientId?: string;
   /** Client IDs (comma-separated) */
@@ -158,9 +161,14 @@ function resolveEffectiveMode(
  */
 app.get('/', adminAuthMiddleware({ requirePermissions: ['admin:diagnostics:read'] }), async (c) => {
   const query = c.req.query() as unknown as ExportQuery;
+  const authContext = (c as unknown as { get: (key: string) => unknown }).get('adminAuth') as
+    | AdminAuthContext
+    | undefined;
+  const contextTenantId = authContext?.tenantId ?? getTenantIdFromContext(c);
+  const requestedTenantId = query.tenantId?.trim();
+  const tenantId = requestedTenantId || contextTenantId;
 
-  // Validate required parameters
-  if (!query.tenantId) {
+  if (!tenantId) {
     return c.json(
       {
         error: 'missing_tenant_id',
@@ -170,10 +178,22 @@ app.get('/', adminAuthMiddleware({ requirePermissions: ['admin:diagnostics:read'
     );
   }
 
-  // Parse query parameters
-  const tenantId = query.tenantId;
   if (tenantId.length > 128) {
     return c.json({ error: 'invalid_tenant_id', message: 'tenantId is too long' }, 400);
+  }
+
+  const canExportCrossTenant =
+    hasGlobalPlatformAuthority(authContext, 'admin:diagnostics:read') &&
+    (authContext?.authMethod !== 'machine_access_token' ||
+      hasGlobalPlatformAuthority(authContext, ADMIN_PERMISSIONS.LOGGING_OVERVIEW_READ));
+  if (tenantId !== contextTenantId && !canExportCrossTenant) {
+    return c.json(
+      {
+        error: 'insufficient_permissions',
+        error_description: 'Cross-tenant diagnostic log export requires platform authority.',
+      },
+      403
+    );
   }
 
   let clientIds: string[] | undefined;

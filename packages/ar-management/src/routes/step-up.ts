@@ -1,38 +1,193 @@
-import { Hono, type Context } from 'hono';
+import { Hono, type Context, type MiddlewareHandler } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
-import type { Env } from '@authrim/ar-lib-core';
+import type { Env, StepUpOtpDeliverer, VerifiedStepUpActorSession } from '@authrim/ar-lib-core';
 import {
+  CanonicalRuntimeUserStore,
   cancelStepUpAction,
   completeStepUpAction,
+  createAccountAuthContextFromHono,
+  createPIIContextFromHono,
   createStepUpErrorResponse,
   getStepUpActionStatus,
   getTenantIdFromContext,
+  isAccountReauthFresh,
+  isAllowedOrigin,
+  parseAllowedOrigins,
+  produceNotificationDelivery,
   requiredIdempotencyMiddleware,
   resendStepUpAction,
+  resolveAccountDataContextFromHono,
+  resolveAccountReauthTtlSeconds,
   startStepUpAction,
   StepUpFlowError,
   StepUpPolicyError,
   type StepUpPreferredMethod,
 } from '@authrim/ar-lib-core';
+import { requireAccountSession } from '../account-page';
 
-export const stepUpRouter = new Hono<{ Bindings: Env }>();
 const STEP_UP_BODY_MAX_BYTES = 64 * 1024;
-
-stepUpRouter.use('*', (c, next) =>
-  bodyLimit({
-    maxSize: STEP_UP_BODY_MAX_BYTES,
-    onError: (ctx) =>
-      ctx.json(
-        {
-          error: 'payload_too_large',
-          error_description: 'Request body exceeds maximum allowed size',
-        },
-        413
-      ),
-  })(c, next)
-);
+const STEP_UP_ACTION_ID_PATTERN = /^sua_[A-Za-z0-9_-]{16,}$/;
 
 type StepUpContext = Context<{ Bindings: Env }>;
+
+export interface StepUpRouterOptions {
+  deliverOtp?: (c: StepUpContext) => StepUpOtpDeliverer | undefined;
+}
+
+function validateActionIdMiddleware(): MiddlewareHandler<{ Bindings: Env }> {
+  return async (c, next) => {
+    const actionId = c.req.param('actionId') ?? '';
+    if (!STEP_UP_ACTION_ID_PATTERN.test(actionId)) {
+      c.header('Cache-Control', 'no-store');
+      c.header('Pragma', 'no-cache');
+      return c.json(
+        {
+          error: 'invalid_request',
+          error_description: 'action_id is malformed',
+        },
+        400
+      );
+    }
+    return next();
+  };
+}
+
+function hasValidStepUpOrigin(c: StepUpContext): boolean {
+  const requestOrigin = new URL(c.req.url).origin;
+  const allowedOrigins = parseAllowedOrigins(c.env.ALLOWED_ORIGINS);
+  const originAllowed = (candidate: string): boolean =>
+    candidate === requestOrigin ||
+    (allowedOrigins.length > 0 && isAllowedOrigin(candidate, allowedOrigins));
+
+  const origin = c.req.header('Origin');
+  if (origin) {
+    return originAllowed(origin);
+  }
+  const referer = c.req.header('Referer');
+  if (referer) {
+    try {
+      return originAllowed(new URL(referer).origin);
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+async function resolveVerifiedSessionForReauth(
+  c: StepUpContext,
+  tenantId: string
+): Promise<VerifiedStepUpActorSession | Response | null> {
+  if (!hasValidStepUpOrigin(c)) {
+    return new Response(
+      JSON.stringify({
+        error: 'access_denied',
+        error_description: 'Valid same-origin Origin or Referer header is required for reauth',
+      }),
+      {
+        status: 403,
+        headers: {
+          'Content-Type': 'application/json',
+          'Cache-Control': 'no-store',
+          Pragma: 'no-cache',
+        },
+      }
+    );
+  }
+
+  const accountSession = await requireAccountSession(c);
+  if (accountSession instanceof Response) {
+    if (accountSession.status >= 500) {
+      return accountSession;
+    }
+    return null;
+  }
+
+  const reauthTtlSeconds = await resolveAccountReauthTtlSeconds(c.env, tenantId);
+  if (!isAccountReauthFresh(accountSession.authTime, undefined, reauthTtlSeconds)) {
+    return null;
+  }
+
+  return {
+    actorId: accountSession.userId,
+    tenantId,
+    sessionId: accountSession.sessionId,
+    authenticatedAt: accountSession.authTime * 1000,
+  };
+}
+
+function defaultDeliverOtpFactory(c: StepUpContext): StepUpOtpDeliverer | undefined {
+  if (!c.env.PLUGIN_RUNNER && !c.env.NOTIFICATION_INTENT_HMAC_KEY) {
+    return undefined;
+  }
+  return async (otpInput) => {
+    if (otpInput.method !== 'email_otp') {
+      throw new StepUpFlowError({
+        error: 'preferred_method_unavailable',
+        message: 'SMS step-up delivery is not available',
+        httpStatus: 403,
+        detailCode: 'preferred_method_unavailable',
+      });
+    }
+
+    let recipientEmail = otpInput.verificationTargets?.email;
+    if (!recipientEmail) {
+      try {
+        await resolveAccountDataContextFromHono(c, otpInput.actorId);
+        const authCtx = createAccountAuthContextFromHono(c, otpInput.tenantId);
+        const piiCtx = createPIIContextFromHono(c, otpInput.tenantId);
+        const runtimeUsers = new CanonicalRuntimeUserStore({
+          coreAdapter: authCtx.coreAdapter,
+          piiAdapter: piiCtx.defaultPiiAdapter,
+          tenantId: otpInput.tenantId,
+        });
+        const user = await runtimeUsers.findById(otpInput.actorId);
+        if (user?.email && Boolean(user.email_verified)) {
+          recipientEmail = user.email.trim().toLowerCase();
+        }
+      } catch {
+        recipientEmail = undefined;
+      }
+    }
+
+    if (!recipientEmail) {
+      throw new StepUpFlowError({
+        error: 'preferred_method_unavailable',
+        message: 'No verified email address is available for step-up verification',
+        httpStatus: 403,
+        detailCode: 'preferred_method_unavailable',
+      });
+    }
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    const expiresAtSec = Math.max(nowSec + 60, Math.floor(otpInput.expiresAt / 1000));
+    const deliveryKey = `step-up-email-otp:${otpInput.actionId}:${nowSec}`;
+    const delivery = await produceNotificationDelivery(c.env, {
+      owner: { owner: 'tenant', tenantId: otpInput.tenantId },
+      intentId: deliveryKey,
+      outboxId: `notification:${otpInput.actionId}:${nowSec}`,
+      notificationKind: 'step_up.email_otp',
+      idempotencyKey: deliveryKey,
+      expiresAt: expiresAtSec,
+      accountId: otpInput.actorId,
+      payload: {
+        channel: 'email',
+        to: recipientEmail,
+        from: c.env.EMAIL_FROM || 'noreply@authrim.dev',
+        subject: 'Your verification code',
+        body: `Your verification code is ${otpInput.code}.`,
+      },
+    });
+    if (delivery.delivery === 'permanent_failure') {
+      throw new StepUpFlowError({
+        error: 'preferred_method_unavailable',
+        message: 'Email step-up delivery is unavailable',
+        httpStatus: 403,
+        detailCode: 'preferred_method_unavailable',
+      });
+    }
+  };
+}
 
 function withNoStore(c: { header: (name: string, value: string) => void }): void {
   c.header('Cache-Control', 'no-store');
@@ -168,114 +323,152 @@ function unknownErrorToResponse(error: unknown): Response {
   );
 }
 
-stepUpRouter.post('/start', async (c) => {
-  try {
-    const body = await readJson(c);
-    if (!isObject(body) || typeof body.step_up_token !== 'string') {
-      return jsonNoStore(
-        c,
-        {
-          error: 'invalid_request',
-          error_description: 'step_up_token is required',
-        },
-        400
-      );
-    }
+export function createStepUpRouter(options: StepUpRouterOptions = {}) {
+  const stepUpRouter = new Hono<{ Bindings: Env }>();
+  const resolveDeliverOtp = options.deliverOtp ?? defaultDeliverOtpFactory;
 
-    const preferredMethod = parsePreferredMethod(body.preferred_method);
-    if (preferredMethod instanceof Response) {
-      return preferredMethod;
-    }
+  stepUpRouter.use('*', (c, next) =>
+    bodyLimit({
+      maxSize: STEP_UP_BODY_MAX_BYTES,
+      onError: (ctx) =>
+        ctx.json(
+          {
+            error: 'payload_too_large',
+            error_description: 'Request body exceeds maximum allowed size',
+          },
+          413
+        ),
+    })(c, next)
+  );
 
-    const response = await startStepUpAction(c.env, {
-      stepUpToken: body.step_up_token,
-      tenantId: getTenantIdFromContext(c),
-      preferredMethod,
-    });
-    return jsonNoStore(c, response);
-  } catch (error) {
-    return unknownErrorToResponse(error);
-  }
-});
-
-stepUpRouter.get('/actions/:actionId', async (c) => {
-  try {
-    const response = await getStepUpActionStatus(
-      c.env,
-      c.req.param('actionId'),
-      getTenantIdFromContext(c)
-    );
-    return jsonNoStore(c, response);
-  } catch (error) {
-    return unknownErrorToResponse(error);
-  }
-});
-
-stepUpRouter.post(
-  '/actions/:actionId/complete',
-  requiredIdempotencyMiddleware({ ttlSeconds: 300 }),
-  async (c) => {
+  stepUpRouter.post('/start', async (c) => {
     try {
       const body = await readJson(c);
-      if (!isObject(body) || typeof body.method !== 'string') {
+      if (!isObject(body) || typeof body.step_up_token !== 'string') {
         return jsonNoStore(
           c,
           {
             error: 'invalid_request',
-            error_description: 'method is required',
-          },
-          400
-        );
-      }
-      if (!Object.prototype.hasOwnProperty.call(body, 'input')) {
-        return jsonNoStore(
-          c,
-          {
-            error: 'invalid_request',
-            error_description: 'input is required',
+            error_description: 'step_up_token is required',
           },
           400
         );
       }
 
-      const response = await completeStepUpAction(c.env, {
-        actionId: c.req.param('actionId'),
+      const preferredMethod = parsePreferredMethod(body.preferred_method);
+      if (preferredMethod instanceof Response) {
+        return preferredMethod;
+      }
+
+      const response = await startStepUpAction(c.env, {
+        stepUpToken: body.step_up_token,
         tenantId: getTenantIdFromContext(c),
-        method: body.method,
-        input: body.input,
+        preferredMethod,
+        deliverOtp: resolveDeliverOtp(c),
       });
       return jsonNoStore(c, response);
     } catch (error) {
       return unknownErrorToResponse(error);
     }
-  }
-);
+  });
 
-stepUpRouter.post(
-  '/actions/:actionId/resend',
-  requiredIdempotencyMiddleware({ ttlSeconds: 300 }),
-  async (c) => {
+  stepUpRouter.get('/actions/:actionId', async (c) => {
     try {
-      const response = await resendStepUpAction(c.env, {
-        actionId: c.req.param('actionId'),
-        tenantId: getTenantIdFromContext(c),
-      });
+      const response = await getStepUpActionStatus(
+        c.env,
+        c.req.param('actionId'),
+        getTenantIdFromContext(c)
+      );
       return jsonNoStore(c, response);
     } catch (error) {
       return unknownErrorToResponse(error);
     }
-  }
-);
+  });
 
-stepUpRouter.delete('/actions/:actionId', async (c) => {
-  try {
-    const response = await cancelStepUpAction(
-      c.env,
-      c.req.param('actionId'),
-      getTenantIdFromContext(c)
-    );
-    return jsonNoStore(c, response);
-  } catch (error) {
-    return unknownErrorToResponse(error);
-  }
-});
+  stepUpRouter.post(
+    '/actions/:actionId/complete',
+    validateActionIdMiddleware(),
+    requiredIdempotencyMiddleware({ ttlSeconds: 300 }),
+    async (c) => {
+      try {
+        const body = await readJson(c);
+        if (!isObject(body) || typeof body.method !== 'string') {
+          return jsonNoStore(
+            c,
+            {
+              error: 'invalid_request',
+              error_description: 'method is required',
+            },
+            400
+          );
+        }
+        if (!Object.prototype.hasOwnProperty.call(body, 'input')) {
+          return jsonNoStore(
+            c,
+            {
+              error: 'invalid_request',
+              error_description: 'input is required',
+            },
+            400
+          );
+        }
+
+        const tenantId = getTenantIdFromContext(c);
+        let verifiedSession: VerifiedStepUpActorSession | null = null;
+        if (body.method === 'reauth') {
+          const resolved = await resolveVerifiedSessionForReauth(c, tenantId);
+          if (resolved instanceof Response) {
+            return resolved;
+          }
+          verifiedSession = resolved;
+        }
+
+        const response = await completeStepUpAction(c.env, {
+          actionId: c.req.param('actionId'),
+          tenantId,
+          method: body.method,
+          input: body.input,
+          verifiedSession,
+        });
+        return jsonNoStore(c, response);
+      } catch (error) {
+        return unknownErrorToResponse(error);
+      }
+    }
+  );
+
+  stepUpRouter.post(
+    '/actions/:actionId/resend',
+    validateActionIdMiddleware(),
+    requiredIdempotencyMiddleware({ ttlSeconds: 300 }),
+    async (c) => {
+      try {
+        const response = await resendStepUpAction(c.env, {
+          actionId: c.req.param('actionId'),
+          tenantId: getTenantIdFromContext(c),
+          deliverOtp: resolveDeliverOtp(c),
+        });
+        return jsonNoStore(c, response);
+      } catch (error) {
+        return unknownErrorToResponse(error);
+      }
+    }
+  );
+
+  stepUpRouter.delete('/actions/:actionId', async (c) => {
+    try {
+      const response = await cancelStepUpAction(
+        c.env,
+        c.req.param('actionId'),
+        getTenantIdFromContext(c)
+      );
+      return jsonNoStore(c, response);
+    } catch (error) {
+      return unknownErrorToResponse(error);
+    }
+  });
+
+  return stepUpRouter;
+}
+
+export const stepUpRouter = createStepUpRouter();

@@ -5,7 +5,7 @@
  * and convert keys between formats (JWK, PEM, X.509).
  */
 
-import type { Env, KeyManager } from '@authrim/ar-lib-core';
+import { DEFAULT_IDENTIFIER_SALT_REF, type Env, type KeyManager } from '@authrim/ar-lib-core';
 import type { JWK } from 'jose';
 import { importSPKI, exportSPKI } from 'jose';
 import { requireSAMLTenantId } from './tenant';
@@ -210,9 +210,44 @@ export async function getKeyManagerSecret(
   tenantId: string,
   options: SecretLookupOptions
 ): Promise<KeyManagerSecret> {
-  requireSAMLTenantId(tenantId, 'SAML KeyManager secret tenant');
+  const resolvedTenantId = requireSAMLTenantId(tenantId, 'SAML KeyManager secret tenant');
+  if (options.secretRef === DEFAULT_IDENTIFIER_SALT_REF) {
+    if (env.KEY_RUNTIME_PORTS) {
+      const secret = await env.KEY_RUNTIME_PORTS.getSecret({
+        tenantId: resolvedTenantId,
+        secretRef: DEFAULT_IDENTIFIER_SALT_REF,
+      });
+      if (!secret) {
+        throw new Error('Default identifier salt is not provisioned for tenant');
+      }
+      return {
+        ...secret,
+        updatedAt: secret.updatedAt ?? 0,
+      };
+    }
+    if (env.SAML_RUNTIME_PORTS) {
+      return env.SAML_RUNTIME_PORTS.signing.getSecret({
+        tenantId: resolvedTenantId,
+        secretRef: options.secretRef,
+      });
+    }
+    const keyManagerId = env.KEY_MANAGER.idFromName(`${resolvedTenantId}-v3`);
+    const keyManager = env.KEY_MANAGER.get(keyManagerId);
+    return await keyManager.getOrCreateSecretRpc(DEFAULT_IDENTIFIER_SALT_REF);
+  }
+
   if (env.SAML_RUNTIME_PORTS) {
-    return env.SAML_RUNTIME_PORTS.signing.getSecret({ tenantId, secretRef: options.secretRef });
+    return env.SAML_RUNTIME_PORTS.signing.getSecret({
+      tenantId: resolvedTenantId,
+      secretRef: options.secretRef,
+    });
+  }
+  const requiredPrefix = `tenant:${resolvedTenantId}:`;
+  if (
+    !options.secretRef.startsWith(requiredPrefix) ||
+    options.secretRef.length <= requiredPrefix.length
+  ) {
+    throw new Error('SAML KeyManager secret reference must be tenant-scoped');
   }
   const keyManagerId = env.KEY_MANAGER.idFromName(options.secretRef);
   const keyManager = env.KEY_MANAGER.get(keyManagerId);

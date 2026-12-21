@@ -1138,7 +1138,7 @@ describe('admin approvals router', () => {
       step_key: 'operator-1',
       side: 'admin_operator',
       subject_type: 'admin_user',
-      subject_id: 'admin-2',
+      subject_id: 'admin-1',
       relation_type: null,
       relation_source: null,
       status: 'pending',
@@ -1163,7 +1163,7 @@ describe('admin approvals router', () => {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'X-Admin-Permissions': 'admin:approvals:write',
+          'X-Admin-Permissions': 'admin:approvals:approve',
         },
         body: JSON.stringify({ method: 'portal_confirm' }),
       },
@@ -1258,7 +1258,7 @@ describe('admin approvals router', () => {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'X-Admin-Permissions': 'admin:approvals:write',
+          'X-Admin-Permissions': 'admin:approvals:approve',
         },
         body: JSON.stringify({ method: 'portal_confirm' }),
       },
@@ -1267,6 +1267,99 @@ describe('admin approvals router', () => {
 
     expect(res.status).toBe(403);
     await expect(res.json()).resolves.toMatchObject({
+      error: 'approval_artifact_issuer_not_allowed',
+    });
+    expect(mockIssueApprovalCompletionArtifact).not.toHaveBeenCalled();
+  });
+
+  it('refuses to issue an artifact when caller lacks admin:approvals:approve or targets another named admin step', async () => {
+    const app = createApp();
+    mockRequestRepo.getApprovalRequestByPublicId.mockResolvedValue({
+      id: 'req-1',
+      public_request_id: 'apr_public_1',
+      tenant_id: 'tenant-a',
+      investigation_id: 'inv_test_1',
+      requester_subject_type: 'admin_user',
+      requester_subject_id: 'admin-9',
+      target_subject_type: 'user',
+      target_subject_id: 'user-1',
+      request_surface: 'admin_audit',
+      requested_action: 'detail_read',
+      redaction_level: 'masked',
+      status: 'pending',
+      scope_json: {
+        version: 1,
+        surface: 'admin_audit',
+        action: 'detail_read',
+        tenant_id: 'tenant-a',
+        resource_class: 'admin_audit_detail',
+        resource_ids: ['user-1'],
+      },
+      scope_canonical: '{}',
+      reason_code: 'support_case',
+      reason_note: null,
+      reference: null,
+      ticket_reference: null,
+      policy_preset: 'support_case_default',
+      reuse_scope: 'request',
+      partial_access_allowed: false,
+      expires_at: Date.now() + 60_000,
+      decided_at: null,
+      created_at: Date.now(),
+      updated_at: Date.now(),
+    });
+    mockApprovalRepo.getApprovalById.mockResolvedValue({
+      id: 'step-1',
+      approval_request_id: 'req-1',
+      step_key: 'operator-1',
+      side: 'admin_operator',
+      subject_type: 'admin_user',
+      subject_id: 'admin-2',
+      relation_type: null,
+      relation_source: null,
+      status: 'pending',
+      method: 'portal_confirm',
+      transport_channel: 'portal_confirm',
+      reason_code: null,
+      reason_note: null,
+      last_notification_action: 'initial',
+      last_notified_at: Date.now(),
+      notification_count: 1,
+      requested_at: Date.now(),
+      decided_at: null,
+      expires_at: Date.now() + 60_000,
+      created_at: Date.now(),
+      updated_at: Date.now(),
+    });
+
+    const writeOnlyRes = await app.request(
+      '/api/admin/approvals/apr_public_1/steps/step-1/artifacts',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Admin-Permissions': 'admin:approvals:write',
+        },
+        body: JSON.stringify({ method: 'portal_confirm' }),
+      },
+      mockEnv
+    );
+    expect(writeOnlyRes.status).toBe(403);
+
+    const otherAdminRes = await app.request(
+      '/api/admin/approvals/apr_public_1/steps/step-1/artifacts',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Admin-Permissions': 'admin:approvals:approve',
+        },
+        body: JSON.stringify({ method: 'portal_confirm' }),
+      },
+      mockEnv
+    );
+    expect(otherAdminRes.status).toBe(403);
+    await expect(otherAdminRes.json()).resolves.toMatchObject({
       error: 'approval_artifact_issuer_not_allowed',
     });
     expect(mockIssueApprovalCompletionArtifact).not.toHaveBeenCalled();
@@ -1339,7 +1432,7 @@ describe('admin approvals router', () => {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'X-Admin-Permissions': 'admin:approvals:write',
+          'X-Admin-Permissions': 'admin:approvals:approve',
           'X-Admin-Auth-Method': 'machine_access_token',
         },
         body: JSON.stringify({ method: 'portal_confirm' }),
@@ -1421,7 +1514,7 @@ describe('admin approvals router', () => {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'X-Admin-Permissions': 'admin:approvals:write',
+          'X-Admin-Permissions': 'admin:approvals:approve',
         },
         body: JSON.stringify({ method: 'email_otp' }),
       },

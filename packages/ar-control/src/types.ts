@@ -145,7 +145,7 @@ export interface ControlEnv {
 }
 
 export interface ControlRpcProps {
-  caller: 'ar-management' | 'ar-plugin-runner' | 'ar-lib-core';
+  caller: 'ar-management' | 'ar-plugin-runner' | 'ar-lib-core' | 'ar-saml';
   environmentId: string;
   audience: 'authrim-control-v1';
 }

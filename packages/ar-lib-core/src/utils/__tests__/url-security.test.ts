@@ -97,6 +97,31 @@ describe('url-security response limits', () => {
       expect.objectContaining({ redirect: 'manual' })
     );
   });
+
+  it('aborts slow streamed response bodies when timeoutMs elapses after headers arrive', async () => {
+    const encoder = new TextEncoder();
+    const slowBody = new ReadableStream<Uint8Array>({
+      start(streamController) {
+        streamController.enqueue(encoder.encode('<md:EntityDescriptor>'));
+      },
+      async pull() {
+        await new Promise((resolve) => setTimeout(resolve, 200));
+      },
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response(slowBody, {
+          status: 200,
+          headers: { 'Content-Type': 'application/xml' },
+        })
+      )
+    );
+
+    await expect(
+      safeFetchText('https://example.com/slow-metadata.xml', { timeoutMs: 30 })
+    ).rejects.toThrow('Request timeout after 30ms');
+  });
 });
 
 describe('url-security SSRF host classification', () => {
@@ -107,7 +132,18 @@ describe('url-security SSRF host classification', () => {
     expect(isInternalUrl('https://224.0.0.1/')).toBe(true);
     expect(isInternalUrl('https://[::ffff:127.0.0.1]/')).toBe(true);
     expect(isInternalUrl('https://[::ffff:7f00:1]/')).toBe(true);
+    expect(isInternalUrl('https://[::127.0.0.1]/')).toBe(true);
+    expect(isInternalUrl('https://[::169.254.169.254]/')).toBe(true);
+    expect(isInternalUrl('https://[::ffff:0:127.0.0.1]/')).toBe(true);
+    expect(isInternalUrl('https://[64:ff9b::127.0.0.1]/')).toBe(true);
+    expect(isInternalUrl('https://[64:ff9b:1::1]/')).toBe(true);
+    expect(isInternalUrl('https://[2002:7f00:1::1]/')).toBe(true);
+    expect(isInternalUrl('https://[fec0::1]/')).toBe(true);
+    expect(isInternalUrl('https://[2001:0::1]/')).toBe(true);
+    expect(isInternalUrl('https://[0:0:0:0:0:0:0000:0001]/')).toBe(true);
     expect(isInternalUrl('https://[fc00::1]/')).toBe(true);
+    expect(isInternalUrl('https://[2606:4700:4700::1111]/')).toBe(false);
+    expect(isInternalUrl('https://[::ffff:93.184.216.34]/')).toBe(false);
     expect(isInternalUrl('https://localhost.localdomain/')).toBe(true);
     expect(isInternalUrl('https://service.internal/')).toBe(true);
     expect(isInternalUrl('https://service.local/')).toBe(true);

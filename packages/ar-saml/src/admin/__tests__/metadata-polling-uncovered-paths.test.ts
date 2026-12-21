@@ -615,6 +615,11 @@ describe('refreshFederationMetadataSource document recording and reconciliation'
     expect(rowCounts).toHaveLength(51);
     expect(rowCounts.at(-1)).toBe(3);
     expect(rowCounts.reduce((sum, count) => sum + count, 0)).toBe(303);
+    const pollingStateCall = mocks.admin!.execute.mock.calls.find(([sql]) =>
+      String(sql).includes('active_metadata_document_id = COALESCE(?, active_metadata_document_id)')
+    );
+    expect(pollingStateCall?.[1]?.[1]).toBeNull();
+    expect(result.providersUpdated).toBe(0);
   });
 
   it('rejects an entity summary that cannot fit in a bounded batch', async () => {

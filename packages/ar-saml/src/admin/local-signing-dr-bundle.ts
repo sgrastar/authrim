@@ -142,11 +142,13 @@ export async function buildSAMLLocalSigningSecretDRBundle(
 export async function buildEncryptedSAMLLocalSigningSecretDRBundle(
   env: Env,
   tenantId: string,
-  passphrase: unknown
+  passphrase: unknown,
+  beforeExport?: () => Promise<void>
 ): Promise<SAMLLocalSigningEncryptedDRBundle> {
   const normalizedPassphrase = runSAMLDRBundleSyncStage('validate_passphrase', () =>
     normalizeDRBundlePassphrase(passphrase)
   );
+  if (beforeExport) await beforeExport();
   const rawBundle = await buildSAMLLocalSigningSecretDRBundle(env, tenantId);
   return runSAMLDRBundleStage('encrypt_bundle', () =>
     encryptSAMLLocalSigningSecretDRBundle(rawBundle, normalizedPassphrase)

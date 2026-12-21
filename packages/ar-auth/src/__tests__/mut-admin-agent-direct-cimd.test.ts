@@ -32,7 +32,9 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
     getPARRequestStoreForNewRequest: fx.getPARRequestStoreForNewRequest,
     getTenantIdFromContext: vi.fn(() => 'tenant-1'),
     safeFetchJson: fx.safeFetchJson,
-    createAuthContextFromHono: vi.fn(() => ({ coreAdapter: { execute: fx.coreExecute } })),
+    createAuthContextFromHono: vi.fn(() => ({
+      coreAdapter: { execute: fx.coreExecute, queryOne: fx.coreQueryOne },
+    })),
     ClientRepository: class {
       create = fx.clientCreate;
     },
@@ -402,5 +404,14 @@ describe('client ID metadata documents', () => {
   ])('extends registered %s to %s', async (registered, redirectUri) => {
     fx.safeFetchJson.mockResolvedValue(document({ redirect_uris: [registered] }));
     expect((await direct(query({ client_id: CIMD, redirect_uri: redirectUri }))).status).toBe(302);
+  });
+
+  it('enforces the per-tenant active CIMD client quota before fetching external metadata', async () => {
+    fx.coreQueryOne.mockResolvedValueOnce({ total: 20 });
+    const result = await direct(query({ client_id: CIMD }));
+    expect(result.status).toBe(400);
+    expect(result.body).toMatchObject({ error: 'unauthorized_client' });
+    expect(fx.safeFetchJson).not.toHaveBeenCalled();
+    expect(fx.clientCreate).not.toHaveBeenCalled();
   });
 });

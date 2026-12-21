@@ -1,7 +1,9 @@
 import type { Context, MiddlewareHandler } from 'hono';
 import {
   ADMIN_PERMISSIONS,
+  RELEASE_ROLLOUT_STATUS_TIMEOUT_MS,
   createAuthContextFromHono,
+  createReleaseRolloutMutationFenceMiddleware,
   getTenantIdFromContext,
   hasAdminPermission,
   isBootstrapSetupMachine,
@@ -13,8 +15,8 @@ import {
   DOWNSTREAM_INTROSPECTION_CLIENT_NAME,
 } from './system-managed-clients';
 
-const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
-const ALWAYS_ALLOWED_PATHS = new Set(['/api/admin/logout']);
+export { RELEASE_ROLLOUT_STATUS_TIMEOUT_MS };
+
 const MAPPING_HISTORY_RESTORE_PATH =
   /^\/api\/admin\/identity-mapping\/history\/[A-Za-z0-9._:-]{1,200}\/restore$/u;
 const SAFE_RECOVERY_SEGMENT = /^[a-zA-Z0-9][a-zA-Z0-9._:%-]{0,511}$/u;
@@ -274,104 +276,24 @@ async function isMappingHistoryRestorePreview(
   }
 }
 
-/**
- * How long a write waits for Control to answer the rollout-state question. Control is reached
- * over a service binding and the call has no timeout of its own; while it does not answer,
- * every POST/PUT/DELETE under /api/admin would wait with it (reads pass). The wait is bounded so a
- * slow Control turns the write into a 503 with Retry-After, which the console can retry.
- */
-export const RELEASE_ROLLOUT_STATUS_TIMEOUT_MS = 5_000;
-
-class ReleaseRolloutStatusTimeoutError extends Error {
-  constructor(timeoutMs: number) {
-    super(`Release rollout status was not answered within ${timeoutMs} ms`);
-    this.name = 'ReleaseRolloutStatusTimeoutError';
-  }
-}
-
-async function readRolloutStatusWithin<T>(read: () => Promise<T>, timeoutMs: number): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const expiry = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new ReleaseRolloutStatusTimeoutError(timeoutMs)), timeoutMs);
-  });
-  try {
-    return await Promise.race([read(), expiry]);
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
 export function releaseRolloutMutationFenceMiddleware(
   options: { findClient?: FenceClientLookup; statusTimeoutMs?: number } = {}
 ): MiddlewareHandler<{
   Bindings: Env;
 }> {
   const findClient = options.findClient ?? lookUpClient;
-  const statusTimeoutMs = options.statusTimeoutMs ?? RELEASE_ROLLOUT_STATUS_TIMEOUT_MS;
-  return async (c, next) => {
-    if (
-      SAFE_METHODS.has(c.req.method) ||
-      ALWAYS_ALLOWED_PATHS.has(c.req.path) ||
+  return createReleaseRolloutMutationFenceMiddleware({
+    statusTimeoutMs: options.statusTimeoutMs,
+    shouldBypassBeforeStatusCheck: async (c) =>
       // This inspection only reads selectors, settings and set references; it never saves the
       // proposal. Keep its normal authorization and validation even if rollout state is unknown.
       (c.req.method === 'POST' && c.req.path === '/api/admin/identity-mapping/preview-effective') ||
       (c.req.method === 'POST' &&
         c.req.path === '/api/admin/platform/identity-mapping/preview-default') ||
       (await isMappingHistoryRestorePreview(c)) ||
-      (c.req.method === 'POST' && isAuthorizedReleaseRecoveryPath(c.req.path))
-    ) {
-      return next();
-    }
-    const control = c.env.CONTROL;
-    if (!control?.getReleaseMigrationRolloutStatus) {
-      c.header('Cache-Control', 'no-store');
-      c.header('Retry-After', '5');
-      return c.json(
-        {
-          error: 'CONTROL_PLANE_RELEASE_ROLLOUT_UNAVAILABLE',
-          message: 'Release rollout state could not be verified. Administrative writes are paused.',
-        },
-        503
-      );
-    }
-
-    let status;
-    try {
-      // Called as a method on the binding: an RPC stub's method must not be taken off the stub.
-      const rolloutControl = control as Required<
-        Pick<NonNullable<Env['CONTROL']>, 'getReleaseMigrationRolloutStatus'>
-      >;
-      status = await readRolloutStatusWithin(
-        () => rolloutControl.getReleaseMigrationRolloutStatus(),
-        statusTimeoutMs
-      );
-    } catch {
-      c.header('Cache-Control', 'no-store');
-      c.header('Retry-After', '5');
-      return c.json(
-        {
-          error: 'CONTROL_PLANE_RELEASE_ROLLOUT_UNAVAILABLE',
-          message: 'Release rollout state could not be verified. Administrative writes are paused.',
-        },
-        503
-      );
-    }
-    if (status.adminMutationMode !== 'read_only') return next();
-    if (await isAuthorizedInitialSystemClientBootstrap(c)) return next();
-    if (await isAuthorizedLoginUiClientRepair(c, findClient)) return next();
-
-    c.header('Cache-Control', 'no-store');
-    c.header('Retry-After', '5');
-    return c.json(
-      {
-        error: 'ADMIN_MUTATION_PAUSED_FOR_RELEASE',
-        message:
-          'This operation is temporarily unavailable while the release update is in progress.',
-        operationId: status.operationId,
-        targetVersion: status.targetVersion,
-        phase: status.phase,
-      },
-      409
-    );
-  };
+      (c.req.method === 'POST' && isAuthorizedReleaseRecoveryPath(c.req.path)),
+    shouldAllowDuringReadOnlyRollout: async (c) =>
+      (await isAuthorizedInitialSystemClientBootstrap(c)) ||
+      (await isAuthorizedLoginUiClientRepair(c, findClient)),
+  });
 }

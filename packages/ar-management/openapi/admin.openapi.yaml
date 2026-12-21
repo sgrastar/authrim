@@ -5535,8 +5535,10 @@ paths:
         - $ref: '#/components/parameters/TenantIdHeader'
         - name: tenantId
           in: query
-          required: true
-          description: Tenant whose diagnostic logs are exported.
+          required: false
+          description: >-
+            Tenant whose diagnostic logs are exported. Defaults to the caller's authenticated
+            tenant context; specifying another tenant requires global platform authority.
           schema:
             type: string
             maxLength: 128
@@ -5623,6 +5625,8 @@ paths:
       responses:
         '200':
           $ref: '#/components/responses/DiagnosticLogExport'
+        '403':
+          $ref: '#/components/responses/Error'
       description: >-
         Export Diagnostic Logging in the Diagnostic Logging area. Use this operation to retrieve
         diagnostic logging data without mutating tenant state.
@@ -56740,8 +56744,7 @@ components:
           description: The setting revision the re-evaluation was queued at.
     EndUserCredentialIssuanceView:
       type: object
-      required:
-        [revision, enabled, allowed_roles, minimum_key_storage, updated_at, updated_by]
+      required: [revision, enabled, allowed_roles, minimum_key_storage, updated_at, updated_by]
       properties:
         revision:
           type: integer

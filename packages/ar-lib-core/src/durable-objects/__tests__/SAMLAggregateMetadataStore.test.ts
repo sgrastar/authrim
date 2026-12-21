@@ -220,4 +220,53 @@ describe('SAMLAggregateMetadataStore', () => {
     expect(status.failed).toBe(1);
     expect(status.results).toHaveLength(2);
   });
+
+  it('evicts excess previews and purges expired previews and batches on alarm()', async () => {
+    const state = new MockDurableObjectState();
+    const store = new SAMLAggregateMetadataStore(state as unknown as DurableObjectState, {} as Env);
+
+    const now = Date.now();
+    await store.storePreview({
+      previewId: 'expired-preview',
+      tenantId: 'tenant-a',
+      metadataXml: '<md:EntitiesDescriptor/>',
+      entities: [],
+      verification: { status: 'verified', policy: 'strict' },
+      expiresAt: now - 1_000,
+    });
+    for (let i = 0; i < 12; i++) {
+      await store.storePreview({
+        previewId: `active-${i}`,
+        tenantId: 'tenant-a',
+        metadataXml: '<md:EntitiesDescriptor/>',
+        entities: [],
+        verification: { status: 'verified', policy: 'strict' },
+        expiresAt: now + 60_000,
+      });
+    }
+
+    expect(await store.getPreview('expired-preview')).toBeNull();
+    expect(await store.getPreview('active-0')).toBeNull();
+    expect(await store.getPreview('active-1')).toBeNull();
+    expect(await store.getPreviewSummary('active-11')).toMatchObject({
+      previewId: 'active-11',
+      tenantId: 'tenant-a',
+    });
+
+    await state.storage.put('batch:expired-batch', {
+      batchId: 'expired-batch',
+      tenantId: 'tenant-a',
+      status: 'completed',
+      total: 1,
+      processed: 1,
+      succeeded: 1,
+      failed: 0,
+      startedAt: now - 120_000,
+      completedAt: now - 60_000,
+      expiresAt: now - 1,
+      results: [],
+    });
+    await store.alarm();
+    expect(await store.getBatch('expired-batch')).toBeNull();
+  });
 });
