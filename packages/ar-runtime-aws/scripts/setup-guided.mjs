@@ -32,7 +32,7 @@
  *   admin-status  --name <n>                                   enrolled? pending token?
  *   close-admin   --name <n>                                   close-admin-setup
  *   finalize      --name <n> [--writes users|clients|directory|administration|settings|none]   phase two
- *                 (default clients; users only in a new environment, and never narrowed after)
+ *                 (default users; users only in a new environment, and never narrowed after)
  *   status        --name <n>                                   where the environment is (and
  *                                                              `adminEmail` once a link is issued)
  *   adopt-source  --name <n>                                   local only, no AWS request: pins

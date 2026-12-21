@@ -488,11 +488,6 @@ export const awsGuidedEn = {
   'awsWeb.summary.caDigest': 'SHA-256 of the CA bundle',
   'awsWeb.summary.email': 'First administrator',
   'awsWeb.summary.writes': 'What the console can change',
-  'awsWeb.writes.title': 'What the console can change',
-  'awsWeb.writes.help':
-    'Managing users also creates a task that runs every 15 minutes (one more Lambda function and an EventBridge Scheduler schedule). This choice cannot be narrowed later.',
-  'awsWeb.writes.option.clients': 'Settings, administrators and applications (default)',
-  'awsWeb.writes.option.users': 'Also manage users (add, edit, suspend, lock, activate, delete)',
   'awsWeb.admin.emailFixed':
     'A setup link was already issued for this address. AWS accepts only this address for the first administrator, so it cannot be changed here.',
   'awsWeb.admin.dnsPending':
@@ -1026,11 +1021,6 @@ export const awsGuidedJa: Record<AwsGuidedKey, string> = {
   'awsWeb.summary.caDigest': 'CA証明書のSHA-256',
   'awsWeb.summary.email': '最初の管理者',
   'awsWeb.summary.writes': 'コンソールで変更できること',
-  'awsWeb.writes.title': 'コンソールで変更できること',
-  'awsWeb.writes.help':
-    'ユーザーの管理を選ぶと、15分ごとに動く処理（Lambda関数1つとEventBridge Schedulerのスケジュール）も作ります。あとから範囲を狭めることはできません。',
-  'awsWeb.writes.option.clients': '設定・管理者・アプリケーション（標準）',
-  'awsWeb.writes.option.users': 'ユーザーの管理（追加・編集・停止・ロック・再開・削除）も行う',
   'awsWeb.admin.emailFixed':
     'このアドレスでセットアップ用リンクを発行済みです。最初の管理者としてAWSが受け付けるのはこのアドレスだけなので、ここでは変更できません。',
   'awsWeb.admin.dnsPending':

@@ -30,7 +30,7 @@ export const AWS_GUIDED_DATABASES: readonly AwsGuidedDatabase[] = [
   'aurora-postgresql',
 ];
 /** What `finalize` enables when nothing else was chosen (the CLI's default for `--writes`). */
-export const DEFAULT_GUIDED_WRITES: AwsGuidedWrites = 'clients';
+export const DEFAULT_GUIDED_WRITES: AwsGuidedWrites = 'users';
 /** The write sets the web wizard offers a new environment (the CLI's `--writes` takes them all). */
 export const AWS_WEB_GUIDED_WRITES: readonly AwsGuidedWrites[] = ['clients', 'users'];
 

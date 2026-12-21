@@ -69,18 +69,20 @@ describe('web wizard AWS path markup', () => {
     expect(html).not.toContain('section-aws-setup');
   });
 
-  it('offers clients (the default) or users as what the console can change, nothing else', () => {
+  it('defaults console changes to users without showing a writes radio group', () => {
     const markup = awsMarkup(page());
-    const choices = [
-      ...markup.matchAll(/<input type="radio" name="aws-writes" value="([a-z]+)"( checked)?>/gu),
-    ];
-    expect(choices.map((match) => [match[1], Boolean(match[2])])).toEqual([
-      ['clients', true],
-      ['users', false],
-    ]);
-    expect(markup).toContain(
-      'aria-labelledby="aws-writes-label" aria-describedby="aws-writes-help"'
-    );
+    expect(markup).not.toContain('name="aws-writes"');
+    expect(markup).not.toContain('aws-writes-label');
+    expect(markup).not.toContain('aws-writes-help');
+    for (const key of [
+      'awsWeb.writes.title',
+      'awsWeb.writes.help',
+      'awsWeb.writes.option.clients',
+      'awsWeb.writes.option.users',
+    ]) {
+      for (const [locale, messages] of Object.entries(LOCALES))
+        expect(key in messages, `${locale} ${key}`).toBe(false);
+    }
   });
 
   it('keeps nothing of the SAML DR preparation', () => {
@@ -722,6 +724,104 @@ describe('web wizard AWS path retry after a reload', () => {
       )
     ).toBe('continue');
   });
+
+  it('preserves restored clients writes across Back and Next, and resets to users for a new environment', async () => {
+    const harness = scriptHarness();
+    harness.context.currentStep = 7;
+    harness.context.sections = { awsReview: harness.get('section-aws-review') };
+    harness.api.mockImplementation(async (path: string) => {
+      if (path === '/aws/profiles') return { profiles: [] };
+      if (path === '/aws/snapshot')
+        return { state: 'idle', stages: [], records: [], hostRecords: [], cancelRequests: 0 };
+      if (path === '/aws/review') return { status: 'review', summary: { rows: [] } };
+      if (path === '/aws/start')
+        return {
+          state: 'running',
+          job: 'infrastructure',
+          name: 'prod',
+          phase: 'ca',
+          stages: [],
+          records: [],
+          hostRecords: [],
+          cancelRequests: 0,
+        };
+      if (path === '/aws/status') return { status: 'status', configured: false };
+      if (path === '/aws/derive')
+        return {
+          status: 'derived',
+          accountId: '123456789012',
+          region: 'ap-northeast-1',
+          principal: 'arn:aws:iam::123456789012:user/admin',
+        };
+      throw new Error(path);
+    });
+    await vm.runInContext('initializeAwsGuided()', harness.context);
+
+    const clientsInputs = { ...NEW_INPUT, writes: 'clients' as const };
+    const failed = {
+      state: 'failed',
+      job: 'infrastructure',
+      name: 'prod',
+      phase: 'configure',
+      code: 'aws_setup_guided_failed',
+      inputs: clientsInputs,
+      stages: [],
+      records: [],
+      hostRecords: [],
+      cancelRequests: 0,
+    };
+    vm.runInContext(
+      `awsGuided.inputs = null; awsGuided.snapshot = ${JSON.stringify(failed)};`,
+      harness.context
+    );
+    await vm.runInContext('awsRetry()', harness.context);
+    expect(harness.api).toHaveBeenCalledWith('/aws/review', {
+      method: 'POST',
+      body: clientsInputs,
+    });
+
+    // Navigate Back to Step 06 and click Next without changing anything: writes remains 'clients'.
+    harness.get('btn-aws-review-back').dispatch('click');
+    expect(harness.context.currentStep).toBe(6);
+    harness.api.mockClear();
+    harness.get('btn-aws-email-next').dispatch('click');
+    await vi.waitFor(() =>
+      expect(harness.api).toHaveBeenCalledWith('/aws/review', {
+        method: 'POST',
+        body: clientsInputs,
+      })
+    );
+    await vm.runInContext('awsConfirm()', harness.context);
+    expect(harness.api).toHaveBeenCalledWith('/aws/start', {
+      method: 'POST',
+      body: clientsInputs,
+    });
+    vm.runInContext('stopAwsGuidedPolling()', harness.context);
+
+    // Changing to a different environment name in Step 03 resets writes to 'users'.
+    harness.get('aws-name').value = 'staging';
+    await vm.runInContext('awsBasicNext()', harness.context);
+    expect(vm.runInContext('awsGuided.writes', harness.context)).toBe('users');
+    harness.api.mockClear();
+    harness.get('btn-aws-email-next').dispatch('click');
+    await vi.waitFor(() =>
+      expect(harness.api).toHaveBeenCalledWith('/aws/review', {
+        method: 'POST',
+        body: { ...NEW_INPUT, name: 'staging', writes: 'users' },
+      })
+    );
+
+    // Restore 'clients' again, then click btn-aws-new on Step 02: resets writes to 'users' even for same name.
+    vm.runInContext(
+      `awsGuided.inputs = null; awsGuided.snapshot = ${JSON.stringify(failed)};`,
+      harness.context
+    );
+    await vm.runInContext('awsRetry()', harness.context);
+    expect(vm.runInContext('awsGuided.writes', harness.context)).toBe('clients');
+    harness.get('btn-aws-new').dispatch('click');
+    expect(vm.runInContext('awsGuided.writes', harness.context)).toBe('users');
+    expect(vm.runInContext('awsGuided.inputs', harness.context)).toBeNull();
+  });
 });
 
 describe('web wizard AWS path: build stages, log, summary and the first administrator', () => {
@@ -1136,7 +1236,7 @@ describe('web wizard AWS path: the public hosts and the sign-in side', () => {
       ...NEW_INPUT,
       issuerHost: 'auth.example.com',
       loginHost: 'login.example.com',
-      writes: 'clients',
+      writes: 'users',
     });
   });
 

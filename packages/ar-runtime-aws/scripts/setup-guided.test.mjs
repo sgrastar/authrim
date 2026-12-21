@@ -234,11 +234,11 @@ test('the whole guided sequence, phase two on the same stacks, and nothing secre
   );
   const before = fake.world.changes.size;
   const finalized = await command(['finalize', '--name', NAME]);
-  // Without --writes, finalize enables the widest write set: clients.
+  // Without --writes, finalize enables the widest write set: users.
   assert.deepEqual(finalized, {
     status: 'finalized',
-    writes: 'clients',
-    adminApi: { profile: 'm4_clients', mode: 'read_write', origin: CONSOLE },
+    writes: 'users',
+    adminApi: { profile: 'm5_users', mode: 'read_write', origin: CONSOLE },
     origin: CONSOLE,
   });
   const phaseTwoChanges = [...fake.world.changes.values()].slice(before);
@@ -254,17 +254,17 @@ test('the whole guided sequence, phase two on the same stacks, and nothing secre
     stackIds
   );
   const db = fake.parameters(`${NAME}-db`);
-  assert.equal(db.AdminDatabaseProfile, 'clients');
+  assert.equal(db.AdminDatabaseProfile, 'users');
   const state1 = await readSetupJson(join(directory, 'state.json'), { privateFile: true });
   const state2 = await readSetupJson(join(directory, 'state-2.json'), { privateFile: true });
   assert.equal(db.InitializationId, state1.initializationId);
   assert.equal(state2.initializationId, state1.initializationId);
-  assert.equal(fake.world.admin.grant, 'clients');
+  assert.equal(fake.world.admin.grant, 'users');
   const manifest = await readFile(
     join(directory, 'state-2.json.assets/runtime-manifest.json'),
     'utf8'
   );
-  assert.equal(JSON.parse(manifest).adminApi.profile, 'm4_clients');
+  assert.equal(JSON.parse(manifest).adminApi.profile, 'm5_users');
   assert.equal(fake.parameters(`${NAME}-workload`).ManifestSha256, setupDigest(manifest));
   // Phase one's state is left as it was.
   assert.equal(state1.status, 'complete');
@@ -272,7 +272,7 @@ test('the whole guided sequence, phase two on the same stacks, and nothing secre
   await refused(['close-admin', '--name', NAME], 'aws_setup_guided_finalize_started');
   await refused(
     ['finalize', '--name', NAME, '--writes', 'settings'],
-    'aws_setup_guided_finalize_inputs_changed'
+    'aws_setup_guided_writes_downgrade_unsupported'
   );
 
   assert.deepEqual(await command(['status', '--name', NAME]), {
@@ -291,7 +291,7 @@ test('the whole guided sequence, phase two on the same stacks, and nothing secre
       finalized: 'complete',
     },
     // From the saved phase-two plan, not from any argument of this command.
-    writes: 'clients',
+    writes: 'users',
     // The address the link was issued for (as the job function stored it), for the front ends.
     adminEmail: 'first@example.test',
     remote: { available: true, enrolled: true, pendingToken: false, pendingExpiresAt: null },
@@ -407,7 +407,14 @@ test('the admin task roles stack: created at bootstrap from the generated config
   await command(['issue-admin', '--name', NAME, '--email', 'first@example.test']);
   fake.world.admin.enrolled = true;
   await command(['close-admin', '--name', NAME]);
-  assert.equal((await command(['finalize', '--name', NAME])).writes, 'clients');
+  assert.equal(
+    (await command(['finalize', '--name', NAME, '--writes', 'clients'])).writes,
+    'clients'
+  );
+  await refused(
+    ['finalize', '--name', NAME, '--writes', 'settings'],
+    'aws_setup_guided_finalize_inputs_changed'
+  );
   // Phase two carries the record (and its role ARN) and, at clients, keeps the admin task.
   const state2 = await readSetupJson(join(directory, 'state-2.json'), { privateFile: true });
   assert.deepEqual(state2.stages['bootstrap-admin-task'], state.stages['bootstrap-admin-task']);
@@ -460,31 +467,31 @@ test('the write set chosen at configure is saved in the guided record and taken 
     ['configure', '--answers', answersPath, '--writes', 'everything'],
     'aws_setup_guided_arguments_invalid'
   );
-  await command(['configure', '--answers', answersPath, '--writes', 'users']);
+  await command(['configure', '--answers', answersPath, '--writes', 'clients']);
   const record = await readSetupJson(join(directory, 'guided.json'), { privateFile: true });
-  assert.equal(record.requestedWrites, 'users');
+  assert.equal(record.requestedWrites, 'clients');
   // Kept out of the config (plan one's digest does not depend on it).
   assert.equal(
     JSON.stringify(
       await readSetupJson(join(directory, 'config.json'), { privateFile: true })
-    ).includes('users'),
+    ).includes('clients'),
     false
   );
   // A re-run may repeat it or leave it out, not change it.
-  await command(['configure', '--answers', answersPath, '--writes', 'users']);
+  await command(['configure', '--answers', answersPath, '--writes', 'clients']);
   await command(['configure', '--answers', answersPath]);
   await refused(
-    ['configure', '--answers', answersPath, '--writes', 'clients'],
+    ['configure', '--answers', answersPath, '--writes', 'users'],
     'aws_setup_guided_answers_changed'
   );
   await command(['run', '--name', NAME]);
   await command(['issue-admin', '--name', NAME, '--email', 'first@example.test']);
   fake.world.admin.enrolled = true;
   await command(['close-admin', '--name', NAME]);
-  assert.equal((await command(['status', '--name', NAME])).requestedWrites, 'users');
+  assert.equal((await command(['status', '--name', NAME])).requestedWrites, 'clients');
   // finalize without --writes (a resumed CLI, a restarted wizard) takes the saved choice.
   const finalized = await command(['finalize', '--name', NAME]);
-  assert.deepEqual([finalized.writes, finalized.adminApi.profile], ['users', 'm5_users']);
+  assert.deepEqual([finalized.writes, finalized.adminApi.profile], ['clients', 'm4_clients']);
 });
 
 test('a saved write set that is not one of the finalize choices makes the record invalid', async (t) => {
@@ -503,7 +510,7 @@ test('a saved write set that is not one of the finalize choices makes the record
     await refused([...args, '--name', NAME], 'aws_setup_guided_record_invalid');
   // Without a saved choice finalize takes the default, as before.
   await writeGuidedFile(path, record);
-  assert.equal((await command(['finalize', '--name', NAME])).writes, 'clients');
+  assert.equal((await command(['finalize', '--name', NAME])).writes, 'users');
 });
 
 test('public hosts without the admin task roles stack are refused before any AWS change', async (t) => {
@@ -639,7 +646,7 @@ test('a command writes guided.json as read under the lock: what another command 
   record = await guided();
   assert.equal(record.enrolled, true);
   assert.ok(record.closed);
-  assert.deepEqual(record.finalized, { writes: 'clients' });
+  assert.deepEqual(record.finalized, { writes: 'users' });
   assert.equal(record.issueAdmin.email, 'first@example.test');
   assert.equal(record.signingKeys.status, 'complete');
 });
