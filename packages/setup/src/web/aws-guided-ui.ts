@@ -93,7 +93,17 @@ export function getAwsGuidedMarkup(): string {
       `<section class="row">
         <div class="rowlabel"><h2 ${i18n('awsWeb.prereq.profile')}</h2></div>
         <div class="rowbody">
-          ${field('aws-profile', 'awsWeb.prereq.profile', { help: 'awsWeb.prereq.profileHelp', value: 'default' })}
+          <div class="fieldset">
+            <div id="aws-profile-select-field" class="hidden">
+              <label class="f-label" for="aws-profile-select" ${i18n('awsWeb.prereq.profile')}</label>
+              <select class="f-input" id="aws-profile-select" aria-describedby="aws-profile-help"></select>
+            </div>
+            <div id="aws-profile-custom-field">
+              <label class="f-label" id="aws-profile-label" for="aws-profile" ${i18n('awsWeb.prereq.profile')}</label>
+              <input class="f-input" type="text" id="aws-profile" autocomplete="off" autocapitalize="none" spellcheck="false" value="default" aria-describedby="aws-profile-help">
+            </div>
+            <small class="f-help" id="aws-profile-help" ${i18n('awsWeb.prereq.profileHelp')}</small>
+          </div>
           <div id="aws-prereq-region-field" class="hidden">
             ${field('aws-prereq-region', 'awsGuided.q.region', { error: 'awsGuided.invalid.region', placeholder: 'ap-northeast-1' })}
           </div>
@@ -186,26 +196,6 @@ export function getAwsGuidedMarkup(): string {
               <span class="st"></span>
             </label>
           </div>
-        </div>
-      </section>
-      <section class="row">
-        <div class="rowlabel"><h2 id="aws-writes-label" ${i18n('awsWeb.writes.title')}</h2></div>
-        <div class="rowbody">
-          <div class="radiocards" role="radiogroup" aria-labelledby="aws-writes-label" aria-describedby="aws-writes-help">
-            <label class="radiocard">
-              <input type="radio" name="aws-writes" value="clients" checked>
-              <span class="dot" aria-hidden="true"></span>
-              <span class="nm"><span ${i18n('awsWeb.writes.option.clients')}</span></span>
-              <span class="st"></span>
-            </label>
-            <label class="radiocard">
-              <input type="radio" name="aws-writes" value="users">
-              <span class="dot" aria-hidden="true"></span>
-              <span class="nm"><span ${i18n('awsWeb.writes.option.users')}</span></span>
-              <span class="st"></span>
-            </label>
-          </div>
-          <p class="f-help" id="aws-writes-help" ${i18n('awsWeb.writes.help')}</p>
         </div>
       </section>`,
       `${back('btn-aws-database-back')}
@@ -326,6 +316,8 @@ export const AWS_GUIDED_SCRIPT = String.raw`
     // The first stage of the sign-in side, run after the console and its administrator.
     const AWS_TENANT_FROM = AWS_RUN_STAGES.indexOf(${JSON.stringify(GUIDED_CONSOLE_READY_STAGE)}) + 1;
     const AWS_LOG_LINES = 2000;
+    // Sentinel for the manual-entry option; ':' is outside GUIDED_PROFILE so it cannot collide.
+    const AWS_CUSTOM_PROFILE = ':custom';
     const AWS_PHASE_TEXT = {
       status: 'awsGuided.status.checking', ca: 'awsWeb.phase.ca',
       'build-runtime': 'awsGuided.build.runtime', 'build-console': 'awsGuided.build.console',
@@ -338,8 +330,10 @@ export const AWS_GUIDED_SCRIPT = String.raw`
     };
     const awsGuided = {
       initialized: false, profile: '', region: '', name: '', host: '', checkedHost: '',
+      profiles: [], profileTouched: false, customMode: false, customProfile: '',
+      profileCheckEpoch: 0, profileChecksInFlight: 0, profileLoadEpoch: 0,
       // The issuer and login screen hosts ('' : the default, the same as the host above them).
-      issuerHost: '', loginHost: '',
+      issuerHost: '', loginHost: '', writes: 'users',
       inputs: null, confirmed: false, resume: null, summary: null, snapshot: null,
       timer: null, epoch: 0, linkShown: false, reissuing: false, notices: new Map(),
       // The profile a saved environment runs with (from status / the snapshot), when resuming.
@@ -455,20 +449,140 @@ export const AWS_GUIDED_SCRIPT = String.raw`
     function awsBusy(ids, busy) { ids.forEach((id) => { const element = awsEl(id); if (element) element.disabled = busy; }); }
 
     // ---- step 1: the AWS CLI profile ------------------------------------------------------------
+    function awsSyncProfileLabel(hasSelect) {
+      const label = awsEl('aws-profile-label');
+      if (!label) return;
+      const key = hasSelect ? 'awsWeb.prereq.customProfileLabel' : 'awsWeb.prereq.profile';
+      label.setAttribute('data-i18n', key);
+      label.textContent = t(key);
+    }
+    function awsRenderProfileSelect(selectedValue) {
+      const select = awsEl('aws-profile-select');
+      const input = awsEl('aws-profile');
+      if (!select || !input) return;
+      const profiles = awsGuided.profiles;
+      select.replaceChildren();
+      if (!profiles.length) {
+        awsShow('aws-profile-select-field', false);
+        awsShow('aws-profile-custom-field', true);
+        awsSyncProfileLabel(false);
+        return;
+      }
+      profiles.forEach((name) => {
+        const option = document.createElement('option');
+        option.value = name;
+        option.textContent = name;
+        select.appendChild(option);
+      });
+      const customOption = document.createElement('option');
+      customOption.value = AWS_CUSTOM_PROFILE;
+      customOption.setAttribute('data-i18n', 'awsWeb.prereq.customProfile');
+      customOption.textContent = t('awsWeb.prereq.customProfile');
+      select.appendChild(customOption);
+      awsShow('aws-profile-select-field', true);
+      awsSyncProfileLabel(true);
+      if (!awsGuided.customMode && profiles.includes(selectedValue)) {
+        select.value = selectedValue;
+        input.value = selectedValue;
+        awsShow('aws-profile-custom-field', false);
+      } else {
+        awsGuided.customMode = true;
+        select.value = AWS_CUSTOM_PROFILE;
+        input.value = selectedValue;
+        awsShow('aws-profile-custom-field', true);
+      }
+    }
+    function awsSetProfileValue(value) {
+      const input = awsEl('aws-profile');
+      if (!input) return;
+      awsGuided.profileTouched = true;
+      awsGuided.profileCheckEpoch += 1;
+      if (awsGuided.profiles.length) {
+        awsGuided.customMode = !awsGuided.profiles.includes(value);
+        if (awsGuided.customMode) awsGuided.customProfile = value;
+        awsRenderProfileSelect(value);
+      } else {
+        awsGuided.customMode = false;
+        input.value = value;
+      }
+    }
+    function awsResetPrereqStatus() {
+      awsNotice('aws-prereq', '', null);
+      awsRenderSignIn('aws-prereq', false);
+    }
+    function awsOnProfileSelectChange() {
+      const select = awsEl('aws-profile-select');
+      const input = awsEl('aws-profile');
+      if (!select || !input) return;
+      awsGuided.profileTouched = true;
+      awsGuided.profileCheckEpoch += 1;
+      awsGuided.profile = '';
+      awsResetPrereqStatus();
+      input.setAttribute('aria-invalid', 'false');
+      if (awsEl('btn-aws-prereq-next')) awsEl('btn-aws-prereq-next').disabled = true;
+      if (select.value === AWS_CUSTOM_PROFILE) {
+        awsGuided.customMode = true;
+        input.value = awsGuided.customProfile;
+        awsShow('aws-profile-custom-field', true);
+        input.focus();
+      } else if (awsGuided.profiles.includes(select.value)) {
+        awsGuided.customMode = false;
+        input.value = select.value;
+        awsShow('aws-profile-custom-field', false);
+      }
+    }
+    async function awsLoadProfiles() {
+      const loadEpoch = ++awsGuided.profileLoadEpoch;
+      try {
+        const result = await awsCall('profiles', {});
+        if (loadEpoch !== awsGuided.profileLoadEpoch) return;
+        const seen = new Set();
+        const profiles = (Array.isArray(result?.profiles) ? result.profiles : []).filter((name) => {
+          if (typeof name !== 'string' || !awsRule('profile', name) || seen.has(name)) return false;
+          seen.add(name);
+          return true;
+        });
+        awsGuided.profiles = profiles;
+        const input = awsEl('aws-profile');
+        const raw = input ? input.value : '';
+        const current = raw.trim();
+        let selected = raw;
+        if (!awsGuided.customMode && profiles.includes(current)) {
+          selected = current;
+        } else if (!awsGuided.customMode && !awsGuided.profileTouched && !awsGuided.profile && profiles.length) {
+          selected = profiles[0];
+        } else if (profiles.length) {
+          awsGuided.customProfile = raw;
+        }
+        awsRenderProfileSelect(selected);
+      } catch {
+        // Keep the plain text input when profile discovery is unavailable.
+      }
+    }
     async function awsCheckProfile() {
       const profile = awsEl('aws-profile').value.trim();
       const regionField = !awsEl('aws-prereq-region-field').classList.contains('hidden');
       const region = regionField ? awsEl('aws-prereq-region').value.trim() : '';
       awsEl('btn-aws-prereq-next').disabled = true;
       awsRenderSignIn('aws-prereq', false);
-      if (!awsRule('profile', profile)) { awsNotice('aws-prereq', 'error', () => t('awsWeb.error.input')); return; }
+      if (!awsRule('profile', profile)) {
+        awsEl('aws-profile')?.setAttribute('aria-invalid', 'true');
+        awsNotice('aws-prereq', 'error', () => t('awsWeb.error.input'));
+        return;
+      }
+      awsEl('aws-profile')?.setAttribute('aria-invalid', 'false');
       if (regionField && !awsFieldError('aws-prereq-region', !awsRule('region', region))) return;
+      awsGuided.profileTouched = true;
+      const checkEpoch = ++awsGuided.profileCheckEpoch;
       awsGuided.profile = profile;
       awsGuided.savedProfile = '';
       awsNotice('aws-prereq', 'info', () => t('awsGuided.derive.checking'));
+      awsGuided.profileChecksInFlight += 1;
       awsBusy(['btn-aws-check-profile'], true);
       try {
         const result = await awsCall('derive', region ? { profile, region } : { profile });
+        if (checkEpoch !== awsGuided.profileCheckEpoch) return;
+        awsGuided.profile = profile;
         if (result.status === 'blocked') {
           if (result.code === 'aws_setup_guided_region_required') {
             awsShow('aws-prereq-region-field', true);
@@ -480,8 +594,15 @@ export const AWS_GUIDED_SCRIPT = String.raw`
         awsEl('aws-region').value = result.region;
         awsNotice('aws-prereq', 'ok', () => t('awsGuided.derive.account', { account: result.accountId, region: result.region }) + '\n' + t('awsGuided.derive.principal', { principal: result.principal }));
         awsEl('btn-aws-prereq-next').disabled = false;
-      } catch (error) { awsShowError('aws-prereq', error); }
-      finally { awsBusy(['btn-aws-check-profile'], false); }
+      } catch (error) {
+        if (checkEpoch === awsGuided.profileCheckEpoch) {
+          awsGuided.profile = profile;
+          awsShowError('aws-prereq', error);
+        }
+      } finally {
+        awsGuided.profileChecksInFlight = Math.max(0, awsGuided.profileChecksInFlight - 1);
+        awsBusy(['btn-aws-check-profile'], awsGuided.profileChecksInFlight > 0);
+      }
     }
 
     // ---- step 2: new or saved environment ---------------------------------------------------------
@@ -555,6 +676,7 @@ export const AWS_GUIDED_SCRIPT = String.raw`
       awsNotice('aws-basic', 'info', () => t('awsGuided.status.checking'));
       awsBusy(['btn-aws-basic-next'], true);
       try {
+        if (awsGuided.name !== name) awsGuided.writes = 'users';
         awsGuided.name = name;
         const status = await awsCall('status', { name });
         if (status.status === 'blocked') { awsShowReason('aws-basic', status); return; }
@@ -634,7 +756,7 @@ export const AWS_GUIDED_SCRIPT = String.raw`
         ...awsHostFields(awsGuided),
         database: document.querySelector('input[name="aws-database"]:checked')?.value === 'aurora-postgresql' ? 'aurora-postgresql' : 'postgresql',
         email,
-        writes: document.querySelector('input[name="aws-writes"]:checked')?.value === 'users' ? 'users' : 'clients',
+        writes: awsGuided.writes === 'clients' ? 'clients' : 'users',
       };
       awsGuided.confirmed = false;
       awsGoTo(7);
@@ -1040,13 +1162,14 @@ export const AWS_GUIDED_SCRIPT = String.raw`
       const valid = awsRule('name', inputs.name) && awsRule('profile', inputs.profile) &&
         awsRule('region', inputs.region) && awsRule('host', inputs.host) &&
         [inputs.issuerHost, inputs.loginHost].every((host) => host === undefined || awsRule('host', host)) &&
-        awsRule('email', inputs.email) && ['postgresql', 'aurora-postgresql'].includes(inputs.database);
+        awsRule('email', inputs.email) && ['postgresql', 'aurora-postgresql'].includes(inputs.database) &&
+        (inputs.writes === undefined || ['users', 'clients'].includes(inputs.writes));
       return valid ? {
         name: inputs.name, profile: inputs.profile, region: inputs.region, host: inputs.host,
         ...(inputs.issuerHost ? { issuerHost: inputs.issuerHost } : {}),
         ...(inputs.loginHost ? { loginHost: inputs.loginHost } : {}),
         database: inputs.database, email: inputs.email,
-        ...(inputs.writes === 'users' ? { writes: 'users' } : {}),
+        ...(inputs.writes ? { writes: inputs.writes } : {}),
       } : null;
     }
     /**
@@ -1073,11 +1196,13 @@ export const AWS_GUIDED_SCRIPT = String.raw`
         const inputs = awsRestorableInputs(snapshot);
         awsGuided.inputs = inputs;
         const hosts = { host: inputs.host, issuerHost: inputs.issuerHost || '', loginHost: inputs.loginHost || '' };
-        Object.assign(awsGuided, { name: inputs.name, profile: inputs.profile, region: inputs.region, ...hosts, checkedHost: awsHostsKey(hosts) });
-        [['aws-name', inputs.name], ['aws-profile', inputs.profile], ['aws-region', inputs.region], ['aws-host', inputs.host], ['aws-issuer-host', hosts.issuerHost], ['aws-login-host', hosts.loginHost], ['aws-email', inputs.email], ['aws-admin-email', inputs.email]]
+        const writes = inputs.writes === 'clients' ? 'clients' : 'users';
+        Object.assign(awsGuided, { name: inputs.name, profile: inputs.profile, region: inputs.region, ...hosts, checkedHost: awsHostsKey(hosts), writes });
+        [['aws-name', inputs.name], ['aws-region', inputs.region], ['aws-host', inputs.host], ['aws-issuer-host', hosts.issuerHost], ['aws-login-host', hosts.loginHost], ['aws-email', inputs.email], ['aws-admin-email', inputs.email]]
           .forEach(([id, value]) => { const element = awsEl(id); if (element) element.value = value; });
-        const writesInput = document.querySelector('input[name="aws-writes"][value="' + (inputs.writes === 'users' ? 'users' : 'clients') + '"]');
-        if (writesInput) writesInput.checked = true;
+        awsSetProfileValue(inputs.profile);
+        const databaseInput = document.querySelector('input[name="aws-database"][value="' + inputs.database + '"]');
+        if (databaseInput) databaseInput.checked = true;
         awsGuided.confirmed = false;
         stopAwsGuidedPolling();
         awsGoTo(7);
@@ -1085,6 +1210,7 @@ export const AWS_GUIDED_SCRIPT = String.raw`
         return;
       }
       if (action === 'inputs') {
+        awsGuided.writes = 'users';
         stopAwsGuidedPolling();
         awsGoTo(3);
         awsNotice('aws-basic', 'info', () => t('awsWeb.review.inputsLost'));
@@ -1188,6 +1314,13 @@ export const AWS_GUIDED_SCRIPT = String.raw`
     }
 
     function refreshAwsGuidedCopy() {
+      const profileSelect = awsEl('aws-profile-select');
+      if (profileSelect?.children) {
+        Array.from(profileSelect.children).forEach((option) => {
+          if (option.value === AWS_CUSTOM_PROFILE) option.textContent = t('awsWeb.prereq.customProfile');
+        });
+      }
+      if (awsEl('aws-profile-label')) awsSyncProfileLabel(awsGuided.profiles.length > 0);
       awsGuided.notices.forEach((notice, prefix) => awsNotice(prefix, notice.kind, notice.producer));
       if (awsGuided.summary) awsRenderSummary(awsGuided.summary);
       if (awsGuided.dnsPending) awsEl('aws-admin-dns-text').textContent = t('awsWeb.admin.dnsPending', { host: awsGuided.dnsHost });
@@ -1212,7 +1345,7 @@ export const AWS_GUIDED_SCRIPT = String.raw`
         on('btn-aws-check-profile', awsCheckProfile);
         on('btn-aws-prereq-next', () => awsGoTo(2));
         on('btn-aws-start-back', () => awsGoTo(1));
-        on('btn-aws-new', () => { awsGuided.savedProfile = ''; awsShow('aws-resume-form', false); awsShow('btn-aws-resume-continue', false); awsGoTo(3); });
+        on('btn-aws-new', () => { awsGuided.savedProfile = ''; awsGuided.inputs = null; awsGuided.writes = 'users'; awsShow('aws-resume-form', false); awsShow('btn-aws-resume-continue', false); awsGoTo(3); });
         on('btn-aws-resume', () => { awsShow('aws-resume-form', true); awsEl('aws-resume-name')?.focus(); });
         on('btn-aws-read', awsReadSaved);
         on('btn-aws-resume-continue', awsContinueSaved);
@@ -1238,8 +1371,19 @@ export const AWS_GUIDED_SCRIPT = String.raw`
         on('btn-aws-new-link', awsNewLink);
         on('btn-aws-wait-existing', () => awsLaunch('wait-admin', { name: awsGuided.name }, 'aws-admin'));
         ['aws-host', 'aws-issuer-host', 'aws-login-host'].forEach((id) => awsEl(id)?.addEventListener('input', () => { awsGuided.checkedHost = ''; }));
-        awsEl('aws-profile')?.addEventListener('input', () => { awsEl('btn-aws-prereq-next').disabled = true; });
+        awsEl('aws-profile-select')?.addEventListener('change', awsOnProfileSelectChange);
+        awsEl('aws-profile')?.addEventListener('input', () => {
+          awsGuided.profileTouched = true;
+          awsGuided.profileCheckEpoch += 1;
+          awsGuided.customMode = true;
+          awsGuided.profile = '';
+          awsGuided.customProfile = awsEl('aws-profile').value;
+          awsResetPrereqStatus();
+          awsEl('aws-profile')?.setAttribute('aria-invalid', 'false');
+          awsEl('btn-aws-prereq-next').disabled = true;
+        });
       }
+      void awsLoadProfiles();
       // A reload (or coming back from the platform choice) re-attaches to this server's job.
       try {
         const snapshot = await awsCall('snapshot', {});

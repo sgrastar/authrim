@@ -827,8 +827,10 @@ describe('loadAwsFreshEnvironment', () => {
     const env = loaded.platformAdmin.admin.env() as unknown as Record<string, unknown>;
     expect(env.DEFAULT_TENANT_ID).toBe('default');
     expect(env.ISSUER_URL).toBeUndefined();
+    expect(env.TENANT_INFO_ISSUER).toBeUndefined();
     // No `oidc` block, no login UI: issuing an enrolment link then answers 503.
     expect(env.UI_URL).toBeUndefined();
+    expect(env.LOGIN_UI_ENABLED).toBe('false');
     expect(env.DB_ADMIN).toBe(harness.opened[0]);
     expect(env.DB).toBe(harness.opened[1]);
     expect(env.ADMIN_API_READ_ONLY_SETUP_ENROLMENT).toBe('enabled');
@@ -918,10 +920,17 @@ describe('loadAwsFreshEnvironment', () => {
     it('opens the seven tenant roles and its own state pool, and never waits for the tenant', async () => {
       const harness = tenantHarness();
       const loaded = await loadAwsFreshEnvironment(harness.input, harness.dependencies);
-      // The console's Env names the login UI's origin (the origin an enrolment link is for).
-      expect((loaded.platformAdmin.admin.env() as unknown as Record<string, unknown>).UI_URL).toBe(
-        LOGIN
-      );
+      // The console's Env names the login UI's origin (the origin an enrolment link is for) and
+      // the display-only issuer origin, while keeping ISSUER_URL unset.
+      const adminEnv = loaded.platformAdmin.admin.env() as unknown as Record<string, unknown>;
+      expect(adminEnv.UI_URL).toBe(LOGIN);
+      expect(adminEnv.LOGIN_UI_ENABLED).toBe('true');
+      expect(adminEnv.ISSUER_URL).toBeUndefined();
+      expect(
+        (
+          adminEnv.TENANT_INFO_ISSUER as { issuerOriginOf(id: string): string | undefined }
+        ).issuerOriginOf('default')
+      ).toBe(ISSUER);
       expect(harness.dependencies.createTenantDatabase.mock.calls.map(([value]) => value)).toEqual([
         tenantSecrets.tenantCoreEndUserDatabaseUrl,
         tenantSecrets.adminSettingsReaderDatabaseUrl,
@@ -969,10 +978,14 @@ describe('loadAwsFreshEnvironment', () => {
       });
       expect(loaded.tenant).toBeUndefined();
       expect(loaded.freshIngress).toBeUndefined();
-      // The console still knows the login UI's origin, from the manifest's `oidc` block.
-      expect((loaded.platformAdmin.admin.env() as unknown as Record<string, unknown>).UI_URL).toBe(
-        LOGIN
-      );
+      // The console still knows the login UI's and issuer's origins, from the manifest's `oidc` block.
+      const taskAdminEnv = loaded.platformAdmin.admin.env() as unknown as Record<string, unknown>;
+      expect(taskAdminEnv.UI_URL).toBe(LOGIN);
+      expect(
+        (
+          taskAdminEnv.TENANT_INFO_ISSUER as { issuerOriginOf(id: string): string | undefined }
+        ).issuerOriginOf('default')
+      ).toBe(ISSUER);
       expect(task.dependencies.createTenantDatabase).not.toHaveBeenCalled();
       expect(task.dependencies.createKmsClient).not.toHaveBeenCalled();
       await loaded.close();

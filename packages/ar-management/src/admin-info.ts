@@ -363,6 +363,8 @@ function buildEndpoints(issuer: string, apiBaseUrl: string) {
  * Other tenants continue to use subdomain-based URLs.
  */
 export function buildTenantBaseUrl(env: Env, tenantId: string): string {
+  const fromDeployment = env.TENANT_INFO_ISSUER?.issuerOriginOf(tenantId);
+  if (fromDeployment !== undefined) return fromDeployment;
   return getCanonicalTenantBaseUrl(env, tenantId);
 }
 

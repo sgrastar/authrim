@@ -7,9 +7,12 @@
  *
  * - `DEFAULT_TENANT_ID`: the platform tenant `default` (the row the Core baseline seeds).
  * - `ISSUER_URL`: absent. The administrator WebAuthn origin check then allows the console's origin
- *   (`ADMIN_UI_URL`) alone.
+ *   (`ADMIN_UI_URL`) alone. Where the environment has an issuer (`issuerOrigin`, from the
+ *   manifest's `oidc` block), `TENANT_INFO_ISSUER` supplies it for the read-only tenant info screen
+ *   (`GET /api/admin/tenants/:id/info`) without setting `ISSUER_URL`.
  * - `UI_URL`: the login UI's origin (the manifest's `oidc` block `loginUiOrigin`) where the
- *   environment has one, absent otherwise, with `LOGIN_UI_EXECUTION_HOST_MODE` `dedicated`. A
+ *   environment has one, absent otherwise, with `LOGIN_UI_EXECUTION_HOST_MODE` `dedicated` and
+ *   `LOGIN_UI_ENABLED` `true` (`false` otherwise). A
  *   passkey enrolment link is issued for the tenant's login origin (resolveTenantLoginOrigin):
  *   with no BASE_DOMAIN and no ISSUER_URL, that mode is what makes it UI_URL, which is
  *   `loginUiOrigin` whether the login UI has its own host or shares the issuer's, the same origin
@@ -31,7 +34,7 @@
  *   account store names (`PLATFORM_TDB_DEFAULT` / `PLATFORM_TDB_PII_DEFAULT`, admin-account-stores.ts),
  *   with no Lookup rows: a fresh environment has no accounts, so directory lists are empty and
  *   every single-account route answers "not found".
- * - `LOGIN_UI_ENABLED`, `ENABLE_LOGIN_RUNTIME_FLOW`: `false`.
+ * - `ENABLE_LOGIN_RUNTIME_FLOW`: `false`.
  * - `SAML_RUNTIME_PORTS`, `STATE_STORE`, `KV`, `FLOW_RUNTIME_HMAC_SECRET`, the SAML and replication
  *   bindings: absent. No admin route of the `m0`/`m0_setup` profiles reads them.
  * - `CONTROL` (composed by composeAwsAdminEnv): with the Control database, the real release
@@ -49,7 +52,7 @@
  * then also offers the stateless account route allocation, and the directory reads its live
  * Lookup membership. The in-process account directory runs with createAwsFreshAccountDirectoryEnv.
  */
-import type { Env } from '@authrim/ar-lib-core';
+import type { Env, TenantInfoIssuerPort } from '@authrim/ar-lib-core';
 import type { AuditRuntimePorts } from '@authrim/ar-lib-core/types/audit-runtime-ports';
 import type { AuthRuntimePorts } from '@authrim/ar-lib-core/types/auth-runtime-ports';
 import type { LookupBlindIndexKey } from '@authrim/ar-lib-core/services/lookup-directory/blind-index';
@@ -147,12 +150,14 @@ export interface CreateAwsFreshAdminEnvInput {
    * given by no other.
    */
   tombstoneHmacKeyring?: string;
+  /** The tenant's issuer origin (for `GET /api/admin/tenants/:id/info` only, never `ISSUER_URL`). */
+  issuerOrigin?: string;
   /** The login UI's origin (`UI_URL`), where the environment has a sign-in side. */
   loginUiOrigin?: string;
 }
 
 /** An `https` origin and nothing else (no path, query, fragment or credentials). */
-function loginUiOriginOf(value: string): string {
+function httpsOriginOf(value: string): string {
   let url: URL;
   try {
     url = new URL(value);
@@ -162,6 +167,13 @@ function loginUiOriginOf(value: string): string {
   if (url.protocol !== 'https:' || url.origin !== value)
     throw new Error('aws_fresh_admin_env_invalid');
   return url.origin;
+}
+
+function createPlatformTenantInfoIssuer(issuerOrigin: string): TenantInfoIssuerPort {
+  return Object.freeze({
+    issuerOriginOf: (tenantId: string): string | undefined =>
+      tenantId === PLATFORM_TENANT_ID ? issuerOrigin : undefined,
+  });
 }
 
 /**
@@ -251,11 +263,18 @@ export function createAwsFreshAdminEnv(input: CreateAwsFreshAdminEnvInput): Env 
     input.loginUiOrigin === undefined
       ? {}
       : {
-          UI_URL: loginUiOriginOf(input.loginUiOrigin),
+          LOGIN_UI_ENABLED: 'true',
+          UI_URL: httpsOriginOf(input.loginUiOrigin),
           LOGIN_UI_EXECUTION_HOST_MODE: 'dedicated' as const,
         };
+  const issuer =
+    input.issuerOrigin === undefined
+      ? {}
+      : {
+          TENANT_INFO_ISSUER: createPlatformTenantInfoIssuer(httpsOriginOf(input.issuerOrigin)),
+        };
   return composeAwsAdminEnv(
-    { ...base, ...login },
+    { ...base, ...login, ...issuer },
     {
       tenantId: PLATFORM_TENANT_ID,
       config: input.config,
@@ -730,6 +749,8 @@ export interface CreateAwsFreshAdminRuntimeInput {
   loggingCursorHmacSecret: string;
   /** The deployment secret's admin audit log store, where the environment has one. */
   adminAuditLogStore?: AwsAdminAuditLogStore;
+  /** The tenant's issuer origin (the manifest's `oidc` block), where the environment has one. */
+  issuerOrigin?: string;
   /** The login UI's origin (the manifest's `oidc` block), where the environment has one. */
   loginUiOrigin?: string;
   /** The state database's AWS runtime schema check (assertAwsRuntimeSchemaReady). */
@@ -851,6 +872,7 @@ export function createAwsFreshAdminRuntime(
       lookupReadKeys: input.lookupReadKeys,
       loggingCursorHmacSecret: input.loggingCursorHmacSecret,
       ...(input.adminAuditLogStore ? { auditStore: input.adminAuditLogStore } : {}),
+      ...(input.issuerOrigin !== undefined ? { issuerOrigin: input.issuerOrigin } : {}),
       ...(input.loginUiOrigin !== undefined ? { loginUiOrigin: input.loginUiOrigin } : {}),
       // Given to the profile that writes users only (its composition refuses it otherwise).
       ...(AWS_ADMIN_API_PROFILE_WRITES_PII[config.profile] && input.tombstoneHmacKeyring

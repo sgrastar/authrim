@@ -670,18 +670,28 @@ describe('AWS fresh environment ingress', () => {
     expect(fetchAwsDiscovery).not.toHaveBeenCalled();
   });
 
-  it('serves admin paths on the admin host only, without the tenant headers', async () => {
+  it('serves admin paths on the admin host only, enforcing X-Tenant-Id and stripping untrusted headers', async () => {
     const { app } = runtime();
     for (const host of [ISSUER, 'https://login.example.test']) {
       expect((await app.request(`${host}/api/admin/users`, { headers: HOP })).status).toBe(404);
     }
     expect(fetchAwsAdminApi).not.toHaveBeenCalled();
+    // Another tenant's X-Tenant-Id is rejected on the platform console host (API and readiness).
+    for (const path of ['/api/admin/users', '/health/ready']) {
+      const wrongTenant = await app.request(`https://admin.example.test${path}`, {
+        headers: { ...HOP, 'x-tenant-id': 'other', 'x-authrim-mode': 'x' },
+      });
+      expect(wrongTenant.status, path).toBe(404);
+      expect(await wrongTenant.json()).toEqual({ error: 'not_found' });
+    }
+    expect(fetchAwsAdminApi).not.toHaveBeenCalled();
+    // The platform tenant's X-Tenant-Id (`default`, sent by the admin console) reaches the Admin API.
     const response = await app.request('https://admin.example.test/api/admin/users', {
-      headers: { ...HOP, 'x-tenant-id': 'other', 'x-authrim-mode': 'x' },
+      headers: { ...HOP, 'x-tenant-id': 'default', 'x-authrim-mode': 'x' },
     });
     expect(await response.text()).toBe('admin-api');
     const delegatedRequest = vi.mocked(fetchAwsAdminApi).mock.calls[0][0];
-    expect(delegatedRequest.headers.has('x-tenant-id')).toBe(false);
+    expect(delegatedRequest.headers.get('x-tenant-id')).toBe('default');
     expect(delegatedRequest.headers.has('x-authrim-mode')).toBe(false);
     expect(delegatedRequest.headers.get('x-forwarded-for')).toBe('198.51.100.7');
     expect(runSamlDrCoveredOperation).not.toHaveBeenCalled();

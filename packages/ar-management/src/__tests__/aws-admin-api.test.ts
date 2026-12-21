@@ -28,6 +28,7 @@ async function expectRefused(method: string, path: string): Promise<void> {
 
 const M0_ROUTES: ReadonlyArray<[string, string]> = [
   ['GET', '/api/admin/me/session'],
+  ['GET', '/api/admin/me/onboarding'],
   ['POST', '/api/admin/logout'],
   ['GET', '/api/admin/tenants'],
   ['GET', '/api/admin/notices'],
@@ -104,7 +105,6 @@ describe('AWS Admin API M0 surface', () => {
     ['GET', '/api/admin/tenants/default/settings/oauth'],
     ['GET', '/api/admin/platform/settings/infrastructure'],
     ['GET', '/api/admin/screens'],
-    ['GET', '/api/admin/me/onboarding'],
     ['GET', '/api/account/devices'],
     ['GET', '/api/replication-backups'],
     ['GET', '/'],

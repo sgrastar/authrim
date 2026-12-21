@@ -69,18 +69,20 @@ describe('web wizard AWS path markup', () => {
     expect(html).not.toContain('section-aws-setup');
   });
 
-  it('offers clients (the default) or users as what the console can change, nothing else', () => {
+  it('defaults console changes to users without showing a writes radio group', () => {
     const markup = awsMarkup(page());
-    const choices = [
-      ...markup.matchAll(/<input type="radio" name="aws-writes" value="([a-z]+)"( checked)?>/gu),
-    ];
-    expect(choices.map((match) => [match[1], Boolean(match[2])])).toEqual([
-      ['clients', true],
-      ['users', false],
-    ]);
-    expect(markup).toContain(
-      'aria-labelledby="aws-writes-label" aria-describedby="aws-writes-help"'
-    );
+    expect(markup).not.toContain('name="aws-writes"');
+    expect(markup).not.toContain('aws-writes-label');
+    expect(markup).not.toContain('aws-writes-help');
+    for (const key of [
+      'awsWeb.writes.title',
+      'awsWeb.writes.help',
+      'awsWeb.writes.option.clients',
+      'awsWeb.writes.option.users',
+    ]) {
+      for (const [locale, messages] of Object.entries(LOCALES))
+        expect(key in messages, `${locale} ${key}`).toBe(false);
+    }
   });
 
   it('keeps nothing of the SAML DR preparation', () => {
@@ -112,7 +114,7 @@ describe('web wizard AWS path markup', () => {
 
   it('labels every input and translates every text in all locales', () => {
     const markup = getAwsGuidedMarkup();
-    for (const match of markup.matchAll(/<input\b[^>]*\bid="([^"]+)"/gu))
+    for (const match of markup.matchAll(/<(?:input|select)\b[^>]*\bid="([^"]+)"/gu))
       expect(markup, match[1]).toContain(`for="${match[1]}"`);
     const keys = new Set(
       [
@@ -152,11 +154,23 @@ function scriptHarness() {
     };
     value = '';
     style: Record<string, string> = {};
+    listeners = new Map<string, (() => void)[]>();
     setAttribute(name: string, value: string) {
       this.attributes.set(name, value);
     }
+    getAttribute(name: string) {
+      return this.attributes.get(name) ?? null;
+    }
     removeAttribute(name: string) {
       this.attributes.delete(name);
+    }
+    addEventListener(type: string, handler: () => void) {
+      const handlers = this.listeners.get(type) ?? [];
+      handlers.push(handler);
+      this.listeners.set(type, handlers);
+    }
+    dispatch(type: string) {
+      for (const handler of this.listeners.get(type) ?? []) handler();
     }
     focus() {
       return undefined;
@@ -213,6 +227,8 @@ function scriptHarness() {
     api,
     escapeHtml: (value: string) => value,
     showSection: vi.fn(),
+    setupLogToggle: vi.fn(),
+    setupLogCopyButton: vi.fn(),
     sections: {},
     selectedSetupPlatform: 'aws',
     currentStep: 1,
@@ -248,6 +264,183 @@ describe('web wizard AWS path script', () => {
     expect(signIn.text).toContain(en['awsWeb.signIn.body']);
     expect(harness.get('aws-prereq-message').textContent).toContain('aws_setup_login_required');
     expect(harness.get('btn-aws-prereq-next').disabled).toBe(true);
+  });
+
+  it('populates the AWS CLI profile dropdown and supports switching to manual input', async () => {
+    const harness = scriptHarness();
+    harness.get('aws-profile').value = 'default';
+    harness.get('aws-profile-select-field').classList.add('hidden');
+    harness.get('aws-prereq-region-field').classList.add('hidden');
+    harness.api.mockImplementation(async (path: string, options?: { body?: unknown }) => {
+      if (path === '/aws/profiles')
+        return { profiles: ['default', 'authrim-setup-bootstrap', '--bad'] };
+      if (path === '/aws/snapshot')
+        return { state: 'idle', stages: [], records: [], hostRecords: [], cancelRequests: 0 };
+      if (path === '/aws/derive') {
+        const body = (options?.body ?? {}) as { profile?: string };
+        return {
+          status: 'derived',
+          accountId: '123456789012',
+          region: 'ap-northeast-1',
+          principal: `arn:aws:iam::123456789012:user/${body.profile ?? 'unknown'}`,
+        };
+      }
+      throw new Error(path);
+    });
+
+    await vm.runInContext('initializeAwsGuided()', harness.context);
+    await vi.waitFor(() =>
+      expect(harness.get('aws-profile-select-field').classList.contains('hidden')).toBe(false)
+    );
+    const select = harness.get('aws-profile-select');
+    expect(select.children.map((opt) => [opt.value, opt.textContent])).toEqual([
+      ['default', 'default'],
+      ['authrim-setup-bootstrap', 'authrim-setup-bootstrap'],
+      [':custom', en['awsWeb.prereq.customProfile']],
+    ]);
+    expect(select.value).toBe('default');
+    expect(harness.get('aws-profile-custom-field').classList.contains('hidden')).toBe(true);
+
+    // Pick another detected profile from the dropdown and check it.
+    select.value = 'authrim-setup-bootstrap';
+    select.dispatch('change');
+    expect(harness.get('aws-profile').value).toBe('authrim-setup-bootstrap');
+    expect(harness.get('aws-profile-custom-field').classList.contains('hidden')).toBe(true);
+    await vm.runInContext('awsCheckProfile()', harness.context);
+    expect(harness.api).toHaveBeenCalledWith('/aws/derive', {
+      method: 'POST',
+      body: { profile: 'authrim-setup-bootstrap' },
+    });
+    expect(harness.get('btn-aws-prereq-next').disabled).toBe(false);
+
+    // Switch to manual entry: Next disables and previous account notice clears.
+    select.value = ':custom';
+    select.dispatch('change');
+    expect(harness.get('btn-aws-prereq-next').disabled).toBe(true);
+    expect(harness.get('aws-prereq-message').textContent).toBe('');
+    expect(harness.get('aws-prereq-message').className).toContain('hidden');
+    expect(harness.get('aws-profile-custom-field').classList.contains('hidden')).toBe(false);
+    expect(harness.get('aws-profile').value).toBe('');
+    expect(harness.get('aws-profile-label').textContent).toBe(
+      en['awsWeb.prereq.customProfileLabel']
+    );
+
+    harness.get('aws-profile').value = 'custom-ops';
+    harness.get('aws-profile').dispatch('input');
+    await vm.runInContext('awsCheckProfile()', harness.context);
+    expect(harness.api).toHaveBeenCalledWith('/aws/derive', {
+      method: 'POST',
+      body: { profile: 'custom-ops' },
+    });
+    expect(harness.get('btn-aws-prereq-next').disabled).toBe(false);
+
+    // Language switch updates the custom option and custom input label in place.
+    harness.context._translations = ja;
+    harness.context.t = (key: string) => ja[key as keyof typeof ja] ?? key;
+    vm.runInContext('refreshAwsGuidedCopy()', harness.context);
+    expect(select.children[2]?.textContent).toBe(ja['awsWeb.prereq.customProfile']);
+    expect(harness.get('aws-profile-label').textContent).toBe(
+      ja['awsWeb.prereq.customProfileLabel']
+    );
+    expect(harness.get('aws-profile-custom-field').classList.contains('hidden')).toBe(false);
+    expect(harness.get('aws-profile').value).toBe('custom-ops');
+  });
+
+  it('selects the first detected profile when default is absent, and falls back to text input when empty', async () => {
+    const harness = scriptHarness();
+    harness.get('aws-profile').value = 'default';
+    harness.get('aws-profile-select-field').classList.add('hidden');
+    harness.api.mockImplementation(async (path: string) => {
+      if (path === '/aws/profiles') return { profiles: ['authrim-setup-bootstrap'] };
+      return { state: 'idle', stages: [], records: [], hostRecords: [], cancelRequests: 0 };
+    });
+    await vm.runInContext('initializeAwsGuided()', harness.context);
+    await vi.waitFor(() =>
+      expect(harness.get('aws-profile').value).toBe('authrim-setup-bootstrap')
+    );
+    expect(harness.get('aws-profile-select').value).toBe('authrim-setup-bootstrap');
+    expect(harness.get('aws-profile-custom-field').classList.contains('hidden')).toBe(true);
+
+    // Fallback when no profiles are returned.
+    const emptyHarness = scriptHarness();
+    emptyHarness.get('aws-profile').value = 'default';
+    emptyHarness.get('aws-profile-select-field').classList.add('hidden');
+    emptyHarness.api.mockImplementation(async (path: string) => {
+      if (path === '/aws/profiles') return { profiles: [] };
+      return { state: 'idle', stages: [], records: [], hostRecords: [], cancelRequests: 0 };
+    });
+    await vm.runInContext('initializeAwsGuided()', emptyHarness.context);
+    expect(emptyHarness.get('aws-profile-select-field').classList.contains('hidden')).toBe(true);
+    expect(emptyHarness.get('aws-profile-custom-field').classList.contains('hidden')).toBe(false);
+    expect(emptyHarness.get('aws-profile').value).toBe('default');
+    expect(emptyHarness.get('aws-profile-label').textContent).toBe(en['awsWeb.prereq.profile']);
+  });
+
+  it('preserves in-progress manual typing before profiles arrive and ignores stale check responses', async () => {
+    const harness = scriptHarness();
+    harness.get('aws-profile').value = 'default';
+    harness.get('aws-profile-select-field').classList.add('hidden');
+    harness.get('aws-prereq-region-field').classList.add('hidden');
+
+    let resolveProfiles: ((value: { profiles: string[] }) => void) | undefined;
+    const profileResolvers: ((value: { profiles: string[] }) => void)[] = [];
+    let resolveDerive: ((value: Record<string, unknown>) => void) | undefined;
+    harness.api.mockImplementation((path: string) => {
+      if (path === '/aws/profiles')
+        return new Promise((resolve) => {
+          resolveProfiles = resolve;
+          profileResolvers.push(resolve);
+        });
+      if (path === '/aws/derive')
+        return new Promise((resolve) => {
+          resolveDerive = resolve;
+        });
+      return Promise.resolve({
+        state: 'idle',
+        stages: [],
+        records: [],
+        hostRecords: [],
+        cancelRequests: 0,
+      });
+    });
+
+    await vm.runInContext('initializeAwsGuided()', harness.context);
+    // Re-entering AWS starts a second load; an older empty response is ignored.
+    await vm.runInContext('initializeAwsGuided()', harness.context);
+    // Operator begins typing "development" and is at "dev" when /aws/profiles arrives with "dev".
+    harness.get('aws-profile').value = 'dev';
+    harness.get('aws-profile').dispatch('input');
+    profileResolvers[0]?.({ profiles: [] });
+    resolveProfiles?.({ profiles: ['dev', 'prod'] });
+    await vi.waitFor(() =>
+      expect(harness.get('aws-profile-select-field').classList.contains('hidden')).toBe(false)
+    );
+    expect(harness.get('aws-profile-select').value).toBe(':custom');
+    expect(harness.get('aws-profile-custom-field').classList.contains('hidden')).toBe(false);
+    expect(harness.get('aws-profile').value).toBe('dev');
+
+    // Select "dev" from dropdown, start checking, then toggle dev -> prod -> dev before derive returns.
+    const select = harness.get('aws-profile-select');
+    select.value = 'dev';
+    select.dispatch('change');
+    const pendingCheck = vm.runInContext('awsCheckProfile()', harness.context) as Promise<void>;
+    expect(harness.get('btn-aws-check-profile').disabled).toBe(true);
+    select.value = 'prod';
+    select.dispatch('change');
+    select.value = 'dev';
+    select.dispatch('change');
+    // Check button stays disabled while the server's exclusive derive is still in flight.
+    expect(harness.get('btn-aws-check-profile').disabled).toBe(true);
+    resolveDerive?.({
+      status: 'derived',
+      accountId: '123456789012',
+      region: 'ap-northeast-1',
+      principal: 'arn:aws:iam::123456789012:user/dev',
+    });
+    await pendingCheck;
+    expect(harness.get('btn-aws-check-profile').disabled).toBe(false);
+    expect(harness.get('btn-aws-prereq-next').disabled).toBe(true);
+    expect(vm.runInContext('awsGuided.profile', harness.context)).toBe('');
   });
 
   it('shows an engine code without other text, and a safe fallback for unknown codes', () => {
@@ -530,6 +723,104 @@ describe('web wizard AWS path retry after a reload', () => {
         harness.context
       )
     ).toBe('continue');
+  });
+
+  it('preserves restored clients writes across Back and Next, and resets to users for a new environment', async () => {
+    const harness = scriptHarness();
+    harness.context.currentStep = 7;
+    harness.context.sections = { awsReview: harness.get('section-aws-review') };
+    harness.api.mockImplementation(async (path: string) => {
+      if (path === '/aws/profiles') return { profiles: [] };
+      if (path === '/aws/snapshot')
+        return { state: 'idle', stages: [], records: [], hostRecords: [], cancelRequests: 0 };
+      if (path === '/aws/review') return { status: 'review', summary: { rows: [] } };
+      if (path === '/aws/start')
+        return {
+          state: 'running',
+          job: 'infrastructure',
+          name: 'prod',
+          phase: 'ca',
+          stages: [],
+          records: [],
+          hostRecords: [],
+          cancelRequests: 0,
+        };
+      if (path === '/aws/status') return { status: 'status', configured: false };
+      if (path === '/aws/derive')
+        return {
+          status: 'derived',
+          accountId: '123456789012',
+          region: 'ap-northeast-1',
+          principal: 'arn:aws:iam::123456789012:user/admin',
+        };
+      throw new Error(path);
+    });
+    await vm.runInContext('initializeAwsGuided()', harness.context);
+
+    const clientsInputs = { ...NEW_INPUT, writes: 'clients' as const };
+    const failed = {
+      state: 'failed',
+      job: 'infrastructure',
+      name: 'prod',
+      phase: 'configure',
+      code: 'aws_setup_guided_failed',
+      inputs: clientsInputs,
+      stages: [],
+      records: [],
+      hostRecords: [],
+      cancelRequests: 0,
+    };
+    vm.runInContext(
+      `awsGuided.inputs = null; awsGuided.snapshot = ${JSON.stringify(failed)};`,
+      harness.context
+    );
+    await vm.runInContext('awsRetry()', harness.context);
+    expect(harness.api).toHaveBeenCalledWith('/aws/review', {
+      method: 'POST',
+      body: clientsInputs,
+    });
+
+    // Navigate Back to Step 06 and click Next without changing anything: writes remains 'clients'.
+    harness.get('btn-aws-review-back').dispatch('click');
+    expect(harness.context.currentStep).toBe(6);
+    harness.api.mockClear();
+    harness.get('btn-aws-email-next').dispatch('click');
+    await vi.waitFor(() =>
+      expect(harness.api).toHaveBeenCalledWith('/aws/review', {
+        method: 'POST',
+        body: clientsInputs,
+      })
+    );
+    await vm.runInContext('awsConfirm()', harness.context);
+    expect(harness.api).toHaveBeenCalledWith('/aws/start', {
+      method: 'POST',
+      body: clientsInputs,
+    });
+    vm.runInContext('stopAwsGuidedPolling()', harness.context);
+
+    // Changing to a different environment name in Step 03 resets writes to 'users'.
+    harness.get('aws-name').value = 'staging';
+    await vm.runInContext('awsBasicNext()', harness.context);
+    expect(vm.runInContext('awsGuided.writes', harness.context)).toBe('users');
+    harness.api.mockClear();
+    harness.get('btn-aws-email-next').dispatch('click');
+    await vi.waitFor(() =>
+      expect(harness.api).toHaveBeenCalledWith('/aws/review', {
+        method: 'POST',
+        body: { ...NEW_INPUT, name: 'staging', writes: 'users' },
+      })
+    );
+
+    // Restore 'clients' again, then click btn-aws-new on Step 02: resets writes to 'users' even for same name.
+    vm.runInContext(
+      `awsGuided.inputs = null; awsGuided.snapshot = ${JSON.stringify(failed)};`,
+      harness.context
+    );
+    await vm.runInContext('awsRetry()', harness.context);
+    expect(vm.runInContext('awsGuided.writes', harness.context)).toBe('clients');
+    harness.get('btn-aws-new').dispatch('click');
+    expect(vm.runInContext('awsGuided.writes', harness.context)).toBe('users');
+    expect(vm.runInContext('awsGuided.inputs', harness.context)).toBeNull();
   });
 });
 
@@ -945,7 +1236,7 @@ describe('web wizard AWS path: the public hosts and the sign-in side', () => {
       ...NEW_INPUT,
       issuerHost: 'auth.example.com',
       loginHost: 'login.example.com',
-      writes: 'clients',
+      writes: 'users',
     });
   });
 

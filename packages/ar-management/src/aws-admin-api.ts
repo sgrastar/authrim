@@ -61,8 +61,9 @@ const USERS_STATIC = ['operations'] as const;
  */
 const M0: AwsAdminApiProfile = {
   exact: new Set([
-    // Console shell
+    // Console shell and overview
     'GET /api/admin/me/session',
+    'GET /api/admin/me/onboarding',
     'POST /api/admin/logout',
     'GET /api/admin/tenants',
     'GET /api/admin/notices',
@@ -172,7 +173,6 @@ const M2_ADMIN: AwsAdminApiProfile = {
     `POST ${ME}/reauth/second-factor/verify`,
     `GET ${ME}/step-up/requirements`,
     `POST ${ME}/step-up/receipts`,
-    `GET ${ME}/onboarding`,
   ]),
   patterns: [
     ...M1_SETTINGS.patterns,
