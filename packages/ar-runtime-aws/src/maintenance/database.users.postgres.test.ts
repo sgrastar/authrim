@@ -244,18 +244,20 @@ async function migrate(url: string, family: Family) {
     });
   });
 
-  it('keeps the Core writer off the password, sessions, passkeys and the Core audit trail', async () => {
+  it('keeps the Core writer off the password, sessions, passkey public keys and the Core audit trail', async () => {
     await as('core', async (client) => {
       await client.query(
         "UPDATE identity_accounts SET directory_publication_state = directory_publication_state WHERE id = 'none'"
       );
+      await client.query("DELETE FROM passkeys WHERE id = 'none'");
       for (const sql of [
         "UPDATE identity_accounts SET password_hash = password_hash WHERE id = 'none'",
         "UPDATE identity_accounts SET external_id = external_id WHERE id = 'none'",
+        "UPDATE passkeys SET public_key = public_key WHERE id = 'none'",
         "DELETE FROM identity_accounts WHERE id = 'none'",
         "DELETE FROM sessions WHERE id = 'none'",
-        "DELETE FROM passkeys WHERE id = 'none'",
         "DELETE FROM core_audit_events WHERE id = 'none'",
+        'TRUNCATE passkeys',
         'TRUNCATE identity_subjects',
         'SELECT 1 FROM migration_metadata LIMIT 1',
         'CREATE TABLE writer_probe (id text)',
@@ -637,11 +639,11 @@ async function migrate(url: string, family: Family) {
       [tenantId]
     );
     expect(markers.rows[0]?.n).toBe('3');
-    // Never a removal of a link row, nor of a passkey.
+    // Never a removal of a link row, nor replacement of an existing passkey public key.
     await as('core', async (client) => {
       for (const sql of [
         `DELETE FROM core_coordination_state WHERE scope_id = '${tenantId}'`,
-        "DELETE FROM passkeys WHERE id = 'none'",
+        "UPDATE passkeys SET public_key = public_key WHERE id = 'none'",
       ])
         await expect(client.query(sql), sql).rejects.toThrow(REFUSED);
     });

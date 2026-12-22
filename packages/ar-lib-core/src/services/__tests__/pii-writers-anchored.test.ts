@@ -32,8 +32,10 @@ const PINNED_SITES: Record<string, Partial<Record<(typeof TABLES)[number], numbe
   'ar-lib-core/src/repositories/pii/linked-identity.ts': { linked_identities: 1 },
   'ar-lib-core/src/repositories/pii/subject-identifier.ts': { subject_identifiers: 2 },
   'ar-management/src/account-identifier-replacement.ts': { pii_identity_operations: 1 },
-  'ar-management/src/auth-account-provisioning-entrypoint.ts': {
+  'ar-management/src/auth-account-provisioning-core.ts': {
     linked_identities: 1,
+  },
+  'ar-management/src/auth-account-provisioning-entrypoint.ts': {
     pii_identity_operations: 1,
   },
   'ar-management/src/identifier-replacement-operation.ts': {

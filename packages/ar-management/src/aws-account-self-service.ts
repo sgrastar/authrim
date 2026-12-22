@@ -9,7 +9,7 @@ import {
   requestContextMiddleware,
   type Env,
 } from '@authrim/ar-lib-core';
-import { Hono, type Context, type Next } from 'hono';
+import { Hono, type Context, type MiddlewareHandler, type Next } from 'hono';
 import { cors } from 'hono/cors';
 import { secureHeaders } from 'hono/secure-headers';
 import { getAccountCapabilitiesHandler } from './account-capabilities';
@@ -170,7 +170,7 @@ selfServiceApp.use(
   })
 );
 
-selfServiceApp.use('*', async (c, next) => {
+selfServiceApp.use('*', async (c: Context<{ Bindings: Env }, string>, next: Next) => {
   let allowedOriginsStr: string | null = null;
   const tenantSettings = await getTenantSettingsDocument(
     c.env,
@@ -194,7 +194,7 @@ selfServiceApp.use('*', async (c, next) => {
     if (!allowedOrigins || allowedOrigins.length === 0) return origin;
     return isAllowedOrigin(origin, allowedOrigins) ? origin : null;
   };
-  return cors({
+  const corsHandler: MiddlewareHandler<{ Bindings: Env }> = cors({
     origin: validateOrigin,
     allowMethods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
     allowHeaders: [
@@ -220,7 +220,8 @@ selfServiceApp.use('*', async (c, next) => {
     ],
     maxAge: 86400,
     credentials: allowCredentials,
-  })(c, next);
+  });
+  return corsHandler(c, next);
 });
 
 // Self-service device inventory (`/me/devices*`)
@@ -242,7 +243,7 @@ selfServiceApp.delete('/me/devices/:id', deleteMyDeviceHandler);
 // Account Self-Service Portal (`/api/account/*`)
 selfServiceApp.use('/api/account/*', publicBodyLimitMiddleware());
 selfServiceApp.use('/api/account/*', csrfProtectionMiddleware({ skipForBearerToken: false }));
-selfServiceApp.use('/api/account/*', async (c, next) => {
+selfServiceApp.use('/api/account/*', async (c: Context<{ Bindings: Env }>, next: Next) => {
   const profile = await getRateLimitProfileAsync(c.env, 'moderate');
   return rateLimitMiddleware({
     ...profile,
@@ -293,7 +294,7 @@ selfServiceApp.delete('/api/account/devices/:id', deleteMyDeviceHandler);
 
 // User consents API (`/api/user/consents*`)
 selfServiceApp.use('/api/user/*', csrfProtectionMiddleware());
-selfServiceApp.use('/api/user/consents', async (c, next) => {
+selfServiceApp.use('/api/user/consents', async (c: Context<{ Bindings: Env }>, next: Next) => {
   const profile = await getRateLimitProfileAsync(c.env, 'moderate');
   return rateLimitMiddleware({
     ...profile,
@@ -301,7 +302,7 @@ selfServiceApp.use('/api/user/consents', async (c, next) => {
     endpointClass: 'mgmt_user_consents',
   })(c, next);
 });
-selfServiceApp.use('/api/user/consents/*', async (c, next) => {
+selfServiceApp.use('/api/user/consents/*', async (c: Context<{ Bindings: Env }>, next: Next) => {
   const profile = await getRateLimitProfileAsync(c.env, 'moderate');
   return rateLimitMiddleware({
     ...profile,

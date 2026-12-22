@@ -938,6 +938,7 @@ export async function completeAccountEmailCodeReauthHandler(
       400
     );
   }
+  const challengeId = body.challenge_id;
   const code = body.code.trim();
   if (!/^\d{6}$/.test(code)) {
     return c.json(
@@ -964,7 +965,7 @@ export async function completeAccountEmailCodeReauthHandler(
     ? await (async () => {
         const checked = await verifyReauthLimiter.check({
           tenantId,
-          key: `${verifyReauthLimiterName}:verify:${body.challenge_id}`,
+          key: `${verifyReauthLimiterName}:verify:${challengeId}`,
           windowSeconds: verifyWindowSeconds,
           maxRequests: 5,
         });
@@ -978,7 +979,7 @@ export async function completeAccountEmailCodeReauthHandler(
       })()
     : await c.env.RATE_LIMITER.get(
         c.env.RATE_LIMITER.idFromName(verifyReauthLimiterName)
-      ).incrementRpc(`verify:${body.challenge_id}`, {
+      ).incrementRpc(`verify:${challengeId}`, {
         // As long as any code can last, so a code's attempts never reset while it is valid.
         windowSeconds: verifyWindowSeconds,
         maxRequests: 5,
