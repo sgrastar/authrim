@@ -30,7 +30,8 @@ import {
   logIcebergRecordId,
   type LogIcebergStagedHead,
 } from './log-iceberg-store';
-import { LOG_ICEBERG_DB_NOW, LogIcebergTableLease } from './log-iceberg-lease';
+import { LOG_ICEBERG_DB_NOW, LogIcebergTableLease, logIcebergDbNow } from './log-iceberg-lease';
+import { prepareLogIcebergRetentionScope } from './log-iceberg-retention-scope';
 import { runTenantBackupCoveredEffect } from './tenant-portability/covered-mutation';
 import type { PreparedStatement } from '../db/adapter';
 
@@ -180,7 +181,8 @@ function errorCode(error: unknown): string {
 export async function exportLogIcebergBatch(
   config: LogIcebergConfig,
   ports: LogIcebergExportPorts,
-  probe?: { eventId: string; tenantKey: string }
+  probe?: { eventId: string; tenantKey: string },
+  options?: { deadlineMs?: number; clock?: () => number }
 ): Promise<{ leased: boolean; moved: number; batchId?: string }> {
   assertLogIcebergRemoteConfig(config);
   if (
@@ -191,12 +193,19 @@ export async function exportLogIcebergBatch(
     throw new Error('log_iceberg_probe_scope_invalid');
   if (config.mode !== 'scheduled' || config.dbRetentionDays === null)
     throw new Error('log_iceberg_scheduled_mode_required');
-  const lease = new LogIcebergTableLease(ports.admin, config.tableUuid);
+  const clock = options?.clock ?? Date.now;
+  const hasBudget = () => options?.deadlineMs === undefined || clock() < options.deadlineMs;
+  if (!hasBudget()) return { leased: false, moved: 0 };
+  const dbNow =
+    typeof (ports.admin as Partial<DatabaseAdapter>).getType === 'function'
+      ? logIcebergDbNow(ports.admin)
+      : LOG_ICEBERG_DB_NOW;
+  const lease = new LogIcebergTableLease(ports.admin, config.tableUuid, dbNow);
   if (!(await lease.acquire())) return { leased: false, moved: 0 };
   let batch: ExportBatch | null = null;
   try {
     const rawOpen = await ports.admin.queryOne<RawExportBatchRow>(
-      `SELECT ${BATCH_COLUMNS} FROM log_object_catalog WHERE object_kind='iceberg_batch' AND storage_generation=? AND status<>'done' AND next_attempt_at<=${LOG_ICEBERG_DB_NOW}${probe ? " AND tenant_id='platform' AND tenant_key=? AND source_dataset='runtime.admin_job_events'" : ''} ORDER BY updated_at,id LIMIT 1`,
+      `SELECT ${BATCH_COLUMNS} FROM log_object_catalog WHERE object_kind='iceberg_batch' AND storage_generation=? AND status<>'done' AND next_attempt_at<=${dbNow}${probe ? " AND tenant_id='platform' AND tenant_key=? AND source_dataset='runtime.admin_job_events'" : ''} ORDER BY updated_at,id LIMIT 1`,
       [config.generation, ...(probe ? [probe.tenantKey] : [])],
       { consistencyClass: 'primary_required' }
     );
@@ -215,7 +224,7 @@ export async function exportLogIcebergBatch(
     }
     if (!batch) {
       const first = await ports.admin.queryOne<LogIcebergStagedHead>(
-        `SELECT ${HEAD_COLUMNS} FROM log_iceberg_records r WHERE r.record_kind='record' AND r.storage_generation=? AND ${logIcebergPublicationVisibleSql('r')} AND r.batch_id IS NULL AND ${probe ? "r.tenant_id='platform' AND r.tenant_key=? AND r.source_dataset='runtime.admin_job_events' AND r.event_id=?" : `r.ingested_at<=${LOG_ICEBERG_DB_NOW}-?`} AND NOT EXISTS(SELECT 1 FROM log_object_catalog b WHERE b.object_kind='iceberg_batch' AND b.storage_generation=r.storage_generation AND b.tenant_key=r.tenant_key AND b.source_dataset=r.source_dataset AND b.status<>'done') ORDER BY r.ingested_at,r.id LIMIT 1`,
+        `SELECT ${HEAD_COLUMNS} FROM log_iceberg_records r WHERE r.record_kind='record' AND r.storage_generation=? AND ${logIcebergPublicationVisibleSql('r')} AND r.batch_id IS NULL AND ${probe ? "r.tenant_id='platform' AND r.tenant_key=? AND r.source_dataset='runtime.admin_job_events' AND r.event_id=?" : `r.ingested_at<=${dbNow}-?`} AND NOT EXISTS(SELECT 1 FROM log_object_catalog b WHERE b.object_kind='iceberg_batch' AND b.storage_generation=r.storage_generation AND b.tenant_key=r.tenant_key AND b.source_dataset=r.source_dataset AND b.status<>'done') ORDER BY r.ingested_at,r.id LIMIT 1`,
         [
           config.generation,
           ...(probe ? [probe.tenantKey, probe.eventId] : [config.dbRetentionDays * 86400000]),
@@ -226,7 +235,7 @@ export async function exportLogIcebergBatch(
       const candidates = probe
         ? [first]
         : await ports.admin.query<LogIcebergStagedHead>(
-            `SELECT ${HEAD_COLUMNS} FROM log_iceberg_records WHERE record_kind='record' AND storage_generation=? AND ${logIcebergPublicationVisibleSql()} AND tenant_id=? AND tenant_key=? AND source_dataset=? AND batch_id IS NULL AND ingested_at<=${LOG_ICEBERG_DB_NOW}-? ORDER BY ingested_at,id LIMIT 100`,
+            `SELECT ${HEAD_COLUMNS} FROM log_iceberg_records WHERE record_kind='record' AND storage_generation=? AND ${logIcebergPublicationVisibleSql()} AND tenant_id=? AND tenant_key=? AND source_dataset=? AND batch_id IS NULL AND ingested_at<=${dbNow}-? ORDER BY ingested_at,id LIMIT 100`,
             [
               config.generation,
               first.tenant_id,
@@ -254,6 +263,7 @@ export async function exportLogIcebergBatch(
         heads.push(head);
       }
       if (!heads.length) throw new Error('log_iceberg_export_row_too_large');
+      if (!hasBudget()) return { leased: true, moved: 0 };
       const id = crypto.randomUUID();
       const selected = JSON.stringify(
         heads.map(({ id, payload_hmac, envelope_digest }) => ({
@@ -270,7 +280,7 @@ export async function exportLogIcebergBatch(
       const headChunks = chunkArray(heads, 20);
       const claimStatements: PreparedStatement[] = [
         {
-          sql: `INSERT INTO log_object_catalog(id,object_kind,storage_generation,tenant_id,tenant_key,source_dataset,status,metadata_json,created_at,updated_at) SELECT ?,'iceberg_batch',?,?,?,?,'selected',?,${LOG_ICEBERG_DB_NOW},${LOG_ICEBERG_DB_NOW} WHERE ${lease.predicate}`,
+          sql: `INSERT INTO log_object_catalog(id,object_kind,storage_generation,tenant_id,tenant_key,source_dataset,status,metadata_json,created_at,updated_at) SELECT ?,'iceberg_batch',?,?,?,?,'selected',?,${dbNow},${dbNow} WHERE ${lease.predicate}`,
           params: [
             id,
             config.generation,
@@ -407,7 +417,7 @@ export async function exportLogIcebergBatch(
             receipt_json: currentMeta.receipt_json,
           });
           await ports.admin.execute(
-            `UPDATE log_object_catalog SET metadata_json=?,updated_at=${LOG_ICEBERG_DB_NOW} WHERE object_kind='iceberg_batch' AND id=? AND metadata_json=? AND ${lease.predicate}`,
+            `UPDATE log_object_catalog SET metadata_json=?,updated_at=${dbNow} WHERE object_kind='iceberg_batch' AND id=? AND metadata_json=? AND ${lease.predicate}`,
             [nextMetaJson, currentBatch.id, currentRow.metadata_json, ...lease.params]
           );
         }
@@ -445,7 +455,7 @@ export async function exportLogIcebergBatch(
           receipt_json: JSON.stringify(receipt),
         });
         const result = await ports.admin.execute(
-          `UPDATE log_object_catalog SET status='committed',metadata_json=?,updated_at=${LOG_ICEBERG_DB_NOW} WHERE object_kind='iceberg_batch' AND id=? AND metadata_json=? AND ${lease.predicate}`,
+          `UPDATE log_object_catalog SET status='committed',metadata_json=?,updated_at=${dbNow} WHERE object_kind='iceberg_batch' AND id=? AND metadata_json=? AND ${lease.predicate}`,
           [nextMetaJson, currentBatch.id, currentRow.metadata_json, ...lease.params]
         );
         if (result.rowsAffected !== 1) throw new Error('log_iceberg_stale_fence');
@@ -496,7 +506,7 @@ export async function exportLogIcebergBatch(
       throw new Error('log_iceberg_stale_fence');
     const verifiedMetaJson = committedRow.metadata_json;
     const ready = await ports.admin.execute(
-      `UPDATE log_object_catalog SET status='verified',updated_at=${LOG_ICEBERG_DB_NOW} WHERE object_kind='iceberg_batch' AND id=? AND metadata_json=? AND ${lease.predicate}`,
+      `UPDATE log_object_catalog SET status='verified',updated_at=${dbNow} WHERE object_kind='iceberg_batch' AND id=? AND metadata_json=? AND ${lease.predicate}`,
       [currentBatch.id, verifiedMetaJson, ...lease.params]
     );
     if (ready.rowsAffected !== 1) throw new Error('log_iceberg_stale_fence');
@@ -507,10 +517,22 @@ export async function exportLogIcebergBatch(
     await validateLogIcebergTable(config, beforeDelete);
     assertRequiredHistory(beforeDelete.metadata);
     assertIcebergSnapshotLineage(beforeDelete.metadata, batchAnchor);
-    const proof = `EXISTS(SELECT 1 FROM log_object_catalog WHERE object_kind='iceberg_batch' AND id=? AND status='verified' AND metadata_json=?) AND ${lease.predicate} AND ${LOG_ICEBERG_DB_NOW}<?`;
+    const proof = `EXISTS(SELECT 1 FROM log_object_catalog WHERE object_kind='iceberg_batch' AND id=? AND status='verified' AND metadata_json=?) AND ${lease.predicate} AND ${dbNow}<?`;
     const proofParams = [currentBatch.id, verifiedMetaJson, ...lease.params, receipt.pinExpiresAt];
     const selectedChunks = chunkArray(selected, 20);
     const checkCount = selectedChunks.length;
+    const scopeStatements = probe
+      ? []
+      : await prepareLogIcebergRetentionScope(
+          config,
+          {
+            tenantId: currentBatch.tenant_id,
+            tenantKey: currentBatch.tenant_key,
+            sourceDataset: currentBatch.source_dataset,
+          },
+          { where: proof, params: proofParams },
+          dbNow
+        );
     const deleteStatements: PreparedStatement[] = [
       ...selectedChunks.map((chunk) => ({
         sql: `UPDATE log_object_catalog SET status=CASE WHEN ${proof} AND (SELECT COUNT(*) FROM log_iceberg_records WHERE record_kind='record' AND batch_id=? AND (${chunk.map(() => '(id=? AND payload_hmac=? AND envelope_digest=?)').join(' OR ')}))=? THEN status ELSE NULL END WHERE object_kind='iceberg_batch' AND id=?`,
@@ -523,7 +545,7 @@ export async function exportLogIcebergBatch(
         ],
       })),
       {
-        sql: `INSERT INTO admin_coordination_state(scope_id,namespace,state_key,epoch_or_version,correlation_id,updated_at) SELECT ?,'iceberg_watermark',?,?,?,${LOG_ICEBERG_DB_NOW} WHERE ${proof}
+        sql: `INSERT INTO admin_coordination_state(scope_id,namespace,state_key,epoch_or_version,correlation_id,updated_at) SELECT ?,'iceberg_watermark',?,?,?,${dbNow} WHERE ${proof}
         ON CONFLICT(scope_id,namespace,state_key) DO UPDATE SET epoch_or_version=CASE WHEN excluded.epoch_or_version>=admin_coordination_state.epoch_or_version THEN excluded.epoch_or_version ELSE admin_coordination_state.epoch_or_version END,correlation_id=CASE WHEN excluded.epoch_or_version>=admin_coordination_state.epoch_or_version THEN excluded.correlation_id ELSE admin_coordination_state.correlation_id END,updated_at=excluded.updated_at`,
         params: [
           config.tableUuid,
@@ -533,6 +555,7 @@ export async function exportLogIcebergBatch(
           ...proofParams,
         ],
       },
+      ...scopeStatements,
       ...selectedChunks.map((chunk) => ({
         sql: `DELETE FROM log_iceberg_records WHERE record_kind='record' AND batch_id=? AND id IN(${chunk.map(() => '?').join(',')}) AND ${proof}`,
         params: [currentBatch.id, ...chunk.map((item) => item.id), ...proofParams],
@@ -542,12 +565,12 @@ export async function exportLogIcebergBatch(
         params: [...chunk.map((item) => logIcebergEventReceiptId(item.id)), ...proofParams],
       })),
       {
-        sql: `UPDATE log_object_catalog SET status='done',last_error_code=NULL,updated_at=${LOG_ICEBERG_DB_NOW} WHERE object_kind='iceberg_batch' AND id=? AND ${proof}`,
+        sql: `UPDATE log_object_catalog SET status='done',last_error_code=NULL,updated_at=${dbNow} WHERE object_kind='iceberg_batch' AND id=? AND ${proof}`,
         params: [currentBatch.id, ...proofParams],
       },
     ];
     const deleted = await ports.admin.batch(deleteStatements);
-    const deleteOffset = checkCount + 1;
+    const deleteOffset = checkCount + 1 + scopeStatements.length;
     const receiptOffset = deleteOffset + checkCount;
     const doneOffset = receiptOffset + checkCount;
     const deletedRows = deleted
@@ -571,7 +594,7 @@ export async function exportLogIcebergBatch(
   } catch (error) {
     if (batch)
       await ports.admin.execute(
-        `UPDATE log_object_catalog SET attempt_count=attempt_count+1,last_error_code=?,next_attempt_at=${LOG_ICEBERG_DB_NOW}+600000,updated_at=${LOG_ICEBERG_DB_NOW} WHERE object_kind='iceberg_batch' AND id=? AND status<>'done' AND ${lease.predicate}`,
+        `UPDATE log_object_catalog SET attempt_count=attempt_count+1,last_error_code=?,next_attempt_at=${dbNow}+600000,updated_at=${dbNow} WHERE object_kind='iceberg_batch' AND id=? AND status<>'done' AND ${lease.predicate}`,
         [errorCode(error), batch.id, ...lease.params]
       );
     throw error;
@@ -581,21 +604,31 @@ export async function exportLogIcebergBatch(
 }
 
 export async function runLogIcebergExport(
-  env: LogIcebergCatalogEnv
+  env: LogIcebergCatalogEnv,
+  options?: { deadlineMs?: number; clock?: () => number }
 ): Promise<{ leased: boolean; moved: number; batchId?: string }> {
   const config = resolveLogIcebergConfig(env);
   assertLogIcebergActivated(config);
   if (config.mode === 'pipeline') return { leased: false, moved: 0 };
   if (!env.DB_ADMIN) throw new Error('log_iceberg_admin_database_unavailable');
+  const clock = options?.clock ?? Date.now;
+  if (options?.deadlineMs !== undefined && clock() >= options.deadlineMs) {
+    return { leased: false, moved: 0 };
+  }
   const admin = ensureDatabaseAdapter(env.DB_ADMIN, 'log-iceberg-export');
   return runTenantBackupCoveredEffect(
     { CONTROL: env.CONTROL, TENANT_BACKUP_WRAPPING_KEY: 'required' },
     { environment: true },
     () =>
-      exportLogIcebergBatch(config, {
-        admin,
-        catalog: createLogIcebergCatalog(env, config, 'write'),
-        store: (table) => createLogIcebergObjectStore(env, table),
-      })
+      exportLogIcebergBatch(
+        config,
+        {
+          admin,
+          catalog: createLogIcebergCatalog(env, config, 'write'),
+          store: (table) => createLogIcebergObjectStore(env, table),
+        },
+        undefined,
+        options
+      )
   );
 }

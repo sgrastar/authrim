@@ -393,7 +393,10 @@ test('the admin task roles stack: created at bootstrap from the generated config
   const state = await readSetupJson(join(directory, 'state.json'), { privateFile: true });
   assert.equal(state.stages['bootstrap-admin-task'].status, 'complete');
   assert.deepEqual(fake.parameters(`${NAME}-bootstrap-task`), {
+    FoundationCfnServiceRoleName: `${NAME}-bootstrap-foundation-cfn`,
+    FoundationStackName: NAME,
     IssuerHost: 'console.example.test',
+    RuntimePermissionsBoundaryArn: `arn:aws:iam::123456789012:policy/authrim-dr/boundary/${NAME}-bootstrap-runtime-boundary`,
     WorkloadStackName: `${NAME}-workload`,
     WorkloadCfnServiceRoleName: `${NAME}-bootstrap-workload-cfn`,
   });

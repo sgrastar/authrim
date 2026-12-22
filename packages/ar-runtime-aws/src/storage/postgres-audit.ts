@@ -1,14 +1,50 @@
+import { createHash } from 'node:crypto';
 import type { AuditRuntimePorts } from '@authrim/ar-lib-core/types/audit-runtime-ports';
 import { sanitizeEventDetails } from '@authrim/ar-lib-core/services/audit/utils';
 import { DEFAULT_PII_CONFIG } from '@authrim/ar-lib-core/services/audit/types';
+import { logIcebergCanonicalJson } from '@authrim/ar-lib-core/services/log-iceberg-record';
 import type { PostgresQueryClient } from './postgres-transient-state';
 
 const VALID_AUDIT_TENANT_ID = /^[a-z0-9][a-z0-9-]*$/u;
+export const AWS_AUDIT_DRAIN_RECEIPT_KEY_PREFIX = 'authrim-audit-drain-receipt:';
+
+export function awsAuditDrainReceiptKey(eventId: string): string {
+  return `${AWS_AUDIT_DRAIN_RECEIPT_KEY_PREFIX}${eventId}`;
+}
+
+export function computeAwsAuditStagingInputDigest(input: {
+  tenantId: string;
+  id: string;
+  createdAt: number;
+  action: string;
+  payload: Record<string, unknown>;
+}): string {
+  const canonicalPayload = logIcebergCanonicalJson(
+    JSON.parse(JSON.stringify(input.payload)) as unknown
+  );
+  return createHash('sha256')
+    .update(
+      JSON.stringify([input.tenantId, input.id, input.createdAt, input.action, canonicalPayload])
+    )
+    .digest('hex');
+}
+
+export interface PostgresAuditRuntimePortsOptions {
+  /**
+   * When `true` (environments whose `stateDb` has `authrim_aws_transient_state`), checks for an
+   * unexpired post-drain receipt before inserting into `authrim_aws_audit_events` so a late resend
+   * of an already-drained event succeeds idempotently (or rejects conflicting content with
+   * `aws_audit_event_conflict`) without re-staging or colliding after pseudonym rotation.
+   */
+  checkDrainedReceipt?: boolean;
+  clock?: () => number;
+}
 
 /** Durable local delivery for the initial AWS profile; external fanout is unsupported. */
 export function createPostgresAuditRuntimePorts(
   db: PostgresQueryClient,
-  tenantIds: readonly string[] | '*'
+  tenantIds: readonly string[] | '*',
+  options: PostgresAuditRuntimePortsOptions = {}
 ): AuditRuntimePorts {
   if (
     tenantIds !== '*' &&
@@ -17,6 +53,7 @@ export function createPostgresAuditRuntimePorts(
     throw new Error('aws_audit_tenant_inventory_invalid');
   }
   const allowed = tenantIds === '*' ? null : new Set(tenantIds);
+  const clock = options.clock ?? Date.now;
   return {
     async append(entry) {
       if (
@@ -41,12 +78,41 @@ export function createPostgresAuditRuntimePorts(
       if (!metadata || typeof metadata !== 'object' || Array.isArray(metadata)) {
         throw new Error('aws_audit_metadata_invalid');
       }
-      const payload = JSON.stringify({
+      const payloadObj: Record<string, unknown> = {
         ...entry,
         metadata: sanitizeEventDetails(metadata as Record<string, unknown>, DEFAULT_PII_CONFIG),
-      });
+      };
+      const payload = JSON.stringify(payloadObj);
       if (new TextEncoder().encode(payload).byteLength > 64 * 1024)
         throw new Error('aws_audit_event_too_large');
+      if (options.checkDrainedReceipt) {
+        const incomingDigest = computeAwsAuditStagingInputDigest({
+          tenantId: entry.tenantId,
+          id: entry.id,
+          createdAt: entry.createdAt,
+          action: entry.action,
+          payload: payloadObj,
+        });
+        const receiptRes = await db.query<{ payload: unknown }>(
+          `SELECT payload
+             FROM authrim_aws_transient_state
+            WHERE tenant_id = $1 AND kind = 'kv' AND id = $2 AND expires_at_ms > $3`,
+          [entry.tenantId, awsAuditDrainReceiptKey(entry.id), clock()]
+        );
+        const receiptPayload = receiptRes.rows[0]?.payload;
+        if (receiptPayload !== undefined) {
+          const parsedReceipt =
+            typeof receiptPayload === 'string'
+              ? (JSON.parse(receiptPayload) as Record<string, unknown>)
+              : receiptPayload && typeof receiptPayload === 'object'
+                ? (receiptPayload as Record<string, unknown>)
+                : {};
+          if (parsedReceipt.inputDigest === incomingDigest) {
+            return;
+          }
+          throw new Error('aws_audit_event_conflict');
+        }
+      }
       const result = await db.query<{ id: string }>(
         `INSERT INTO authrim_aws_audit_events AS current
            (tenant_id, id, created_at_ms, action, payload)

@@ -152,16 +152,33 @@ const dayOf = (time: number): string => new Date(time).toISOString().slice(0, 10
 const keyOf = (tenantId: string, problem: SamlCertificateProblem): string =>
   `saml-cert:${tenantId}:${problem.providerId}:${problem.level}:${dayOf(problem.validTo)}`;
 
+export interface SamlCertificateNoticeRunOptions {
+  deadlineMs?: number;
+  clock?: () => number;
+  resolveAfter?: string;
+}
+
 /** Raise what is due for one tenant and resolve what no longer is. */
 export async function syncSamlCertificateNotices(
   notices: AdminNoticeRepository,
   tenantId: string,
   problems: SamlCertificateProblem[],
-  now: number
-): Promise<{ raised: number; resolved: number }> {
+  now: number,
+  options?: SamlCertificateNoticeRunOptions
+): Promise<{ raised: number; resolved: number; nextResolveAfter?: string }> {
+  const clock = options?.clock ?? Date.now;
+  const deadlineMs = options?.deadlineMs;
+  const initialAfter = options?.resolveAfter ?? '';
   const wanted = new Set(problems.map((p) => keyOf(tenantId, p)));
   let raised = 0;
   for (const problem of problems) {
+    if (deadlineMs !== undefined && clock() >= deadlineMs) {
+      return {
+        raised,
+        resolved: 0,
+        ...(initialAfter !== '' ? { nextResolveAfter: initialAfter } : {}),
+      };
+    }
     const date = dayOf(problem.validTo);
     const expired = problem.level === 'expired';
     const title = expired
@@ -186,16 +203,88 @@ export async function syncSamlCertificateNotices(
     );
     raised += 1;
   }
+  if (deadlineMs !== undefined && clock() >= deadlineMs) {
+    return {
+      raised,
+      resolved: 0,
+      ...(initialAfter !== '' ? { nextResolveAfter: initialAfter } : {}),
+    };
+  }
   let resolved = 0;
-  for (const key of await notices.listOpenDeduplicationKeys(tenantId, CATEGORY)) {
-    if (!wanted.has(key) && (await notices.resolveByDeduplicationKey(key, now))) resolved += 1;
+  let after = initialAfter;
+  let wrapped = initialAfter === '';
+  while (true) {
+    const scan =
+      typeof notices.listOpenDeduplicationKeysCursor === 'function'
+        ? await notices.listOpenDeduplicationKeysCursor(tenantId, CATEGORY, {
+            after,
+            maxPages: 1,
+            ...(deadlineMs !== undefined ? { deadlineMs } : {}),
+            clock,
+          })
+        : {
+            keys: await notices.listOpenDeduplicationKeys(tenantId, CATEGORY, {
+              ...(after !== '' ? { after } : {}),
+              ...(deadlineMs !== undefined ? { deadlineMs } : {}),
+              clock,
+            }),
+            complete: true,
+            nextAfter: '',
+          };
+    let lastChecked = after;
+    let interruptedInPage = false;
+    for (const key of scan.keys) {
+      if (deadlineMs !== undefined && clock() >= deadlineMs) {
+        interruptedInPage = true;
+        break;
+      }
+      if (!wanted.has(key) && (await notices.resolveByDeduplicationKey(key, now))) resolved += 1;
+      lastChecked = key;
+    }
+    if (interruptedInPage) {
+      return {
+        raised,
+        resolved,
+        ...(lastChecked !== '' ? { nextResolveAfter: lastChecked } : {}),
+      };
+    }
+    if (!scan.complete) {
+      if (deadlineMs !== undefined && clock() >= deadlineMs) {
+        return {
+          raised,
+          resolved,
+          ...(scan.nextAfter !== '' ? { nextResolveAfter: scan.nextAfter } : {}),
+        };
+      }
+      after = scan.nextAfter;
+      continue;
+    }
+    if (!wrapped) {
+      // Started mid-table from a saved cursor and reached the end: wrap once from the start if
+      // budget remains, or reset cursor to '' so the next run covers the leading slice.
+      wrapped = true;
+      after = '';
+      if (deadlineMs !== undefined && clock() >= deadlineMs) {
+        return { raised, resolved };
+      }
+      continue;
+    }
+    break;
   }
   return { raised, resolved };
 }
 
-async function providersOf(target: SamlNoticeTarget): Promise<ProviderRow[]> {
+async function providersOf(
+  target: SamlNoticeTarget,
+  options?: SamlCertificateNoticeRunOptions
+): Promise<{ rows: ProviderRow[]; complete: boolean }> {
+  const clock = options?.clock ?? Date.now;
+  const deadlineMs = options?.deadlineMs;
   const rows: ProviderRow[] = [];
   for (const { adapter } of target.adapters) {
+    if (deadlineMs !== undefined && clock() >= deadlineMs) {
+      return { rows, complete: false };
+    }
     rows.push(
       ...(await adapter.query<ProviderRow>(
         `SELECT id, name, provider_type, config_json, enabled FROM external_identity_providers
@@ -204,7 +293,7 @@ async function providersOf(target: SamlNoticeTarget): Promise<ProviderRow[]> {
       ))
     );
   }
-  return rows;
+  return { rows, complete: true };
 }
 
 /**
@@ -215,18 +304,42 @@ export async function processScheduledSamlCertificateNotices(
   env: Env,
   targets: SamlNoticeTarget[],
   log: Log,
-  now: number = Date.now()
+  now: number = Date.now(),
+  options?: SamlCertificateNoticeRunOptions
 ): Promise<void> {
+  const clock = options?.clock ?? Date.now;
+  const deadlineMs = options?.deadlineMs;
+  if (deadlineMs !== undefined && clock() >= deadlineMs) return;
   try {
     const notices = new AdminNoticeRepository(
       requireDedicatedAdminDatabaseAdapter(env, 'admin-notice-saml-certificates')
     );
     for (const target of targets) {
+      if (deadlineMs !== undefined && clock() >= deadlineMs) break;
       try {
-        const problems = findSamlCertificateProblems(await providersOf(target), now);
-        const result = await syncSamlCertificateNotices(notices, target.tenantId, problems, now);
+        const fetched = await providersOf(target, options);
+        if (!fetched.complete) break;
+        const problems = findSamlCertificateProblems(fetched.rows, now);
+        const cursorKey = `jobs:saml-cert-notices:resolve-cursor:${target.tenantId}`;
+        const savedAfter =
+          options?.resolveAfter ?? (await env.AUTHRIM_CONFIG?.get(cursorKey)) ?? '';
+        const result = await syncSamlCertificateNotices(notices, target.tenantId, problems, now, {
+          ...options,
+          ...(savedAfter !== '' ? { resolveAfter: savedAfter } : {}),
+        });
+        if (env.AUTHRIM_CONFIG?.put) {
+          if (result.nextResolveAfter) {
+            await env.AUTHRIM_CONFIG.put(cursorKey, result.nextResolveAfter);
+          } else if (savedAfter !== '' && options?.resolveAfter === undefined) {
+            await env.AUTHRIM_CONFIG.put(cursorKey, '');
+          }
+        }
         if (result.raised > 0 || result.resolved > 0) {
-          log.info('SAML certificate notices synced', { tenantId: target.tenantId, ...result });
+          log.info('SAML certificate notices synced', {
+            tenantId: target.tenantId,
+            raised: result.raised,
+            resolved: result.resolved,
+          });
         }
       } catch (error) {
         log.warn('SAML certificate notices skipped for a tenant', {

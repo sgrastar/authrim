@@ -5,7 +5,10 @@ import type {
 } from '@authrim/ar-lib-core';
 
 export interface AwsSesEmailClient {
-  send(command: SendEmailCommand): Promise<{ MessageId?: string }>;
+  send(
+    command: SendEmailCommand,
+    options?: { abortSignal?: AbortSignal }
+  ): Promise<{ MessageId?: string }>;
 }
 
 export interface AwsSesNotificationDeliveryConfig {
@@ -122,33 +125,37 @@ export function createAwsSesNotificationDeliveryPort(
           : undefined;
       const isHtml = explicitText !== undefined || looksLikeHtml(body);
 
+      const command = new SendEmailCommand({
+        FromEmailAddress: formattedFrom,
+        Destination: { ToAddresses: [recipient] },
+        ...(replyTo ? { ReplyToAddresses: [replyTo] } : {}),
+        ...(configurationSetName ? { ConfigurationSetName: configurationSetName } : {}),
+        Content: {
+          Simple: {
+            Subject: { Data: subject, Charset: 'UTF-8' },
+            Body: isHtml
+              ? {
+                  Html: { Data: body, Charset: 'UTF-8' },
+                  ...(explicitText ? { Text: { Data: explicitText, Charset: 'UTF-8' } } : {}),
+                }
+              : {
+                  Text: { Data: body, Charset: 'UTF-8' },
+                },
+          },
+        },
+      });
       try {
-        const response = await config.client.send(
-          new SendEmailCommand({
-            FromEmailAddress: formattedFrom,
-            Destination: { ToAddresses: [recipient] },
-            ...(replyTo ? { ReplyToAddresses: [replyTo] } : {}),
-            ...(configurationSetName ? { ConfigurationSetName: configurationSetName } : {}),
-            Content: {
-              Simple: {
-                Subject: { Data: subject, Charset: 'UTF-8' },
-                Body: isHtml
-                  ? {
-                      Html: { Data: body, Charset: 'UTF-8' },
-                      ...(explicitText ? { Text: { Data: explicitText, Charset: 'UTF-8' } } : {}),
-                    }
-                  : {
-                      Text: { Data: body, Charset: 'UTF-8' },
-                    },
-              },
-            },
-          })
-        );
+        const response = input.abortSignal
+          ? await config.client.send(command, { abortSignal: input.abortSignal })
+          : await config.client.send(command);
         return {
           delivery: 'delivered',
           ...(response.MessageId ? { messageId: response.MessageId } : {}),
         };
-      } catch {
+      } catch (error) {
+        if (input.abortSignal?.aborted) {
+          throw error;
+        }
         return { delivery: 'permanent_failure' };
       }
     },

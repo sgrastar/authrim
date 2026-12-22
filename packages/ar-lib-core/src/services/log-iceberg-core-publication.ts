@@ -83,6 +83,8 @@ export interface CoreLogPublicationRequest {
 export interface CoreLogPublicationReconcile {
   limit?: number;
   orphanBefore?: number;
+  deadlineMs?: number;
+  clock?: () => number;
 }
 export interface CoreLogPublicationRpc {
   reserveCorePublication(
@@ -607,6 +609,12 @@ function createCoreLogPublicationImplementation(
             () => run(covered)
           )
     );
+  const adminDbNow = () => {
+    const a = admin();
+    return typeof (a as Partial<DatabaseAdapter>).getType === 'function'
+      ? logIcebergDbNow(a)
+      : LOG_ICEBERG_DB_NOW;
+  };
   const loadAdmin = async (id: string): Promise<AdminRow | null> =>
     decodeAdminPublicationRow(
       await admin().queryOne<AdminCatalogPublicationRow>(
@@ -622,9 +630,10 @@ function createCoreLogPublicationImplementation(
       source_digest: value.sourceDigest,
       source_token: value.sourceToken,
     });
+    const aNow = adminDbNow();
     await admin().execute(
       `INSERT INTO log_object_catalog(id,object_kind,tenant_id,tenant_key,storage_generation,record_id,source_dataset,payload_hmac,status,finalized,metadata_json,created_at,updated_at)
-      SELECT ?,'iceberg_publication',?,?,?,?,?,?,'prepared',0,?,${LOG_ICEBERG_DB_NOW},${LOG_ICEBERG_DB_NOW}
+      SELECT ?,'iceberg_publication',?,?,?,?,?,?,'prepared',0,?,${aNow},${aNow}
       WHERE EXISTS(SELECT 1 FROM log_object_catalog WHERE object_kind='iceberg_publication' AND id=? AND record_id=?)
         OR (NOT EXISTS(SELECT 1 FROM log_iceberg_records WHERE record_kind='event_receipt' AND id=?)
           AND NOT EXISTS(SELECT 1 FROM log_iceberg_records WHERE record_kind='record' AND id=?)
@@ -846,7 +855,8 @@ function createCoreLogPublicationImplementation(
   ): Promise<ReconcileOutcome> {
     const value = identity(row);
     await assertRequest(value, config);
-    const lease = new LogIcebergTableLease(admin(), `publication_${row.id}`);
+    const aNow = adminDbNow();
+    const lease = new LogIcebergTableLease(admin(), `publication_${row.id}`, aNow);
     let acquired: boolean;
     if (env.ENABLE_SAML_DR_EXPORT === 'true') {
       // A timed-out request can still await provider I/O. Its explicit release, not age,
@@ -854,7 +864,7 @@ function createCoreLogPublicationImplementation(
       try {
         await admin().execute(
           `INSERT INTO admin_coordination_state(scope_id,namespace,state_key,lease_owner,lease_expires_at,updated_at)
-           VALUES('__platform__','scheduled_task_lease',?,?,${LOG_ICEBERG_DB_NOW}+60000,${LOG_ICEBERG_DB_NOW}) ON CONFLICT(scope_id,namespace,state_key) DO NOTHING`,
+           VALUES('__platform__','scheduled_task_lease',?,?,${aNow}+60000,${aNow}) ON CONFLICT(scope_id,namespace,state_key) DO NOTHING`,
           lease.params
         );
       } catch (error) {
@@ -933,11 +943,11 @@ function createCoreLogPublicationImplementation(
         // Admin abort is a permanent fence against late staging/PUT preparations.
         await admin().batch([
           {
-            sql: `UPDATE log_object_catalog SET status='aborted',updated_at=${LOG_ICEBERG_DB_NOW} WHERE object_kind='iceberg_publication' AND id=? AND status='prepared' AND ${lease.predicate}`,
+            sql: `UPDATE log_object_catalog SET status='aborted',updated_at=${aNow} WHERE object_kind='iceberg_publication' AND id=? AND status='prepared' AND ${lease.predicate}`,
             params: [row.id, ...lease.params],
           },
           {
-            sql: `UPDATE log_iceberg_outbox SET state='erased',updated_at=${LOG_ICEBERG_DB_NOW} WHERE publication_id=? AND EXISTS(SELECT 1 FROM log_object_catalog WHERE object_kind='iceberg_publication' AND id=? AND status='aborted') AND ${lease.predicate}`,
+            sql: `UPDATE log_iceberg_outbox SET state='erased',updated_at=${aNow} WHERE publication_id=? AND EXISTS(SELECT 1 FROM log_object_catalog WHERE object_kind='iceberg_publication' AND id=? AND status='aborted') AND ${lease.predicate}`,
             params: [row.id, row.id, ...lease.params],
           },
           {
@@ -993,7 +1003,7 @@ function createCoreLogPublicationImplementation(
             return { state: 'aborted', finalizable: false };
           }
           await admin().execute(
-            `UPDATE log_iceberg_outbox SET payload_erased_at=${LOG_ICEBERG_DB_NOW} WHERE id=? AND state='erased' AND ${lease.predicate}`,
+            `UPDATE log_iceberg_outbox SET payload_erased_at=${aNow} WHERE id=? AND state='erased' AND ${lease.predicate}`,
             [retry.id, ...lease.params]
           );
         }
@@ -1024,7 +1034,7 @@ function createCoreLogPublicationImplementation(
       };
       await admin().batch([
         {
-          sql: `UPDATE log_object_catalog SET status='published',updated_at=${LOG_ICEBERG_DB_NOW} WHERE object_kind='iceberg_publication' AND id=? AND status IN('prepared','published') AND ${lease.predicate}`,
+          sql: `UPDATE log_object_catalog SET status='published',updated_at=${aNow} WHERE object_kind='iceberg_publication' AND id=? AND status IN('prepared','published') AND ${lease.predicate}`,
           params: [row.id, ...lease.params],
         },
         ...(await prepareLogIcebergRetentionScope(
@@ -1034,7 +1044,8 @@ function createCoreLogPublicationImplementation(
             tenantKey: await ports.tenantKey(row.tenant_id),
             sourceDataset: row.source_dataset,
           },
-          guard
+          guard,
+          aNow
         )),
         ...refs.map((ref) =>
           logIcebergOutboxStatement(row.tenant_id, ref, Date.now(), guard, row.id)
@@ -1225,16 +1236,20 @@ function createCoreLogPublicationImplementation(
     const limit = input.limit ?? 16;
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100)
       throw new Error('log_core_publication_scan_invalid');
-    const before = input.orphanBefore ?? Date.now() - ORPHAN_MS;
+    const clock = input.clock ?? Date.now;
+    const before = input.orphanBefore ?? clock() - ORPHAN_MS;
     if (!Number.isSafeInteger(before) || before < 0)
       throw new Error('log_core_publication_scan_invalid');
+    const result = { published: 0, aborted: 0, retained: 0 };
+    if (input.deadlineMs !== undefined && clock() >= input.deadlineMs) return result;
+    const aNow = adminDbNow();
     const rawRows = await admin().query<AdminCatalogPublicationRow>(
-      `SELECT id,tenant_id,storage_generation,record_id,source_dataset,payload_hmac,status,finalized,metadata_json,created_at,updated_at FROM log_object_catalog WHERE object_kind='iceberg_publication' AND storage_generation=? AND finalized=0 AND next_attempt_at<=${LOG_ICEBERG_DB_NOW} ORDER BY next_attempt_at,updated_at,id LIMIT ?`,
+      `SELECT id,tenant_id,storage_generation,record_id,source_dataset,payload_hmac,status,finalized,metadata_json,created_at,updated_at FROM log_object_catalog WHERE object_kind='iceberg_publication' AND storage_generation=? AND finalized=0 AND next_attempt_at<=${aNow} ORDER BY next_attempt_at,updated_at,id LIMIT ?`,
       [config.generation, limit],
       primary
     );
-    const result = { published: 0, aborted: 0, retained: 0 };
     for (const rawRow of rawRows) {
+      if (input.deadlineMs !== undefined && clock() >= input.deadlineMs) break;
       let row: AdminRow;
       try {
         const decoded = decodeAdminPublicationRow(rawRow);
@@ -1265,7 +1280,7 @@ function createCoreLogPublicationImplementation(
             covered.DB_ADMIN ?? missing(),
             'log-core-publication-admin'
           ).execute(
-            `UPDATE log_object_catalog SET next_attempt_at=${LOG_ICEBERG_DB_NOW}+300000,attempt_count=attempt_count+1 WHERE object_kind='iceberg_publication' AND id=? AND finalized=0`,
+            `UPDATE log_object_catalog SET next_attempt_at=${aNow}+300000,attempt_count=attempt_count+1 WHERE object_kind='iceberg_publication' AND id=? AND finalized=0`,
             [row.id]
           )
         );

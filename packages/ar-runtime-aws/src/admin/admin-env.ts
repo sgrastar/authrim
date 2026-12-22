@@ -84,10 +84,25 @@ export const AWS_ADMIN_AUDIT_STORE_ENV_KEYS = [
   'AUTHRIM_LOG_ARCHIVE_STORAGE_GENERATION',
   'AUTHRIM_LOG_ARCHIVE_SCHEMA_VERSION',
   'AUTHRIM_LOG_ARCHIVE_ACTIVATED_AT',
+  'AUTHRIM_LOG_ARCHIVE_CATALOG_URI',
+  'AUTHRIM_LOG_ARCHIVE_WAREHOUSE',
+  'AUTHRIM_LOG_ARCHIVE_ACCOUNT_ID',
+  'AUTHRIM_LOG_ARCHIVE_BUCKET',
+  'AUTHRIM_LOG_ARCHIVE_NAMESPACE',
+  'AUTHRIM_LOG_ARCHIVE_TABLE',
+  'AUTHRIM_LOG_ARCHIVE_TABLE_UUID',
+  'AUTHRIM_LOG_ARCHIVE_PHYSICAL_FINGERPRINT',
+  'AUTHRIM_LOG_ARCHIVE_DB_RETENTION_DAYS',
+  'AUTHRIM_LOG_ARCHIVE_EXPORT_INTERVAL_MINUTES',
+  'AUTHRIM_LOG_ARCHIVE_DEFER_RETENTION_SCOPE',
+  'AUTHRIM_WORKER_SCRIPT_NAME',
   'LOG_ARCHIVE_ROOT_KEYRING',
   'OBJECT_ENCRYPTION_ROOT_KEY',
   'OBJECT_ENCRYPTION_KEY_VERSION',
   'LOG_ARCHIVE_CONTENT_HMAC_KEY',
+  'LOG_ARCHIVE',
+  'LOG_ARCHIVE_CATALOG_PORT',
+  'LOG_ARCHIVE_WRITER',
   'ADMIN_SETTINGS_AUDIT_CO_COMMIT',
 ] as const;
 
@@ -223,6 +238,8 @@ export interface ComposeAwsAdminEnvInput {
    * writes: each settings change then commits with its encrypted audit record or not at all.
    */
   auditStore?: AwsAdminAuditLogStore;
+  /** Optional pre-composed log store / S3 Iceberg archive bindings overriding the hot-only default. */
+  auditStoreEnv?: Readonly<Record<string, unknown>>;
 }
 
 /**
@@ -247,11 +264,13 @@ export function composeAwsAdminEnv(
   const env: Record<string, unknown> = { ...base };
   for (const name of AWS_ADMIN_ENV_UNSET) delete env[name];
   for (const name of AWS_ADMIN_AUDIT_STORE_ENV_KEYS) delete env[name];
-  if (input.auditStore)
-    Object.assign(env, {
-      ...awsAdminAuditLogStoreEnv(input.auditStore),
-      ADMIN_SETTINGS_AUDIT_CO_COMMIT: 'enabled',
-    } satisfies Record<(typeof AWS_ADMIN_AUDIT_STORE_ENV_KEYS)[number], string>);
+  if (input.auditStore) {
+    const resolvedAuditEnv = input.auditStoreEnv ?? awsAdminAuditLogStoreEnv(input.auditStore);
+    for (const [key, value] of Object.entries(resolvedAuditEnv)) {
+      if (value !== undefined) env[key] = value;
+    }
+    env.ADMIN_SETTINGS_AUDIT_CO_COMMIT = 'enabled';
+  }
   Object.assign(env, {
     // The tenant directory the tenant list and tenant info read (ar-management admin-tenants.ts,
     // admin-info.ts accept a runtime adapter in place of D1): the admin-only Core connection.
@@ -540,6 +559,7 @@ export function createLazyAwsAdminRuntime(input: CreateLazyAwsAdminRuntimeInput)
     async close() {
       if (closed) return;
       closed = true;
+      (built?.LOG_ARCHIVE as { close?: () => void } | undefined)?.close?.();
       built = undefined;
       directoryEnv = undefined;
       await Promise.allSettled(opened.splice(0).map((db) => db.close()));

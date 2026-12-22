@@ -14,14 +14,23 @@
  */
 import { Pool } from 'pg';
 import { KMSClient } from '@aws-sdk/client-kms';
-import type { Env } from '@authrim/ar-lib-core';
+import { type Env } from '@authrim/ar-lib-core';
+import type { AwsAdminTaskPlatformMaintenanceHooks } from '@authrim/ar-management/aws-admin-api';
 import { createAwsAccountProvisioner } from '@authrim/ar-management/aws-account-provisioner';
 import type { AwsAccountSelfServiceOverlay } from '@authrim/ar-management/aws-account-self-service';
 import type { LookupBlindIndexKey } from '@authrim/ar-lib-core/services/lookup-directory/blind-index';
 import type { DatabaseAdapter } from '@authrim/ar-lib-core/db/adapter';
 import { withReplicationSqlQueries } from '@authrim/ar-lib-core/services/deployment-replication/write-effects';
+import { withTenantBackupBackgroundMutation } from '@authrim/ar-lib-core/services/tenant-portability/covered-mutation';
+import { createAwsMaintenanceAccountStoreResolver } from '../admin/admin-account-stores';
 import { AWS_ADMIN_API_PROFILE_WRITES_PII } from '../admin/admin-api-config';
-import { AWS_ADMIN_AUDIT_STORE_ENV_KEYS, type AwsAdminRuntime } from '../admin/admin-env';
+import {
+  AWS_ADMIN_AUDIT_STORE_ENV_KEYS,
+  type AwsAdminDatabases,
+  type AwsAdminRuntime,
+} from '../admin/admin-env';
+import { createAwsAdminSettingsStore } from '../admin/admin-settings-store';
+import { createAwsAdminTenantConfigStore } from '../admin/admin-tenant-provisioner';
 import { createAuthRuntimePorts } from '../auth-runtime';
 import type { AwsTenantAdminApiInput } from '../bootstrap';
 import {
@@ -32,7 +41,9 @@ import {
 } from '../email/ses-notification-delivery';
 import { assertAwsRuntimeSchemaReady } from '../import/aws-schema-bootstrap';
 import {
+  assertAwsFreshMaintenanceGrantsReady,
   createAwsFreshAdminRuntime,
+  createAwsScheduledJobsConfigStore,
   type CreateAwsFreshAdminRuntimeInput,
 } from '../admin/admin-fresh-env';
 import { PLATFORM_TENANT_ID } from '../admin/admin-setup-state';
@@ -41,10 +52,24 @@ import type { AwsAdminIngress } from '../admin/admin-http';
 import type { AwsAdminAuditLogStore } from '../admin/admin-audit-store';
 import type { AwsAdminChallengeKeyStore } from '../admin/admin-webauthn-challenge-store';
 import { createAwsAdminTaskStateSweep, type AwsAdminTaskStateSweep } from '../admin/admin-task';
+import {
+  createLocalControlMaintenancePort,
+  pruneLocalControlBackupPermits,
+} from '../control/local-control-port';
+import {
+  composeAwsLogArchiveEnv,
+  createAwsMaintenanceAuditDataPorts,
+  drainAwsPostgresAuditEventsToLogStore,
+  registerMissingAwsLogIcebergRetentionScopes,
+  type AwsLogArchiveConfig,
+} from '../logging/aws-log-archive';
 import { createAwsStateStores } from '../storage/create-state-stores';
 import { createPostgresAuditRuntimePorts } from '../storage/postgres-audit';
 import type { PostgresQueryClient } from '../storage/postgres-transient-state';
-import { createAwsAdminDatabaseAdapter } from '../admin/admin-database';
+import {
+  AWS_ADMIN_USERS_STATEMENT_TIMEOUT_MS,
+  createAwsAdminDatabaseAdapter,
+} from '../admin/admin-database';
 import type { AwsFreshIngressOptions } from '../http-runtime';
 import { createKmsKeyStateDataKeys, type KmsKeyStateClient } from '../keys/kms-data-keys';
 import type { AwsFreshEmailManifest, AwsFreshOidcManifest } from './deployment-config';
@@ -106,6 +131,19 @@ export interface LoadAwsFreshEnvironmentInput {
   otpHmacSecret?: string;
   /** Outbound email configuration (`disabled` by default; `ses` when opted in). */
   email?: AwsFreshEmailManifest;
+  /** Optional S3 Iceberg cold log archive configuration (`AUTHRIM_AWS_LOG_ARCHIVE_BUCKET`). */
+  logArchive?: AwsLogArchiveConfig;
+  /**
+   * Dedicated `<family>_maintenance` PostgreSQL connection strings used exclusively by the
+   * scheduled `platform-maintenance` stage on `AdminTaskFunction` while preserving the existing
+   * `adminApi` writer connections for user and tenant provisioning stages.
+   */
+  maintenanceDatabases?: {
+    adminDatabaseUrl: string;
+    coreDatabaseUrl: string;
+    piiDatabaseUrl: string;
+    controlDatabaseUrl: string;
+  };
   /** The manifest's `oidc` block with its secrets, where present. */
   tenant?: LoadAwsFreshTenantInput;
 }
@@ -141,6 +179,7 @@ export interface LoadAwsFreshEnvironmentDependencies {
   assertCoreWriterGrantsReady?: CreateAwsFreshAdminRuntimeInput['assertCoreWriterGrantsReady'];
   assertLookupWriterGrantsReady?: CreateAwsFreshAdminRuntimeInput['assertLookupWriterGrantsReady'];
   assertPiiWriterGrantsReady?: CreateAwsFreshAdminRuntimeInput['assertPiiWriterGrantsReady'];
+  assertMaintenanceGrantsReady?: (databases: AwsAdminDatabases) => Promise<void>;
 }
 
 export interface LoadedAwsFreshEnvironment {
@@ -152,6 +191,8 @@ export interface LoadedAwsFreshEnvironment {
   transientState?: AwsAdminChallengeKeyStore;
   /** The state database's sweep of expired sign-in state (the admin task's state-sweep stage). */
   stateSweep?: AwsAdminTaskStateSweep;
+  /** Shared scheduled platform maintenance hooks (audit drain, S3 Iceberg offload, permit GC). */
+  platformMaintenance?: AwsAdminTaskPlatformMaintenanceHooks;
   /** The tenant runtime, where the manifest has its `oidc` block (and not withoutTenant). */
   tenant?: AwsFreshTenantRuntime;
   /** Set exactly when `tenant` is; pass both to createAwsSamlRuntime. */
@@ -256,7 +297,9 @@ export async function loadAwsFreshEnvironment(
         // The platform admin runtime serves no end-user accounts: no Core lifecycle to read.
         lifecycleCore: null,
       }),
-      audit: createPostgresAuditRuntimePorts(stateDb, multiTenant ? '*' : [PLATFORM_TENANT_ID]),
+      audit: createPostgresAuditRuntimePorts(stateDb, multiTenant ? '*' : [PLATFORM_TENANT_ID], {
+        checkDrainedReceipt: true,
+      }),
       lookupReadKeys: input.lookupReadKeys,
       adminDatabaseUrl: input.adminApi.adminDatabaseUrl,
       adminCoreDatabaseUrl: input.adminApi.adminCoreDatabaseUrl,
@@ -276,6 +319,7 @@ export async function loadAwsFreshEnvironment(
       ...(input.control ? { controlDatabaseUrl: input.control.connectionString } : {}),
       loggingCursorHmacSecret: input.adminApi.loggingCursorHmacSecret,
       ...(input.adminAuditLogStore ? { adminAuditLogStore: input.adminAuditLogStore } : {}),
+      ...(input.logArchive ? { logArchive: input.logArchive } : {}),
       ...emailEnvConfig,
       // From the manifest's `oidc` block: the tenant info screen's issuer origin (without setting
       // ISSUER_URL) and the login UI origin a passkey enrolment link is issued for.
@@ -310,6 +354,102 @@ export async function loadAwsFreshEnvironment(
     });
     cleanup.push(() => admin.close());
     await admin.assertReady();
+    let platformMaintenance: AwsAdminTaskPlatformMaintenanceHooks | undefined;
+    if (input.maintenanceDatabases) {
+      const openDb =
+        dependencies.createDatabase ??
+        ((connectionString: string) =>
+          createAwsAdminDatabaseAdapter(connectionString, {
+            statementTimeoutMs: AWS_ADMIN_USERS_STATEMENT_TIMEOUT_MS,
+          }));
+      const adminMaint = openDb(input.maintenanceDatabases.adminDatabaseUrl);
+      cleanup.push(() => adminMaint.close());
+      const coreMaint = openDb(input.maintenanceDatabases.coreDatabaseUrl);
+      cleanup.push(() => coreMaint.close());
+      const piiMaint = openDb(input.maintenanceDatabases.piiDatabaseUrl);
+      cleanup.push(() => piiMaint.close());
+      const controlMaint = openDb(input.maintenanceDatabases.controlDatabaseUrl);
+      cleanup.push(() => controlMaint.close());
+      await (dependencies.assertMaintenanceGrantsReady ?? assertAwsFreshMaintenanceGrantsReady)({
+        admin: adminMaint,
+        core: coreMaint,
+        pii: piiMaint,
+        control: controlMaint,
+      });
+      const controlMaintPort = createLocalControlMaintenancePort({
+        database: controlMaint,
+        environmentId: input.environmentName,
+      });
+      const maintLogEnv = input.adminAuditLogStore
+        ? composeAwsLogArchiveEnv({
+            store: input.adminAuditLogStore,
+            environmentName: input.environmentName,
+            adminDb: adminMaint,
+            coreDb: coreMaint,
+            controlPort: controlMaintPort,
+            ...(input.logArchive ? { archive: input.logArchive } : {}),
+            maintenanceMode: true,
+          })
+        : {};
+      if (maintLogEnv.LOG_ARCHIVE) {
+        cleanup.push(async () => {
+          (maintLogEnv.LOG_ARCHIVE as { close?: () => void }).close?.();
+        });
+      }
+      const maintenanceEnv = withTenantBackupBackgroundMutation({
+        ...admin.env(),
+        AUTHRIM_LOG_ARCHIVE_DEFER_RETENTION_SCOPE: undefined,
+        ACCOUNT_DIRECTORY: undefined,
+        LOOKUP_ALIAS_DIRECTORY: undefined,
+        CLIENT_OWNED_CONFIGURATION: undefined,
+        DB: coreMaint,
+        DB_ADMIN: adminMaint,
+        DB_PII: piiMaint,
+        RUNTIME_DATA_PORTS: createAwsMaintenanceAuditDataPorts({
+          core: coreMaint,
+          pii: piiMaint,
+        }),
+        SETTINGS: createAwsAdminSettingsStore(adminMaint),
+        CONTROL: controlMaintPort,
+        TENANT_BACKUP_WRAPPING_KEY: 'required',
+        AUTHRIM_CONFIG: createAwsScheduledJobsConfigStore(stores.state, {
+          writable: true,
+          ...(multiTenant ? { delegate: createAwsAdminTenantConfigStore(adminMaint) } : {}),
+        }),
+        ACCOUNT_STORES: createAwsMaintenanceAccountStoreResolver({
+          core: coreMaint,
+          pii: piiMaint,
+        }),
+        ...maintLogEnv,
+      }) as unknown as Env;
+
+      platformMaintenance = {
+        env: maintenanceEnv,
+        ...(input.adminAuditLogStore
+          ? {
+              drainAuditEvents: ({ env, deadlineMs, clock }) =>
+                drainAwsPostgresAuditEventsToLogStore({
+                  stateDb,
+                  adminDb: adminMaint,
+                  env,
+                  deadlineMs,
+                  clock,
+                }),
+              registerRetentionScopes: ({ env, deadlineMs, clock }) =>
+                registerMissingAwsLogIcebergRetentionScopes(env, adminMaint, {
+                  deadlineMs,
+                  clock,
+                }),
+            }
+          : {}),
+        pruneControlPermits: (nowMs) =>
+          pruneLocalControlBackupPermits({
+            database: controlMaint,
+            environmentId: input.environmentName,
+            nowMs,
+          }),
+      };
+    }
     // Built after the console is ready and never asked for readiness here: nothing it does can
     // delay or fail the console's startup (its connections open on first use).
     const tenant =
@@ -333,6 +473,7 @@ export async function loadAwsFreshEnvironment(
       },
       transientState: stores.state,
       stateSweep: createAwsAdminTaskStateSweep(stateDb),
+      ...(platformMaintenance ? { platformMaintenance } : {}),
       ...(tenant ? { tenant, freshIngress: tenant.freshIngress } : {}),
       close,
     };
@@ -382,7 +523,9 @@ function openTenant(
   const identityMappingReviewWriterDb = openDatabase(tenant.identityMappingReviewWriterDatabaseUrl);
   cleanup.push(() => identityMappingReviewWriterDb.close());
   const stateStores = createAwsStateStores({ backend: 'postgresql', db: stateDb });
-  const audit = createPostgresAuditRuntimePorts(stateDb, '*');
+  const audit = createPostgresAuditRuntimePorts(stateDb, '*', {
+    checkDrainedReceipt: true,
+  });
   const assertStateReady = () => assertAwsRuntimeSchemaReady(stateDb);
   const writesUsers = AWS_ADMIN_API_PROFILE_WRITES_PII[input.adminApi.config.profile];
   const accountProvisioner = writesUsers

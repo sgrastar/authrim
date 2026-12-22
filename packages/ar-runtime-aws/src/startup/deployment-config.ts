@@ -152,6 +152,16 @@ export interface AwsSamlDeploymentSecrets {
   adminIdentityMappingReaderDatabaseUrl?: string;
   adminIdentityMappingReviewWriterDatabaseUrl?: string;
   /**
+   * A fresh environment with Admin, Audit Store and Control only, all four or none: the scheduled
+   * background task (`AdminTaskFunction`) login roles (`<family>_maintenance` on `admin`, `core`,
+   * `pii`, `control`), keeping hot-log export/deletion and expired-row cleanup off the serving
+   * runtime roles. A restored tenant's loader refuses any.
+   */
+  adminMaintenanceDatabaseUrl?: string;
+  coreMaintenanceDatabaseUrl?: string;
+  piiMaintenanceDatabaseUrl?: string;
+  controlMaintenanceDatabaseUrl?: string;
+  /**
    * A fresh environment only, both or neither: the login UI server's shared secret (the API
    * verifies the statements it signs) and the CloudFront origin-verify secret of the login UI's
    * own origin (base64url, 43-128 characters each, different from each other and from
@@ -439,6 +449,14 @@ export function parseAwsSamlDeploymentSecrets(
       ...(Object.hasOwn(value, 'adminIdentityMappingReviewWriterDatabaseUrl')
         ? ['adminIdentityMappingReviewWriterDatabaseUrl']
         : []),
+      ...(Object.hasOwn(value, 'adminMaintenanceDatabaseUrl')
+        ? ['adminMaintenanceDatabaseUrl']
+        : []),
+      ...(Object.hasOwn(value, 'coreMaintenanceDatabaseUrl') ? ['coreMaintenanceDatabaseUrl'] : []),
+      ...(Object.hasOwn(value, 'piiMaintenanceDatabaseUrl') ? ['piiMaintenanceDatabaseUrl'] : []),
+      ...(Object.hasOwn(value, 'controlMaintenanceDatabaseUrl')
+        ? ['controlMaintenanceDatabaseUrl']
+        : []),
       ...(Object.hasOwn(value, 'loginUiProxySecret') ? ['loginUiProxySecret'] : []),
       ...(Object.hasOwn(value, 'loginUiOriginVerifySecret') ? ['loginUiOriginVerifySecret'] : []),
     ]);
@@ -518,6 +536,27 @@ export function parseAwsSamlDeploymentSecrets(
           !Object.hasOwn(value, 'adminLookupWriterDatabaseUrl')))
     )
       invalid();
+    // All four background-task maintenance roles or none, only in a fresh environment with Admin,
+    // Control and the admin audit log store.
+    if (
+      [
+        'coreMaintenanceDatabaseUrl',
+        'piiMaintenanceDatabaseUrl',
+        'controlMaintenanceDatabaseUrl',
+      ].some(
+        (key) => Object.hasOwn(value, key) !== Object.hasOwn(value, 'adminMaintenanceDatabaseUrl')
+      ) ||
+      (Object.hasOwn(value, 'adminMaintenanceDatabaseUrl') &&
+        (!Object.hasOwn(value, 'adminDatabaseUrl') ||
+          !Object.hasOwn(value, 'adminDatabaseOwnerUrl') ||
+          !Object.hasOwn(value, 'adminCoreDatabaseUrl') ||
+          !Object.hasOwn(value, 'adminPiiDatabaseUrl') ||
+          !Object.hasOwn(value, 'controlDatabaseUrl') ||
+          !Object.hasOwn(value, 'controlDatabaseOwnerUrl') ||
+          !Object.hasOwn(value, 'adminAuditLogStore') ||
+          !Object.hasOwn(value, 'adminIngressVerifySecret')))
+    )
+      invalid();
     if (Object.hasOwn(value, 'tombstoneHmacKeyring')) {
       if (
         typeof value.tombstoneHmacKeyring !== 'string' ||
@@ -588,6 +627,18 @@ export function parseAwsSamlDeploymentSecrets(
         : []),
       ...(Object.hasOwn(value, 'adminIdentityMappingReviewWriterDatabaseUrl')
         ? [value.adminIdentityMappingReviewWriterDatabaseUrl]
+        : []),
+      ...(Object.hasOwn(value, 'adminMaintenanceDatabaseUrl')
+        ? [value.adminMaintenanceDatabaseUrl]
+        : []),
+      ...(Object.hasOwn(value, 'coreMaintenanceDatabaseUrl')
+        ? [value.coreMaintenanceDatabaseUrl]
+        : []),
+      ...(Object.hasOwn(value, 'piiMaintenanceDatabaseUrl')
+        ? [value.piiMaintenanceDatabaseUrl]
+        : []),
+      ...(Object.hasOwn(value, 'controlMaintenanceDatabaseUrl')
+        ? [value.controlMaintenanceDatabaseUrl]
         : []),
     ])
       assertAwsDatabaseTlsUrl(url);

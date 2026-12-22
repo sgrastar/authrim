@@ -4,14 +4,32 @@ import {
   resolveAdminApiMode,
   type ControlReadPort,
   type ControlReleaseRolloutStatus,
+  type DatabaseAdapter,
   type Env,
 } from '@authrim/ar-lib-core';
+import { TenantBackupMutationAdmission } from '@authrim/ar-lib-core/services/tenant-portability/mutation-admission';
 
 /** The environment id pattern Control's RPC entry accepts from its callers. */
 const ENVIRONMENT_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/u;
+const COMPLETED_PERMIT_RETENTION_MS = 24 * 60 * 60 * 1000;
+const PERMIT_PRUNE_BATCH_LIMIT = 500;
 
 export interface LocalControlReadPort {
   getReleaseMigrationRolloutStatus(): Promise<ControlReleaseRolloutStatus>;
+}
+
+export interface LocalControlMaintenancePort extends LocalControlReadPort {
+  acquireTenantBackupMutationPermit(input: {
+    tenantId: string;
+    permitId: string;
+    background?: true;
+  }): Promise<{ admitted: boolean }>;
+  completeTenantBackupMutationPermit(input: { tenantId: string; permitId: string }): Promise<void>;
+  acquireEnvironmentBackupMutationPermit(input: {
+    permitId: string;
+    background?: true;
+  }): Promise<{ admitted: boolean }>;
+  completeEnvironmentBackupMutationPermit(input: { permitId: string }): Promise<void>;
 }
 
 /**
@@ -33,6 +51,81 @@ export function createLocalControlReadPort(options: {
       return result;
     },
   };
+}
+
+/**
+ * The in-process Control surface for `AdminTaskFunction` over `<control database>_maintenance`:
+ * adds `TenantBackupMutationAdmission` permits so shared background maintenance jobs
+ * (`runLogIcebergScheduledMaintenance`, `runRetentionMaintenance`, `eraseLogIcebergSubject`) run
+ * unmodified while respecting backup/DR hold boundaries.
+ */
+export function createLocalControlMaintenancePort(options: {
+  database: DatabaseAdapter;
+  environmentId: string;
+  nowMs?: () => number;
+}): LocalControlMaintenancePort {
+  const readPort = createLocalControlReadPort(options);
+  const clock = options.nowMs ?? Date.now;
+  const admission = new TenantBackupMutationAdmission(
+    options.database,
+    options.environmentId,
+    false
+  );
+  return {
+    ...readPort,
+    async acquireTenantBackupMutationPermit(input) {
+      const admitted = await admission.acquire(input.tenantId, input.permitId, clock(), {
+        ...(input.background ? { background: true } : {}),
+      });
+      return { admitted };
+    },
+    async completeTenantBackupMutationPermit(input) {
+      await admission.complete(input.tenantId, input.permitId, clock());
+    },
+    async acquireEnvironmentBackupMutationPermit(input) {
+      const admitted = await admission.acquireEnvironment(input.permitId, clock(), {
+        ...(input.background ? { background: true } : {}),
+      });
+      return { admitted };
+    },
+    async completeEnvironmentBackupMutationPermit(input) {
+      await admission.completeEnvironment(input.permitId, clock());
+    },
+  };
+}
+
+/**
+ * Prunes completed or expired (> 24 h) `mutation_permit` rows from `control_backup_boundaries` so
+ * periodic background maintenance permits do not accumulate unboundedly.
+ */
+export async function pruneLocalControlBackupPermits(options: {
+  database: DatabaseAdapter;
+  environmentId: string;
+  nowMs?: number;
+}): Promise<number> {
+  if (
+    typeof options.environmentId !== 'string' ||
+    !ENVIRONMENT_ID_PATTERN.test(options.environmentId)
+  ) {
+    throw new Error('local_control_environment_id_invalid');
+  }
+  const cutoff = (options.nowMs ?? Date.now()) - COMPLETED_PERMIT_RETENTION_MS;
+  const result = await options.database.execute(
+    `DELETE FROM control_backup_boundaries
+      WHERE boundary_id IN (
+        SELECT boundary_id
+          FROM control_backup_boundaries
+         WHERE environment_id = ?
+           AND boundary_kind = 'mutation_permit'
+           AND (
+             (state = 'completed' AND completed_at IS NOT NULL AND completed_at < ?)
+             OR created_at < ?
+           )
+         LIMIT ?
+      )`,
+    [options.environmentId, cutoff, cutoff, PERMIT_PRUNE_BATCH_LIMIT]
+  );
+  return result.rowsAffected ?? 0;
 }
 
 /** A Control database with no rollout recorded: every read finds nothing. */

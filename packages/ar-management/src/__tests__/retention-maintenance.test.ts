@@ -53,9 +53,15 @@ function createKv() {
 
 function createAdapter(rowsAffected = 0) {
   return {
-    execute: vi.fn().mockResolvedValue({ success: true, rowsAffected }),
-    query: vi.fn().mockResolvedValue([]),
-    queryOne: vi.fn().mockResolvedValue(null),
+    execute: vi
+      .fn<
+        (sql: string, params?: unknown[]) => Promise<{ success: boolean; rowsAffected: number }>
+      >()
+      .mockResolvedValue({ success: true, rowsAffected }),
+    query: vi.fn<(sql: string, params?: unknown[]) => Promise<unknown[]>>().mockResolvedValue([]),
+    queryOne: vi
+      .fn<(sql: string, params?: unknown[]) => Promise<unknown>>()
+      .mockResolvedValue(null),
   };
 }
 
@@ -128,8 +134,12 @@ describe('retention maintenance', () => {
     await runRetentionMaintenance(env(), targets(), log);
     expect(mockCleanupResolvedAuditPrimaries).not.toHaveBeenCalled();
     expect(accessLogAdapter.execute).not.toHaveBeenCalled();
-    expect(piiAdapter.execute.mock.calls[0][0]).toContain('DELETE FROM pii_erasure_tombstones');
-    expect(piiAdapter.execute.mock.calls[0][1][0]).toBe('tenant-a');
+    const deleteSql = piiAdapter.execute.mock.calls[0]?.[0] ?? '';
+    expect(deleteSql).toContain('DELETE FROM pii_erasure_tombstones');
+    expect(deleteSql).toContain('AND record_id IN');
+    expect(deleteSql).not.toMatch(/\bWHERE\s+id\s+IN\b/iu);
+    expect(piiAdapter.execute.mock.calls[0]?.[1]?.[0]).toBe('tenant-a');
+    expect(piiAdapter.execute.mock.calls[0]?.[1]?.[1]).toBe('tenant-a');
   });
   it('keeps deleting in batches while full ones come back, up to the per-run limit', async () => {
     piiAdapter.execute.mockResolvedValue({ success: true, rowsAffected: 1000 });
@@ -249,7 +259,7 @@ describe('retention maintenance', () => {
     )!;
     // Completed ones past their download period, and files of ones that never completed.
     expect(selectSql).toContain("status IN ('completed', 'generating', 'failed')");
-    expect(selectParams[0]).toBe('tenant-a');
+    expect(selectParams?.[0]).toBe('tenant-a');
     // In the admin catalog, which the artifact cleanup deletes from.
     expect(mockTombstone).toHaveBeenCalledWith(
       leaseAdapter,

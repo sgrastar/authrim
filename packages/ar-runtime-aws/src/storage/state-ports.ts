@@ -159,6 +159,12 @@ export interface TransientStateStore {
   putKey(input: PutTransientKeyInput): Promise<void>;
   getKey(input: { tenantId: string; key: string }): Promise<string | null>;
   deleteKey(input: { tenantId: string; key: string }): Promise<boolean>;
+  listKeys?(input: {
+    tenantId: string;
+    prefix: string;
+    after?: string;
+    limit?: number;
+  }): Promise<string[]>;
 }
 
 export interface AccountAuthStateStore {

@@ -41,13 +41,19 @@ export async function adminNoticeRetentionDays(env: Env): Promise<number | null>
   }
 }
 
+export interface AdminNoticeRetentionOptions {
+  deadlineMs?: number;
+  clock?: () => number;
+}
+
 export async function purgeHandledAdminNotices(
   adapter: DatabaseAdapter,
   retentionDays: number,
-  now: number = Date.now()
+  now: number = Date.now(),
+  options?: AdminNoticeRetentionOptions
 ): Promise<{ deleted: number; cutoff: number }> {
   const cutoff = now - retentionDays * DAY_MS;
-  const deleted = await new AdminNoticeRepository(adapter).purgeHandledBefore(cutoff);
+  const deleted = await new AdminNoticeRepository(adapter).purgeHandledBefore(cutoff, options);
   return { deleted, cutoff };
 }
 
@@ -55,16 +61,22 @@ export async function purgeHandledAdminNotices(
 export async function processScheduledAdminNoticeRetention(
   env: Env,
   log: RetentionLog,
-  now: number = Date.now()
+  now: number = Date.now(),
+  options?: AdminNoticeRetentionOptions
 ): Promise<{ deleted: number; retentionDays: number } | null> {
+  const clock = options?.clock ?? Date.now;
+  if (options?.deadlineMs !== undefined && clock() >= options.deadlineMs) return null;
   try {
     const retentionDays = await adminNoticeRetentionDays(env);
     if (retentionDays === null) {
       log.warn('Admin notice retention skipped: the retention setting could not be read');
       return null;
     }
+    if (options?.deadlineMs !== undefined && clock() >= options.deadlineMs) {
+      return { deleted: 0, retentionDays };
+    }
     const adapter = requireDedicatedAdminDatabaseAdapter(env, 'admin-notice-retention');
-    const { deleted } = await purgeHandledAdminNotices(adapter, retentionDays, now);
+    const { deleted } = await purgeHandledAdminNotices(adapter, retentionDays, now, options);
     if (deleted > 0) log.info('Handled admin notices deleted', { deleted, retentionDays });
     return { deleted, retentionDays };
   } catch (error) {

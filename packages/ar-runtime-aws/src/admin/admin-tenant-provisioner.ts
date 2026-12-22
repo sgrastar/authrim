@@ -289,34 +289,37 @@ export function createInMemoryRuntimeRegistryKv(
 ): KVNamespace {
   const entries = new Map<string, string>();
   const storageKey = (key: string) => `${RUNTIME_REGISTRY_KV_PREFIX}${key}`;
-  return {
-    async get(key: string, options?: unknown) {
-      let raw: string | null = null;
-      if (adminDb) {
-        const stored = await readTenantRuntimeConfigKv(
-          adminDb,
-          RUNTIME_REGISTRY_KV_SCOPE,
-          storageKey(key)
-        );
-        if (stored?.value) {
-          if (stored.value.deleted === true) {
-            raw = null;
-          } else if (typeof stored.value.raw === 'string') {
-            raw = stored.value.raw;
-          }
+  async function readValue(key: string, options?: unknown): Promise<unknown> {
+    let raw: string | null = null;
+    if (adminDb) {
+      const stored = await readTenantRuntimeConfigKv(
+        adminDb,
+        RUNTIME_REGISTRY_KV_SCOPE,
+        storageKey(key)
+      );
+      if (stored?.value) {
+        if (stored.value.deleted === true) {
+          raw = null;
+        } else if (typeof stored.value.raw === 'string') {
+          raw = stored.value.raw;
         }
       }
-      if (raw === null && !adminDb) {
-        raw = entries.get(key) ?? null;
-      }
-      if (raw === null) return null;
-      const type =
-        typeof options === 'string'
-          ? options
-          : options && typeof options === 'object' && 'type' in options
-            ? (options as { type?: string }).type
-            : 'text';
-      return type === 'json' ? (JSON.parse(raw) as unknown) : raw;
+    }
+    if (raw === null && !adminDb) {
+      raw = entries.get(key) ?? null;
+    }
+    if (raw === null) return null;
+    const type =
+      typeof options === 'string'
+        ? options
+        : options && typeof options === 'object' && 'type' in options
+          ? (options as { type?: string }).type
+          : 'text';
+    return type === 'json' ? (JSON.parse(raw) as unknown) : raw;
+  }
+  return {
+    async get(key: string, options?: unknown) {
+      return readValue(key, options);
     },
     async put(key: string, value: string) {
       const serialized = String(value);
@@ -370,8 +373,8 @@ export function createInMemoryRuntimeRegistryKv(
         .map((name) => ({ name }));
       return { keys, list_complete: true, cacheStatus: null };
     },
-    async getWithMetadata() {
-      return { value: null, metadata: null, cacheStatus: null };
+    async getWithMetadata(key: string, options?: unknown) {
+      return { value: await readValue(key, options), metadata: null, cacheStatus: null };
     },
   } as unknown as KVNamespace;
 }
@@ -393,24 +396,27 @@ export function createAwsAdminTenantConfigStore(
       ? tenantId
       : null;
   }
+  async function readTenantConfigValue(key: string, options?: unknown): Promise<unknown> {
+    const tenantId = parseRegionShardTenant(key);
+    let raw: string | null = null;
+    if (tenantId) {
+      const stored = await readTenantRuntimeConfigKv(adminDb, tenantId, key);
+      raw = stored ? JSON.stringify(stored.value) : null;
+    } else {
+      raw = memory.get(key) ?? null;
+    }
+    if (raw === null) return null;
+    const type =
+      typeof options === 'string'
+        ? options
+        : options && typeof options === 'object' && 'type' in options
+          ? (options as { type?: string }).type
+          : 'text';
+    return type === 'json' ? (JSON.parse(raw) as unknown) : raw;
+  }
   return {
     async get(key: string, options?: unknown) {
-      const tenantId = parseRegionShardTenant(key);
-      let raw: string | null = null;
-      if (tenantId) {
-        const stored = await readTenantRuntimeConfigKv(adminDb, tenantId, key);
-        raw = stored ? JSON.stringify(stored.value) : null;
-      } else {
-        raw = memory.get(key) ?? null;
-      }
-      if (raw === null) return null;
-      const type =
-        typeof options === 'string'
-          ? options
-          : options && typeof options === 'object' && 'type' in options
-            ? (options as { type?: string }).type
-            : 'text';
-      return type === 'json' ? (JSON.parse(raw) as unknown) : raw;
+      return readTenantConfigValue(key, options);
     },
     async put(key: string, value: string) {
       const tenantId = parseRegionShardTenant(key);
@@ -445,8 +451,12 @@ export function createAwsAdminTenantConfigStore(
         .map((name) => ({ name }));
       return { keys, list_complete: true, cacheStatus: null };
     },
-    async getWithMetadata() {
-      return { value: null, metadata: null, cacheStatus: null };
+    async getWithMetadata(key: string, options?: unknown) {
+      return {
+        value: await readTenantConfigValue(key, options),
+        metadata: null,
+        cacheStatus: null,
+      };
     },
   } as unknown as KVNamespace;
 }

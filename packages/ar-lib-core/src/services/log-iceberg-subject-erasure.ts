@@ -162,8 +162,10 @@ export async function eraseLogIcebergSubjectPage(
   const id = await logIcebergDigest(
     JSON.stringify([input.tenantId, input.sourceDataset, input.subjectId])
   );
-  // Hot-only may run on PostgreSQL; the remote archive and local staging keep the D1 clock text.
-  const dbNow = config.hotOnly ? logIcebergDbNow(ports.admin) : LOG_ICEBERG_DB_NOW;
+  const dbNow =
+    typeof (ports.admin as Partial<DatabaseAdapter>).getType === 'function'
+      ? logIcebergDbNow(ports.admin)
+      : LOG_ICEBERG_DB_NOW;
   await ports.admin.execute(
     `INSERT INTO log_iceberg_governance
     (id,governance_kind,tenant_id,tenant_key,source_dataset,subject_id,state,created_at,updated_at)
@@ -189,7 +191,7 @@ export async function eraseLogIcebergSubjectPage(
   // Local staging has no cold archive witness. The durable deny remains, and
   // no remote physical-erasure proof is invented for this environment.
   if (config.localStagingOnly) return { complete: false, removed: saved.removed_count };
-  const lease = new LogIcebergTableLease(ports.admin, config.tableUuid);
+  const lease = new LogIcebergTableLease(ports.admin, config.tableUuid, dbNow);
   if (!(await lease.acquire())) return { complete: false, removed: saved.removed_count };
   const result = async (complete = false) => ({
     complete,
@@ -199,7 +201,7 @@ export async function eraseLogIcebergSubjectPage(
     let table = await ports.catalog.loadTable();
     await validateLogIcebergTable(config, table);
     await lease.assert();
-    await cleanLocalCopies(ports, lease, saved, input);
+    await cleanLocalCopies(ports, lease, saved, input, dbNow);
     const retriesComplete = await cleanRetryObjects(ports, lease, saved, input);
     let row = await loadJob(ports.admin, id);
     if (
@@ -207,7 +209,7 @@ export async function eraseLogIcebergSubjectPage(
       row.snapshot_id !== String(table.metadata['current-snapshot-id'] ?? '')
     ) {
       await ports.admin.execute(
-        `UPDATE log_iceberg_governance SET state='pending',snapshot_id=NULL,scan_cursor_json=NULL,mutation_receipt_json=NULL,updated_at=${LOG_ICEBERG_DB_NOW} WHERE id=? AND governance_kind='subject_erasure' AND ${lease.predicate}`,
+        `UPDATE log_iceberg_governance SET state='pending',snapshot_id=NULL,scan_cursor_json=NULL,mutation_receipt_json=NULL,updated_at=${dbNow} WHERE id=? AND governance_kind='subject_erasure' AND ${lease.predicate}`,
         [id, ...lease.params]
       );
       await lease.assert();
@@ -384,7 +386,7 @@ export async function eraseLogIcebergSubjectPage(
       throw new Error('log_iceberg_erasure_gc_proof_invalid');
     if (proof.needsLogicalRescan) {
       await ports.admin.execute(
-        `UPDATE log_iceberg_governance SET state='pending',snapshot_id=NULL,scan_cursor_json=NULL,mutation_receipt_json=NULL,updated_at=${LOG_ICEBERG_DB_NOW} WHERE id=? AND governance_kind='subject_erasure' AND ${lease.predicate}`,
+        `UPDATE log_iceberg_governance SET state='pending',snapshot_id=NULL,scan_cursor_json=NULL,mutation_receipt_json=NULL,updated_at=${dbNow} WHERE id=? AND governance_kind='subject_erasure' AND ${lease.predicate}`,
         [id, ...lease.params]
       );
       await lease.assert();
@@ -402,7 +404,7 @@ export async function eraseLogIcebergSubjectPage(
     if (deletion) {
       await saveCursor(ports.admin, lease, id, null, null);
       await ports.admin.execute(
-        `UPDATE log_iceberg_governance SET mutation_receipt_json=NULL,updated_at=${LOG_ICEBERG_DB_NOW} WHERE id=? AND governance_kind='subject_erasure' AND ${lease.predicate}`,
+        `UPDATE log_iceberg_governance SET mutation_receipt_json=NULL,updated_at=${dbNow} WHERE id=? AND governance_kind='subject_erasure' AND ${lease.predicate}`,
         [id, ...lease.params]
       );
       return result();
@@ -433,7 +435,7 @@ export async function eraseLogIcebergSubjectPage(
     )
       return result();
     await ports.admin.execute(
-      `UPDATE log_iceberg_governance SET state='completed',snapshot_id=?,scan_cursor_json=NULL,updated_at=${LOG_ICEBERG_DB_NOW} WHERE id=? AND governance_kind='subject_erasure' AND ${lease.predicate}`,
+      `UPDATE log_iceberg_governance SET state='completed',snapshot_id=?,scan_cursor_json=NULL,updated_at=${dbNow} WHERE id=? AND governance_kind='subject_erasure' AND ${lease.predicate}`,
       [String(table.metadata['current-snapshot-id'] ?? ''), id, ...lease.params]
     );
     await lease.assert();
@@ -539,7 +541,7 @@ async function saveReceipt(
   if (text.length > 512 * 1024 || new TextEncoder().encode(text).byteLength > 512 * 1024)
     throw new Error('log_iceberg_erasure_state_invalid');
   await admin.execute(
-    `UPDATE log_iceberg_governance SET state='sweeping',mutation_receipt_json=?,updated_at=${LOG_ICEBERG_DB_NOW} WHERE id=? AND governance_kind='subject_erasure' AND ${lease.predicate}`,
+    `UPDATE log_iceberg_governance SET state='sweeping',mutation_receipt_json=?,updated_at=${lease.dbNow} WHERE id=? AND governance_kind='subject_erasure' AND ${lease.predicate}`,
     [text, id, ...lease.params]
   );
   await lease.assert();
@@ -552,7 +554,7 @@ async function saveCursor(
   cursor: SnapshotScanCursor | null
 ): Promise<void> {
   await admin.execute(
-    `UPDATE log_iceberg_governance SET state='sweeping',snapshot_id=?,scan_cursor_json=?,updated_at=${LOG_ICEBERG_DB_NOW} WHERE id=? AND governance_kind='subject_erasure' AND ${lease.predicate}`,
+    `UPDATE log_iceberg_governance SET state='sweeping',snapshot_id=?,scan_cursor_json=?,updated_at=${lease.dbNow} WHERE id=? AND governance_kind='subject_erasure' AND ${lease.predicate}`,
     [snapshot, cursor ? JSON.stringify(cursor) : null, id, ...lease.params]
   );
   await lease.assert();
@@ -672,7 +674,7 @@ function streamObservationStatements(
   const statements: PreparedStatement[] = [];
   for (const item of copies.values()) {
     statements.push({
-      sql: `UPDATE log_iceberg_outbox SET stream_observed_count=CASE WHEN payload_hmac=? AND (expires_at=? OR (? IS NULL AND expires_at IS NULL)) THEN stream_observed_count+? ELSE NULL END WHERE id=? AND tenant_id=? AND source_dataset=? AND stream_obligation_at IS NOT NULL AND ${lease.predicate}`,
+      sql: `UPDATE log_iceberg_outbox SET stream_observed_count=CASE WHEN payload_hmac=? AND (expires_at=CAST(? AS BIGINT) OR (CAST(? AS BIGINT) IS NULL AND expires_at IS NULL)) THEN stream_observed_count+? ELSE NULL END WHERE id=? AND tenant_id=? AND source_dataset=? AND stream_obligation_at IS NOT NULL AND ${lease.predicate}`,
       params: [
         item.hmac,
         item.expiry,
@@ -710,14 +712,14 @@ async function markErasedEvents(
   if (new TextEncoder().encode(saved).length > 512 * 1024)
     throw new Error('log_iceberg_erasure_state_invalid');
   await admin.batch([
-    ...eventStatements(lease, job, events),
+    ...eventStatements(lease, job, events, lease.dbNow),
     ...streamObservationStatements(
       lease,
       { tenantId: job.tenant_id, sourceDataset: job.source_dataset },
       events
     ),
     {
-      sql: `UPDATE log_iceberg_governance SET state='sweeping',mutation_receipt_json=?,updated_at=${LOG_ICEBERG_DB_NOW} WHERE id=? AND governance_kind='subject_erasure' AND ${lease.predicate}`,
+      sql: `UPDATE log_iceberg_governance SET state='sweeping',mutation_receipt_json=?,updated_at=${lease.dbNow} WHERE id=? AND governance_kind='subject_erasure' AND ${lease.predicate}`,
       params: [saved, job.id, ...lease.params],
     },
   ]);
@@ -1031,7 +1033,7 @@ async function cleanRetryObjects(
     );
     if (!confirmed) return false;
     await ports.admin.execute(
-      `UPDATE log_iceberg_outbox SET payload_erased_at=${LOG_ICEBERG_DB_NOW},updated_at=${LOG_ICEBERG_DB_NOW} WHERE id=? AND tenant_id=? AND state='erased' AND payload_key=? AND storage_generation=? AND payload_hmac=? AND ${lease.predicate}`,
+      `UPDATE log_iceberg_outbox SET payload_erased_at=${lease.dbNow},updated_at=${lease.dbNow} WHERE id=? AND tenant_id=? AND state='erased' AND payload_key=? AND storage_generation=? AND payload_hmac=? AND ${lease.predicate}`,
       [
         row.id,
         input.tenantId,
@@ -1074,7 +1076,7 @@ async function retireStaleIntent(
   const json = JSON.stringify(history);
   if (history.length > 8 || new TextEncoder().encode(json).byteLength > 256 * 1024) return false;
   await admin.execute(
-    `UPDATE log_iceberg_governance SET mutation_history_json=?,state='pending',snapshot_id=NULL,scan_cursor_json=NULL,mutation_receipt_json=NULL,updated_at=${LOG_ICEBERG_DB_NOW} WHERE id=? AND governance_kind='subject_erasure' AND ${lease.predicate}`,
+    `UPDATE log_iceberg_governance SET mutation_history_json=?,state='pending',snapshot_id=NULL,scan_cursor_json=NULL,mutation_receipt_json=NULL,updated_at=${lease.dbNow} WHERE id=? AND governance_kind='subject_erasure' AND ${lease.predicate}`,
     [json, row.id, ...lease.params]
   );
   await lease.assert();
@@ -1102,7 +1104,7 @@ async function applyRetiredProof(
     history.filter((text) => !ids.includes(decodeSnapshotDeleteState(text).operationId))
   );
   await admin.execute(
-    `UPDATE log_iceberg_governance SET mutation_history_json=?,updated_at=${LOG_ICEBERG_DB_NOW} WHERE id=? AND governance_kind='subject_erasure' AND ${lease.predicate}`,
+    `UPDATE log_iceberg_governance SET mutation_history_json=?,updated_at=${lease.dbNow} WHERE id=? AND governance_kind='subject_erasure' AND ${lease.predicate}`,
     [json, row.id, ...lease.params]
   );
   await lease.assert();

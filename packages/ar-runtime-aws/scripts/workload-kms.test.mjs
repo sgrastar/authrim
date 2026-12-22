@@ -11,9 +11,13 @@ const customTags = [
   { tag: '!Ref', resolve: (value) => ({ Ref: value }) },
   { tag: '!Sub', resolve: (value) => ({ 'Fn::Sub': value }) },
   { tag: '!GetAtt', resolve: (value) => ({ 'Fn::GetAtt': value.split('.') }) },
+  { tag: '!Condition', resolve: (value) => ({ Condition: value }) },
   { tag: '!Not', collection: 'seq', resolve: (value) => ({ 'Fn::Not': value.toJSON() }) },
+  { tag: '!And', collection: 'seq', resolve: (value) => ({ 'Fn::And': value.toJSON() }) },
+  { tag: '!Or', collection: 'seq', resolve: (value) => ({ 'Fn::Or': value.toJSON() }) },
   { tag: '!Equals', collection: 'seq', resolve: (value) => ({ 'Fn::Equals': value.toJSON() }) },
   { tag: '!If', collection: 'seq', resolve: (value) => ({ 'Fn::If': value.toJSON() }) },
+  { tag: '!Join', collection: 'seq', resolve: (value) => ({ 'Fn::Join': value.toJSON() }) },
 ];
 const template = parse(
   await readFile(new URL('../deploy/saml-idp-workload.yaml', import.meta.url), 'utf8'),
@@ -49,7 +53,12 @@ test('the KMS resources exist only while the key ARN is set', () => {
 
 test('the serving role may only decrypt and generate data keys under the key, for the key-state purpose', () => {
   const policy = resources.RuntimeKmsPolicy.Properties;
-  assert.deepEqual(policy.Roles, [{ Ref: 'RuntimeRole' }]);
+  assert.deepEqual(policy.Roles, [
+    { Ref: 'RuntimeRole' },
+    {
+      'Fn::If': ['HasAdminTaskRole', { Ref: 'AdminTaskRole' }, { Ref: 'AWS::NoValue' }],
+    },
+  ]);
   assert.deepEqual(policy.PolicyDocument.Statement, [
     {
       Effect: 'Allow',

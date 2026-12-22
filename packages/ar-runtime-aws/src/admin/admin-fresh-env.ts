@@ -59,17 +59,21 @@ import type { LookupBlindIndexKey } from '@authrim/ar-lib-core/services/lookup-d
 import type { DatabaseAdapter } from '@authrim/ar-lib-core/db/adapter';
 import {
   ADMIN_RUNTIME_PERMISSION_MANIFEST,
+  CONTROL_RUNTIME_PERMISSION_MANIFEST,
   CORE_RUNTIME_PERMISSION_MANIFEST,
   LOOKUP_RUNTIME_PERMISSION_MANIFEST,
   PII_RUNTIME_PERMISSION_MANIFEST,
   adminDirectoryWriterPrivileges,
   adminWriterReadTablesFor,
+  maintenanceRolePrivileges,
   runtimeRolePrivileges,
   type AdminWriterLevel,
   type RuntimeDatabaseProfile,
   type RuntimeRolePermissionManifest,
+  type RuntimeRolePrivilege,
 } from '@authrim/ar-lib-core/db/runtime-role-permissions';
 import { createLocalControlReadPort } from '../control/local-control-port';
+import { composeAwsLogArchiveEnv, type AwsLogArchiveConfig } from '../logging/aws-log-archive';
 import { createAwsSingleStoreAccountAllocation } from '../control/local-account-allocation';
 import {
   createAwsSingleStoreTenantProvisioning,
@@ -144,7 +148,261 @@ export const AWS_FRESH_ADMIN_USERS_COMPOSITION_INVALID =
 /** No snapshot of the older configuration store exists in a fresh environment. */
 const NO_KEYS = Object.freeze({
   get: async (_key: string): Promise<string | null> => null,
+  getWithMetadata: async (_key: string) => ({ value: null, metadata: null, cacheStatus: null }),
+  list: async () => ({ keys: [], list_complete: true, cacheStatus: null }),
 });
+
+const JOBS_CONFIG_STATE_PREFIX = 'authrim-config:';
+/** Within `PostgresTransientStateStore` `MAX_TTL_MS` (30 days); refreshed by 15-minute ticks. */
+const JOBS_CONFIG_STATE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+
+export interface AwsConfigKvListOptions {
+  prefix?: string;
+  limit?: number;
+  cursor?: string;
+}
+
+export interface AwsConfigKvListResult {
+  keys: Array<{ name: string; expiration?: number; metadata?: unknown }>;
+  list_complete: boolean;
+  cursor?: string;
+  cacheStatus?: string | null;
+}
+
+export interface AwsConfigKvDelegate {
+  get(key: string, options?: unknown): Promise<unknown>;
+  getWithMetadata?(
+    key: string,
+    options?: unknown
+  ): Promise<{ value: unknown; metadata: unknown; cacheStatus?: string | null }>;
+  list?(options?: AwsConfigKvListOptions): Promise<AwsConfigKvListResult>;
+  put?(key: string, value: string, options?: unknown): Promise<void>;
+  delete?(key: string): Promise<void>;
+}
+
+function parseScheduledJobKvValue(raw: string | null, getOptions: unknown): unknown {
+  if (raw === null) return null;
+  const wantsJson =
+    getOptions === 'json' ||
+    (typeof getOptions === 'object' &&
+      getOptions !== null &&
+      (getOptions as { type?: unknown }).type === 'json');
+  return wantsJson ? (JSON.parse(raw) as unknown) : raw;
+}
+
+/**
+ * KV-compatible `AUTHRIM_CONFIG` view for scheduled job state (`jobs:*`):
+ * - Intercepts only `jobs:*` keys against the state database (`writable: false` on serving
+ *   `RuntimeFunction`, `writable: true` on `AdminTaskFunction`).
+ * - Preserves the full delegate KV contract (`get`, `getWithMetadata`, `list`, `put`, and
+ *   `delete`) for every non-`jobs:*` key even when `writable: false`.
+ */
+export function createAwsScheduledJobsConfigStore(
+  state: AwsAdminChallengeKeyStore,
+  options: {
+    writable: boolean;
+    delegate?: AwsConfigKvDelegate;
+  }
+) {
+  const canPut = options.writable || typeof options.delegate?.put === 'function';
+  const canDelete = options.writable || typeof options.delegate?.delete === 'function';
+  return {
+    async get(key: string, getOptions?: unknown): Promise<unknown> {
+      if (key.startsWith('jobs:')) {
+        const raw = await state.getKey({
+          tenantId: PLATFORM_TENANT_ID,
+          key: `${JOBS_CONFIG_STATE_PREFIX}${key}`,
+        });
+        return parseScheduledJobKvValue(raw, getOptions);
+      }
+      return options.delegate ? options.delegate.get(key, getOptions) : null;
+    },
+    async getWithMetadata(
+      key: string,
+      getOptions?: unknown
+    ): Promise<{ value: unknown; metadata: unknown; cacheStatus: string | null }> {
+      if (key.startsWith('jobs:')) {
+        const raw = await state.getKey({
+          tenantId: PLATFORM_TENANT_ID,
+          key: `${JOBS_CONFIG_STATE_PREFIX}${key}`,
+        });
+        return {
+          value: parseScheduledJobKvValue(raw, getOptions),
+          metadata: null,
+          cacheStatus: null,
+        };
+      }
+      if (options.delegate?.getWithMetadata) {
+        const delegated = await options.delegate.getWithMetadata(key, getOptions);
+        return {
+          value: delegated.value,
+          metadata: delegated.metadata ?? null,
+          cacheStatus: delegated.cacheStatus ?? null,
+        };
+      }
+      if (options.delegate) {
+        return {
+          value: await options.delegate.get(key, getOptions),
+          metadata: null,
+          cacheStatus: null,
+        };
+      }
+      return { value: null, metadata: null, cacheStatus: null };
+    },
+    async list(listOptions?: AwsConfigKvListOptions): Promise<AwsConfigKvListResult> {
+      const requestedPrefix = listOptions?.prefix ?? '';
+      const rawLimit = listOptions?.limit ?? 1000;
+      const limit =
+        Number.isSafeInteger(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, 1000) : 1000;
+      const cursorPrefix = 'authrim-kv-cursor:v1:';
+      const encodeKeyCursor = (afterKey: string): string =>
+        `${cursorPrefix}${encodeURIComponent(afterKey)}`;
+      const decodeKeyCursor = (cursor: string | undefined): string | null => {
+        if (cursor === undefined || cursor === '') return '';
+        if (!cursor.startsWith(cursorPrefix)) return null;
+        try {
+          return decodeURIComponent(cursor.slice(cursorPrefix.length));
+        } catch {
+          return null;
+        }
+      };
+
+      const overlapsJobs =
+        requestedPrefix.startsWith('jobs:') || 'jobs:'.startsWith(requestedPrefix);
+      if (!overlapsJobs) {
+        if (options.delegate?.list) {
+          const listed = await options.delegate.list(listOptions);
+          return {
+            ...listed,
+            keys: listed.keys.filter((item) => !item.name.startsWith('jobs:')),
+          };
+        }
+        return { keys: [], list_complete: true, cacheStatus: null };
+      }
+
+      const afterKey = decodeKeyCursor(listOptions?.cursor);
+      if (afterKey === null || afterKey.length > 3900) {
+        throw new Error('aws_scheduled_jobs_config_cursor_invalid');
+      }
+
+      const listJobs = async (
+        jobsPrefix: string
+      ): Promise<{ items: Array<{ name: string }>; complete: boolean }> => {
+        if (!state.listKeys) {
+          return { items: [], complete: true };
+        }
+        const statePrefix = `${JOBS_CONFIG_STATE_PREFIX}${jobsPrefix}`;
+        const stateAfter = afterKey !== '' ? `${JOBS_CONFIG_STATE_PREFIX}${afterKey}` : undefined;
+        const ids = await state.listKeys({
+          tenantId: PLATFORM_TENANT_ID,
+          prefix: statePrefix,
+          ...(stateAfter !== undefined ? { after: stateAfter } : {}),
+          limit: limit + 1,
+        });
+        const items = ids
+          .filter((id) => id.startsWith(JOBS_CONFIG_STATE_PREFIX))
+          .map((id) => id.slice(JOBS_CONFIG_STATE_PREFIX.length))
+          .filter((name) => name.startsWith('jobs:') && (afterKey === '' || name > afterKey))
+          .map((name) => ({ name }));
+        return {
+          items,
+          complete: ids.length <= limit,
+        };
+      };
+
+      if (requestedPrefix.startsWith('jobs:')) {
+        const jobsPage = await listJobs(requestedPrefix);
+        const pageKeys = jobsPage.items.slice(0, limit);
+        const complete = jobsPage.complete && jobsPage.items.length <= limit;
+        const lastKey = pageKeys[pageKeys.length - 1]?.name;
+        return {
+          keys: pageKeys,
+          list_complete: complete,
+          ...(!complete && lastKey ? { cursor: encodeKeyCursor(lastKey) } : {}),
+          cacheStatus: null,
+        };
+      }
+
+      const jobsPage = await listJobs('jobs:');
+      const delegateItems: Array<{ name: string; expiration?: number; metadata?: unknown }> = [];
+      let delegateCacheStatus: string | null | undefined = null;
+      if (options.delegate?.list) {
+        let delegateCursor: string | undefined;
+        let guardPages = 0;
+        while (guardPages < 100) {
+          guardPages += 1;
+          const listed = await options.delegate.list({
+            ...(requestedPrefix !== '' ? { prefix: requestedPrefix } : {}),
+            ...(delegateCursor !== undefined ? { cursor: delegateCursor } : {}),
+          });
+          if (delegateCacheStatus === null && listed.cacheStatus !== undefined) {
+            delegateCacheStatus = listed.cacheStatus;
+          }
+          for (const item of listed.keys) {
+            if (!item.name.startsWith('jobs:') && (afterKey === '' || item.name > afterKey)) {
+              delegateItems.push(item);
+            }
+          }
+          if (listed.list_complete || !listed.cursor) break;
+          delegateCursor = listed.cursor;
+        }
+      }
+
+      const merged = [...delegateItems, ...jobsPage.items].sort((a, b) =>
+        a.name < b.name ? -1 : a.name > b.name ? 1 : 0
+      );
+      const pageKeys = merged.slice(0, limit);
+      const complete = jobsPage.complete && merged.length <= limit;
+      const lastKey = pageKeys[pageKeys.length - 1]?.name;
+      return {
+        keys: pageKeys,
+        list_complete: complete,
+        ...(!complete && lastKey ? { cursor: encodeKeyCursor(lastKey) } : {}),
+        cacheStatus: delegateCacheStatus ?? null,
+      };
+    },
+    ...(canPut
+      ? {
+          async put(key: string, value: string, putOptions?: unknown): Promise<void> {
+            if (key.startsWith('jobs:')) {
+              if (!options.writable) {
+                throw new Error('aws_scheduled_jobs_config_read_only');
+              }
+              await state.putKey({
+                tenantId: PLATFORM_TENANT_ID,
+                key: `${JOBS_CONFIG_STATE_PREFIX}${key}`,
+                value,
+                ttlMs: JOBS_CONFIG_STATE_TTL_MS,
+              });
+              return;
+            }
+            if (options.delegate?.put) {
+              await options.delegate.put(key, value, putOptions);
+            }
+          },
+        }
+      : {}),
+    ...(canDelete
+      ? {
+          async delete(key: string): Promise<void> {
+            if (key.startsWith('jobs:')) {
+              if (!options.writable) {
+                throw new Error('aws_scheduled_jobs_config_read_only');
+              }
+              await state.deleteKey({
+                tenantId: PLATFORM_TENANT_ID,
+                key: `${JOBS_CONFIG_STATE_PREFIX}${key}`,
+              });
+              return;
+            }
+            if (options.delegate?.delete) {
+              await options.delegate.delete(key);
+            }
+          },
+        }
+      : {}),
+  };
+}
 
 export interface CreateAwsFreshAdminEnvInput {
   config: AwsAdminApiConfig;
@@ -181,6 +439,8 @@ export interface CreateAwsFreshAdminEnvInput {
   emailFrom?: string;
   emailFromName?: string;
   otpHmacSecret?: string;
+  /** Optional S3 Iceberg cold log archive configuration (`AUTHRIM_AWS_LOG_ARCHIVE_BUCKET`). */
+  logArchive?: AwsLogArchiveConfig;
 }
 
 /** An `https` origin and nothing else (no path, query, fragment or credentials). */
@@ -331,9 +591,17 @@ export function createAwsFreshAdminEnv(input: CreateAwsFreshAdminEnvInput): Env 
     LOGIN_UI_ENABLED: 'false',
     ENABLE_LOGIN_RUNTIME_FLOW: 'false',
     SETTINGS: createAwsAdminSettingsStore(input.databases.admin),
-    AUTHRIM_CONFIG: writesTenants
-      ? createAwsAdminTenantConfigStore(input.databases.admin)
-      : NO_KEYS,
+    AUTHRIM_CONFIG:
+      input.logArchive !== undefined
+        ? createAwsScheduledJobsConfigStore(input.state, {
+            writable: false,
+            ...(writesTenants
+              ? { delegate: createAwsAdminTenantConfigStore(input.databases.admin) }
+              : {}),
+          })
+        : writesTenants
+          ? createAwsAdminTenantConfigStore(input.databases.admin)
+          : NO_KEYS,
     AUTH_RUNTIME_PORTS: input.auth,
     AUDIT_RUNTIME_PORTS: input.audit,
   } satisfies Record<(typeof AWS_FRESH_ADMIN_BASE_KEYS)[number], unknown>;
@@ -366,6 +634,16 @@ export function createAwsFreshAdminEnv(input: CreateAwsFreshAdminEnvInput): Env 
         ...(input.tenantProvisioning?.registryKeys
           ? { registryKeys: input.tenantProvisioning.registryKeys }
           : {}),
+      })
+    : undefined;
+  const auditStoreEnv = input.auditStore
+    ? composeAwsLogArchiveEnv({
+        store: input.auditStore,
+        environmentName: input.environmentName,
+        adminDb: input.databases.admin,
+        coreDb: input.databases.core,
+        ...(input.logArchive ? { archive: input.logArchive } : {}),
+        maintenanceMode: false,
       })
     : undefined;
   const tenantsEnv =
@@ -436,7 +714,12 @@ export function createAwsFreshAdminEnv(input: CreateAwsFreshAdminEnvInput): Env 
               : control,
           }
         : {}),
-      ...(input.auditStore ? { auditStore: input.auditStore } : {}),
+      ...(input.auditStore
+        ? {
+            auditStore: input.auditStore,
+            ...(auditStoreEnv ? { auditStoreEnv } : {}),
+          }
+        : {}),
     }
   );
 }
@@ -645,6 +928,7 @@ export const AWS_FRESH_ADMIN_LOOKUP_WRITER_GRANTS_NOT_READY =
   'aws_fresh_admin_lookup_writer_grants_not_ready';
 export const AWS_FRESH_ADMIN_PII_WRITER_GRANTS_NOT_READY =
   'aws_fresh_admin_pii_writer_grants_not_ready';
+export const AWS_FRESH_MAINTENANCE_GRANTS_NOT_READY = 'aws_fresh_maintenance_grants_not_ready';
 
 /**
  * The writer level each route profile that writes the Core database needs, as the maintenance
@@ -731,9 +1015,82 @@ async function assertAwsFreshAdminWriterGrantsReady(
   database: DatabaseAdapter,
   input: { manifest: RuntimeRolePermissionManifest; level: AdminWriterLevel; notReady: string }
 ): Promise<void> {
+  const manifest = input.manifest;
+  const known = [...manifest.tables, ...manifest.views];
+  await assertExactRolePrivileges(database, {
+    manifest,
+    granted: adminDirectoryWriterPrivileges(manifest, input.level),
+    readable: adminWriterReadTablesFor(manifest, input.level) ?? known,
+    notReady: input.notReady,
+  });
+}
+
+/**
+ * Verifies that each `<family>_maintenance` connection used by `AdminTaskFunction` holds its exact
+ * manifest maintenance privilege set (`maintenanceRolePrivileges`) — and never `DELETE`, `TRUNCATE`,
+ * or table-wide `UPDATE` on `admin_audit_log`, nor any access to `migration_metadata`.
+ */
+export async function assertAwsFreshMaintenanceGrantsReady(
+  databases: AwsAdminDatabases
+): Promise<void> {
+  const checks: Array<Promise<void>> = [
+    assertExactRolePrivileges(databases.admin, {
+      manifest: ADMIN_RUNTIME_PERMISSION_MANIFEST,
+      granted: maintenanceRolePrivileges(ADMIN_RUNTIME_PERMISSION_MANIFEST),
+      readable: [
+        ...ADMIN_RUNTIME_PERMISSION_MANIFEST.tables,
+        ...ADMIN_RUNTIME_PERMISSION_MANIFEST.views,
+      ],
+      forbidAuditDestructionTables: ['admin_audit_log'],
+      notReady: AWS_FRESH_MAINTENANCE_GRANTS_NOT_READY,
+    }),
+    assertExactRolePrivileges(databases.core, {
+      manifest: CORE_RUNTIME_PERMISSION_MANIFEST,
+      granted: maintenanceRolePrivileges(CORE_RUNTIME_PERMISSION_MANIFEST),
+      readable: [
+        ...CORE_RUNTIME_PERMISSION_MANIFEST.tables,
+        ...CORE_RUNTIME_PERMISSION_MANIFEST.views,
+      ],
+      notReady: AWS_FRESH_MAINTENANCE_GRANTS_NOT_READY,
+    }),
+    assertExactRolePrivileges(databases.pii, {
+      manifest: PII_RUNTIME_PERMISSION_MANIFEST,
+      granted: maintenanceRolePrivileges(PII_RUNTIME_PERMISSION_MANIFEST),
+      readable: [
+        ...PII_RUNTIME_PERMISSION_MANIFEST.tables,
+        ...PII_RUNTIME_PERMISSION_MANIFEST.views,
+      ],
+      notReady: AWS_FRESH_MAINTENANCE_GRANTS_NOT_READY,
+    }),
+  ];
+  if (databases.control) {
+    checks.push(
+      assertExactRolePrivileges(databases.control, {
+        manifest: CONTROL_RUNTIME_PERMISSION_MANIFEST,
+        granted: maintenanceRolePrivileges(CONTROL_RUNTIME_PERMISSION_MANIFEST),
+        readable: CONTROL_RUNTIME_PERMISSION_MANIFEST.maintenanceReadTables ?? [
+          ...CONTROL_RUNTIME_PERMISSION_MANIFEST.tables,
+        ],
+        notReady: AWS_FRESH_MAINTENANCE_GRANTS_NOT_READY,
+      })
+    );
+  }
+  await Promise.all(checks);
+}
+
+async function assertExactRolePrivileges(
+  database: DatabaseAdapter,
+  input: {
+    manifest: RuntimeRolePermissionManifest;
+    granted: readonly RuntimeRolePrivilege[];
+    readable: readonly string[];
+    forbidAuditDestructionTables?: readonly string[];
+    notReady: string;
+  }
+): Promise<void> {
   if (database.getType() !== 'postgres') throw new Error(AWS_FRESH_ADMIN_GRANTS_ENGINE_UNSUPPORTED);
   const manifest = input.manifest;
-  const granted = adminDirectoryWriterPrivileges(manifest, input.level);
+  const granted = input.granted;
   const params: unknown[] = [];
   const columns: string[] = [];
   const held: boolean[] = [];
@@ -757,6 +1114,11 @@ async function assertAwsFreshAdminWriterGrantsReady(
         true
       );
   }
+  for (const auditTable of input.forbidAuditDestructionTables ?? []) {
+    for (const privilege of ['DELETE', 'TRUNCATE', 'UPDATE'] as const) {
+      table(auditTable, privilege, false);
+    }
+  }
   const whole = (name: string, privilege: string) =>
     granted.some(
       (item) => item.table === name && item.privilege === privilege && item.column === undefined
@@ -765,13 +1127,28 @@ async function assertAwsFreshAdminWriterGrantsReady(
     table(name, 'TRUNCATE', false);
     for (const privilege of ['INSERT', 'DELETE'] as const)
       if (!whole(name, privilege)) table(name, privilege, false);
-    // No INSERT by column either, where the whole-table INSERT is not granted.
-    if (!whole(name, 'INSERT'))
-      add(
-        "has_any_column_privilege(current_user, CAST(? AS TEXT), 'INSERT')",
-        [`public.${name}`],
-        false
-      );
+    // No INSERT of any unlisted column when whole-table INSERT is not granted.
+    if (!whole(name, 'INSERT')) {
+      const allowedInsert = granted
+        .filter((item) => item.table === name && item.privilege === 'INSERT' && item.column)
+        .map((item) => item.column as string);
+      if (allowedInsert.length === 0)
+        add(
+          "has_any_column_privilege(current_user, CAST(? AS TEXT), 'INSERT')",
+          [`public.${name}`],
+          false
+        );
+      else
+        add(
+          `EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = CAST(? AS TEXT) AND column_name NOT IN (${allowedInsert
+            .map(() => 'CAST(? AS TEXT)')
+            .join(
+              ', '
+            )}) AND has_column_privilege(current_user, CAST(? AS TEXT), CAST(column_name AS TEXT), 'INSERT'))`,
+          [name, ...allowedInsert, `public.${name}`],
+          false
+        );
+    }
     const allowed = granted
       .filter((item) => item.table === name && item.privilege === 'UPDATE' && item.column)
       .map((item) => item.column as string);
@@ -792,8 +1169,6 @@ async function assertAwsFreshAdminWriterGrantsReady(
         false
       );
   }
-  // No write right on any other table or view of `public` (one the manifest does not list):
-  // table-level INSERT, UPDATE, DELETE or TRUNCATE, or INSERT/UPDATE of any column.
   const known = [...manifest.tables, ...manifest.views];
   add(
     `EXISTS(SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p', 'v', 'm') AND c.relname NOT IN (${known
@@ -804,11 +1179,7 @@ async function assertAwsFreshAdminWriterGrantsReady(
     known,
     false
   );
-  // No SELECT (table-level or of any column) on any other table or view of `public`: for a family
-  // whose writer reads only some tables (Lookup), the family's other tables included, the same
-  // tables, for the same level, as the grants (adminWriterReadTablesFor); for the others (Core,
-  // PII), the manifest's tables and views, so `migration_metadata` is never readable.
-  const readable = adminWriterReadTablesFor(manifest, input.level) ?? known;
+  const readable = input.readable;
   add(
     `EXISTS(SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p', 'v', 'm') AND c.relname NOT IN (${readable
       .map(() => 'CAST(? AS TEXT)')
@@ -906,6 +1277,8 @@ export interface CreateAwsFreshAdminRuntimeInput {
   emailFrom?: string;
   emailFromName?: string;
   otpHmacSecret?: string;
+  /** Optional S3 Iceberg cold log archive configuration (`AUTHRIM_AWS_LOG_ARCHIVE_BUCKET`). */
+  logArchive?: AwsLogArchiveConfig;
   /** The state database's AWS runtime schema check (assertAwsRuntimeSchemaReady). */
   assertStateReady(this: void): Promise<void>;
   /** Test seam; production uses the bounded int8-as-number adapter. */
@@ -1036,6 +1409,7 @@ export function createAwsFreshAdminRuntime(
       ...(input.emailFrom !== undefined ? { emailFrom: input.emailFrom } : {}),
       ...(input.emailFromName !== undefined ? { emailFromName: input.emailFromName } : {}),
       ...(input.otpHmacSecret !== undefined ? { otpHmacSecret: input.otpHmacSecret } : {}),
+      ...(input.logArchive ? { logArchive: input.logArchive } : {}),
       // Given to the profile that writes users only (its composition refuses it otherwise).
       ...(AWS_ADMIN_API_PROFILE_WRITES_PII[config.profile] && input.tombstoneHmacKeyring
         ? { tombstoneHmacKeyring: input.tombstoneHmacKeyring }

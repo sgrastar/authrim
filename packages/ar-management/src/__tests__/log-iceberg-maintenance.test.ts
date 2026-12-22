@@ -27,11 +27,17 @@ const mocks = vi.hoisted(() => ({
   get: vi.fn(),
   put: vi.fn(),
   settings: vi.fn(),
+  stores: vi.fn(),
+  resumePiiPurge: vi.fn(),
 }));
 vi.mock('@authrim/ar-lib-core', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@authrim/ar-lib-core')>()),
   ensureDatabaseAdapter: () => ({ query: mocks.query }),
   resolvePlatformSettingsWithSources: mocks.settings,
+  resolveTenantAssignedDatabaseSourcesFromRegistry: mocks.stores,
+}));
+vi.mock('@authrim/ar-lib-core/services/audit/index', () => ({
+  createAuditService: () => ({ resumePendingPIIPurge: mocks.resumePiiPurge }),
 }));
 vi.mock('@authrim/ar-lib-core/services/log-iceberg-config', () => ({
   resolveLogIcebergConfig: mocks.parse,
@@ -427,6 +433,143 @@ describe('new-mode maintenance on the existing minute tick', () => {
     mocks.get.mockResolvedValue('bad-cursor');
     await expect(tick(1)).rejects.toThrow('log_iceberg_maintenance_cursor_invalid');
     expect(mocks.query).not.toHaveBeenCalled();
+  });
+  it('caps snapshot and later stages to an explicit caller deadlineMs even below the 10 s snapshot floor', async () => {
+    let now = 1_000_000;
+    mocks.reconcile.mockImplementation(async () => {
+      now += 1_000;
+      return {};
+    });
+    mocks.snapshots.mockImplementation(async () => {
+      now += 1_500;
+      return { complete: false, progressed: true };
+    });
+    await runLogIcebergScheduledMaintenance({ cron: '* * * * *', scheduledTime: 60_000 }, env, {
+      deadlineMs: 1_003_000,
+      clock: () => now,
+    });
+    // Reconcile ends at +1 s (2 s left before +3 s), cursor duties finish at +1 s, so at most 2 snapshot
+    // steps (+1.0 s and +2.5 s) run instead of the 10 s floor, plus rotation state is saved.
+    expect(mocks.snapshots).toHaveBeenCalledTimes(2);
+    expect(mocks.put).toHaveBeenCalledWith('jobs:log-iceberg:stage-rotation:generation', '1');
+  });
+  it('rotates reconcile and export along with retention, erasure, pii_purge, and snapshot so a 36 s export cannot starve any lifecycle duty', async () => {
+    mocks.parse.mockReturnValue({
+      mode: 'scheduled',
+      exportIntervalMinutes: 1,
+      generation: 'generation',
+      tableUuid: 'uuid',
+    });
+    const kvState = new Map<string, string>();
+    mocks.get.mockImplementation(async (key: string) => kvState.get(key) ?? null);
+    mocks.put.mockImplementation(async (key: string, value: string) => {
+      kvState.set(key, value);
+    });
+    mocks.stores.mockResolvedValue([{ source: {}, bindingRef: 'PII_A' }]);
+    mocks.resumePiiPurge.mockResolvedValue({ success: true, pending: false });
+    mocks.retention.mockResolvedValue({ complete: true, progressed: true });
+    mocks.erasure.mockResolvedValue({ complete: true });
+    mocks.snapshots.mockResolvedValue({ complete: true, progressed: true });
+
+    let now = 1_000_000;
+    // Pathological case: export alone consumes 36 s (> 35 s caller budget) whenever it runs.
+    mocks.export.mockImplementation(async () => {
+      now += 36_000;
+      return { moved: 100 };
+    });
+    mocks.query.mockImplementation(async (sql: string) => {
+      now += 500;
+      const text = String(sql);
+      if (text.includes('NOT LIKE ?')) {
+        return [{ id: 'a'.repeat(64), tenant_id: 'tenant-a', source_dataset: 'core.audit_log' }];
+      }
+      if (text.includes('FROM log_iceberg_governance')) {
+        return [
+          {
+            id: 'b'.repeat(64),
+            tenant_id: 'tenant-a',
+            subject_id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+          },
+        ];
+      }
+      if (text.includes("LIKE ? ESCAPE '!'")) {
+        return [{ id: 'c'.repeat(64), tenant_id: 'tenant-a', source_dataset: 'pii.pii_log' }];
+      }
+      if (text.includes('FROM pii_coordination_state')) {
+        return [
+          {
+            id: '00000000-0000-4000-8000-000000000001',
+            user_id: 'user-1',
+            created_at: 10,
+          },
+        ];
+      }
+      return [];
+    });
+
+    // Run 6 consecutive ticks (even with fixed scheduledTime = 0 to prove KV-backed rotation works
+    // independently of schedule cadence).
+    for (let run = 0; run < 6; run += 1) {
+      const runStart = now;
+      await runLogIcebergScheduledMaintenance({ cron: '* * * * *', scheduledTime: 0 }, env, {
+        deadlineMs: runStart + 35_000,
+        clock: () => now,
+      });
+      now += 1_000;
+    }
+
+    expect(mocks.reconcile).toHaveBeenCalled();
+    expect(mocks.export).toHaveBeenCalled();
+    expect(mocks.retention).toHaveBeenCalled();
+    expect(mocks.erasure).toHaveBeenCalled();
+    expect(mocks.resumePiiPurge).toHaveBeenCalledWith(
+      'tenant-a',
+      'user-1',
+      '00000000-0000-4000-8000-000000000001'
+    );
+    expect(mocks.snapshots).toHaveBeenCalled();
+  });
+
+  it('keeps the outer retention cursor before an incomplete scope when step 4 crosses the stage deadline', async () => {
+    let now = 1_000_000;
+    const kvState = new Map<string, string>([
+      // Start rotation directly on runRetentionStage (index 2).
+      ['jobs:log-iceberg:stage-rotation:generation', '2'],
+      ['jobs:log-iceberg:retention-cursor:generation', '0'.repeat(64)],
+    ]);
+    mocks.get.mockImplementation(async (key: string) => kvState.get(key) ?? null);
+    mocks.put.mockImplementation(async (key: string, value: string) => {
+      kvState.set(key, value);
+    });
+    // Full page of 8 scopes so cursor wrap-around does not mask cursor advancement.
+    const fullPage = Array.from({ length: 8 }, (_, idx) => ({
+      id: `${idx + 1}`.repeat(64),
+      tenant_id: `tenant-${idx + 1}`,
+      source_dataset: 'core.audit_log',
+    }));
+    mocks.query.mockImplementation(async (sql: string) => {
+      if (sql.includes("job_type='log_iceberg_retention'") && sql.includes('NOT LIKE')) {
+        return fullPage;
+      }
+      return [];
+    });
+    let retentionStep = 0;
+    mocks.retention.mockImplementation(async () => {
+      retentionStep += 1;
+      if (retentionStep === 4) {
+        // Cross the stage deadline during the 4th (final) step while still incomplete!
+        now += 15_000;
+      }
+      return { complete: false, processed: 32, progressed: true };
+    });
+
+    await runLogIcebergScheduledMaintenance({ cron: '* * * * *', scheduledTime: 0 }, env, {
+      deadlineMs: now + 12_000,
+      clock: () => now,
+    });
+    expect(retentionStep).toBe(4);
+    // Outer cursor must NOT advance to `1111...` because scope 1 was interrupted by deadline while incomplete!
+    expect(kvState.get('jobs:log-iceberg:retention-cursor:generation')).toBe('0'.repeat(64));
   });
 });
 

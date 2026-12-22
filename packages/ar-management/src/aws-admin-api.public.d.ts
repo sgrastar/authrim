@@ -51,6 +51,8 @@ export declare const AWS_ADMIN_TASK_BOUNDS_MS: Readonly<{
   tick: number;
   pruneRows: number;
   recoveryItems: number;
+  credentialPublicationStart: number;
+  credentialPublicationRows: number;
   routingStart: number;
   routingRows: number;
   settlementStart: number;
@@ -58,6 +60,11 @@ export declare const AWS_ADMIN_TASK_BOUNDS_MS: Readonly<{
   leftoverRecoveryItems: number;
   leftoverPrunePage: number;
   leftoverPruneRows: number;
+  stateSweepStart: number;
+  stateSweepPages: number;
+  platformMaintenanceFirstChance: number;
+  platformMaintenanceStart: number;
+  platformMaintenanceItems: number;
 }>;
 
 export declare const AWS_ADMIN_TASK_UNIT_KEY: string;
@@ -89,6 +96,21 @@ export interface AwsAdminTaskStateSweep {
   replayRecords(limit: number): Promise<number>;
 }
 
+export interface AwsAdminTaskPlatformMaintenanceHooks {
+  env?: Env;
+  drainAuditEvents?: (input: {
+    env: Env;
+    deadlineMs: number;
+    clock: () => number;
+  }) => Promise<{ drained: number; more: boolean }>;
+  registerRetentionScopes?: (input: {
+    env: Env;
+    deadlineMs: number;
+    clock: () => number;
+  }) => Promise<{ registered: number; more: boolean }>;
+  pruneControlPermits?: (nowMs: number) => Promise<number>;
+}
+
 export interface AwsAdminTaskTickInput {
   env: Env;
   tenantId: string;
@@ -97,6 +119,7 @@ export interface AwsAdminTaskTickInput {
   startedAtMs?: number;
   nowMs?: () => number;
   stateSweep?: AwsAdminTaskStateSweep;
+  platformMaintenance?: AwsAdminTaskPlatformMaintenanceHooks;
 }
 
 export interface AwsAdminTaskStageResult {
@@ -109,15 +132,36 @@ export interface AwsAdminTaskStageResult {
 export interface AwsAdminTaskTickResult {
   prune: AwsAdminTaskStageResult;
   recovery: AwsAdminTaskStageResult;
+  'credential-publication': AwsAdminTaskStageResult;
   routing: AwsAdminTaskStageResult;
   settlement: AwsAdminTaskStageResult;
+  'state-sweep': AwsAdminTaskStageResult;
+  'platform-maintenance': AwsAdminTaskStageResult;
   unfinished_repeats: number;
 }
+
+export declare function runAwsScheduledPlatformMaintenance(input: {
+  env: Env;
+  tenantId: string;
+  state: AwsAdminTaskStateStore;
+  log: AwsAdminTaskLogger;
+  deadlineMs: number;
+  clock: () => number;
+  hooks?: AwsAdminTaskPlatformMaintenanceHooks;
+}): Promise<{
+  units: number;
+  failed: number;
+  more: boolean;
+  error?: string;
+}>;
 
 export declare function runAwsAdminTaskTick(
   input: AwsAdminTaskTickInput
 ): Promise<AwsAdminTaskTickResult>;
 
 export declare function runAwsAdminTaskStateSweepTick(
-  input: Omit<AwsAdminTaskTickInput, 'env' | 'stateSweep'> & { stateSweep: AwsAdminTaskStateSweep }
+  input: Omit<AwsAdminTaskTickInput, 'env' | 'stateSweep'> & {
+    stateSweep: AwsAdminTaskStateSweep;
+    env?: Env;
+  }
 ): Promise<AwsAdminTaskTickResult>;
