@@ -1041,5 +1041,99 @@ describe('loadAwsFreshEnvironment', () => {
       for (const db of harness.opened) expect(db.close).toHaveBeenCalledTimes(1);
       expect(harness.end).toHaveBeenCalledTimes(1);
     });
+
+    it('parses opt-in email manifest blocks and wires SES, OTP HMAC, provisioner, and self-service overlay at m5_users', async () => {
+      const parsedDisabled = parseAwsFreshEnvironmentManifest(
+        JSON.stringify({
+          ...oidcFreshManifest(),
+          email: { formatVersion: 1, provider: 'disabled' },
+        })
+      );
+      expect(parsedDisabled.email).toEqual({ formatVersion: 1, provider: 'disabled' });
+
+      const parsedSes = parseAwsFreshEnvironmentManifest(
+        JSON.stringify({
+          ...oidcFreshManifest(),
+          email: {
+            formatVersion: 1,
+            provider: 'ses',
+            fromAddress: 'noreply@example.test',
+            fromName: 'Authrim Sign-In',
+            configurationSetName: 'authrim_tx',
+          },
+        })
+      );
+      expect(parsedSes.email).toEqual({
+        formatVersion: 1,
+        provider: 'ses',
+        fromAddress: 'noreply@example.test',
+        fromName: 'Authrim Sign-In',
+        configurationSetName: 'authrim_tx',
+      });
+      expect(() =>
+        parseAwsFreshEnvironmentManifest(
+          JSON.stringify({
+            ...oidcFreshManifest(),
+            email: { formatVersion: 1, provider: 'ses', fromAddress: 'invalid' },
+          })
+        )
+      ).toThrow('aws_deployment_config_invalid');
+
+      const harness = tenantHarness();
+      const sentCommands: unknown[] = [];
+      const sesClient = {
+        async send(cmd: unknown) {
+          sentCommands.push(cmd);
+          return { MessageId: 'ses-test-msg-1' };
+        },
+      };
+      const loaded = await loadAwsFreshEnvironment(
+        {
+          ...harness.input,
+          otpHmacSecret: 'O'.repeat(43),
+          email: {
+            formatVersion: 1,
+            provider: 'ses',
+            fromAddress: 'noreply@example.test',
+            fromName: 'Authrim Sign-In',
+          },
+          adminApi: {
+            ...harness.input.adminApi,
+            config: { profile: 'm5_users', mode: 'read_write', origin: ADMIN },
+            adminCoreWriterDatabaseUrl:
+              'postgresql://p_core_admin_writer:p@db.internal:5432/p_core?sslmode=verify-full',
+            adminLookupWriterDatabaseUrl:
+              'postgresql://p_lookup_admin_writer:p@db.internal:5432/p_lookup?sslmode=verify-full',
+            adminPiiWriterDatabaseUrl:
+              'postgresql://p_pii_admin_writer:p@db.internal:5432/p_pii?sslmode=verify-full',
+            tombstoneHmacKeyring: JSON.stringify({ current: 1, keys: { 1: 't'.repeat(32) } }),
+          },
+          control: {
+            connectionString:
+              'postgresql://p_control_runtime:p@db.internal:5432/p_control?sslmode=verify-full',
+          },
+          adminAuditLogStore: lookupSecrets.adminAuditLogStore,
+        },
+        {
+          ...harness.dependencies,
+          createSesClient: () => sesClient,
+          assertAdminGrantsReady: async () => undefined,
+          assertCoreWriterGrantsReady: async () => undefined,
+          assertLookupWriterGrantsReady: async () => undefined,
+          assertPiiWriterGrantsReady: async () => undefined,
+        }
+      );
+      const tenantEnv = loaded.tenant?.env as unknown as Record<string, unknown>;
+      expect(tenantEnv.OTP_HMAC_SECRET).toBe('O'.repeat(43));
+      expect(tenantEnv.EMAIL_FROM).toBe('noreply@example.test');
+      expect(tenantEnv.EMAIL_FROM_NAME).toBe('Authrim Sign-In');
+      expect(tenantEnv.ACCOUNT_PROVISIONER).toBeDefined();
+      expect(tenantEnv.AWS_ACCOUNT_SELF_SERVICE_OVERLAY).toBeDefined();
+      const deliveryPort = tenantEnv.NOTIFICATION_DELIVERY_PORT as {
+        isAvailable(owner: { owner: 'tenant'; tenantId: string }): Promise<boolean>;
+      };
+      expect(await deliveryPort.isAvailable({ owner: 'tenant', tenantId: 'default' })).toBe(true);
+      await loaded.close();
+    });
   });
 });

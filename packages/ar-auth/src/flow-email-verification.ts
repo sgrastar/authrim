@@ -5,6 +5,7 @@ import {
   CanonicalRuntimeUserStore,
   createAccountAuthContextFromHono,
   createPIIContextFromHono,
+  getAccountDataContextFromHono,
   getChallengeStoreByChallengeId,
   getSessionStoreBySessionId,
   getTenantIdFromContext,
@@ -22,6 +23,12 @@ import { getEmailCodeHtml, getEmailCodeText } from './utils/email/templates';
 
 type AuthContext = Context<{ Bindings: Env }>;
 const MAX_TTL = CREDENTIALS_SETTINGS_META['credentials.email_code_ttl'].max ?? 900;
+
+async function sha256Hex(value: string): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value));
+  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
 function error(c: AuthContext, code: string, status: 400 | 403 | 409 | 429 | 503) {
   const field =
     code === 'invalid_code'
@@ -85,12 +92,22 @@ export async function loginRuntimeEmailSendHandler(c: AuthContext) {
     if (flow.user.email_verified === 1 && flow.user.email?.toLowerCase() !== email)
       return error(c, 'email_mismatch', 409);
     const limit = await resolveEmailSendLimit(c.env, flow.tenantId);
-    const limiter = c.env.RATE_LIMITER.get(
-      c.env.RATE_LIMITER.idFromName(buildDOKey('rate-limit', 'email-code', flow.tenantId))
-    );
-    const accountLimit = await limiter.incrementRpc(`flow_email_account:${flow.user.id}`, limit);
+    const sendLimiterName = buildDOKey('rate-limit', 'email-code', flow.tenantId);
+    const checkSendLimit = async (key: string) => {
+      if (c.env.AUTH_RUNTIME_PORTS?.rateLimit) {
+        return c.env.AUTH_RUNTIME_PORTS.rateLimit.check({
+          tenantId: flow.tenantId,
+          key: `${sendLimiterName}:${key}`,
+          windowSeconds: limit.windowSeconds,
+          maxRequests: limit.maxRequests,
+        });
+      }
+      const limiter = c.env.RATE_LIMITER.get(c.env.RATE_LIMITER.idFromName(sendLimiterName));
+      return limiter.incrementRpc(key, limit);
+    };
+    const accountLimit = await checkSendLimit(`flow_email_account:${flow.user.id}`);
     if (!accountLimit.allowed) return error(c, 'rate_limit_exceeded', 429);
-    const allowed = await limiter.incrementRpc(`direct_email_code:${email}`, limit);
+    const allowed = await checkSendLimit(`direct_email_code:${email}`);
     if (!allowed.allowed) return error(c, 'rate_limit_exceeded', 429);
     const attemptId = crypto.randomUUID();
     const ttl = Math.min(
@@ -173,13 +190,21 @@ export async function loginRuntimeEmailVerifyHandler(c: AuthContext) {
     )
       return error(c, 'invalid_request', 400);
     const attemptId = body.attempt_id;
-    const limiter = c.env.RATE_LIMITER.get(
-      c.env.RATE_LIMITER.idFromName(buildDOKey('rate-limit', 'email-code-verify', flow.tenantId))
-    );
-    const attempts = await limiter.incrementRpc(`flow_email:${attemptId}`, {
-      windowSeconds: MAX_TTL,
-      maxRequests: 5,
-    });
+    const verifyLimiterName = buildDOKey('rate-limit', 'email-code-verify', flow.tenantId);
+    const attempts = c.env.AUTH_RUNTIME_PORTS?.rateLimit
+      ? await c.env.AUTH_RUNTIME_PORTS.rateLimit.check({
+          tenantId: flow.tenantId,
+          key: `${verifyLimiterName}:flow_email:${attemptId}`,
+          windowSeconds: MAX_TTL,
+          maxRequests: 5,
+        })
+      : await c.env.RATE_LIMITER.get(c.env.RATE_LIMITER.idFromName(verifyLimiterName)).incrementRpc(
+          `flow_email:${attemptId}`,
+          {
+            windowSeconds: MAX_TTL,
+            maxRequests: 5,
+          }
+        );
     if (!attempts.allowed) return error(c, 'rate_limit_exceeded', 429);
     const store = (await getChallengeStoreByChallengeId(
       c.env,
@@ -222,13 +247,47 @@ export async function loginRuntimeEmailVerifyHandler(c: AuthContext) {
       type: 'flow_email_verification',
       challenge: record.challenge,
     });
+    const emailChanged = flow.user.email?.toLowerCase() !== record.email;
     if (
-      flow.user.email?.toLowerCase() !== record.email &&
-      !(await flow.users.updateProfileFields(flow.user.id, { email: record.email }))
-    )
-      return error(c, 'temporarily_unavailable', 503);
-    if (!(await flow.users.markEmailVerified(flow.user.id)))
-      return error(c, 'temporarily_unavailable', 503);
+      (emailChanged || flow.user.email_verified !== 1) &&
+      typeof c.env.ACCOUNT_PROVISIONER?.verifyAuthAccountEmail === 'function'
+    ) {
+      const accountData = getAccountDataContextFromHono(c);
+      const accountId = accountData?.accountId ?? `account:${flow.user.id}`;
+      const idempotencyDigest = await sha256Hex(
+        `${flow.tenantId}\0${accountId}\0${attemptId}\0${record.email}`
+      );
+      try {
+        await c.env.ACCOUNT_PROVISIONER.verifyAuthAccountEmail({
+          schemaVersion: 1,
+          operationId: `flow-email-verify-${attemptId}`.slice(0, 128),
+          idempotencyKey: `auth-email-verify:${idempotencyDigest}`,
+          tenantId: flow.tenantId,
+          accountId,
+          userId: flow.user.id,
+          email: record.email,
+        });
+      } catch (verifyError) {
+        if (
+          verifyError instanceof Error &&
+          verifyError.message === 'auth_email_verification_email_conflict'
+        ) {
+          return error(c, 'invalid_code', 400);
+        }
+        return error(c, 'temporarily_unavailable', 503);
+      }
+    } else {
+      if (
+        emailChanged &&
+        !(await flow.users.updateProfileFields(flow.user.id, { email: record.email }))
+      )
+        return error(c, 'temporarily_unavailable', 503);
+      const verified =
+        !emailChanged && typeof flow.users.markEmailVerifiedForOtpLogin === 'function'
+          ? await flow.users.markEmailVerifiedForOtpLogin(flow.user.id)
+          : await flow.users.markEmailVerified(flow.user.id);
+      if (!verified) return error(c, 'temporarily_unavailable', 503);
+    }
     const { stub } = getSessionStoreBySessionId(c.env, flow.session.id, flow.tenantId);
     if (
       !(await stub.updateSessionDataRpc(flow.session.id, {

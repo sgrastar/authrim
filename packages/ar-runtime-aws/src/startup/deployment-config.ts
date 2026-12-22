@@ -93,6 +93,12 @@ export interface AwsSamlDeploymentSecrets {
   adminPiiWriterDatabaseUrl?: string;
   tombstoneHmacKeyring?: string;
   /**
+   * A fresh environment with the PII writer only (optional for pre-S7 environments): the 256-bit
+   * base64url HMAC secret used to hash email OTP codes at rest (`OTP_HMAC_SECRET`). A restored
+   * tenant's loader refuses it.
+   */
+  otpHmacSecret?: string;
+  /**
    * The end-user credential claims-digest keyring (VC_CLAIMS_DIGEST_HMAC_KEYRING's JSON, the same
    * shape as the tombstone keyring). Contract only: the AWS runtime has no PAR, authorize, token
    * or credential code, so nothing reads it and it is never passed on to a runtime Env; it is
@@ -196,7 +202,22 @@ export interface AwsFreshEnvironmentManifest {
   adminApi: AwsAdminApiConfig;
   /** Absent: the console only. Present: the tenant runtime of tenant `default` too. */
   oidc?: AwsFreshOidcManifest;
+  /** Absent or `disabled`: outbound email delivery is off (`0` extra cost). `ses`: Amazon SES v2. */
+  email?: AwsFreshEmailManifest;
 }
+
+export type AwsFreshEmailManifest =
+  | {
+      formatVersion: 1;
+      provider: 'disabled';
+    }
+  | {
+      formatVersion: 1;
+      provider: 'ses';
+      fromAddress: string;
+      fromName?: string;
+      configurationSetName?: string;
+    };
 
 /**
  * The tenant runtime of a fresh environment, recorded once by setup: its three public origins
@@ -389,6 +410,7 @@ export function parseAwsSamlDeploymentSecrets(
         : []),
       ...(Object.hasOwn(value, 'adminPiiWriterDatabaseUrl') ? ['adminPiiWriterDatabaseUrl'] : []),
       ...(Object.hasOwn(value, 'tombstoneHmacKeyring') ? ['tombstoneHmacKeyring'] : []),
+      ...(Object.hasOwn(value, 'otpHmacSecret') ? ['otpHmacSecret'] : []),
       ...(Object.hasOwn(value, 'vcClaimsDigestHmacKeyring') ? ['vcClaimsDigestHmacKeyring'] : []),
       ...(Object.hasOwn(value, 'loggingCursorHmacSecret') ? ['loggingCursorHmacSecret'] : []),
       ...(Object.hasOwn(value, 'adminIngressVerifySecret') ? ['adminIngressVerifySecret'] : []),
@@ -453,6 +475,15 @@ export function parseAwsSamlDeploymentSecrets(
         value.loggingCursorHmacSecret.length < 32 ||
         value.loggingCursorHmacSecret.length > 4096 ||
         !/^[A-Za-z0-9_-]+$/u.test(value.loggingCursorHmacSecret))
+    )
+      invalid();
+    if (
+      Object.hasOwn(value, 'otpHmacSecret') &&
+      (!Object.hasOwn(value, 'adminIngressVerifySecret') ||
+        typeof value.otpHmacSecret !== 'string' ||
+        value.otpHmacSecret.length < 32 ||
+        value.otpHmacSecret.length > 4096 ||
+        !/^[A-Za-z0-9_-]+$/u.test(value.otpHmacSecret))
     )
       invalid();
     if (Object.hasOwn(value, 'replicationWriterSecret'))
@@ -594,6 +625,7 @@ export function parseAwsFreshEnvironmentManifest(raw: string): AwsFreshEnvironme
       'environmentName',
       'adminApi',
       ...(Object.hasOwn(value, 'oidc') ? ['oidc'] : []),
+      ...(Object.hasOwn(value, 'email') ? ['email'] : []),
     ]);
     if (
       value.kind !== AWS_FRESH_ENVIRONMENT_KIND ||
@@ -605,6 +637,7 @@ export function parseAwsFreshEnvironmentManifest(raw: string): AwsFreshEnvironme
     value.adminApi = normalizeAwsAdminApiConfig(value.adminApi);
     if (Object.hasOwn(value, 'oidc'))
       value.oidc = parseFreshOidcManifest(value.oidc, value.adminApi);
+    if (Object.hasOwn(value, 'email')) value.email = parseFreshEmailManifest(value.email);
     return value;
   } catch (error) {
     // The two refusals a setup mistake can cause are named; every other one is not.
@@ -627,6 +660,48 @@ function assertHttpsOrigin(value: unknown): asserts value is string {
     return invalid();
   }
   if (url.protocol !== 'https:' || url.origin !== value || url.username || url.password) invalid();
+}
+
+function parseFreshEmailManifest(raw: unknown): AwsFreshEmailManifest {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) invalid();
+  const value = raw as AwsFreshEmailManifest;
+  if (value.formatVersion !== 1) invalid();
+  if (value.provider === 'disabled') {
+    exact(value, ['formatVersion', 'provider']);
+    return value;
+  }
+  if (value.provider === 'ses') {
+    exact(value, [
+      'formatVersion',
+      'provider',
+      'fromAddress',
+      ...(Object.hasOwn(value, 'fromName') ? ['fromName'] : []),
+      ...(Object.hasOwn(value, 'configurationSetName') ? ['configurationSetName'] : []),
+    ]);
+    if (
+      !nonEmpty(value.fromAddress, 320) ||
+      !/^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/u.test(value.fromAddress)
+    ) {
+      invalid();
+    }
+    if (
+      Object.hasOwn(value, 'fromName') &&
+      (!nonEmpty(value.fromName, 128) ||
+        value.fromName.trim().length === 0 ||
+        /["<>\\]/u.test(value.fromName))
+    ) {
+      invalid();
+    }
+    if (
+      Object.hasOwn(value, 'configurationSetName') &&
+      (!nonEmpty(value.configurationSetName, 64) ||
+        !/^[A-Za-z0-9_-]{1,64}$/u.test(value.configurationSetName))
+    ) {
+      invalid();
+    }
+    return value;
+  }
+  return invalid();
 }
 
 /**

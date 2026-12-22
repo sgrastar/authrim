@@ -129,10 +129,18 @@ function isNotificationProviderUnavailableError(error: unknown): boolean {
 
 function defaultDeliverOtpFactory(c: StepUpContext): StepUpOtpDeliverer {
   return async (otpInput) => {
+    const portAvailable = c.env.NOTIFICATION_DELIVERY_PORT
+      ? otpInput.method === 'email_otp' &&
+        (await c.env.NOTIFICATION_DELIVERY_PORT.isAvailable({
+          owner: 'tenant',
+          tenantId: otpInput.tenantId,
+        }).catch(() => false))
+      : false;
     if (
-      !c.env.PLUGIN_RUNNER ||
-      !c.env.NOTIFICATION_INTENT_HMAC_KEY ||
-      !c.env.AUTHRIM_ENVIRONMENT_NAME
+      !portAvailable &&
+      (!c.env.PLUGIN_RUNNER ||
+        !c.env.NOTIFICATION_INTENT_HMAC_KEY ||
+        !c.env.AUTHRIM_ENVIRONMENT_NAME)
     ) {
       throw new StepUpFlowError({
         error: 'preferred_method_unavailable',

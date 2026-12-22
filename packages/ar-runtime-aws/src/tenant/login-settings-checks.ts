@@ -43,12 +43,24 @@ function enabled(settings: Record<string, unknown>, key: string, fallback: boole
   throw new Error('aws_passkey_settings_invalid');
 }
 
-function assertPasskeyOnlyAuthenticationMethods(methods: Record<string, unknown>): void {
+function assertPasskeyOnlyAuthenticationMethods(
+  methods: Record<string, unknown>,
+  options: { allowEmailOtp?: boolean } = {}
+): void {
   const emailOtpEnabled = enabled(methods, 'authentication-methods.email_otp.enabled', true);
   const totpEnabled = enabled(methods, 'authentication-methods.totp.enabled', false);
+  const emailOtpDisallowed =
+    options.allowEmailOtp !== true &&
+    (enabled(methods, 'authentication-methods.email_otp.login_enabled', emailOtpEnabled) ||
+      enabled(methods, 'authentication-methods.email_otp.reauth_enabled', emailOtpEnabled));
+  // Even when Email OTP is allowed, check its login/reauth flags so malformed values still throw
+  // aws_passkey_settings_invalid rather than going unread.
+  if (options.allowEmailOtp === true) {
+    enabled(methods, 'authentication-methods.email_otp.login_enabled', emailOtpEnabled);
+    enabled(methods, 'authentication-methods.email_otp.reauth_enabled', emailOtpEnabled);
+  }
   if (
-    enabled(methods, 'authentication-methods.email_otp.login_enabled', emailOtpEnabled) ||
-    enabled(methods, 'authentication-methods.email_otp.reauth_enabled', emailOtpEnabled) ||
+    emailOtpDisallowed ||
     enabled(methods, 'authentication-methods.totp.login_enabled', totpEnabled) ||
     enabled(methods, 'authentication-methods.totp.reauth_enabled', totpEnabled) ||
     enabled(methods, 'authentication-methods.directory_password.enabled', false) ||
@@ -76,12 +88,13 @@ function assertPasskeyOnlyAuthenticationMethods(methods: Record<string, unknown>
 /**
  * The tenant's authentication methods (the platform's Default methods under the tenant's, from
  * the same reader): passkey on for sign-in and re-authentication (`aws_passkey_method_disabled`),
- * no other method (`aws_login_methods_unsupported`), no human verification
+ * no unsupported method (`aws_login_methods_unsupported`), no human verification
  * (`aws_human_verification_unsupported`).
  */
 export async function assertPasskeyLoginMethodsReady(
   settings: SettingsKeyReader,
-  tenantId: string
+  tenantId: string,
+  options: { allowEmailOtp?: boolean } = {}
 ): Promise<void> {
   const raw = await settings.get(`settings:tenant:${tenantId}:authentication-methods`);
   const methods = await layerTenantSettingsDocument(
@@ -96,7 +109,7 @@ export async function assertPasskeyLoginMethodsReady(
   ) {
     throw new Error('aws_passkey_method_disabled');
   }
-  assertPasskeyOnlyAuthenticationMethods(methods);
+  assertPasskeyOnlyAuthenticationMethods(methods, options);
   const humanVerification = humanVerificationSelectionFromSettings(methods);
   if (humanVerification.required.login || humanVerification.required.reauth) {
     throw new Error('aws_human_verification_unsupported');

@@ -537,6 +537,9 @@ export interface GuidedAnswersInput {
   layer: number;
   database: AwsGuidedDatabase;
   caPath: string;
+  /** Opt-in Amazon SES sender address; absent keeps outbound email disabled (`0` extra USD/day). */
+  sesFromAddress?: string;
+  sesFromName?: string;
 }
 
 /** The public answers `configure` reads (no secret is ever part of them). */
@@ -552,6 +555,15 @@ export const buildGuidedAnswers = (input: GuidedAnswersInput) => {
     webAdapterLayerVersion: input.layer,
     database: input.database,
     caBundlePath: input.caPath,
+    ...(input.sesFromAddress
+      ? {
+          email: {
+            provider: 'ses' as const,
+            fromAddress: input.sesFromAddress,
+            ...(input.sesFromName ? { fromName: input.sesFromName } : {}),
+          },
+        }
+      : {}),
   };
 };
 

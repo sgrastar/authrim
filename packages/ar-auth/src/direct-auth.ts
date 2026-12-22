@@ -3800,15 +3800,30 @@ export async function directEmailCodeSendHandler(c: Context<{ Bindings: Env }>) 
     // Rate limiting: the tenant's email send limit (rate_limit.email_max_requests per
     // rate_limit.email_window; 3 per 15 minutes by default)
     const emailSendLimit = await resolveEmailSendLimit(c.env, tenantId);
-    const rateLimiterId = c.env.RATE_LIMITER.idFromName(
-      buildDOKey('rate-limit', 'email-code', tenantId)
-    );
-    const rateLimiter = c.env.RATE_LIMITER.get(rateLimiterId);
-
-    const rateLimitResult = await rateLimiter.incrementRpc(`direct_email_code:${normalizedEmail}`, {
-      windowSeconds: emailSendLimit.windowSeconds,
-      maxRequests: emailSendLimit.maxRequests,
-    });
+    const emailCodeLimiterKey = buildDOKey('rate-limit', 'email-code', tenantId);
+    const sendRateLimiter = c.env.AUTH_RUNTIME_PORTS?.rateLimit;
+    const rateLimitResult = sendRateLimiter
+      ? await (async () => {
+          const checked = await sendRateLimiter.check({
+            tenantId,
+            key: `${emailCodeLimiterKey}:direct_email_code:${normalizedEmail}`,
+            windowSeconds: emailSendLimit.windowSeconds,
+            maxRequests: emailSendLimit.maxRequests,
+          });
+          return {
+            allowed: checked.allowed,
+            retryAfter: Math.min(
+              emailSendLimit.windowSeconds,
+              Math.max(1, Math.ceil(checked.resetAt - Date.now() / 1000))
+            ),
+          };
+        })()
+      : await c.env.RATE_LIMITER.get(
+          c.env.RATE_LIMITER.idFromName(emailCodeLimiterKey)
+        ).incrementRpc(`direct_email_code:${normalizedEmail}`, {
+          windowSeconds: emailSendLimit.windowSeconds,
+          maxRequests: emailSendLimit.maxRequests,
+        });
 
     if (!rateLimitResult.allowed) {
       return createErrorResponse(c, AR_ERROR_CODES.RATE_LIMIT_EXCEEDED, {
@@ -4584,16 +4599,33 @@ export async function directEmailCodeVerifyHandler(c: Context<{ Bindings: Env }>
     const tenantId = getTenantIdFromContext(c);
     const assurance = await readDirectAuthAssurance(c, tenantId);
     if ('error' in assurance) return assurance.error;
-    const rateLimiterId = c.env.RATE_LIMITER.idFromName(
-      buildDOKey('rate-limit', 'email-code-verify', tenantId)
-    );
-    const rateLimiter = c.env.RATE_LIMITER.get(rateLimiterId);
-
-    const attemptResult = await rateLimiter.incrementRpc(`verify:${attempt_id}`, {
-      // As long as any code can last, so a code's five attempts never reset while it is valid.
-      windowSeconds: CREDENTIALS_SETTINGS_META['credentials.email_code_ttl'].max ?? 900,
-      maxRequests: 5, // Max 5 attempts per code
-    });
+    const verifyWindowSeconds = CREDENTIALS_SETTINGS_META['credentials.email_code_ttl'].max ?? 900;
+    const verifyLimiterKey = buildDOKey('rate-limit', 'email-code-verify', tenantId);
+    const verifyRateLimiter = c.env.AUTH_RUNTIME_PORTS?.rateLimit;
+    const attemptResult = verifyRateLimiter
+      ? await (async () => {
+          const checked = await verifyRateLimiter.check({
+            tenantId,
+            key: `${verifyLimiterKey}:verify:${attempt_id}`,
+            windowSeconds: verifyWindowSeconds,
+            maxRequests: 5,
+          });
+          return {
+            allowed: checked.allowed,
+            retryAfter: Math.min(
+              verifyWindowSeconds,
+              Math.max(1, Math.ceil(checked.resetAt - Date.now() / 1000))
+            ),
+          };
+        })()
+      : await c.env.RATE_LIMITER.get(c.env.RATE_LIMITER.idFromName(verifyLimiterKey)).incrementRpc(
+          `verify:${attempt_id}`,
+          {
+            // As long as any code can last, so a code's five attempts never reset while it is valid.
+            windowSeconds: verifyWindowSeconds,
+            maxRequests: 5, // Max 5 attempts per code
+          }
+        );
 
     if (!attemptResult.allowed) {
       // Invalidate the challenge when max attempts exceeded

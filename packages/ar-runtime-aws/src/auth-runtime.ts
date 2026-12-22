@@ -12,7 +12,13 @@ import type {
   ChallengeType,
   StoreChallengeRequest,
 } from '@authrim/ar-lib-core/durable-objects/ChallengeStore';
-import type { Session, SessionBoundInput } from '@authrim/ar-lib-core/durable-objects/SessionStore';
+import type {
+  Session,
+  SessionBoundInput,
+  SessionData,
+  SessionDataUpdateOptions,
+} from '@authrim/ar-lib-core/durable-objects/SessionStore';
+import type { UserSessionIndexEntry } from '@authrim/ar-lib-core/durable-objects/SessionRevocationStore';
 import type { RegionKey } from '@authrim/ar-lib-core/utils/region-sharding';
 import type { DatabaseSource } from '@authrim/ar-lib-core';
 import {
@@ -481,6 +487,61 @@ export function createAuthRuntimePorts(input: CreateAuthRuntimePortsInput): Auth
               observedAtMs
             );
           },
+          async listActiveSessionsRpc(requestTenantId, requestUserId, accountId, nowMs) {
+            assertAccountIdentity(tenantId, userId, requestTenantId, requestUserId, accountId);
+            if (!Number.isSafeInteger(nowMs) || nowMs < 1) {
+              throw new Error('session_list_timestamp_invalid');
+            }
+            if (!input.state.listActiveSessions) {
+              return [];
+            }
+            const rows = await input.state.listActiveSessions({ tenantId, userId, nowMs });
+            const active: UserSessionIndexEntry[] = [];
+            for (const row of rows) {
+              try {
+                await requireActiveSessionAccount(input.accountAuthentication, gate, row);
+              } catch (error) {
+                if (
+                  error instanceof Error &&
+                  error.message === 'account_authentication_not_allowed'
+                ) {
+                  continue;
+                }
+                throw error;
+              }
+              active.push({
+                sessionId: row.sessionId,
+                tenantId,
+                userId,
+                accountId,
+                createdAtMs: row.createdAt,
+                expiresAtMs: row.expiresAt,
+                revocationBoundAtMs: row.revocationBoundAtMs,
+                ipAddress: typeof row.data?.ipAddress === 'string' ? row.data.ipAddress : null,
+                userAgent: typeof row.data?.userAgent === 'string' ? row.data.userAgent : null,
+              });
+            }
+            return active.sort((left, right) => right.createdAtMs - left.createdAtMs);
+          },
+          async deleteCredentialStateRpc(
+            requestTenantId,
+            requestUserId,
+            accountId,
+            method,
+            credentialId
+          ) {
+            assertAccountIdentity(tenantId, userId, requestTenantId, requestUserId, accountId);
+            if (!input.accountAuthentication.deleteCredentialStateRpc) {
+              return false;
+            }
+            return input.accountAuthentication.deleteCredentialStateRpc(
+              tenantId,
+              userId,
+              accountId,
+              method,
+              credentialId
+            );
+          },
           // Offered only when the state store reserves bounds itself; without it the sign-in
           // carries the proof instant clamped against the epoch it reads (producer-bound.ts).
           ...(reserveGrantBound
@@ -593,6 +654,55 @@ export function createAuthRuntimePorts(input: CreateAuthRuntimePortsInput): Auth
               throw new Error('auth_runtime_session_identity_mismatch');
             }
             return input.state.deleteSession({ tenantId, sessionId });
+          },
+          async updateSessionDataRpc(
+            requestedSessionId: string,
+            dataUpdates: Partial<SessionData>,
+            options?: SessionDataUpdateOptions
+          ) {
+            if (requestedSessionId !== sessionId) {
+              throw new Error('auth_runtime_session_identity_mismatch');
+            }
+            if (!input.state.updateSessionData) {
+              return null;
+            }
+            const existing = await input.state.getSession({ tenantId, sessionId });
+            if (!existing) return null;
+            try {
+              await requireActiveSessionAccount(input.accountAuthentication, gate, existing);
+            } catch (error) {
+              if (
+                error instanceof Error &&
+                error.message === 'account_authentication_not_allowed'
+              ) {
+                return null;
+              }
+              throw error;
+            }
+            const updated = await input.state.updateSessionData({
+              tenantId,
+              sessionId,
+              dataUpdates,
+              ...(options?.onlyIfGuestSession !== undefined
+                ? { onlyIfGuestSession: options.onlyIfGuestSession }
+                : {}),
+              ...(options?.ifDataMatches !== undefined
+                ? { ifDataMatches: options.ifDataMatches }
+                : {}),
+            });
+            if (!updated) return null;
+            try {
+              await requireActiveSessionAccount(input.accountAuthentication, gate, updated);
+            } catch (error) {
+              if (
+                error instanceof Error &&
+                error.message === 'account_authentication_not_allowed'
+              ) {
+                return null;
+              }
+              throw error;
+            }
+            return sessionRecord(updated);
           },
         };
       },

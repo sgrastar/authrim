@@ -275,7 +275,9 @@ export async function assertAwsFreshTenantReady(input: AwsTenantReadinessInput):
     getRegionShardConfig(env, tenantId, { bypassCache: true })
   );
   await step(SETTINGS_UNAVAILABLE, METHOD_CODES, () =>
-    assertPasskeyLoginMethodsReady(settings, tenantId)
+    assertPasskeyLoginMethodsReady(settings, tenantId, {
+      allowEmailOtp: Boolean(env.ACCOUNT_PROVISIONER),
+    })
   );
   // A new environment has no older configuration store: only the feature flags apply.
   await step(SETTINGS_UNAVAILABLE, ['aws_login_flow_feature_disabled'], () =>
@@ -291,7 +293,7 @@ export async function assertAwsFreshTenantReady(input: AwsTenantReadinessInput):
     ['aws_registration_unsupported', AWS_REFRESH_TOKEN_LIFETIME_UNSUPPORTED],
     async () => {
       const values = await resolveEffectiveSettings(env, 'oauth', { tenantId, fresh: true });
-      if (isTrue(values['oauth.prompt_create_enabled']))
+      if (isTrue(values['oauth.prompt_create_enabled']) && !env.ACCOUNT_PROVISIONER)
         throw new Error('aws_registration_unsupported');
       if (!refreshTokenLifetimeSupported(values))
         throw new Error(AWS_REFRESH_TOKEN_LIFETIME_UNSUPPORTED);

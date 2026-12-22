@@ -286,9 +286,10 @@ export async function loadAwsSamlDeployment(input: {
       // Nor the Lookup database of a fresh environment's client writes.
       config.lookupDatabaseOwnerUrl !== undefined ||
       config.adminLookupWriterDatabaseUrl !== undefined ||
-      // Nor the PII writer and tombstone keyring of a fresh environment's user writes.
+      // Nor the PII writer, tombstone keyring and OTP HMAC secret of a fresh environment's user writes.
       config.adminPiiWriterDatabaseUrl !== undefined ||
       config.tombstoneHmacKeyring !== undefined ||
+      config.otpHmacSecret !== undefined ||
       // Nor the tenant runtime readers of a fresh environment.
       config.tenantCoreEndUserDatabaseUrl !== undefined ||
       config.adminSettingsReaderDatabaseUrl !== undefined ||
@@ -645,6 +646,8 @@ export async function loadAwsFreshEnvironmentDeployment(input: {
       ingress: { originVerifySecret: config.adminIngressVerifySecret },
       ...(controlDatabaseUrl ? { control: { connectionString: controlDatabaseUrl } } : {}),
       ...(config.adminAuditLogStore ? { adminAuditLogStore: config.adminAuditLogStore } : {}),
+      ...(config.otpHmacSecret !== undefined ? { otpHmacSecret: config.otpHmacSecret } : {}),
+      ...(manifest.email !== undefined ? { email: manifest.email } : {}),
       ...(manifest.oidc !== undefined
         ? {
             tenant: {

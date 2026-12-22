@@ -36,7 +36,7 @@ describe('the Core end-user role', () => {
   it('reads every Core table and writes exactly what enrolment and sign-in write', () => {
     expect(statements.slice(0, reader.length)).toEqual(reader);
     const writes = statements.slice(reader.length);
-    expect(writes).toHaveLength(16);
+    expect(writes).toHaveLength(17);
     expect(writes.join('\n')).not.toMatch(FORBIDDEN);
     // The coordination rows: inserted with the columns the consent statements name only, never
     // an expiry or a lease (a link row needs an expiry to be consumed), and never a value moved.
@@ -48,9 +48,12 @@ describe('the Core end-user role', () => {
     expect(
       writes.filter((sql) => sql.includes('"core_coordination_state"')).join('\n')
     ).not.toMatch(/"expires_at"|UPDATE \([^)]*"value_json"/u);
-    // An account: its last sign-in only, never its identity or lifecycle.
+    // An account: its last sign-in and pending sign-up settlement only, never its identity or lifecycle.
     expect(writes).toContain(
-      `GRANT UPDATE ("updated_at", "metadata_json") ON TABLE "identity_accounts" TO "${END_USER}"`
+      `GRANT UPDATE ("updated_at", "metadata_json", "registration_pending_flow", "registration_pending_created_at", "registration_pending_expires_at") ON TABLE "identity_accounts" TO "${END_USER}"`
+    );
+    expect(writes).toContain(
+      `GRANT UPDATE ("verification_state", "updated_at") ON TABLE "contact_points" TO "${END_USER}"`
     );
     // A passkey: its counter mirror only, never its credential id or key.
     expect(writes).toContain(

@@ -569,11 +569,16 @@ describe('the Core writer grant check at the users level', () => {
   it.each([
     ['identity_accounts', 'INSERT', undefined],
     ['identity_accounts', 'UPDATE', 'directory_publication_state'],
+    ['identity_accounts', 'UPDATE', 'registration_pending_expires_at'],
     ['core_event_outbox', 'UPDATE', 'dead_lettered_at'],
     ['dynamic_group_evaluations', 'DELETE', undefined],
     // The admin user update (S6 PR 3): the group-input boundary and the schema-managed copies.
     ['dynamic_group_evaluations', 'UPDATE', 'input_revision'],
     ['identity_accounts', 'UPDATE', 'version'],
+    // Account Self-Service consent withdrawals (S7): audit event INSERT/retention and guard fencing.
+    ['core_audit_events', 'INSERT', undefined],
+    ['core_audit_events', 'UPDATE', 'retention_until'],
+    ['core_coordination_state', 'UPDATE', 'fencing_token'],
   ] as const)('refuses a role without %s %s %s', async (table, privilege, column) => {
     const held = writerGrants(CORE_RUNTIME_PERMISSION_MANIFEST, 'users');
     held.delete(key(table, privilege, column));
@@ -586,7 +591,7 @@ describe('the Core writer grant check at the users level', () => {
     ['identity_accounts', 'UPDATE', 'password_hash'],
     ['identity_accounts', 'DELETE', undefined],
     ['sessions', 'DELETE', undefined],
-    ['core_audit_events', 'INSERT', undefined],
+    ['core_audit_events', 'DELETE', undefined],
     ['identity_subjects', 'TRUNCATE', undefined],
   ] as const)('refuses a role that also holds %s %s %s', async (table, privilege, column) => {
     const held = writerGrants(CORE_RUNTIME_PERMISSION_MANIFEST, 'users');

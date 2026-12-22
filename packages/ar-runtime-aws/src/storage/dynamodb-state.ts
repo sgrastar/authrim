@@ -6,6 +6,7 @@ import {
   adoptCoreLifecycle,
 } from '@authrim/ar-lib-core/services/account-lifecycle/adopt';
 import {
+  DeleteItemCommand,
   GetItemCommand,
   PutItemCommand,
   UpdateItemCommand,
@@ -39,6 +40,7 @@ import type {
   StoreSessionInput,
   TransientChallenge,
   UpdateSamlRequestInput,
+  UpdateSessionDataInput,
   TransientSession,
   TransientStateStore,
 } from './state-ports';
@@ -519,6 +521,32 @@ export class DynamoAccountAuthStateStore implements AccountAuthStateStore {
       throw new Error('passkey_counter_replay');
     }
   }
+  async deleteCredentialStateRpc(
+    tenantId: string,
+    userId: string,
+    accountId: string,
+    method: 'passkey' | 'totp',
+    credentialId: string
+  ): Promise<boolean> {
+    accountIdentity(tenantId, userId, accountId);
+    if (method !== 'passkey' && method !== 'totp')
+      throw new Error('account_authentication_credential_method_invalid');
+    if (!/^[a-zA-Z0-9_.:-]{1,256}$/u.test(credentialId))
+      throw new Error('account_authentication_credential_id_invalid');
+    if (method !== 'passkey') return false;
+    const key = {
+      ...this.table.accountKey(tenantId, userId),
+      sk: S(`COUNTER#${hash(credentialId)}`),
+    };
+    const deleted = await this.table.client.send(
+      new DeleteItemCommand({
+        TableName: this.table.tableName,
+        Key: key,
+        ReturnValues: 'ALL_OLD',
+      })
+    );
+    return Boolean(deleted.Attributes);
+  }
 }
 
 export class DynamoTransientStateStore implements TransientStateStore {
@@ -650,7 +678,75 @@ export class DynamoTransientStateStore implements TransientStateStore {
       false
     ));
   }
+  async updateSessionData(input: UpdateSessionDataInput): Promise<TransientSession | null> {
+    const key = this.key(input.tenantId, 'SESSION', input.sessionId);
+    for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+      const currentItem = await this.table.get(key);
+      if (!this.table.live(currentItem)) return null;
+      const current = this.session(currentItem, input.tenantId, input.sessionId);
+      const account = snapshot(
+        await this.table.get(this.table.accountKey(input.tenantId, current.userId))
+      );
+      if (
+        account.lifecycle !== 'active' ||
+        current.revocationBoundAtMs <= (account.revokedAfterMs ?? 0)
+      ) {
+        return null;
+      }
+      if (input.onlyIfGuestSession && current.data?.is_guest_session !== true) {
+        return current;
+      }
+      if (
+        input.ifDataMatches &&
+        !Object.entries(input.ifDataMatches).every(
+          ([field, value]) => JSON.stringify(current.data?.[field]) === JSON.stringify(value)
+        )
+      ) {
+        return current;
+      }
+      const mergedData = Object.fromEntries(
+        Object.entries({ ...(current.data ?? {}), ...input.dataUpdates }).filter(
+          ([, value]) => value !== undefined
+        )
+      );
+      const nextPayloadJson = json({
+        userId: current.userId,
+        ...(Object.keys(mergedData).length > 0 ? { data: mergedData } : {}),
+      });
+      const expectedPayloadJson = text(currentItem, 'payloadJson');
+      const now = this.table.now();
+      try {
+        await this.table.client.send(
+          new UpdateItemCommand({
+            TableName: this.table.tableName,
+            Key: key,
+            UpdateExpression: 'SET payloadJson = :next',
+            ConditionExpression:
+              'attribute_exists(pk) AND attribute_not_exists(consumedAtMs) AND expiresAtMs > :now AND payloadJson = :expected',
+            ExpressionAttributeValues: {
+              ':next': S(nextPayloadJson),
+              ':expected': S(expectedPayloadJson),
+              ':now': N(now),
+            },
+          })
+        );
+        return this.getSession({ tenantId: input.tenantId, sessionId: input.sessionId });
+      } catch (error) {
+        if (!conditional(error)) throw error;
+      }
+    }
+    throw new Error('aws_state_contention');
+  }
   async storeChallenge(input: StoreChallengeInput): Promise<boolean> {
+    return this.writeChallenge(input, input.type === 'step_up_action');
+  }
+  claimChallenge(input: StoreChallengeInput): Promise<boolean> {
+    return this.writeChallenge(input, false);
+  }
+  private async writeChallenge(
+    input: StoreChallengeInput,
+    allowStepUpActionUpdate: boolean
+  ): Promise<boolean> {
     const key = this.key(input.tenantId, 'CHALLENGE', input.id);
     identifier(input.type, 'challenge type', 128);
     identifier(input.userId, 'user ID');
@@ -660,6 +756,35 @@ export class DynamoTransientStateStore implements TransientStateStore {
     const now = this.table.now();
     const expires = Math.min(now + input.ttlMs, input.notAfterMs ?? Infinity);
     if (expires <= now) return false;
+    const stepUpMeta =
+      allowStepUpActionUpdate &&
+      input.metadata &&
+      typeof input.metadata.status === 'string' &&
+      ['pending', 'completed', 'failed', 'canceled', 'expired'].includes(input.metadata.status) &&
+      typeof input.metadata.attempts_used === 'number' &&
+      Number.isSafeInteger(input.metadata.attempts_used) &&
+      input.metadata.attempts_used >= 0 &&
+      typeof input.metadata.resend_count === 'number' &&
+      Number.isSafeInteger(input.metadata.resend_count) &&
+      input.metadata.resend_count >= 0
+        ? {
+            status: input.metadata.status as
+              | 'pending'
+              | 'completed'
+              | 'failed'
+              | 'canceled'
+              | 'expired',
+            attemptsUsed: input.metadata.attempts_used,
+            resendCount: input.metadata.resend_count,
+          }
+        : null;
+    const canTransitionLiveStepUp =
+      stepUpMeta !== null &&
+      !(
+        stepUpMeta.status === 'pending' &&
+        stepUpMeta.attemptsUsed === 0 &&
+        stepUpMeta.resendCount === 0
+      );
     const item = {
       ...this.table.transient(
         key,
@@ -677,15 +802,80 @@ export class DynamoTransientStateStore implements TransientStateStore {
       itemId: S(input.id),
       challengeType: S(input.type),
       challengeHash: S(hash(input.challenge)),
+      ...(stepUpMeta
+        ? {
+            challengeUserId: S(input.userId),
+            stepUpStatus: S(stepUpMeta.status),
+            stepUpAttempts: N(stepUpMeta.attemptsUsed),
+            stepUpResends: N(stepUpMeta.resendCount),
+          }
+        : {}),
     };
+    let conditionExpression =
+      'attribute_not_exists(pk) OR attribute_exists(consumedAtMs) OR expiresAtMs <= :now';
+    const candidateValues: Item = { ':now': N(now) };
+    if (canTransitionLiveStepUp && stepUpMeta) {
+      candidateValues[':stepUpType'] = S('step_up_action');
+      candidateValues[':userId'] = S(input.userId);
+      candidateValues[':pending'] = S('pending');
+      candidateValues[':attempts'] = N(stepUpMeta.attemptsUsed);
+      candidateValues[':resends'] = N(stepUpMeta.resendCount);
+      if (stepUpMeta.status === 'pending') {
+        const clauses: string[] = [];
+        if (stepUpMeta.attemptsUsed >= 1) {
+          candidateValues[':prevAttempts'] = N(stepUpMeta.attemptsUsed - 1);
+          candidateValues[':challengeHash'] = S(hash(input.challenge));
+          clauses.push(
+            '(stepUpStatus = :pending AND stepUpAttempts = :prevAttempts AND stepUpResends = :resends AND challengeHash = :challengeHash)'
+          );
+        }
+        if (stepUpMeta.resendCount >= 1) {
+          candidateValues[':prevResends'] = N(stepUpMeta.resendCount - 1);
+          clauses.push(
+            '(stepUpStatus = :pending AND stepUpAttempts = :attempts AND stepUpResends = :prevResends)'
+          );
+        }
+        conditionExpression = `attribute_exists(pk) AND attribute_not_exists(consumedAtMs) AND expiresAtMs > :now AND challengeType = :stepUpType AND challengeUserId = :userId AND (${clauses.join(' OR ')})`;
+      } else if (stepUpMeta.status === 'failed') {
+        if (stepUpMeta.attemptsUsed < 1) return false;
+        candidateValues[':prevAttempts'] = N(stepUpMeta.attemptsUsed - 1);
+        candidateValues[':challengeHash'] = S(hash(input.challenge));
+        conditionExpression =
+          'attribute_exists(pk) AND attribute_not_exists(consumedAtMs) AND expiresAtMs > :now AND challengeType = :stepUpType AND challengeUserId = :userId AND stepUpStatus = :pending AND stepUpAttempts = :prevAttempts AND stepUpResends = :resends AND challengeHash = :challengeHash';
+      } else if (stepUpMeta.status === 'canceled') {
+        candidateValues[':challengeHash'] = S(hash(input.challenge));
+        candidateValues[':canceled'] = S('canceled');
+        conditionExpression =
+          'attribute_exists(pk) AND attribute_not_exists(consumedAtMs) AND expiresAtMs > :now AND challengeType = :stepUpType AND challengeUserId = :userId AND (stepUpStatus = :pending OR stepUpStatus = :canceled) AND stepUpAttempts = :attempts AND stepUpResends = :resends AND challengeHash = :challengeHash';
+      } else if (stepUpMeta.status === 'expired') {
+        candidateValues[':challengeHash'] = S(hash(input.challenge));
+        conditionExpression =
+          'attribute_exists(pk) AND attribute_not_exists(consumedAtMs) AND challengeType = :stepUpType AND challengeUserId = :userId AND stepUpStatus = :pending AND stepUpAttempts = :attempts AND stepUpResends = :resends AND challengeHash = :challengeHash';
+      } else {
+        candidateValues[':challengeHash'] = S(hash(input.challenge));
+        conditionExpression =
+          'attribute_exists(pk) AND attribute_not_exists(consumedAtMs) AND expiresAtMs > :now AND challengeType = :stepUpType AND challengeUserId = :userId AND stepUpStatus = :pending AND stepUpAttempts = :attempts AND stepUpResends = :resends AND challengeHash = :challengeHash';
+      }
+    } else if (stepUpMeta) {
+      candidateValues[':pending'] = S('pending');
+      conditionExpression =
+        'attribute_not_exists(pk) OR attribute_exists(consumedAtMs) OR (expiresAtMs <= :now AND (attribute_not_exists(stepUpStatus) OR stepUpStatus = :pending))';
+    }
+    const referencedKeys = new Set(conditionExpression.match(/:[A-Za-z][A-Za-z0-9]*/gu) ?? []);
+    const expressionValues: Item = {};
+    for (const keyName of referencedKeys) {
+      const attr = candidateValues[keyName];
+      if (attr !== undefined) {
+        expressionValues[keyName] = attr;
+      }
+    }
     try {
       await this.table.client.send(
         new PutItemCommand({
           TableName: this.table.tableName,
           Item: item,
-          ConditionExpression:
-            'attribute_not_exists(pk) OR attribute_exists(consumedAtMs) OR expiresAtMs <= :now',
-          ExpressionAttributeValues: { ':now': N(now) },
+          ConditionExpression: conditionExpression,
+          ExpressionAttributeValues: expressionValues,
         })
       );
       return true;
@@ -693,9 +883,6 @@ export class DynamoTransientStateStore implements TransientStateStore {
       if (conditional(error)) return false;
       throw error;
     }
-  }
-  claimChallenge(input: StoreChallengeInput): Promise<boolean> {
-    return this.storeChallenge(input);
   }
   private challenge(item: Item, tenantId: string, id: string): TransientChallenge {
     const p = payload(item);

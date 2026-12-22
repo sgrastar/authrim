@@ -52,7 +52,7 @@
  * then also offers the stateless account route allocation, and the directory reads its live
  * Lookup membership. The in-process account directory runs with createAwsFreshAccountDirectoryEnv.
  */
-import type { Env, TenantInfoIssuerPort } from '@authrim/ar-lib-core';
+import type { Env, NotificationDeliveryPort, TenantInfoIssuerPort } from '@authrim/ar-lib-core';
 import type { AuditRuntimePorts } from '@authrim/ar-lib-core/types/audit-runtime-ports';
 import type { AuthRuntimePorts } from '@authrim/ar-lib-core/types/auth-runtime-ports';
 import type { LookupBlindIndexKey } from '@authrim/ar-lib-core/services/lookup-directory/blind-index';
@@ -176,6 +176,11 @@ export interface CreateAwsFreshAdminEnvInput {
     dataKeys: KeyStateDataKeyPort;
     registryKeys?: AwsLocalRuntimeRegistryKeys;
   };
+  /** Optional outbound notification delivery port (disabled by default; Amazon SES when enabled). */
+  notificationDeliveryPort?: NotificationDeliveryPort;
+  emailFrom?: string;
+  emailFromName?: string;
+  otpHmacSecret?: string;
 }
 
 /** An `https` origin and nothing else (no path, query, fragment or credentials). */
@@ -391,8 +396,16 @@ export function createAwsFreshAdminEnv(input: CreateAwsFreshAdminEnvInput): Env 
           }),
         }
       : {};
+  const emailEnv = {
+    ...(input.notificationDeliveryPort !== undefined
+      ? { NOTIFICATION_DELIVERY_PORT: input.notificationDeliveryPort }
+      : {}),
+    ...(input.emailFrom !== undefined ? { EMAIL_FROM: input.emailFrom } : {}),
+    ...(input.emailFromName !== undefined ? { EMAIL_FROM_NAME: input.emailFromName } : {}),
+    ...(input.otpHmacSecret !== undefined ? { OTP_HMAC_SECRET: input.otpHmacSecret } : {}),
+  };
   return composeAwsAdminEnv(
-    { ...base, ...login, ...issuer, ...tenantsEnv },
+    { ...base, ...login, ...issuer, ...tenantsEnv, ...emailEnv },
     {
       tenantId: PLATFORM_TENANT_ID,
       config: input.config,
@@ -888,6 +901,11 @@ export interface CreateAwsFreshAdminRuntimeInput {
   loginUiOrigin?: string;
   /** Required under `m6_tenants`: KMS data keys and token family id for new tenant provisioning. */
   tenantProvisioning?: CreateAwsFreshAdminEnvInput['tenantProvisioning'];
+  /** Optional outbound notification delivery port (disabled by default; Amazon SES when enabled). */
+  notificationDeliveryPort?: NotificationDeliveryPort;
+  emailFrom?: string;
+  emailFromName?: string;
+  otpHmacSecret?: string;
   /** The state database's AWS runtime schema check (assertAwsRuntimeSchemaReady). */
   assertStateReady(this: void): Promise<void>;
   /** Test seam; production uses the bounded int8-as-number adapter. */
@@ -1012,6 +1030,12 @@ export function createAwsFreshAdminRuntime(
       ...(input.config.profile === 'm6_tenants' && input.tenantProvisioning
         ? { tenantProvisioning: input.tenantProvisioning }
         : {}),
+      ...(input.notificationDeliveryPort !== undefined
+        ? { notificationDeliveryPort: input.notificationDeliveryPort }
+        : {}),
+      ...(input.emailFrom !== undefined ? { emailFrom: input.emailFrom } : {}),
+      ...(input.emailFromName !== undefined ? { emailFromName: input.emailFromName } : {}),
+      ...(input.otpHmacSecret !== undefined ? { otpHmacSecret: input.otpHmacSecret } : {}),
       // Given to the profile that writes users only (its composition refuses it otherwise).
       ...(AWS_ADMIN_API_PROFILE_WRITES_PII[config.profile] && input.tombstoneHmacKeyring
         ? { tombstoneHmacKeyring: input.tombstoneHmacKeyring }

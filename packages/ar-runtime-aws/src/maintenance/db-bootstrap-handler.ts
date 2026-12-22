@@ -1220,6 +1220,7 @@ export async function handler(event: unknown) {
                           current: 1,
                           keys: { '1': password() },
                         }),
+                        otpHmacSecret: password(),
                       }
                     : {}),
                 }

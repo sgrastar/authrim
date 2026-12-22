@@ -17,6 +17,7 @@ import { executionAdminApi, normalizeSetupAdminApi } from './setup-admin-api.mjs
 import { NEW_ENVIRONMENT_MODE } from './setup-execution-plan.mjs';
 import { freshOidcManifest } from './setup-guided-hosts.mjs';
 import { SIGNING_KEY_ARN_OUTPUT, SIGNING_KEY_RECORD } from './setup-signing-key-store.mjs';
+import { freshEmailManifest } from './setup-email-delivery.mjs';
 
 const execute = promisify(execFile);
 const fail = (code) => {
@@ -396,6 +397,7 @@ export async function uploadExecutionArtifacts({
  */
 export function freshEnvironmentManifest(config, state) {
   const oidc = config.freshEnvironment.oidc;
+  const email = freshEmailManifest(config);
   return {
     kind: 'fresh_environment',
     formatVersion: 1,
@@ -409,6 +411,7 @@ export function freshEnvironmentManifest(config, state) {
             state?.stages?.[SIGNING_KEY_RECORD]?.outputs?.[SIGNING_KEY_ARN_OUTPUT]
           ),
         }),
+    ...(email === undefined ? {} : { email }),
   };
 }
 

@@ -117,4 +117,25 @@ describe('AWS admin sign-in entry', () => {
     expect(isAwsAdminSignInRoute('post', '/api/admin/auth/passkey/options')).toBe(true);
     expect(isAwsAdminSignInRoute('post', '/api/admin/auth/passkey/Options')).toBe(false);
   });
+
+  it.each([
+    ['POST', '/api/admin/invitations/redeem'],
+    ['POST', '/api/admin/invitations/passkey/options'],
+    ['POST', '/api/admin/invitations/passkey/register'],
+    ['POST', '/api/admin/invitations/activate'],
+  ])('delegates %s %s only when allowInvitations is enabled', async (method, path) => {
+    expect(isAwsAdminSignInRoute(method, path)).toBe(false);
+    expect(isAwsAdminSignInRoute(method, path, { allowInvitations: true })).toBe(true);
+    expect(isAwsAdminSignInRoute('OPTIONS', path, { allowInvitations: true })).toBe(true);
+    expect(isAwsAdminSignInRoute('GET', path, { allowInvitations: true })).toBe(false);
+
+    const request = new Request(`${HOST}${path}`, { method });
+    const env = {} as Env;
+    const execution = {} as ExecutionContext;
+    const response = await fetchAwsAdminSignIn(request, env, execution, {
+      allowInvitations: true,
+    });
+    expect(response.status).toBe(200);
+    expect(app.fetch).toHaveBeenCalledWith(request, env, execution);
+  });
 });

@@ -53,6 +53,7 @@ import {
   LOGIN_UI_TEMPLATE,
   normalizeSetupLoginUi,
 } from './setup-login-ui-config.mjs';
+import { isSesEmailEnabled, normalizeSetupEmail } from './setup-email-delivery.mjs';
 
 /**
  * Every stack of an environment is named `<name>` (the foundation) or `<name><suffix>`. A name
@@ -418,7 +419,15 @@ export function normalizeExecutionConfig(input) {
       'console',
       'oidc',
       'loginUi',
+      'email',
     ]);
+    const email = normalizeSetupEmail(input);
+    if (
+      isSesEmailEnabled(input) &&
+      ['bootstrap', 'foundation'].some((name) => input.stacks[name]?.disposition !== 'create')
+    )
+      fail();
+    if (email !== undefined) environment.email = email;
     normalizeSetupConsole(input);
     normalizeSetupLoginUi(input);
     // The public hosts and the login UI come with the console, and only with it.

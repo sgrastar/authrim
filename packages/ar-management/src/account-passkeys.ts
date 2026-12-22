@@ -809,13 +809,31 @@ export async function sendAccountEmailCodeReauthHandler(
 
   // The tenant's email send limit (rate_limit.email_max_requests per rate_limit.email_window).
   const emailSendLimit = await resolveEmailSendLimit(c.env, tenantId);
-  const rateLimiter = c.env.RATE_LIMITER.get(
-    c.env.RATE_LIMITER.idFromName(buildDOKey('rate-limit', 'account-email-reauth', tenantId))
-  );
-  const rateLimitResult = await rateLimiter.incrementRpc(`send:${accountSession.userId}`, {
-    windowSeconds: emailSendLimit.windowSeconds,
-    maxRequests: emailSendLimit.maxRequests,
-  });
+  const reauthLimiterName = buildDOKey('rate-limit', 'account-email-reauth', tenantId);
+  const sendReauthLimiter = c.env.AUTH_RUNTIME_PORTS?.rateLimit;
+  const rateLimitResult = sendReauthLimiter
+    ? await (async () => {
+        const checked = await sendReauthLimiter.check({
+          tenantId,
+          key: `${reauthLimiterName}:send:${accountSession.userId}`,
+          windowSeconds: emailSendLimit.windowSeconds,
+          maxRequests: emailSendLimit.maxRequests,
+        });
+        return {
+          allowed: checked.allowed,
+          retryAfter: Math.min(
+            emailSendLimit.windowSeconds,
+            Math.max(1, Math.ceil(checked.resetAt - Date.now() / 1000))
+          ),
+        };
+      })()
+    : await c.env.RATE_LIMITER.get(c.env.RATE_LIMITER.idFromName(reauthLimiterName)).incrementRpc(
+        `send:${accountSession.userId}`,
+        {
+          windowSeconds: emailSendLimit.windowSeconds,
+          maxRequests: emailSendLimit.maxRequests,
+        }
+      );
   if (!rateLimitResult.allowed) {
     return c.json(
       {
@@ -939,14 +957,32 @@ export async function completeAccountEmailCodeReauthHandler(
     );
   }
 
-  const rateLimiter = c.env.RATE_LIMITER.get(
-    c.env.RATE_LIMITER.idFromName(buildDOKey('rate-limit', 'account-email-reauth', tenantId))
-  );
-  const attemptResult = await rateLimiter.incrementRpc(`verify:${body.challenge_id}`, {
-    // As long as any code can last, so a code's attempts never reset while it is valid.
-    windowSeconds: CREDENTIALS_SETTINGS_META['credentials.email_code_ttl'].max ?? 900,
-    maxRequests: 5,
-  });
+  const verifyWindowSeconds = CREDENTIALS_SETTINGS_META['credentials.email_code_ttl'].max ?? 900;
+  const verifyReauthLimiterName = buildDOKey('rate-limit', 'account-email-reauth', tenantId);
+  const verifyReauthLimiter = c.env.AUTH_RUNTIME_PORTS?.rateLimit;
+  const attemptResult = verifyReauthLimiter
+    ? await (async () => {
+        const checked = await verifyReauthLimiter.check({
+          tenantId,
+          key: `${verifyReauthLimiterName}:verify:${body.challenge_id}`,
+          windowSeconds: verifyWindowSeconds,
+          maxRequests: 5,
+        });
+        return {
+          allowed: checked.allowed,
+          retryAfter: Math.min(
+            verifyWindowSeconds,
+            Math.max(1, Math.ceil(checked.resetAt - Date.now() / 1000))
+          ),
+        };
+      })()
+    : await c.env.RATE_LIMITER.get(
+        c.env.RATE_LIMITER.idFromName(verifyReauthLimiterName)
+      ).incrementRpc(`verify:${body.challenge_id}`, {
+        // As long as any code can last, so a code's attempts never reset while it is valid.
+        windowSeconds: verifyWindowSeconds,
+        maxRequests: 5,
+      });
   if (!attemptResult.allowed) {
     const challengeStore = await getChallengeStoreByChallengeId(c.env, body.challenge_id, tenantId);
     await challengeStore

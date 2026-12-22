@@ -18,12 +18,34 @@ const EXACT_ROUTES = new Set([
   'GET /api/admin/auth/methods',
 ]);
 
-export function isAwsAdminSignInRoute(method: string, pathname: string): boolean {
+const INVITATION_ENROLLMENT_ROUTES = new Set([
+  'POST /api/admin/invitations/redeem',
+  'POST /api/admin/invitations/passkey/options',
+  'POST /api/admin/invitations/passkey/register',
+  'POST /api/admin/invitations/activate',
+]);
+
+export interface AwsAdminSignInRouteOptions {
+  allowInvitations?: boolean;
+}
+
+export function isAwsAdminSignInRoute(
+  method: string,
+  pathname: string,
+  options?: AwsAdminSignInRouteOptions
+): boolean {
   const upper = method.toUpperCase();
+  const allowsInvitation = (entry: string) =>
+    options?.allowInvitations === true && INVITATION_ENROLLMENT_ROUTES.has(entry);
   if (upper === 'OPTIONS') {
-    return EXACT_ROUTES.has(`GET ${pathname}`) || EXACT_ROUTES.has(`POST ${pathname}`);
+    return (
+      EXACT_ROUTES.has(`GET ${pathname}`) ||
+      EXACT_ROUTES.has(`POST ${pathname}`) ||
+      allowsInvitation(`POST ${pathname}`)
+    );
   }
-  return EXACT_ROUTES.has(`${upper} ${pathname}`);
+  const key = `${upper} ${pathname}`;
+  return EXACT_ROUTES.has(key) || allowsInvitation(key);
 }
 
 /**
@@ -33,10 +55,11 @@ export function isAwsAdminSignInRoute(method: string, pathname: string): boolean
 export function fetchAwsAdminSignIn(
   request: Request,
   env: Env,
-  context: ExecutionContext
+  context: ExecutionContext,
+  options?: AwsAdminSignInRouteOptions
 ): Response | Promise<Response> {
   const pathname = new URL(request.url).pathname;
-  if (!isAwsAdminSignInRoute(request.method, pathname)) {
+  if (!isAwsAdminSignInRoute(request.method, pathname, options)) {
     return Response.json({ error: 'not_found' }, { status: 404 });
   }
   return app.fetch(request, env, context);

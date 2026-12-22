@@ -298,7 +298,12 @@ const M4_CLIENTS: AwsAdminApiProfile = {
  * PII-only erasure and every other user route.
  */
 const M5_USERS: AwsAdminApiProfile = {
-  exact: new Set([...M4_CLIENTS.exact, 'POST /api/admin/users']),
+  exact: new Set([
+    ...M4_CLIENTS.exact,
+    'POST /api/admin/users',
+    'GET /api/admin/admin-invitations',
+    'POST /api/admin/admin-invitations',
+  ]),
   patterns: [
     ...M4_CLIENTS.patterns,
     shape('DELETE', '/api/admin/users/:id'),
@@ -311,6 +316,9 @@ const M5_USERS: AwsAdminApiProfile = {
     shape('POST', '/api/admin/users/:id/passkey-enrolment-links', USERS_STATIC),
     shape('GET', '/api/admin/users/:id/passkey-enrolment-links/current', USERS_STATIC),
     shape('DELETE', '/api/admin/users/:id/passkey-enrolment-links/current', USERS_STATIC),
+    // Team administrator invitations
+    shape('POST', '/api/admin/admin-invitations/:id/resend'),
+    shape('DELETE', '/api/admin/admin-invitations/:id'),
   ],
 };
 

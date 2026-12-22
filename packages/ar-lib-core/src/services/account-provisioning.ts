@@ -132,6 +132,18 @@ export interface AuthDidRoutePublicationInput {
 
 export type AuthDidRoutePublicationResult = AuthPasskeyRoutePublicationResult;
 
+export interface AuthAccountEmailVerificationInput {
+  schemaVersion: 1;
+  operationId: string;
+  idempotencyKey: string;
+  tenantId: string;
+  accountId: string;
+  userId: string;
+  email: string;
+}
+
+export type AuthAccountEmailVerificationResult = AuthPasskeyRoutePublicationResult;
+
 export interface ExternalIdpRoutePublicationInput {
   schemaVersion: 1;
   operationId: string;
@@ -275,6 +287,9 @@ export interface AuthAccountProvisioningServiceBinding {
     input: AuthDirectoryRoutePublicationInput
   ): Promise<AuthDirectoryRoutePublicationResult>;
   publishAuthDidRoute(input: AuthDidRoutePublicationInput): Promise<AuthDidRoutePublicationResult>;
+  verifyAuthAccountEmail?(
+    input: AuthAccountEmailVerificationInput
+  ): Promise<AuthAccountEmailVerificationResult>;
 }
 
 export interface ExternalIdpAccountProvisioningServiceBinding {

@@ -304,4 +304,31 @@ export class PostgresAccountAuthStateStore {
     if (counter === null) throw new Error('passkey_counter_replay');
     return { counter, advanced: counter !== 0 };
   }
+
+  async deleteCredentialStateRpc(
+    tenantId: string,
+    userId: string,
+    accountId: string,
+    method: 'passkey' | 'totp',
+    credentialId: string
+  ): Promise<boolean> {
+    assertIdentity(tenantId, userId, accountId);
+    if (method !== 'passkey' && method !== 'totp') {
+      throw new Error('account_authentication_credential_method_invalid');
+    }
+    if (!SAFE_CREDENTIAL_ID.test(credentialId)) {
+      throw new Error('account_authentication_credential_id_invalid');
+    }
+    if (method !== 'passkey') {
+      return false;
+    }
+    const result = await this.db.query<{ credential_id: string }>(
+      `/* aws-account-auth:delete-passkey-counter */
+       DELETE FROM ${COUNTER_TABLE}
+       WHERE tenant_id = $1 AND user_id = $2 AND credential_id = $3
+       RETURNING credential_id`,
+      [tenantId, userId, credentialId]
+    );
+    return result.rows.length === 1;
+  }
 }

@@ -177,7 +177,35 @@ function hosts(
 }
 
 const NEW_ENVIRONMENT_FIELDS = ['name', 'profile', 'region', 'host', 'database', 'email'];
-const NEW_ENVIRONMENT_OPTIONAL = ['writes', 'issuerHost', 'loginHost'];
+const NEW_ENVIRONMENT_OPTIONAL = [
+  'writes',
+  'issuerHost',
+  'loginHost',
+  'sesFromAddress',
+  'sesFromName',
+];
+function sesEmail(input: Record<string, unknown>): {
+  sesFromAddress?: string;
+  sesFromName?: string;
+} {
+  if (input.sesFromAddress === undefined) {
+    if (input.sesFromName !== undefined) fail('aws_web_input_invalid', 'sesFromName');
+    return {};
+  }
+  const fromAddress = matching(input.sesFromAddress, GUIDED_EMAIL, 'sesFromAddress');
+  if (fromAddress.length > 254 || /[<>]/u.test(fromAddress))
+    fail('aws_web_input_invalid', 'sesFromAddress');
+  if (input.sesFromName === undefined) return { sesFromAddress: fromAddress };
+  if (
+    typeof input.sesFromName !== 'string' ||
+    input.sesFromName.trim().length === 0 ||
+    input.sesFromName.length > 128 ||
+    /[<>\r\n]/u.test(input.sesFromName)
+  ) {
+    fail('aws_web_input_invalid', 'sesFromName');
+  }
+  return { sesFromAddress: fromAddress, sesFromName: input.sesFromName.trim() };
+}
 const newEnvironment = (input: Record<string, unknown>): NewEnvironmentInput => {
   const consoleHost = host(input);
   return {
@@ -189,6 +217,7 @@ const newEnvironment = (input: Record<string, unknown>): NewEnvironmentInput => 
     database: database(input),
     email: email(input),
     ...writes(input),
+    ...sesEmail(input),
   };
 };
 

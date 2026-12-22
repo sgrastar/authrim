@@ -459,6 +459,40 @@ export interface TenantInfoIssuerPort {
   loginOriginOf?(tenantId: string): string | undefined;
 }
 
+/**
+ * Cloud-portable notification delivery port (for example Amazon SES on AWS) used by
+ * `produceNotificationDelivery` / `isNotificationDeliveryAvailable` when the Cloudflare
+ * `PLUGIN_RUNNER` service binding and encrypted outbox intents are not composed.
+ */
+export interface NotificationDeliveryPort {
+  isAvailable(
+    owner: { owner: 'tenant'; tenantId: string } | { owner: 'platform' }
+  ): Promise<boolean>;
+  deliver(input: {
+    owner: { owner: 'tenant'; tenantId: string } | { owner: 'platform' };
+    intentId: string;
+    outboxId: string;
+    notificationKind: string;
+    idempotencyKey: string;
+    expiresAt: number;
+    accountId?: string;
+    payload: {
+      channel: 'email' | 'sms' | 'push';
+      to: string;
+      from?: string;
+      replyTo?: string;
+      cc?: string[];
+      bcc?: string[];
+      subject?: string;
+      body: string;
+      templateId?: string;
+      templateVars?: Record<string, unknown>;
+      locale?: string;
+      metadata?: Record<string, unknown>;
+    };
+  }): Promise<{ delivery: ImmediateNotificationDeliveryResult; messageId?: string }>;
+}
+
 export interface TenantRuntimeProvisionerPort {
   /** Isolation policies supported by this deployment's storage backend (defaults to both). */
   readonly supportedIsolationPolicies?: readonly ('shared_pool' | 'tenant_exclusive')[];
@@ -893,6 +927,7 @@ export interface Env extends LogIcebergSettingsEnv {
   RESEND_API_KEY?: string;
   EMAIL_FROM?: string;
   EMAIL_FROM_NAME?: string;
+  NOTIFICATION_DELIVERY_PORT?: NotificationDeliveryPort;
 
   // ============================================================
   // URL Configuration

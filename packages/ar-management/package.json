@@ -20,6 +20,14 @@
     "./aws-token-management": {
       "types": "./src/aws-token-management.public.d.ts",
       "default": "./src/aws-token-management.ts"
+    },
+    "./aws-account-provisioner": {
+      "types": "./src/aws-account-provisioner.public.d.ts",
+      "default": "./src/aws-account-provisioner.ts"
+    },
+    "./aws-account-self-service": {
+      "types": "./src/aws-account-self-service.public.d.ts",
+      "default": "./src/aws-account-self-service.ts"
     }
   },
   "scripts": {

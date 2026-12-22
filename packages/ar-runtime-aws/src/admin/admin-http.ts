@@ -354,8 +354,12 @@ export async function fetchAwsAdminRequest(
 
   // The pathname exactly as the URL parser gives it; the entry points do no folding either.
   const method = raw.method.toUpperCase();
+  const signInOptions = {
+    allowInvitations: profile === 'm5_users' || profile === 'm6_tenants',
+  };
   const isSetup = entries.setup?.isAwsAdminSetupRoute(method, url.pathname) === true;
-  const isSignIn = !isSetup && entries.signIn.isAwsAdminSignInRoute(method, url.pathname);
+  const isSignIn =
+    !isSetup && entries.signIn.isAwsAdminSignInRoute(method, url.pathname, signInOptions);
   if (!isSetup && !isSignIn && !entries.api.isAwsAdminApiRoute(method, url.pathname, profile)) {
     return refuse('not_found', 404);
   }
@@ -420,7 +424,7 @@ export async function fetchAwsAdminRequest(
     const response = await (isSetup && entries.setup
       ? entries.setup.fetchAwsAdminSetup(request, env, execution)
       : isSignIn
-        ? entries.signIn.fetchAwsAdminSignIn(request, env, execution)
+        ? entries.signIn.fetchAwsAdminSignIn(request, env, execution, signInOptions)
         : entries.api.fetchAwsAdminApi(request, env, execution, profile, {
             startedAtMs,
             ...accountDirectoryOption(admin),

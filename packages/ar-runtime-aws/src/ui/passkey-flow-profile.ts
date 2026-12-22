@@ -101,6 +101,8 @@ export function assertPasskeyOnlyLoginRuntimeProfile(
     options.completion === 'oidc'
       ? ['output_handles', 'on_cancel', 'authentication_profile_ref']
       : ['output_handles', 'on_cancel'];
+  const allowedHandles =
+    options.completion === 'oidc' ? new Set(['passkey', 'email_otp']) : new Set(['passkey']);
   if (
     !authConfig ||
     Object.keys(authConfig).some((key) => !configKeys.includes(key)) ||
@@ -111,8 +113,11 @@ export function assertPasskeyOnlyLoginRuntimeProfile(
       authConfig.on_cancel !== 'stay' &&
       authConfig.on_cancel !== 'error') ||
     !Array.isArray(handles) ||
-    handles.length !== 1 ||
-    handles[0] !== 'passkey'
+    handles.length < 1 ||
+    handles.length > allowedHandles.size ||
+    new Set(handles).size !== handles.length ||
+    handles.some((handle) => typeof handle !== 'string' || !allowedHandles.has(handle)) ||
+    !handles.includes('passkey')
   ) {
     unsupported();
   }
@@ -161,19 +166,38 @@ function assertEditorMatchesProfile(runtime: RecordValue, value: unknown): void 
   if (editorNodes.length !== nodes.length || nodes.some((node) => !editorNodes.includes(node))) {
     unsupported();
   }
-  if (editor.edges.length !== nodes.length - 1) unsupported();
+  const authStep = record(steps.length === 3 ? steps[1] : steps[0]);
+  const authHandles = record(authStep?.config)?.output_handles;
+  if (!Array.isArray(authHandles) || authHandles.length === 0) unsupported();
+  const expectedAuthEdges = nodes.length === 3 ? 1 + authHandles.length : authHandles.length;
+  if (editor.edges.length !== expectedAuthEdges) unsupported();
+  let seenEntryEdge = false;
+  const seenAuthHandles = new Set<string>();
   for (let index = 0; index < editor.edges.length; index += 1) {
     const edge = record(editor.edges[index]);
+    if (!edge) unsupported();
+    if (nodes.length === 3 && edge.source === nodes[0] && edge.target === nodes[1]) {
+      if (seenEntryEdge || (edge.source_handle !== 'next' && edge.source_handle !== undefined)) {
+        unsupported();
+      }
+      seenEntryEdge = true;
+      continue;
+    }
+    const authNode = nodes.length === 3 ? nodes[1] : nodes[0];
+    const completionNode = nodes.length === 3 ? nodes[2] : nodes[1];
     if (
-      !edge ||
-      edge.source !== nodes[index] ||
-      edge.target !== nodes[index + 1] ||
-      (index === 0 && nodes.length === 3
-        ? edge.source_handle !== 'next' && edge.source_handle !== undefined
-        : edge.source_handle !== 'passkey')
+      edge.source !== authNode ||
+      edge.target !== completionNode ||
+      typeof edge.source_handle !== 'string' ||
+      !authHandles.includes(edge.source_handle) ||
+      seenAuthHandles.has(edge.source_handle)
     ) {
       unsupported();
     }
+    seenAuthHandles.add(edge.source_handle);
+  }
+  if ((nodes.length === 3 && !seenEntryEdge) || seenAuthHandles.size !== authHandles.length) {
+    unsupported();
   }
 }
 
