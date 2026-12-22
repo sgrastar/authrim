@@ -1430,36 +1430,43 @@ describe('AWS log archive configuration, physical fingerprint & audit staging dr
 
     const kvRows = new Map<string, string>();
     const pgState = new PostgresTransientStateStore({
-      query: async (sql: string, params?: readonly unknown[]) => {
+      query: async <Row extends Record<string, unknown>>(
+        sql: string,
+        params: unknown[] = []
+      ): Promise<{ rows: Row[]; rowCount: number | null }> => {
         if (sql.includes('/* aws-transient:put-key */')) {
-          const id = typeof params?.[1] === 'string' ? params[1] : '';
-          const payloadRaw = typeof params?.[2] === 'string' ? params[2] : '{}';
+          const id = typeof params[1] === 'string' ? params[1] : '';
+          const payloadRaw = typeof params[2] === 'string' ? params[2] : '{}';
           const parsed = JSON.parse(payloadRaw) as { value?: string };
           kvRows.set(id, parsed.value ?? '');
-          return { rows: [{ id }] };
+          return { rows: [{ id } as unknown as Row], rowCount: 1 };
         }
         if (sql.includes('/* aws-transient:get-key */')) {
-          const id = typeof params?.[1] === 'string' ? params[1] : '';
+          const id = typeof params[1] === 'string' ? params[1] : '';
           const val = kvRows.get(id);
-          return val !== undefined ? { rows: [{ payload: { value: val } }] } : { rows: [] };
+          return val !== undefined
+            ? { rows: [{ payload: { value: val } } as unknown as Row], rowCount: 1 }
+            : { rows: [], rowCount: 0 };
         }
         if (sql.includes('/* aws-transient:list-keys */')) {
-          const prefix = typeof params?.[1] === 'string' ? params[1] : '';
-          const after = typeof params?.[2] === 'string' ? params[2] : null;
-          const limit = typeof params?.[3] === 'number' ? params[3] : 1000;
+          const prefix = typeof params[1] === 'string' ? params[1] : '';
+          const after = typeof params[2] === 'string' ? params[2] : null;
+          const limit = typeof params[3] === 'number' ? params[3] : 1000;
           const matching = [...kvRows.keys()]
             .filter((k) => k.startsWith(prefix) && (after === null || k > after))
             .sort()
             .slice(0, limit)
-            .map((id) => ({ id }));
-          return { rows: matching };
+            .map((id) => ({ id }) as unknown as Row);
+          return { rows: matching, rowCount: matching.length };
         }
         if (sql.includes('/* aws-transient:delete-key */')) {
-          const id = typeof params?.[1] === 'string' ? params[1] : '';
+          const id = typeof params[1] === 'string' ? params[1] : '';
           const had = kvRows.delete(id);
-          return had ? { rows: [{ id }] } : { rows: [] };
+          return had
+            ? { rows: [{ id } as unknown as Row], rowCount: 1 }
+            : { rows: [], rowCount: 0 };
         }
-        return { rows: [] };
+        return { rows: [], rowCount: 0 };
       },
     });
 
@@ -1521,7 +1528,7 @@ describe('AWS log archive configuration, physical fingerprint & audit staging dr
     expect(purgeJob?.tenant_id).toBe('tenant-purge');
     expect(purgeJob?.scope_key).toContain('tkey_purge\tpii.pii_log');
 
-    await jobsConfig.put('jobs:extra-cursor', 'v2');
+    await jobsConfig.put?.('jobs:extra-cursor', 'v2');
     const page1 = await jobsConfig.list({ prefix: 'jobs:', limit: 1 });
     expect(page1.keys).toHaveLength(1);
     expect(page1.list_complete).toBe(false);

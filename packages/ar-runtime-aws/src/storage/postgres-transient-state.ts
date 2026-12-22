@@ -943,26 +943,49 @@ export class PostgresTransientStateStore {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 10_000) {
       throw new Error('Invalid prune limit');
     }
-    const result = await this.db.query<{ id: string }>(
-      `/* aws-transient:prune-expired */
-       DELETE FROM ${TABLE}
-       WHERE (tenant_id, kind, id) IN (
-         SELECT tenant_id, kind, id FROM ${TABLE}
-         WHERE expires_at_ms <= ${DB_NOW_MS}
-           AND NOT (
-             kind = 'kv'
-             AND id LIKE 'authrim-audit-drain-receipt:%'
-             AND EXISTS (
-               SELECT 1 FROM authrim_aws_audit_events a
-               WHERE a.tenant_id = ${TABLE}.tenant_id
-                 AND a.id = substring(${TABLE}.id FROM 29)
+    try {
+      const result = await this.db.query<{ id: string }>(
+        `/* aws-transient:prune-expired */
+         DELETE FROM ${TABLE}
+         WHERE (tenant_id, kind, id) IN (
+           SELECT tenant_id, kind, id FROM ${TABLE}
+           WHERE expires_at_ms <= ${DB_NOW_MS}
+             AND NOT (
+               kind = 'kv'
+               AND id LIKE 'authrim-audit-drain-receipt:%'
+               AND EXISTS (
+                 SELECT 1 FROM authrim_aws_audit_events a
+                 WHERE a.tenant_id = ${TABLE}.tenant_id
+                   AND a.id = substring(${TABLE}.id FROM 29)
+               )
              )
-           )
-         ORDER BY expires_at_ms LIMIT $1
-       ) AND expires_at_ms <= ${DB_NOW_MS}
-       RETURNING id`,
-      [limit]
-    );
-    return result.rowCount ?? result.rows.length;
+           ORDER BY expires_at_ms LIMIT $1
+         ) AND expires_at_ms <= ${DB_NOW_MS}
+         RETURNING id`,
+        [limit]
+      );
+      return result.rowCount ?? result.rows.length;
+    } catch (error) {
+      const code = (error as { code?: unknown } | null)?.code;
+      if (
+        code !== '42P01' ||
+        !(error instanceof Error) ||
+        !error.message.includes('authrim_aws_audit_events')
+      ) {
+        throw error;
+      }
+      const fallback = await this.db.query<{ id: string }>(
+        `/* aws-transient:prune-expired-standalone */
+         DELETE FROM ${TABLE}
+         WHERE (tenant_id, kind, id) IN (
+           SELECT tenant_id, kind, id FROM ${TABLE}
+           WHERE expires_at_ms <= ${DB_NOW_MS}
+           ORDER BY expires_at_ms LIMIT $1
+         ) AND expires_at_ms <= ${DB_NOW_MS}
+         RETURNING id`,
+        [limit]
+      );
+      return fallback.rowCount ?? fallback.rows.length;
+    }
   }
 }
