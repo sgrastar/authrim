@@ -255,13 +255,14 @@ export function parseMaintenanceConfiguration(
     ![undefined, '', 'enabled'].includes(environment.AUTHRIM_AWS_ADMIN_AUDIT_STORE) ||
     // The audit store's records live in the Admin database of a fresh environment.
     (value.adminAuditStore && (!fresh || !value.adminDatabase)) ||
-    // The settings, administration, directory, clients and users grants serve writes that commit
+    // The settings, administration, directory, clients, users and tenants grants serve writes that commit
     // only with their audit record and pass the release rollout fence: both families must be there.
     ((value.adminDatabaseProfile === 'settings' ||
       value.adminDatabaseProfile === 'administration' ||
       value.adminDatabaseProfile === 'directory' ||
       value.adminDatabaseProfile === 'clients' ||
-      value.adminDatabaseProfile === 'users') &&
+      value.adminDatabaseProfile === 'users' ||
+      value.adminDatabaseProfile === 'tenants') &&
       (!value.adminAuditStore || !value.controlDatabase)) ||
     // The signing-key store serves the fresh environment's own tenant only, with a key of this
     // account and Region.
@@ -695,7 +696,12 @@ function adminCoreWriterRole(
 ): MaintenanceReaderRole | undefined {
   const connectionString = secret.adminCoreWriterDatabaseUrl;
   if (connectionString === undefined) {
-    if (config.adminDatabaseProfile === 'directory' || config.adminDatabaseProfile === 'clients')
+    if (
+      config.adminDatabaseProfile === 'directory' ||
+      config.adminDatabaseProfile === 'clients' ||
+      config.adminDatabaseProfile === 'users' ||
+      config.adminDatabaseProfile === 'tenants'
+    )
       invalid();
     return undefined;
   }
@@ -726,7 +732,12 @@ function adminLookupWriterRole(
 ): MaintenanceReaderRole | undefined {
   const connectionString = secret.adminLookupWriterDatabaseUrl;
   if (connectionString === undefined) {
-    if (config.adminDatabaseProfile === 'clients') invalid();
+    if (
+      config.adminDatabaseProfile === 'clients' ||
+      config.adminDatabaseProfile === 'users' ||
+      config.adminDatabaseProfile === 'tenants'
+    )
+      invalid();
     return undefined;
   }
   if (!config.adminDatabase || !config.adminAuditStore) invalid();
@@ -761,7 +772,7 @@ function adminPiiWriterRole(
 ): MaintenanceReaderRole | undefined {
   const connectionString = secret.adminPiiWriterDatabaseUrl;
   if (connectionString === undefined) {
-    if (config.adminDatabaseProfile === 'users')
+    if (config.adminDatabaseProfile === 'users' || config.adminDatabaseProfile === 'tenants')
       throw new Error(AWS_DB_BOOTSTRAP_USERS_REQUIRES_NEW_ENVIRONMENT);
     return undefined;
   }

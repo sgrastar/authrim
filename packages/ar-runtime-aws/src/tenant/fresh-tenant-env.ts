@@ -74,8 +74,12 @@ export interface AwsFreshTenantRuntimeOptions {
   kmsProbeFailureTtlMs?: number;
 }
 
+export type AwsFreshTenantRuntimeManifest = Omit<AwsFreshOidcManifest, 'tenantId'> & {
+  tenantId: string;
+};
+
 export interface CreateAwsFreshTenantRuntimeInput extends AwsTenantRoleConnections {
-  manifest: AwsFreshOidcManifest;
+  manifest: AwsFreshTenantRuntimeManifest;
   environmentName: string;
   /**
    * Test seam; default: the live Lookup membership reader (Lookup rows over the Lookup publication
@@ -120,14 +124,16 @@ export type CreateAwsFreshTenantEnvInput = Omit<
   'manifest' | 'loginUiProxySecret' | 'loginFlow' | 'assertGrantsReady'
 > & {
   manifest: Pick<
-    AwsFreshOidcManifest,
+    AwsFreshTenantRuntimeManifest,
     'tenantId' | 'issuerOrigin' | 'loginUiOrigin' | 'tokenFamilyId' | 'keyState' | 'stage'
   >;
 };
 
+const FRESH_TENANT_ID = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u;
+
 function validEnvInput(input: CreateAwsFreshTenantEnvInput): boolean {
   return (
-    input.manifest.tenantId === 'default' &&
+    FRESH_TENANT_ID.test(input.manifest.tenantId) &&
     /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/u.test(input.environmentName) &&
     typeof input.flowHmacSecret === 'string' &&
     input.flowHmacSecret.length >= 32 &&

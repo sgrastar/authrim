@@ -109,7 +109,7 @@ export interface TenantRuntimeRegistrySnapshot {
   routeStatus: TenantRuntimeRegistryRouteStatus;
   quarantineDenyGeneration: number;
   backend: {
-    provider: 'd1';
+    provider: 'd1' | 'postgres';
     resolver: 'control-plane';
   };
   placement: TenantRuntimeRegistryPlacementSnapshot;
@@ -130,10 +130,17 @@ export function hasPhysicalCorePiiDatabaseSeparation(
   stores: readonly TenantRuntimeRegistryStoreSnapshot[]
 ): boolean {
   const coreDatabaseIds = new Set<string>();
+  let expectedProvider: 'd1' | 'postgres' | undefined;
   for (const store of stores) {
-    if (store.provider !== 'd1' || typeof store.databaseId !== 'string' || !store.databaseId) {
+    if (
+      (store.provider !== 'd1' && store.provider !== 'postgres') ||
+      typeof store.databaseId !== 'string' ||
+      !store.databaseId
+    ) {
       return false;
     }
+    expectedProvider ??= store.provider;
+    if (store.provider !== expectedProvider) return false;
     if (store.dataRole === 'tenant_core/default' || store.dataRole === 'tenant_core/users') {
       coreDatabaseIds.add(store.databaseId);
     }
@@ -1162,6 +1169,7 @@ export async function publishTenantRuntimeRegistrySnapshot(
         : 'tenant_runtime_registry_snapshot_placement_mismatch'
     );
   }
+  const backendProvider: 'd1' | 'postgres' = stores[0]?.provider === 'postgres' ? 'postgres' : 'd1';
   const snapshot: TenantRuntimeRegistrySnapshot = {
     version: RUNTIME_REGISTRY_SNAPSHOT_VERSION,
     tenantId: options.tenantId,
@@ -1171,7 +1179,7 @@ export async function publishTenantRuntimeRegistrySnapshot(
     routeStatus: routeState.routeStatus,
     quarantineDenyGeneration: routeState.quarantineDenyGeneration,
     backend: {
-      provider: 'd1',
+      provider: backendProvider,
       resolver: 'control-plane',
     },
     placement: options.placement,
@@ -1290,7 +1298,7 @@ export async function publishTenantRuntimeRegistrySnapshot(
       snapshot_scope: 'tenant',
       deployment_target: deploymentTarget,
       runtime_generation: runtimeGeneration,
-      backend_provider: 'd1',
+      backend_provider: backendProvider,
       placement_policy: options.placement.isolationPolicy,
       placement_policy_generation: options.placement.policyGeneration,
       snapshot_version: RUNTIME_REGISTRY_SNAPSHOT_VERSION,

@@ -8,13 +8,16 @@ function keys(value, expected) {
     !value ||
     Object.getPrototypeOf(value) !== Object.prototype ||
     Object.keys(value).sort().join() !== [...expected].sort().join()
-  ) fail();
+  )
+    fail();
 }
 function origin(value) {
   try {
     const url = new URL(value);
     if (url.protocol !== 'https:' || url.origin !== value || url.username || url.password) fail();
-  } catch { fail(); }
+  } catch {
+    fail();
+  }
 }
 
 /** Public destination selection only; source client/origin authorization is checked during restore. */
@@ -28,7 +31,11 @@ export function normalizeSetupUi(components, ui, mode) {
   if (ui.login?.mode === 'external') {
     keys(ui.login, ['mode', 'baseUrl', 'clientId', 'paths']);
     origin(ui.login.baseUrl);
-    if (typeof ui.login.clientId !== 'string' || !/^[A-Za-z0-9_.:-]{1,128}$/u.test(ui.login.clientId)) fail();
+    if (
+      typeof ui.login.clientId !== 'string' ||
+      !/^[A-Za-z0-9_.:-]{1,128}$/u.test(ui.login.clientId)
+    )
+      fail();
     keys(ui.login.paths, ['login', 'reauth']);
     for (const value of Object.values(ui.login.paths)) {
       if (
@@ -37,7 +44,8 @@ export function normalizeSetupUi(components, ui, mode) {
         !/^\/[A-Za-z0-9_~./-]*$/u.test(value) ||
         value.includes('//') ||
         value.split('/').some((part) => part === '.' || part === '..')
-      ) fail();
+      )
+        fail();
     }
   } else {
     keys(ui.login, ['mode']);

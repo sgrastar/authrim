@@ -258,7 +258,7 @@ test('the database bootstrap template allows the administration profile setup pa
   // adminDatabaseStackParameters hands AdminDatabaseProfile: administration to this stack.
   assert.match(
     template,
-    /\n {2}AdminDatabaseProfile:\n {4}Type: String\n {4}Default: read_only\n {4}AllowedValues:\s+\[read_only, read_write, setup, settings, administration, directory, clients, users\]\n/u
+    /\n {2}AdminDatabaseProfile:\n {4}Type: String\n {4}Default: read_only\n {4}AllowedValues:\s+\[read_only, read_write, setup, settings, administration, directory, clients, users, tenants\]\n/u
   );
 });
 
@@ -308,7 +308,7 @@ test('the database bootstrap template wires the parameter, rule, condition and j
   );
   assert.match(
     template,
-    /AllowedValues:\s+\[read_only, read_write, setup, settings, administration, directory, clients, users\]\n/u
+    /AllowedValues:\s+\[read_only, read_write, setup, settings, administration, directory, clients, users, tenants\]\n/u
   );
   assert.match(
     template,

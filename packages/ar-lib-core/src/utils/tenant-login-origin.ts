@@ -35,6 +35,14 @@ export async function resolveTenantLoginUrl(env: Env, tenantId: string): Promise
       // Fall back to the tenant's host
     }
   }
+  const deploymentLoginOrigin = env.TENANT_INFO_ISSUER?.loginOriginOf?.(tenantId);
+  if (deploymentLoginOrigin) {
+    try {
+      return new URL(loginPath, deploymentLoginOrigin).toString();
+    } catch {
+      // Fall back to the canonical host resolution below
+    }
+  }
   const canonicalBaseUrl = await buildCanonicalTenantIssuerUrl(
     env,
     tenantId,

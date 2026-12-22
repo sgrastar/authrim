@@ -28,6 +28,10 @@ import { buildStage, hostRoles } from './edge-behaviours.mjs';
 /** The edge stack (deploy/public-host-edge.yaml): one CloudFront distribution per public host. */
 export const EDGE_STACK = 'edge';
 export const EDGE_TEMPLATE = 'public-host-edge.yaml';
+/** The wildcard tenant edge stack (deploy/tenant-host-edge.yaml): `*.${IssuerHost}` distribution. */
+export const TENANT_EDGE_STACK = 'tenantEdge';
+export const TENANT_EDGE_RECORD = 'tenant-edge';
+export const TENANT_EDGE_TEMPLATE = 'tenant-host-edge.yaml';
 /**
  * Every resource type of deploy/public-host-edge.yaml, sent as the change set's ResourceTypes
  * (CloudFormation then refuses any other type, an IAM one included).
@@ -37,6 +41,12 @@ export const EDGE_RESOURCE_TYPES = Object.freeze([
   'AWS::CloudFront::OriginAccessControl',
   'AWS::CloudFront::ResponseHeadersPolicy',
   'AWS::S3::BucketPolicy',
+]);
+export const TENANT_EDGE_RESOURCE_TYPES = Object.freeze([
+  'AWS::CloudFront::Distribution',
+  'AWS::CloudFront::Function',
+  'AWS::CloudFront::OriginAccessControl',
+  'AWS::CloudFront::ResponseHeadersPolicy',
 ]);
 /** The only tenant of a new environment. */
 export const GUIDED_TENANT_ID = 'default';
@@ -192,6 +202,7 @@ export function edgeStackParameters({
   workload,
   console: consoleOutputs,
   login,
+  tenantDistributionId,
 }) {
   const { layout, certificates } = oidc;
   const separateAdmin = layout.admin !== layout.issuer;
@@ -213,6 +224,22 @@ export function edgeStackParameters({
     LoginApiDomainName: separateLogin ? workload.login : '',
     LoginOriginDomainName: login.originDomainName,
     LoginStaticBucketName: login.bucketName,
+    LoginStaticBucketDomainName: login.bucketDomainName,
+    LoginOriginVerifySecretArn: loginUiConfig.secretArn,
+    LoginOriginVerifySecretVersionId: loginUiConfig.secretVersionId,
+    ...(tenantDistributionId ? { TenantDistributionId: tenantDistributionId } : {}),
+  };
+}
+
+export function tenantEdgeStackParameters({ oidc, consoleConfig, loginUiConfig, workload, login }) {
+  const { layout, certificates } = oidc;
+  return {
+    IssuerHost: layout.issuer,
+    IssuerCertificateArn: certificates.issuer.global,
+    TenantWildcardApiDomainName: workload.tenantWildcard,
+    OriginVerifySecretArn: consoleConfig.originVerifySecretArn,
+    OriginVerifySecretVersionId: consoleConfig.originVerifySecretVersionId,
+    LoginOriginDomainName: login.originDomainName,
     LoginStaticBucketDomainName: login.bucketDomainName,
     LoginOriginVerifySecretArn: loginUiConfig.secretArn,
     LoginOriginVerifySecretVersionId: loginUiConfig.secretVersionId,

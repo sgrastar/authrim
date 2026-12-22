@@ -1015,6 +1015,10 @@ export function getForwardedHost(
 		return event.url.host;
 	}
 
+	if (isNodeTarget() && behindEdgeEntry()) {
+		return event.url.host;
+	}
+
 	if (shouldUseRequestHostAsForwardedHost(platformEnv)) {
 		return event.url.host;
 	}

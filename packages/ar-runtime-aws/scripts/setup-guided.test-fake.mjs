@@ -36,6 +36,8 @@ export const DISTRIBUTION = 'd111111abcdef8.cloudfront.net';
 export const ADMIN_DISTRIBUTION = 'd222222abcdef8.cloudfront.net';
 /** The edge stack's distribution of a separate login host. */
 export const LOGIN_DISTRIBUTION = 'd333333abcdef8.cloudfront.net';
+/** The wildcard tenant edge stack's distribution (*.IssuerHost). */
+export const TENANT_DISTRIBUTION = 'd444444abcdef8.cloudfront.net';
 export const TOKEN_FAMILY_ID = 'TokenFamilyIdFixture00';
 export const VALIDATION = {
   name: `_a1b2c3.${HOST}`,
@@ -69,6 +71,7 @@ const CHECKED_KINDS = [
   'login-roles',
   'login',
   'edge',
+  'tenant-edge',
   'bootstrap-task',
 ];
 function checkTemplateParameters(input) {
@@ -181,11 +184,16 @@ export function createFakeAws(root, { bootstrap = 'role', zone = true } = {}) {
     workload: {
       LambdaFunctionArn: `arn:aws:lambda:${REGION}:${ACCOUNT}:function:idp`,
       RegionalDomainName: `d-abc123.execute-api.${REGION}.amazonaws.com`,
+      TenantWildcardRegionalDomainName: `d-tenant1.execute-api.${REGION}.amazonaws.com`,
       ApiId: 'abcdefghij',
     },
     edge: {
       IssuerDistributionId: 'E1234567890ABC',
       IssuerDistributionDomainName: DISTRIBUTION,
+    },
+    'tenant-edge': {
+      TenantDistributionId: 'E4234567890ABC',
+      TenantDistributionDomainName: TENANT_DISTRIBUTION,
     },
     'console-roles': {
       ConsoleCfnServiceRoleArn: `arn:aws:iam::${ACCOUNT}:role/authrim-dr/cfn/${NAME}-console-roles-cfn`,

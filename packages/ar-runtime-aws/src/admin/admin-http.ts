@@ -39,6 +39,11 @@ export interface AwsAdminHost {
    * the viewer address CloudFront adds. Absent: API Gateway's source IP, as before.
    */
   readonly ingress?: AwsAdminIngress;
+  /**
+   * True when the console host manages multiple tenants (`m6_tenants`): `X-Tenant-Id` may name any
+   * syntactically valid tenant identifier so tenant-scoped Admin Console views switch tenants.
+   */
+  readonly multiTenant?: boolean;
 }
 
 /** The CloudFront hop's shared secret (CloudFront origin custom header) and nothing else. */
@@ -138,6 +143,7 @@ const API_PROFILES = {
   m3_directory: 'm3_directory',
   m4_clients: 'm4_clients',
   m5_users: 'm5_users',
+  m6_tenants: 'm6_tenants',
 } as const;
 
 /** The in-process account directory's Env of a profile that writes users; none otherwise. */
@@ -271,18 +277,24 @@ export function indexAwsPlatformAdminHost(platform: AwsAdminHost): Map<string, A
   return new Map([[url.host, platform]]);
 }
 
+const ADMIN_TENANT_HEADER_SHAPE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u;
+
 /**
  * The same provenance checks as tenant requests: the gateway's host, no other Host header, and
- * no tenant other than this runtime's.
+ * no tenant other than this runtime's (unless multi-tenant console switching is enabled).
  */
 function hasAdminProvenance(raw: Request, tenant: AwsAdminHost): boolean {
   const url = new URL(raw.url);
   const host = raw.headers.get('host');
   const requestedTenant = raw.headers.get('x-tenant-id');
+  const tenantAllowed =
+    requestedTenant === null ||
+    requestedTenant === tenant.tenantId ||
+    (tenant.multiTenant === true && ADMIN_TENANT_HEADER_SHAPE.test(requestedTenant));
   return (
     url.origin === tenant.admin.config.origin &&
     (host === null || host.toLowerCase() === url.host.toLowerCase()) &&
-    (requestedTenant === null || requestedTenant === tenant.tenantId)
+    tenantAllowed
   );
 }
 

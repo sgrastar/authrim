@@ -147,7 +147,7 @@ export interface TenantRuntimeRegistrySnapshotRow {
   snapshot_scope: TenantRuntimeRegistrySnapshotScope;
   deployment_target: string;
   runtime_generation: number;
-  backend_provider: 'd1';
+  backend_provider: 'd1' | 'postgres';
   placement_policy: 'shared_pool' | 'tenant_exclusive';
   placement_policy_generation: number;
   snapshot_version: number;
@@ -165,7 +165,7 @@ export interface TenantRuntimeRegistrySnapshotInput {
   snapshot_scope?: TenantRuntimeRegistrySnapshotScope;
   deployment_target?: string;
   runtime_generation: number;
-  backend_provider: 'd1';
+  backend_provider: 'd1' | 'postgres';
   placement_policy: 'shared_pool' | 'tenant_exclusive';
   placement_policy_generation: number;
   snapshot_version?: number;

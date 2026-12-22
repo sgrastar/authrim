@@ -989,6 +989,43 @@ describe('loadAwsFreshEnvironment', () => {
       expect(task.dependencies.createTenantDatabase).not.toHaveBeenCalled();
       expect(task.dependencies.createKmsClient).not.toHaveBeenCalled();
       await loaded.close();
+
+      // Even under the default multi-tenant finalize profile (m6_tenants), the scheduled admin task
+      // (withoutTenant: true) composes admin.env() cleanly without opening KMS or tenant pools.
+      const tenantsTask = tenantHarness();
+      const m6Input = {
+        ...tenantsTask.input,
+        adminApi: {
+          ...tenantsTask.input.adminApi,
+          config: { profile: 'm6_tenants' as const, mode: 'read_write' as const, origin: ADMIN },
+          adminCoreWriterDatabaseUrl:
+            'postgresql://p_core_admin_writer:p@db.internal:5432/p_core?sslmode=verify-full',
+          adminLookupWriterDatabaseUrl:
+            'postgresql://p_lookup_admin_writer:p@db.internal:5432/p_lookup?sslmode=verify-full',
+          adminPiiWriterDatabaseUrl:
+            'postgresql://p_pii_admin_writer:p@db.internal:5432/p_pii?sslmode=verify-full',
+          tombstoneHmacKeyring: JSON.stringify({ current: 1, keys: { 1: 't'.repeat(32) } }),
+        },
+        control: {
+          connectionString:
+            'postgresql://p_control_runtime:p@db.internal:5432/p_control?sslmode=verify-full',
+        },
+        adminAuditLogStore: lookupSecrets.adminAuditLogStore,
+      };
+      const loadedM6Task = await loadAwsFreshEnvironment(m6Input, {
+        ...tenantsTask.dependencies,
+        withoutTenant: true,
+        assertAdminGrantsReady: async () => undefined,
+        assertCoreWriterGrantsReady: async () => undefined,
+        assertLookupWriterGrantsReady: async () => undefined,
+        assertPiiWriterGrantsReady: async () => undefined,
+      });
+      expect(loadedM6Task.tenant).toBeUndefined();
+      expect(() => loadedM6Task.platformAdmin.admin.env()).not.toThrow();
+      expect(tenantsTask.dependencies.createTenantDatabase).not.toHaveBeenCalled();
+      expect(tenantsTask.dependencies.createKmsClient).not.toHaveBeenCalled();
+      await loadedM6Task.close();
+
       const broken = tenantHarness({ seeded: false });
       await expect(loadAwsFreshEnvironment(broken.input, broken.dependencies)).rejects.toThrow(
         'aws_fresh_environment_load_failed'

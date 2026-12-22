@@ -13,9 +13,15 @@ import {
 } from './tenant-action-codes';
 
 const source = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf8');
-const maintenanceSources = readdirSync(new URL('./', import.meta.url))
-  .filter((file) => file.endsWith('.ts') && !file.includes('.test.'))
-  .map((file) => source(`./${file}`));
+const maintenanceSources = [
+  ...readdirSync(new URL('./', import.meta.url))
+    .filter((file) => file.endsWith('.ts') && !file.includes('.test.'))
+    .map((file) => source(`./${file}`)),
+  source('../tenant/tenant-seed-writes.ts'),
+  source('../tenant/passkey-login-flow-definition.ts'),
+  source('../keys/signing-key-seed.ts'),
+  source('../keys/core-batch-guard.ts'),
+];
 
 /** Codes named in the readiness's source: its literals, and the constants it imports. */
 function readinessSourceCodes(): Set<string> {

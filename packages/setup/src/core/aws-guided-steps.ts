@@ -9,6 +9,7 @@
  */
 
 export type AwsGuidedWrites =
+  | 'tenants'
   | 'users'
   | 'clients'
   | 'directory'
@@ -18,6 +19,7 @@ export type AwsGuidedWrites =
 export type AwsGuidedDatabase = 'postgresql' | 'aurora-postgresql';
 
 export const AWS_GUIDED_WRITES: readonly AwsGuidedWrites[] = [
+  'tenants',
   'users',
   'clients',
   'directory',
@@ -30,9 +32,9 @@ export const AWS_GUIDED_DATABASES: readonly AwsGuidedDatabase[] = [
   'aurora-postgresql',
 ];
 /** What `finalize` enables when nothing else was chosen (the CLI's default for `--writes`). */
-export const DEFAULT_GUIDED_WRITES: AwsGuidedWrites = 'users';
+export const DEFAULT_GUIDED_WRITES: AwsGuidedWrites = 'tenants';
 /** The write sets the web wizard offers a new environment (the CLI's `--writes` takes them all). */
-export const AWS_WEB_GUIDED_WRITES: readonly AwsGuidedWrites[] = ['clients', 'users'];
+export const AWS_WEB_GUIDED_WRITES: readonly AwsGuidedWrites[] = ['clients', 'users', 'tenants'];
 
 /**
  * The pinned default of the Lambda Web Adapter arm64 layer version the console runs on: the version
@@ -44,7 +46,7 @@ export const DEFAULT_WEB_ADAPTER_LAYER_VERSION = 30;
 // suffixes of this environment's own stack names, so a name ending in one would collide with
 // another environment's stacks.
 export const GUIDED_ENVIRONMENT_NAME =
-  /^(?!.*(?:-bootstrap|-bootstrap-aurora|-bootstrap-kms|-bootstrap-task|-access|-db|-workload|-console|-console-roles|-edge|-login|-login-roles)$)[a-z][a-z0-9-]{0,27}$/u;
+  /^(?!.*(?:-bootstrap|-bootstrap-aurora|-bootstrap-kms|-bootstrap-task|-access|-db|-workload|-console|-console-roles|-edge|-tenant-edge|-login|-login-roles)$)[a-z][a-z0-9-]{0,27}$/u;
 export const GUIDED_REGION = /^[a-z]{2}(?:-[a-z]+)+-\d$/u;
 export const GUIDED_HOST = /^(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/u;
 export const GUIDED_EMAIL = /^[^\s@]+@[^\s@]+$/u;
@@ -691,7 +693,9 @@ export const hostRecordRows = (
   host: string | readonly string[]
 ): GuidedRecord[] => {
   const hosts = typeof host === 'string' ? [host] : host;
-  return manualRecordRows(described).filter((row) => hosts.includes(row.name));
+  return manualRecordRows(described).filter((row) =>
+    hosts.some((item) => row.name === item || row.name === `*.${item}`)
+  );
 };
 
 // ---- the first administrator --------------------------------------------------------------------

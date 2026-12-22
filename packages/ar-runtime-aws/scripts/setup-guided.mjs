@@ -114,6 +114,8 @@ import {
   guidedHostLayout,
   hostDistribution,
   normalizeSetupOidc,
+  TENANT_EDGE_RECORD,
+  TENANT_EDGE_STACK,
 } from './setup-guided-hosts.mjs';
 import { loginUiBuildEnvironment } from './setup-login-ui-config.mjs';
 import {
@@ -444,6 +446,10 @@ async function describeDomain({ paths, config, record, dependencies, full }) {
     const roles = layout.hosts.find((item) => item.host === host.host)?.roles;
     if (!roles) fail('domain_not_prepared');
     const distribution = hostDistribution(layout, edge, host.host);
+    const tenantDistribution =
+      host.host === layout.issuer
+        ? consoleState?.stages?.[TENANT_EDGE_RECORD]?.outputs?.TenantDistributionDomainName
+        : undefined;
     const purpose =
       host === domain ? 'console-host' : host.host === layout.issuer ? 'issuer-host' : 'login-host';
     const zone = host.mode === 'route53' ? { hostedZoneId: host.hostedZoneId } : {};
@@ -457,10 +463,13 @@ async function describeDomain({ paths, config, record, dependencies, full }) {
         // route53: what the tool creates in the zone; manual: what the owner must create.
         records:
           host.mode === 'manual'
-            ? manualRecords(certificates, host.host, distribution, purpose)
+            ? manualRecords(certificates, host.host, distribution, purpose, tenantDistribution)
             : [
                 ...validationRecords(certificates),
                 ...(distribution ? aliasRecords(host.host, distribution, purpose) : []),
+                ...(tenantDistribution
+                  ? aliasRecords(`*.${host.host}`, tenantDistribution, 'tenant-wildcard')
+                  : []),
               ],
         ...(distribution ? { distribution } : { pending: 'distribution' }),
       });
@@ -627,7 +636,9 @@ const commands = {
       // `users`.
       const olderThanAdminTask =
         existing !== undefined && existing.stacks?.[ADMIN_TASK_ROLES_STACK] === undefined;
-      if (olderThanAdminTask && options.writes === 'users')
+      const olderThanTenantEdge =
+        existing !== undefined && existing.stacks?.[TENANT_EDGE_STACK] === undefined;
+      if (olderThanAdminTask && (options.writes === 'users' || options.writes === 'tenants'))
         throw new AwsSetupError(SETUP_USERS_REQUIRES_NEW_ENVIRONMENT);
       // The console package first, before any AWS write: its digests go into the config and so
       // into the plan. A configure re-run keeps the pinned copy while it still matches.
@@ -677,15 +688,16 @@ const commands = {
       });
       const secret = secrets.input;
       const saveRecord = () => writeGuidedFile(paths.guided, record);
+      const layout = guidedHostLayout(answers);
       const certificates = await prepareGuidedDomain({
         record,
         save: saveRecord,
         answers,
         accountId: derived.accountId,
         createAws: dependencies.createAws ?? createAwsSetupCli,
+        wildcard: layout.issuer === layout.admin,
         now: dependencies.now,
       });
-      const layout = guidedHostLayout(answers);
       const hostCertificates = await prepareGuidedHosts({
         record,
         save: saveRecord,
@@ -706,6 +718,7 @@ const commands = {
         { secret: secrets.loginUi, package: loginUiPackage }
       );
       if (olderThanAdminTask) delete config.stacks[ADMIN_TASK_ROLES_STACK];
+      if (olderThanTenantEdge) delete config.stacks[TENANT_EDGE_STACK];
       if (existing && !same(existing, config)) fail('config_changed');
       // Every check has passed. The choice is saved before the config: a configure stopped between
       // the two is run again (no config yet) and repeats the choice, instead of leaving a
@@ -941,8 +954,12 @@ const commands = {
         options.writes ??
         (saved ? phaseTwoWrites(saved) : (record.requestedWrites ?? DEFAULT_FINALIZE_WRITES));
       if (!FINALIZE_WRITES.includes(writes)) fail('arguments_invalid');
-      // Leaving `users` would remove the admin task and its schedule, which phase two never does.
-      if (saved && phaseTwoWrites(saved) === 'users' && writes !== 'users')
+      // Leaving `users` or `tenants` would narrow grants/admin task rights phase two never withdraws.
+      if (
+        saved &&
+        ['tenants', 'users'].includes(phaseTwoWrites(saved)) &&
+        FINALIZE_WRITES.indexOf(writes) > FINALIZE_WRITES.indexOf(phaseTwoWrites(saved))
+      )
         fail('writes_downgrade_unsupported');
       const session = operatorSession(config, options, dependencies);
       // Before phase two starts the job must agree: enrolled, no token pending (close-admin-setup
@@ -956,7 +973,12 @@ const commands = {
       const state = await readGuidedFile(paths.state);
       // `users` needs the schedule role phase one created; an environment configured before it
       // existed is refused here, before plan-2 or any AWS change (so it can still finish narrower).
-      if (writes === 'users' && state?.stages?.[ADMIN_TASK_ROLES_RECORD]?.status !== 'complete')
+      if (
+        (writes === 'users' || writes === 'tenants') &&
+        state?.stages?.[ADMIN_TASK_ROLES_RECORD]?.status !== 'complete'
+      )
+        throw new AwsSetupError(SETUP_USERS_REQUIRES_NEW_ENVIRONMENT);
+      if (writes === 'tenants' && plan?.config?.stacks?.[TENANT_EDGE_STACK] === undefined)
         throw new AwsSetupError(SETUP_USERS_REQUIRES_NEW_ENVIRONMENT);
       const planSha256 = digest(plan);
       const config2 = phaseTwoConfig(plan.config, writes);
@@ -987,11 +1009,17 @@ const commands = {
       // Should one ever differ, say so rather than leave a broken host.
       const consoleState = await readGuidedFile(paths.console);
       const edge = consoleState?.stages?.[EDGE_STACK];
-      if (edge) {
+      const tenantEdge = consoleState?.stages?.[TENANT_EDGE_RECORD];
+      if (edge || tenantEdge) {
         const updated = (await readGuidedFile(paths.state2)).stages.workload?.outputs;
         if (
-          edge.parameters?.IssuerApiDomainName !== updated?.RegionalDomainName ||
-          (edge.parameters?.AdminApiDomainName || undefined) !== updated?.AdminRegionalDomainName
+          (edge &&
+            (edge.parameters?.IssuerApiDomainName !== updated?.RegionalDomainName ||
+              (edge.parameters?.AdminApiDomainName || undefined) !==
+                updated?.AdminRegionalDomainName)) ||
+          (tenantEdge &&
+            tenantEdge.parameters?.TenantWildcardApiDomainName !==
+              updated?.TenantWildcardRegionalDomainName)
         )
           fail('console_dependency_changed');
       }

@@ -98,6 +98,10 @@ import {
   edgeStackParameters,
   hostDistribution,
   normalizeSetupOidc,
+  TENANT_EDGE_RECORD,
+  TENANT_EDGE_RESOURCE_TYPES,
+  TENANT_EDGE_STACK,
+  tenantEdgeStackParameters,
 } from './setup-guided-hosts.mjs';
 import { readGuidedFile, writeGuidedFile } from './setup-guided-layout.mjs';
 import {
@@ -858,6 +862,40 @@ async function runStage(stage, context) {
     const workload = phaseOne.stages.workload;
     const separateAdmin = oidc.layout.admin !== oidc.layout.issuer;
     const separateLogin = oidc.certificates.login !== undefined;
+    const bootstrapAws = await session.bootstrap();
+    let tenantDistributionId;
+    if (config.stacks[TENANT_EDGE_STACK] !== undefined) {
+      const tenantParameters = tenantEdgeStackParameters({
+        oidc,
+        consoleConfig,
+        loginUiConfig,
+        workload: {
+          tenantWildcard: output(workload, 'TenantWildcardRegionalDomainName'),
+        },
+        login: {
+          originDomainName: loginOrigin,
+          bucketDomainName: output(loginOutputs, 'StaticBucketDomainName'),
+        },
+      });
+      const tenantEdgeResult = await executeSetupStack({
+        aws: bootstrapAws,
+        state,
+        stage: TENANT_EDGE_RECORD,
+        save,
+        spec: config.stacks[TENANT_EDGE_STACK],
+        body: await pinnedTemplate(root, plan, TENANT_EDGE_STACK),
+        parameters: tenantParameters,
+        resourceTypes: [...TENANT_EDGE_RESOURCE_TYPES],
+      });
+      if (tenantEdgeResult.status !== 'complete') return tenantEdgeResult;
+      state.stages[TENANT_EDGE_RECORD] = {
+        ...state.stages[TENANT_EDGE_RECORD],
+        ...tenantEdgeResult,
+        status: 'complete',
+      };
+      await save();
+      tenantDistributionId = output(state.stages[TENANT_EDGE_RECORD], 'TenantDistributionId');
+    }
     const parameters = edgeStackParameters({
       oidc,
       consoleConfig,
@@ -877,22 +915,29 @@ async function runStage(stage, context) {
         bucketName: loginBucket,
         bucketDomainName: output(loginOutputs, 'StaticBucketDomainName'),
       },
+      ...(tenantDistributionId ? { tenantDistributionId } : {}),
     });
     // The bootstrap identity deploys it, as it does the console roles stack: no deployment role
     // may create CloudFront distributions or set the static bucket's policy. The change set
     // carries exactly the edge template's resource types.
-    return stack(EDGE_STACK, parameters, await session.bootstrap(), undefined, [
-      ...EDGE_RESOURCE_TYPES,
-    ]);
+    return stack(EDGE_STACK, parameters, bootstrapAws, undefined, [...EDGE_RESOURCE_TYPES]);
   }
   const distributionOf = (host) => {
     const value = hostDistribution(oidc.layout, state.stages.edge?.outputs, host);
     if (!/^d[a-z0-9]{1,32}\.cloudfront\.net$/u.test(value ?? '')) fail('console_output_invalid');
     return value;
   };
+  const tenantDistributionOf = (host) => {
+    if (host !== oidc.layout.issuer || config.stacks[TENANT_EDGE_STACK] === undefined)
+      return undefined;
+    const value = state.stages[TENANT_EDGE_RECORD]?.outputs?.TenantDistributionDomainName;
+    if (!/^d[a-z0-9]{1,32}\.cloudfront\.net$/u.test(value ?? '')) fail('console_output_invalid');
+    return value;
+  };
   // `key` names the host's slot in the stage's state; the console host's record sits at the
   // stage's top (its earlier shape).
   const pointHost = async (host, distribution, purpose, key) => {
+    const tenantDistribution = tenantDistributionOf(host.host);
     if (host.mode === 'route53') {
       const aws = (await transports(host)).regional;
       const listed = (records) =>
@@ -901,10 +946,16 @@ async function runStage(stage, context) {
       // The change sent by an earlier poll (or an interrupted run): only waited for, never re-sent.
       let change = slot()?.aliasChange;
       if (!change) {
+        const wanted = [
+          ...aliasRecords(host.host, distribution, purpose),
+          ...(tenantDistribution
+            ? aliasRecords(`*.${host.host}`, tenantDistribution, 'tenant-wildcard')
+            : []),
+        ];
         const records = await ensureZoneRecords(
           aws,
           host,
-          aliasRecords(host.host, distribution, purpose),
+          wanted,
           purpose === 'console-host' ? 'Authrim console host alias' : 'Authrim public host alias',
           async (id, states) => {
             const aliasChange = { id, records: listed(states) };

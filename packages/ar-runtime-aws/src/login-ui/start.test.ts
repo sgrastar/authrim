@@ -181,7 +181,11 @@ describe('login UI request gate', () => {
       'accept',
       'cookie',
       'x-authrim-edge-context',
+      'x-authrim-verified-host',
+      'x-authrim-verified-proto',
     ]);
+    expect(result.headers['x-authrim-verified-proto']).toBe('https');
+    expect(result.headers['x-authrim-verified-host']).toBe(HOST);
     expect(context(result)).toEqual({
       v: 1,
       originVerified: null,
@@ -204,6 +208,68 @@ describe('login UI request gate', () => {
     expect(
       context(ask('/login', trusted({ 'cloudfront-viewer-address': '2001:db8::1:443' }))).clientIp
     ).toBe('2001:db8::1');
+  });
+
+  it('accepts single-label tenant subdomains on wildcard ingress and rejects spoofed or reserved hosts', () => {
+    const multiGate = createLoginUiRequestGate({
+      originVerifySecret: VERIFY,
+      publicHost: HOST,
+      tenantBaseHost: 'id.example.test',
+      excludedHosts: ['console.id.example.test'],
+    });
+    const wildcardHeaders = (
+      tenantHost: string | undefined,
+      extra: IncomingHttpHeaders = {}
+    ): IncomingHttpHeaders => ({
+      'x-authrim-ui-origin-verify': VERIFY,
+      'x-authrim-public-host': '*.id.example.test',
+      ...(tenantHost !== undefined ? { 'x-authrim-tenant-host': tenantHost } : {}),
+      'cloudfront-viewer-address': '198.51.100.7:44321',
+      ...extra,
+    });
+    const ok = multiGate({
+      method: 'POST',
+      url: '/login',
+      headers: wildcardHeaders('acme.id.example.test', { origin: 'https://acme.id.example.test' }),
+    });
+    expect(context(ok)).toEqual({
+      v: 1,
+      originVerified: true,
+      clientIp: '198.51.100.7',
+      publicOrigin: 'https://acme.id.example.test',
+    });
+    if (ok.kind !== 'forward') throw new Error('not forwarded');
+    expect(ok.headers['x-authrim-verified-host']).toBe('acme.id.example.test');
+    expect(ok.headers['x-authrim-tenant-host']).toBeUndefined();
+
+    // Cross-tenant Origin on POST marks originVerified false.
+    const crossOrigin = multiGate({
+      method: 'POST',
+      url: '/login',
+      headers: wildcardHeaders('acme.id.example.test', { origin: ORIGIN }),
+    });
+    expect(context(crossOrigin).originVerified).toBe(false);
+
+    // Invalid, default, multi-level, excluded, or missing tenant hosts are refused with 403.
+    for (const bad of [
+      undefined,
+      '',
+      'id.example.test',
+      'default.id.example.test',
+      'sub.acme.id.example.test',
+      'console.id.example.test',
+      HOST,
+      'acme.evil.test',
+      '-bad.id.example.test',
+    ]) {
+      expect(
+        answer(multiGate({ method: 'GET', url: '/login', headers: wildcardHeaders(bad) })),
+        String(bad)
+      ).toEqual({
+        status: 403,
+        body: { error: 'untrusted_ingress' },
+      });
+    }
   });
 
   it('refuses an unusable configuration', () => {
@@ -318,6 +384,9 @@ describe('startLoginUi', () => {
       listen,
     });
     expect(seen.AUTHRIM_LOGIN_UI_PROXY_SECRET).toBe(PROXY);
+    expect(seen.ORIGIN).toBeUndefined();
+    expect(seen.PROTOCOL_HEADER).toBe('x-authrim-verified-proto');
+    expect(seen.HOST_HEADER).toBe('x-authrim-verified-host');
     expect(Object.values(env)).not.toContain(VERIFY);
     expect(listen).toHaveBeenCalledWith(expect.anything(), 8080);
   });

@@ -100,7 +100,7 @@ describe('guided AWS setup: shared steps', () => {
     expect(readGuidedProgress({ steps: { tenant: 'blocked' } })).toMatchObject({
       tenant: 'blocked',
     });
-    expect(resolveFinalizeWrites(progress())).toBe('users');
+    expect(resolveFinalizeWrites(progress())).toBe('tenants');
     expect(resolveFinalizeWrites(progress(), 'directory')).toBe('directory');
     expect(resolveFinalizeWrites(progress({ writes: 'none' }), 'settings')).toBe('none');
     // An environment finalized before the default changed keeps its write set.
@@ -521,7 +521,7 @@ describe('guided AWS setup: shared steps', () => {
     // The management features the console will have once setup finishes, in plain words.
     expect(table.rows).toContainEqual({
       label: 'awsWeb.summary.writes',
-      valueKey: 'awsGuided.final.writes.users',
+      valueKey: 'awsGuided.final.writes.tenants',
     });
     expect(table.rows).toContainEqual({
       label: 'awsWeb.summary.caDigest',

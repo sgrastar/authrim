@@ -176,6 +176,8 @@ export const awsGuidedEn = {
   'awsGuided.final.writes.none': 'none (read only)',
   'awsGuided.final.writes.users':
     'settings, administrators, tenant details, applications (add, edit, delete, issue a new secret), and users (add, edit, suspend, lock, activate, delete)',
+  'awsGuided.final.writes.tenants':
+    'settings, administrators, tenants (create, edit, switch), applications (add, edit, delete, issue a new secret), and users (add, edit, suspend, lock, activate, delete)',
   'awsGuided.final.enabledUnknown': 'Enabled now: sign in to the console with your passkey.',
   'awsGuided.final.writesIgnored':
     '--writes ({{requested}}) has no effect: this environment is already finalized with {{actual}}.',
@@ -706,6 +708,8 @@ export const awsGuidedJa: Record<AwsGuidedKey, string> = {
   'awsGuided.final.writes.none': 'なし（閲覧のみ）',
   'awsGuided.final.writes.users':
     '設定の変更、管理者の管理、テナント情報の編集、アプリケーションの追加・編集・削除とシークレットの再発行、ユーザーの追加・編集・停止・ロック・再開・削除',
+  'awsGuided.final.writes.tenants':
+    '設定の変更、管理者の管理、テナントの作成・編集・切り替え、アプリケーションの追加・編集・削除とシークレットの再発行、ユーザーの追加・編集・停止・ロック・再開・削除',
   'awsGuided.final.enabledUnknown':
     '使えるようになったこと: パスキーでコンソールにログインできます。',
   'awsGuided.final.writesIgnored':

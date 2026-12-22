@@ -37,10 +37,16 @@ Parameters:
     Default: ''
     AllowedPattern: '^$|^([a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z][a-z0-9-]*[a-z0-9]$'
     Description: A login host of its own (neither the issuer nor the admin host); empty grants no domain right.
+  IssuerHost:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^([a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z][a-z0-9-]*[a-z0-9]$'
+    Description: The issuer host whose wildcard tenant domain (*.IssuerHost) the workload manages; empty grants no domain right.
 
 Conditions:
   HasAdminHost: !Not [!Equals [!Ref AdminHost, '']]
   HasLoginHost: !Not [!Equals [!Ref LoginHost, '']]
+  HasIssuerHost: !Not [!Equals [!Ref IssuerHost, '']]
 
 Resources:
   AdminTaskScheduleRole:
@@ -163,6 +169,34 @@ Resources:
               - !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}::/domainnames/${LoginHost}'
               - !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}::/domainnames/${LoginHost}/*'
               - !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}::/tags/*%2Fdomainnames%2F${LoginHost}'
+
+  WorkloadTenantWildcardDomainPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Condition: HasIssuerHost
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Lets the workload service role keep the wildcard tenant custom domain (*.IssuerHost) and its API mapping.
+        must:
+          - The one wildcard tenant domain name, its children and its tags; creation stays under the bootstrap stack's tagged-domain right.
+    Properties:
+      ManagedPolicyName: !Sub '${AWS::StackName}-tenant-domain'
+      Path: /authrim-dr/cfn/
+      Description: The wildcard tenant API Gateway domain (*.IssuerHost) of the named workload only.
+      Roles:
+        - !Ref WorkloadCfnServiceRoleName
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: ManageOnlyWildcardTenantDomain
+            Effect: Allow
+            # prettier-ignore
+            Action:
+              [apigateway:GET, apigateway:POST, apigateway:PATCH, apigateway:PUT, apigateway:DELETE,
+               apigateway:AddCertificateToDomain, apigateway:RemoveCertificateFromDomain]
+            Resource:
+              - !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}::/domainnames/*.${IssuerHost}'
+              - !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}::/domainnames/*.${IssuerHost}/*'
+              - !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}::/tags/*%2Fdomainnames%2F*.${IssuerHost}'
 
 Outputs:
   AdminTaskScheduleRoleArn:

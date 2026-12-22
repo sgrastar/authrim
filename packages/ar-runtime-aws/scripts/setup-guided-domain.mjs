@@ -48,7 +48,13 @@ export const CERTIFICATES = ['regional', 'global'];
  * tags instead (a blind re-send would create a second one and lose track of the first).
  */
 export const CERTIFICATE_RESEND_WINDOW_MS = 45 * 60 * 1000;
-const plain = (value) => (typeof value === 'string' ? value.toLowerCase().replace(/\.$/u, '') : '');
+const plain = (value) =>
+  typeof value === 'string'
+    ? value
+        .toLowerCase()
+        .replace(/^\\052\./u, '*.')
+        .replace(/\.$/u, '')
+    : '';
 const CERTIFICATE_STATUSES = [
   'PENDING_VALIDATION',
   'ISSUED',
@@ -157,12 +163,16 @@ export async function prepareGuidedDomain({
   answers,
   accountId,
   createAws,
+  wildcard = false,
   now = Date.now,
 }) {
   const host = consoleHost(answers.consoleOrigin);
   if (record.domain && record.domain.host !== host) fail('domain_changed');
   if (!record.domain) {
-    record.domain = await lookupHostDomain({ host, answers, createAws });
+    record.domain = {
+      ...(await lookupHostDomain({ host, answers, createAws })),
+      ...(wildcard ? { wildcard: true } : {}),
+    };
     await save();
   }
   return prepareHostCertificates({
@@ -223,6 +233,7 @@ export async function prepareGuidedHosts({
         [key]: {
           ...(await lookupHostDomain({ host: item.host, answers, createAws })),
           kinds: item.certificates,
+          ...(key === 'issuer' ? { wildcard: true } : {}),
         },
       };
       await save();
@@ -311,6 +322,7 @@ async function prepareHostCertificates({
         try {
           response = await transports[which]('acm', 'request-certificate', {
             DomainName: host,
+            ...(domain.wildcard ? { SubjectAlternativeNames: [`*.${host}`] } : {}),
             ValidationMethod: 'DNS',
             IdempotencyToken: entry.requestToken,
             Tags: [
@@ -495,9 +507,26 @@ export async function zoneChangeInSync(aws, changeId) {
 }
 
 /** The manual mode's list: validation CNAMEs, then the host's record once the target exists. */
-export function manualRecords(certificates, host, distributionDomain, purpose = 'console-host') {
+export function manualRecords(
+  certificates,
+  host,
+  distributionDomain,
+  purpose = 'console-host',
+  tenantDistributionDomain = undefined
+) {
   return [
     ...validationRecords(certificates),
+    ...(tenantDistributionDomain
+      ? [
+          {
+            purpose: 'tenant-wildcard',
+            name: `*.${host}`,
+            type: 'CNAME',
+            value: plain(tenantDistributionDomain),
+            note: 'Wildcard subdomain record for dynamically created tenants (*.IssuerHost).',
+          },
+        ]
+      : []),
     ...(distributionDomain
       ? [
           {

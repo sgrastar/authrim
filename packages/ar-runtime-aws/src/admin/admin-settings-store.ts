@@ -39,6 +39,16 @@ const PART = '([A-Za-z0-9_-]{1,128})';
 const PLATFORM_KEY = new RegExp(`^settings:platform:${PART}$`, 'u');
 const TENANT_KEY = new RegExp(`^settings:tenant:${PART}:${PART}$`, 'u');
 const CLIENT_KEY = new RegExp(`^settings:client:${PART}:${PART}:${PART}$`, 'u');
+const EXTRA_CANONICAL_CATEGORIES = new Set<string>([
+  'email-settings',
+  'directory-connectors',
+  'audit-routing',
+  'audit-pii',
+]);
+
+function isKnownSettingsCategory(category: string): boolean {
+  return Object.hasOwn(ALL_CATEGORY_META, category) || EXTRA_CANONICAL_CATEGORIES.has(category);
+}
 
 /** The document a key names, or null when it names none (any other key). */
 function documentOf(key: string): { category: string; scope: SettingScope } | null {
@@ -53,7 +63,7 @@ function documentOf(key: string): { category: string; scope: SettingScope } | nu
       category: match[3] ?? '',
       scope: { type: 'client', tenantId: match[1] ?? '', id: match[2] ?? '' },
     };
-  if (!parsed || !Object.hasOwn(ALL_CATEGORY_META, parsed.category)) return null;
+  if (!parsed || !isKnownSettingsCategory(parsed.category)) return null;
   // Exactly the key the Settings API stores the document under, nothing that merely parses.
   return settingsStorageKey(parsed.category, parsed.scope) === key ? parsed : null;
 }

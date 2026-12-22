@@ -47,6 +47,7 @@
 
 	let tenants = $state<Tenant[]>([]);
 	let singleTenantMode = $state(false);
+	let supportedIsolationPolicies = $state<readonly TenantIsolationPolicy[] | undefined>(undefined);
 	let phase = $state<'loading' | 'ready' | 'forbidden' | 'failed'>('loading');
 	let query = $state('');
 	let sort = $state<SortState | null>({ key: 'name', direction: 'asc' });
@@ -57,6 +58,7 @@
 			const list = await client.list();
 			tenants = list.tenants;
 			singleTenantMode = list.singleTenantMode;
+			supportedIsolationPolicies = list.supportedIsolationPolicies;
 			phase = 'ready';
 		} catch (failure) {
 			phase = failure instanceof ApiError && failure.status === 403 ? 'forbidden' : 'failed';
@@ -122,7 +124,7 @@
 
 	function openCreate() {
 		name = id = code = description = '';
-		isolationPolicy = 'tenant_exclusive';
+		isolationPolicy = supportedIsolationPolicies?.[0] ?? 'tenant_exclusive';
 		advancedOpen = false;
 		error = nameError = idError = codeError = '';
 		formKey += 1;
@@ -263,6 +265,7 @@
 			bind:description
 			bind:isolationPolicy
 			bind:advancedOpen
+			{supportedIsolationPolicies}
 			{nameError}
 			{idError}
 			{codeError}

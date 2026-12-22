@@ -10,10 +10,12 @@ import type { Env } from '@authrim/ar-lib-core';
 import type { AccountLifecycleAuditStore } from '@authrim/ar-lib-core';
 import {
   AWS_ADMIN_TASK_BOUNDS_MS,
+  AWS_ADMIN_TASK_PRUNE_TENANT_CURSOR_KEY,
   AWS_ADMIN_TASK_SETTLEMENT_CURSOR_KEY,
   AWS_ADMIN_TASK_STATE_SWEEP_CODE_LIMIT,
   AWS_ADMIN_TASK_STATE_SWEEP_ROW_LIMIT,
   AWS_ADMIN_TASK_UNIT_KEY,
+  createAwsAdminTaskStages,
   isAwsAdminTaskEvent,
   runAwsAdminTaskTick,
   settleAccountLifecycleIntentsUntil,
@@ -1019,5 +1021,176 @@ describe('the state sweep', () => {
       error: 'authorization_code_sweep_failed',
     });
     expect(result.settlement.error).toBeUndefined();
+  });
+});
+
+describe('multi-tenant prune resilience', () => {
+  it('continues past a failing tenant so subsequent tenants are pruned without head-of-line blocking', async () => {
+    const visitedTenants: string[] = [];
+    const baseAdapter = {
+      getType: () => 'postgres' as const,
+      queryOne: vi.fn(),
+      execute: vi.fn(),
+      transaction: vi.fn(),
+      batch: vi.fn(),
+      isHealthy: vi.fn(),
+      close: vi.fn(),
+    };
+    const coreAdapter = {
+      ...baseAdapter,
+      query: vi.fn(async () => [{ id: 'alpha' }, { id: 'bravo' }, { id: 'charlie' }]),
+    };
+    const piiAdapterFor = (tenantId: string) => ({
+      ...baseAdapter,
+      query: vi.fn(async () => {
+        visitedTenants.push(tenantId);
+        if (tenantId === 'alpha') {
+          throw new Error('pii_tenant_alpha_corrupt_snapshot');
+        }
+        return [];
+      }),
+    });
+    const env = {
+      BASE_DOMAIN: 'id.example.test',
+      DB: coreAdapter,
+      ACCOUNT_STORES: {
+        byBindingRef: vi.fn(),
+        activeSources: vi.fn(async (tenantId: string) => [
+          {
+            dataRole: 'tenant_pii' as const,
+            residencyPartition: 'default',
+            shardId: 'pii-0',
+            bindingRef: 'DB_PII',
+            routeGeneration: 1,
+            store: piiAdapterFor(tenantId),
+          },
+        ]),
+        boundCoreSources: vi.fn(async () => []),
+        lookupForBucket: vi.fn(),
+      },
+    } as unknown as Env;
+    const state = memoryState();
+    const logger = log();
+    const stages = createAwsAdminTaskStages({
+      env,
+      tenantId: 'default',
+      state,
+      log: logger,
+    });
+    const run = await stages.prune({
+      deadlineMs: START + 30 * S,
+      clock: () => START,
+    });
+    expect(visitedTenants).toEqual(['alpha', 'bravo', 'charlie']);
+    expect(run).toEqual({ units: 0, failed: 1, more: true });
+    expect(state.values.get(AWS_ADMIN_TASK_PRUNE_TENANT_CURSOR_KEY)).toBeUndefined();
+  });
+});
+
+describe('provisioning saga deadline check after checkpoint write', () => {
+  it('yields before starting nextStep when checkpointSucceeded DB write crosses deadlineMs', async () => {
+    const { runTenantProvisioningSaga } = await import('../tenant-provisioning-orchestrator');
+    let pastDeadline = false;
+    const checkpoints: Array<Record<string, unknown>> = [];
+    const repository = {
+      checkpoint: vi.fn(async (_lease: unknown, input: Record<string, unknown>) => {
+        checkpoints.push(input);
+        // Simulate the checkpoint DB write itself crossing the 30s deadline after `yielding` was evaluated false.
+        if (input.step === 'tenant_seed' && input.nextStep === 'registry_publish') {
+          pastDeadline = true;
+        }
+      }),
+    };
+    const publishRegistry = vi.fn(async () => undefined);
+    const route = {
+      allocationId: 'alloc-1',
+      tenantId: 'delta',
+      state: 'reserved',
+      target: {
+        shardId: 'core-0',
+        dataRole: 'tenant_core/default',
+        residencyPolicyId: 'global-default',
+        residencyPartition: 'default',
+        routeGeneration: 1,
+        bindingRef: 'DB',
+        databaseId: 'postgres-core-default',
+        databaseName: 'core',
+        allocationScope: 'shared_pool',
+        ownerTenantId: null,
+        assignmentGeneration: 1,
+      },
+    };
+    await runTenantProvisioningSaga({
+      env: {} as Env,
+      repository: repository as never,
+      lease: {
+        ownerId: 'worker-1',
+        fencingToken: 1,
+        operation: {
+          operationId: 'op-1',
+          environmentId: 'env-test',
+          tenantId: 'delta',
+          tenantCode: 'delta',
+          tenantName: 'Delta',
+          tenantDescription: null,
+          operationKind: 'create',
+          sourceTenantId: null,
+          preparationPayload: null,
+          preparationResult: null,
+          seedSubstep: 5,
+          residencyPolicyId: 'global-default',
+          residencyPartition: 'default',
+          isolationPolicy: 'shared_pool',
+          requestHash: 'hash-1',
+          idempotencyKey: 'idem-1',
+          status: 'running',
+          currentStep: 'tenant_seed',
+          capacityOperationIds: {},
+          defaultRouteAllocation: route,
+          attemptCount: 1,
+          retryBudgetStartedAt: 1000,
+          nextAttemptAt: null,
+          lastErrorCode: null,
+          fencingToken: 1,
+          createdBy: 'admin-1',
+          createdAt: 1000,
+          startedAt: 1000,
+          completedAt: null,
+          updatedAt: 1000,
+          steps: [],
+        },
+      },
+      dependencies: {
+        validatePlatformDraft: vi.fn(async () => undefined),
+        seedTenant: vi.fn(async () => undefined),
+        publishRegistry,
+        smokeTenant: vi.fn(async () => undefined),
+        prepareTenant: vi.fn(async () => null),
+        activateLookup: vi.fn(async () => undefined),
+        activateTenant: vi.fn(),
+      },
+      now: () => 1035,
+      shouldYield: () => pastDeadline,
+    });
+
+    expect(publishRegistry).not.toHaveBeenCalled();
+    expect(checkpoints).toEqual([
+      {
+        step: 'tenant_seed',
+        nextStep: 'registry_publish',
+        stepStatus: 'succeeded',
+        operationStatus: 'running',
+        now: 1035,
+        seedSubstep: null,
+      },
+      {
+        step: 'registry_publish',
+        stepStatus: 'waiting_retry',
+        operationStatus: 'waiting_retry',
+        now: 1035,
+        nextAttemptAt: 1035,
+        errorCode: null,
+      },
+    ]);
   });
 });

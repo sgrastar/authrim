@@ -82,6 +82,7 @@ interface StoredResultJson {
   capacityOperationIds?: Record<string, unknown>;
   defaultRouteAllocation?: Record<string, unknown> | null;
   preparationResult?: Record<string, unknown> | null;
+  seedSubstep?: number | null;
 }
 
 export interface TenantProvisioningOperationView {
@@ -96,6 +97,7 @@ export interface TenantProvisioningOperationView {
   preparationPayload: Record<string, unknown> | null;
   serviceFlows?: Record<string, unknown> | null;
   preparationResult: Record<string, unknown> | null;
+  seedSubstep?: number;
   residencyPolicyId: string;
   residencyPartition: string;
   isolationPolicy: ControlTenantIsolationPolicy;
@@ -255,6 +257,11 @@ function operation(row: AdminProvisioningJobRow): TenantProvisioningOperationVie
       res.preparationResult,
       'tenant_provisioning_preparation_result_invalid'
     ),
+    ...(typeof res.seedSubstep === 'number' &&
+    Number.isSafeInteger(res.seedSubstep) &&
+    res.seedSubstep >= 0
+      ? { seedSubstep: res.seedSubstep }
+      : {}),
     residencyPolicyId: cfg.residencyPolicyId,
     residencyPartition: cfg.residencyPartition,
     isolationPolicy: cfg.isolationPolicy ?? 'tenant_exclusive',
@@ -441,6 +448,7 @@ export class TenantProvisioningOperationRepository {
       preparationResult?: Record<string, unknown>;
       capacityOperationIds?: Record<string, string>;
       defaultRouteAllocation?: Record<string, unknown>;
+      seedSubstep?: number | null;
     }
   ): Promise<void> {
     const completed = input.stepStatus === 'succeeded' ? input.now : null;
@@ -490,6 +498,7 @@ export class TenantProvisioningOperationRepository {
         ...(input.preparationResult !== undefined
           ? { preparationResult: input.preparationResult }
           : {}),
+        ...(input.seedSubstep !== undefined ? { seedSubstep: input.seedSubstep } : {}),
       };
 
       const updated = await tx.execute(

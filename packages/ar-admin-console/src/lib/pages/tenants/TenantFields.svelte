@@ -18,6 +18,7 @@
 		code: string;
 		description: string;
 		isolationPolicy: TenantIsolationPolicy;
+		supportedIsolationPolicies?: readonly TenantIsolationPolicy[];
 		nameError?: string;
 		idError?: string;
 		codeError?: string;
@@ -30,6 +31,7 @@
 		code = $bindable(),
 		description = $bindable(),
 		isolationPolicy = $bindable(),
+		supportedIsolationPolicies,
 		nameError = '',
 		idError = '',
 		codeError = '',
@@ -38,18 +40,23 @@
 
 	let idTouched = $state(false);
 
-	const isolationOptions = $derived([
+	const allIsolationOptions = $derived([
 		{
-			value: 'tenant_exclusive',
+			value: 'tenant_exclusive' as const,
 			label: t('tn.isolation.tenant_exclusive'),
 			description: t('tn.isolation.tenant_exclusive.desc')
 		},
 		{
-			value: 'shared_pool',
+			value: 'shared_pool' as const,
 			label: t('tn.isolation.shared_pool'),
 			description: t('tn.isolation.shared_pool.desc')
 		}
 	]);
+	const isolationOptions = $derived(
+		supportedIsolationPolicies && supportedIsolationPolicies.length > 0
+			? allIsolationOptions.filter((option) => supportedIsolationPolicies.includes(option.value))
+			: allIsolationOptions
+	);
 	let isolationValue = $derived<string>(isolationPolicy);
 </script>
 

@@ -67,7 +67,7 @@ import {
 } from './setup-database-engine.mjs';
 import { SIGNING_KEY_RECORD, SIGNING_KEY_STACK } from './setup-signing-key-store.mjs';
 import { CONSOLE_ROLES_STACK, CONSOLE_STACK } from './setup-console-config.mjs';
-import { EDGE_STACK } from './setup-guided-hosts.mjs';
+import { EDGE_STACK, TENANT_EDGE_RECORD, TENANT_EDGE_STACK } from './setup-guided-hosts.mjs';
 import { LOGIN_UI_ROLES_STACK, LOGIN_UI_STACK } from './setup-login-ui-config.mjs';
 
 const HASH = /^[a-f0-9]{64}$/u;
@@ -117,6 +117,7 @@ function stageTemplates(config) {
       [LOGIN_UI_ROLES_STACK]: ['login-ui-bind'],
       [LOGIN_UI_STACK]: ['login-ui'],
       [EDGE_STACK]: ['edge'],
+      [TENANT_EDGE_STACK]: [TENANT_EDGE_RECORD, 'edge'],
     },
   };
 }

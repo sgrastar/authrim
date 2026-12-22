@@ -211,6 +211,7 @@ describe('the Control rule (writes need the Control database)', () => {
       m3_directory: true,
       m4_clients: true,
       m5_users: true,
+      m6_tenants: true,
     });
     for (const profile of ['m0', 'm0_setup'] as const)
       expect(awsAdminApiComposesWrites({ ...valid, profile, mode: 'read_only' })).toBe(false);
@@ -270,6 +271,7 @@ describe('the Admin API Core writer URL', () => {
       m3_directory: true,
       m4_clients: true,
       m5_users: true,
+      m6_tenants: true,
     });
     const urls = {
       adminCoreDatabaseUrl: secrets.adminCoreDatabaseUrl,
@@ -320,6 +322,7 @@ describe('the Admin API Lookup writer URL', () => {
       m3_directory: false,
       m4_clients: true,
       m5_users: true,
+      m6_tenants: true,
     });
     expect(
       awsAdminLookupDatabaseUrl({ profile: 'm4_clients' }, { adminLookupWriterDatabaseUrl: WRITER })
@@ -388,6 +391,7 @@ describe('the Admin API PII writer URL', () => {
       m3_directory: false,
       m4_clients: false,
       m5_users: true,
+      m6_tenants: true,
     });
     expect(
       awsAdminPiiDatabaseUrl(
@@ -405,7 +409,7 @@ describe('the Admin API PII writer URL', () => {
       Object.keys(AWS_ADMIN_API_PROFILE_WRITES_PII) as Array<
         keyof typeof AWS_ADMIN_API_PROFILE_WRITES_PII
       >
-    ).filter((name) => name !== 'm5_users')) {
+    ).filter((name) => !AWS_ADMIN_API_PROFILE_WRITES_PII[name])) {
       expect(
         awsAdminPiiDatabaseUrl(
           { profile },

@@ -71,7 +71,7 @@ describe('grants of the profiles before users', () => {
   it('are byte-identical to what they were', () => {
     const now: Record<string, string> = {};
     for (const profile of ADMIN_DATABASE_PROFILES) {
-      if (profile === 'users') continue;
+      if (profile === 'users' || profile === 'tenants') continue;
       now[`admin.${profile}`] = sha(adminRuntimeGrantStatements('p_admin_runtime', profile));
       now[`core_writer.${profile}`] = sha(
         adminCoreWriterGrantStatements('p_core_admin_writer', profile)
@@ -100,8 +100,9 @@ describe('grants of the profiles before users', () => {
 });
 
 describe('the users profile of the maintenance grants', () => {
-  it('is the last Admin database profile and gives every writer its users level', () => {
-    expect(ADMIN_DATABASE_PROFILES.at(-1)).toBe('users');
+  it('places users and tenants as the final Admin database writer levels', () => {
+    expect(ADMIN_DATABASE_PROFILES.slice(-2)).toEqual(['users', 'tenants']);
+    expect(adminWriterLevelOf('tenants')).toBe('tenants');
     expect(adminWriterLevelOf('users')).toBe('users');
     expect(adminWriterLevelOf('clients')).toBe('clients');
     expect(adminWriterLevelOf('directory')).toBe('directory');
@@ -115,16 +116,24 @@ describe('the users profile of the maintenance grants', () => {
       expect(adminWriterLevelOf(profile)).toBeUndefined();
   });
 
-  it('grants each writer more than at clients, and the PII writer something only here', () => {
+  it('grants each writer more than at clients, and the PII writer only at users and tenants', () => {
     for (const statements of [adminCoreWriterGrantStatements, adminLookupWriterGrantStatements]) {
       const clients = statements('p_writer', 'clients');
       const users = statements('p_writer', 'users');
       expect(users.length).toBeGreaterThan(clients.length);
       expect(users.join('\n')).not.toMatch(/TRUNCATE|migration_metadata/u);
     }
+    expect(adminRuntimeGrantStatements('p_admin_runtime', 'tenants').length).toBeGreaterThan(
+      adminRuntimeGrantStatements('p_admin_runtime', 'users').length
+    );
+    expect(adminCoreWriterGrantStatements('p_writer', 'tenants').length).toBeGreaterThan(
+      adminCoreWriterGrantStatements('p_writer', 'users').length
+    );
     for (const profile of ADMIN_DATABASE_PROFILES) {
       const grants = adminPiiWriterGrantStatements('p_pii_admin_writer', profile);
-      expect(grants.some((sql) => /^GRANT (?!USAGE)/u.test(sql))).toBe(profile === 'users');
+      expect(grants.some((sql) => /^GRANT (?!USAGE)/u.test(sql))).toBe(
+        profile === 'users' || profile === 'tenants'
+      );
       expect(grants.join('\n')).not.toMatch(/TRUNCATE|migration_metadata/u);
     }
   });

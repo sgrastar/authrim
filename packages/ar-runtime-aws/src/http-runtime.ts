@@ -102,6 +102,15 @@ export interface AwsFreshIngressOptions {
   loginUiProxySecret: string;
   /** Readiness on the issuer host. Default: `defaultFreshReadiness`. */
   readiness?: AwsFreshReadiness;
+  /**
+   * Optional dynamic tenant resolver for `<tenant>.<IssuerHost>` requests in multi-tenant fresh
+   * environments. Returns `undefined` when no active tenant with that id exists (answered 404).
+   */
+  resolveDynamicTenant?: (
+    tenantId: string
+  ) => Promise<
+    (AwsTenantRuntime & { layout: AwsHostLayout; readiness?: AwsFreshReadiness }) | undefined
+  >;
 }
 
 function refuseFresh(error: string, status: number): Response {
@@ -252,6 +261,18 @@ async function tenantHandlerFor(
   return undefined;
 }
 
+const TENANT_SUBDOMAIN_SHAPE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u;
+const TENANT_SUBDOMAIN_ROLES: ReadonlySet<'issuer' | 'login'> = new Set(['issuer', 'login']);
+
+function extractTenantSubdomain(requestHost: string, issuerHost: string): string | undefined {
+  const lower = requestHost.toLowerCase();
+  const suffix = `.${issuerHost.toLowerCase()}`;
+  if (!lower.endsWith(suffix)) return undefined;
+  const label = lower.slice(0, lower.length - suffix.length);
+  if (!TENANT_SUBDOMAIN_SHAPE.test(label) || label === PLATFORM_TENANT_ID) return undefined;
+  return label;
+}
+
 /**
  * A fresh environment with its tenant, in this order: the CloudFront provenance check (before any
  * other header is read), the viewer address, the browser context (from the raw headers, before
@@ -264,6 +285,7 @@ function fetchFreshEnvironment(
   ingress: AwsFreshIngressOptions
 ): (raw: Request) => Promise<Response> {
   const hosts = buildAwsHostMap(ingress.layout);
+  const issuerHost = new URL(ingress.layout.issuerOrigin).host;
   const verify = platformAdmin.ingress;
   if (!verify) throw new Error('aws_tenant_inventory_invalid');
   const readiness = ingress.readiness ?? defaultFreshReadiness;
@@ -272,19 +294,44 @@ function fetchFreshEnvironment(
     const viewerIp = parseViewerAddress(raw.headers.get(VIEWER_ADDRESS_HEADER));
     if (!viewerIp) return refuseFresh('untrusted_ingress', 400);
     const url = new URL(raw.url);
-    const host = lookupAwsPublicHost(hosts, url.host);
     const hostHeader = raw.headers.get('host');
-    if (
-      !host ||
-      url.origin !== host.origin ||
-      (hostHeader !== null && hostHeader.toLowerCase() !== url.host)
-    ) {
+    if (hostHeader !== null && hostHeader.toLowerCase() !== url.host) {
+      return refuseFresh('not_found', 404);
+    }
+    let host = lookupAwsPublicHost(hosts, url.host);
+    let activeTenant: AwsTenantRuntime = tenant;
+    let activeLayout: AwsHostLayout = ingress.layout;
+    let activeReadiness: AwsFreshReadiness = readiness;
+    if (!host && ingress.resolveDynamicTenant) {
+      const subdomainTenantId = extractTenantSubdomain(url.host, issuerHost);
+      if (subdomainTenantId) {
+        let dynamicTenant:
+          | (AwsTenantRuntime & { layout: AwsHostLayout; readiness?: AwsFreshReadiness })
+          | undefined;
+        try {
+          dynamicTenant = await ingress.resolveDynamicTenant(subdomainTenantId);
+        } catch {
+          return refuseFresh('temporarily_unavailable', 503);
+        }
+        if (dynamicTenant) {
+          host = {
+            host: url.host.toLowerCase(),
+            origin: dynamicTenant.origin,
+            roles: TENANT_SUBDOMAIN_ROLES,
+          };
+          activeTenant = dynamicTenant;
+          activeLayout = dynamicTenant.layout;
+          activeReadiness = dynamicTenant.readiness ?? defaultFreshReadiness;
+        }
+      }
+    }
+    if (!host || url.origin !== host.origin) {
       return refuseFresh('not_found', 404);
     }
     const context = await resolveAwsBrowserContext({
       raw,
       host,
-      layout: ingress.layout,
+      layout: activeLayout,
       clientIp: viewerIp,
       captured: { origin: raw.headers.get('origin'), referer: raw.headers.get('referer') },
       loginUiProxySecret: ingress.loginUiProxySecret,
@@ -294,7 +341,7 @@ function fetchFreshEnvironment(
     if (route === 'not_found') return refuseFresh('not_found', 404);
     const isReadyRoute = url.pathname === '/health/ready';
     if (route === 'admin' || isReadyRoute) {
-      // The admin side checks the CloudFront hop and `X-Tenant-Id` (`default` only) itself, so
+      // The admin side checks the CloudFront hop and `X-Tenant-Id` itself, so
       // those headers stay on `admin` routes; non-admin readiness still drops `X-Tenant-Id`.
       const adminRequest = new Request(raw, {
         headers: stripIngressHeaders(
@@ -308,7 +355,12 @@ function fetchFreshEnvironment(
         if (raw.method !== 'GET') return refuseFresh('not_found', 404);
         return route === 'admin'
           ? fetchAwsAdminReadiness(adminRequest, platformAdmin)
-          : readiness({ request: adminRequest, host, tenant, platformAdmin });
+          : activeReadiness({
+              request: adminRequest,
+              host,
+              tenant: activeTenant,
+              platformAdmin,
+            });
       }
       return fetchAwsAdminRequest(adminRequest, platformAdmin, undefined);
     }
@@ -321,20 +373,20 @@ function fetchFreshEnvironment(
     if (!handler) return refuseFresh('not_found', 404);
     // The phase gate: before the tenant's readiness, rate limit, keys or data are touched. A
     // phase that cannot be read is not `enabled`.
-    if (tenant.phase && !(await isTenantEnabled(tenant.phase))) {
+    if (activeTenant.phase && !(await isTenantEnabled(activeTenant.phase))) {
       return Response.json(
         { error: 'temporarily_unavailable', error_description: TENANT_BOOTSTRAP_INCOMPLETE },
         { status: 503, headers: { 'Cache-Control': 'no-store' } }
       );
     }
     try {
-      await tenant.assertReady();
+      await activeTenant.assertReady();
     } catch {
       return refuseFresh('temporarily_unavailable', 503);
     }
-    const request = rebuildTenantRequest(raw, context, ingress.layout);
+    const request = rebuildTenantRequest(raw, context, activeLayout);
     const serve = handler;
-    return runTenantOperation(tenant.env, (env, execution) => serve(request, env, execution));
+    return runTenantOperation(activeTenant.env, (env, execution) => serve(request, env, execution));
   };
   return async (raw) => noStoreUnlessSuccessful(await answer(raw));
 }

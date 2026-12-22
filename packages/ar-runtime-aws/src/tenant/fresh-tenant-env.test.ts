@@ -124,7 +124,8 @@ describe('the tenant Env', () => {
 
   it('refuses inputs it cannot serve, by code only', () => {
     for (const overrides of [
-      { manifest: oidcManifest({ tenantId: 'other' as 'default' }) },
+      { manifest: oidcManifest({ tenantId: '-bad' as 'default' }) },
+      { manifest: oidcManifest({ tenantId: 'UPPER' as 'default' }) },
       { environmentName: 'bad name' },
       { flowHmacSecret: 'short' },
       { loginUiProxySecret: 'P'.repeat(42) },

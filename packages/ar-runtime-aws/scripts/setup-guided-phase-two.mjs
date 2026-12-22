@@ -38,6 +38,7 @@ const fail = (code) => {
   throw new AwsSetupError(`aws_setup_guided_${code}`);
 };
 export const FINALIZE_WRITES = [
+  'tenants',
   'users',
   'clients',
   'directory',
@@ -46,10 +47,11 @@ export const FINALIZE_WRITES = [
   'none',
 ];
 /**
- * What `finalize` enables when `--writes` is not given: `users` (full console management for a
- * new environment; narrower write sets remain available via `--writes`).
+ * What `finalize` enables when `--writes` is not given: `tenants` (full console management for a
+ * new environment, multi-tenant creation included; narrower write sets remain available via
+ * `--writes`).
  */
-export const DEFAULT_FINALIZE_WRITES = 'users';
+export const DEFAULT_FINALIZE_WRITES = 'tenants';
 /** The phase-two stages; everything else is carried over from phase one. */
 export const PHASE_TWO_STAGES = ['database', 'initialize', 'manifest', 'workload', 'complete'];
 const same = (left, right) => canonicalSetupJson(left) === canonicalSetupJson(right);

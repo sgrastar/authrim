@@ -12,6 +12,7 @@ const PROFILES = [
   'directory',
   'clients',
   'users',
+  'tenants',
 ];
 
 /** Absent keeps the Admin database family off; present selects the Admin runtime role's rights (default read_only). */

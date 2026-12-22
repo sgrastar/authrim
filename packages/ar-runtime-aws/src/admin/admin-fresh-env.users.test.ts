@@ -216,6 +216,7 @@ describe('the m5_users admin Env', () => {
       m3_directory: 'directory',
       m4_clients: 'clients',
       m5_users: 'users',
+      m6_tenants: 'tenants',
     });
   });
 });

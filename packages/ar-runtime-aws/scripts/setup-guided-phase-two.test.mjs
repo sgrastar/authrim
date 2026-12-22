@@ -79,6 +79,7 @@ const config = guidedConfiguration(
 
 test('phase two changes only the admin database profile and the Admin API', () => {
   for (const [writes, profile, adminApi] of [
+    ['tenants', 'tenants', { enabled: true, setupEnrolment: 'closed', writes: 'tenants' }],
     ['users', 'users', { enabled: true, setupEnrolment: 'closed', writes: 'users' }],
     ['clients', 'clients', { enabled: true, setupEnrolment: 'closed', writes: 'clients' }],
     ['directory', 'directory', { enabled: true, setupEnrolment: 'closed', writes: 'directory' }],
@@ -107,8 +108,9 @@ test('phase two changes only the admin database profile and the Admin API', () =
   });
 });
 
-test('finalize offers every write set and defaults to users', () => {
+test('finalize offers every write set and defaults to tenants', () => {
   assert.deepEqual(FINALIZE_WRITES, [
+    'tenants',
     'users',
     'clients',
     'directory',
@@ -116,7 +118,7 @@ test('finalize offers every write set and defaults to users', () => {
     'settings',
     'none',
   ]);
-  assert.equal(DEFAULT_FINALIZE_WRITES, 'users');
+  assert.equal(DEFAULT_FINALIZE_WRITES, 'tenants');
 });
 
 test('phase two with users deploys m5_users with the users grant profile, in a new environment only', () => {

@@ -76,6 +76,7 @@ export const ADMIN_DATABASE_PROFILES = [
   'directory',
   'clients',
   'users',
+  'tenants',
 ] as const;
 export type AdminDatabaseProfile = (typeof ADMIN_DATABASE_PROFILES)[number];
 /** The login role the Admin runtime connects as; its database owner stays a separate role. */
@@ -129,7 +130,10 @@ export function adminReaderGrantStatements(family: AdminReaderFamily, role: stri
  * `clients` or `users` at those profiles, none at any other (the roles then hold no table right).
  */
 export function adminWriterLevelOf(profile: AdminDatabaseProfile): AdminWriterLevel | undefined {
-  return profile === 'directory' || profile === 'clients' || profile === 'users'
+  return profile === 'directory' ||
+    profile === 'clients' ||
+    profile === 'users' ||
+    profile === 'tenants'
     ? profile
     : undefined;
 }
@@ -172,8 +176,8 @@ export function adminLookupWriterGrantStatements(
   return buildPostgresAdminDirectoryWriterGrantStatements(
     LOOKUP_RUNTIME_PERMISSION_MANIFEST,
     role,
-    profile === 'clients' || profile === 'users',
-    profile === 'users' ? 'users' : 'clients'
+    profile === 'clients' || profile === 'users' || profile === 'tenants',
+    profile === 'users' || profile === 'tenants' ? profile : 'clients'
   );
 }
 /**
@@ -191,8 +195,8 @@ export function adminPiiWriterGrantStatements(
   return buildPostgresAdminDirectoryWriterGrantStatements(
     PII_RUNTIME_PERMISSION_MANIFEST,
     role,
-    profile === 'users',
-    'users'
+    profile === 'users' || profile === 'tenants',
+    profile === 'tenants' ? 'tenants' : 'users'
   );
 }
 /** The fence's Control tables (control/control-rollout-tables.ts), re-exported for maintenance callers. */
@@ -639,7 +643,8 @@ export async function initializeMaintenanceDatabases(input: {
   if (
     (runtime?.profile === 'directory' ||
       runtime?.profile === 'clients' ||
-      runtime?.profile === 'users') &&
+      runtime?.profile === 'users' ||
+      runtime?.profile === 'tenants') &&
     writer === undefined
   )
     invalid();
@@ -657,7 +662,9 @@ export async function initializeMaintenanceDatabases(input: {
   if ((lookupWriter === undefined) !== (input.databases.lookup === undefined)) invalid();
   if (lookupWriter !== undefined && writer === undefined) invalid();
   if (
-    (runtime?.profile === 'clients' || runtime?.profile === 'users') &&
+    (runtime?.profile === 'clients' ||
+      runtime?.profile === 'users' ||
+      runtime?.profile === 'tenants') &&
     lookupWriter === undefined
   )
     invalid();
@@ -674,7 +681,8 @@ export async function initializeMaintenanceDatabases(input: {
   if (lookupWriter) identifier(lookupWriter.user);
   const piiWriter = input.adminPiiWriter;
   if (piiWriter !== undefined && lookupWriter === undefined) invalid();
-  if (runtime?.profile === 'users' && piiWriter === undefined) invalid();
+  if ((runtime?.profile === 'users' || runtime?.profile === 'tenants') && piiWriter === undefined)
+    invalid();
   if (
     piiWriter &&
     (piiWriter.user !== `${target('pii').name}_admin_writer` ||

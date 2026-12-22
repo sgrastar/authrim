@@ -15,7 +15,8 @@ export type AwsAdminApiProfileName =
   | 'm2_admin'
   | 'm3_directory'
   | 'm4_clients'
-  | 'm5_users';
+  | 'm5_users'
+  | 'm6_tenants';
 
 export declare const DEFAULT_AWS_ADMIN_API_PROFILE: AwsAdminApiProfileName;
 

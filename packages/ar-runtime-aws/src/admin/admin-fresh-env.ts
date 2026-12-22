@@ -72,9 +72,14 @@ import {
 import { createLocalControlReadPort } from '../control/local-control-port';
 import { createAwsSingleStoreAccountAllocation } from '../control/local-account-allocation';
 import {
+  createAwsSingleStoreTenantProvisioning,
+  type AwsLocalRuntimeRegistryKeys,
+} from '../control/local-tenant-provisioning';
+import {
   createAwsLiveLookupMembershipReader,
   createAwsRuntimeDataPorts,
   type AwsDataTenantInventory,
+  type AwsDynamicMultiTenantDataConfig,
 } from '../data-runtime';
 import { CONTROL_ROLLOUT_READER_TABLES } from '../control/control-rollout-tables';
 import type { RateLimitStore } from '../storage/state-ports';
@@ -93,7 +98,15 @@ import {
 } from './admin-account-stores';
 import { createAwsLookupHmacKeyProvider } from './admin-lookup-keys';
 import type { AwsAdminAuditLogStore } from './admin-audit-store';
+import { awsAdminAuditLogStoreEnv } from './admin-audit-store';
 import { createAwsAdminSettingsStore } from './admin-settings-store';
+import {
+  createAwsAdminTenantConfigStore,
+  createAwsTenantRuntimeProvisioner,
+  createInMemoryRuntimeRegistryKv,
+  tenantSubdomainOriginOf,
+} from './admin-tenant-provisioner';
+import type { KeyStateDataKeyPort } from '@authrim/ar-lib-core/services/tenant-portability/key-manager-state-envelope';
 import {
   composeAwsAdminEnv,
   createLazyAwsAdminRuntime,
@@ -154,6 +167,15 @@ export interface CreateAwsFreshAdminEnvInput {
   issuerOrigin?: string;
   /** The login UI's origin (`UI_URL`), where the environment has a sign-in side. */
   loginUiOrigin?: string;
+  /**
+   * Required under `m6_tenants`: seals KMS signing keys and sign-in secrets and writes the
+   * runtime bootstrap `enabled` phase for newly created tenants.
+   */
+  tenantProvisioning?: {
+    tokenFamilyId: string;
+    dataKeys: KeyStateDataKeyPort;
+    registryKeys?: AwsLocalRuntimeRegistryKeys;
+  };
 }
 
 /** An `https` origin and nothing else (no path, query, fragment or credentials). */
@@ -169,11 +191,48 @@ function httpsOriginOf(value: string): string {
   return url.origin;
 }
 
-function createPlatformTenantInfoIssuer(issuerOrigin: string): TenantInfoIssuerPort {
+function createPlatformTenantInfoIssuer(
+  issuerOrigin: string,
+  options: { multiTenant: boolean; loginUiOrigin?: string }
+): TenantInfoIssuerPort {
   return Object.freeze({
-    issuerOriginOf: (tenantId: string): string | undefined =>
-      tenantId === PLATFORM_TENANT_ID ? issuerOrigin : undefined,
+    issuerOriginOf: (tenantId: string): string | undefined => {
+      if (tenantId === PLATFORM_TENANT_ID) return issuerOrigin;
+      if (!options.multiTenant) return undefined;
+      return tenantSubdomainOriginOf(issuerOrigin, tenantId);
+    },
+    ...(options.multiTenant
+      ? {
+          loginOriginOf: (tenantId: string): string | undefined => {
+            if (tenantId === PLATFORM_TENANT_ID) {
+              return options.loginUiOrigin ?? issuerOrigin;
+            }
+            return tenantSubdomainOriginOf(issuerOrigin, tenantId);
+          },
+        }
+      : {}),
   });
+}
+
+function dynamicTenantDataConfig(
+  input: CreateAwsFreshAdminEnvInput,
+  core: DatabaseAdapter,
+  writesUsers: boolean
+): AwsDynamicMultiTenantDataConfig {
+  return {
+    metadataCoreDb: core,
+    accountCoreByBindingRef: { [AWS_ACCOUNT_CORE_STORE.bindingRef]: core },
+    accountPiiByBindingRef: { [AWS_ACCOUNT_PII_STORE.bindingRef]: input.databases.pii },
+    lookupReadKeys: input.lookupReadKeys,
+    ...(writesUsers && input.databases.lookup
+      ? {
+          lookupMembershipReader: createAwsLiveLookupMembershipReader({
+            lookup: input.databases.lookup,
+            core,
+          }),
+        }
+      : {}),
+  };
 }
 
 /**
@@ -220,6 +279,7 @@ export function createAwsFreshAdminEnv(input: CreateAwsFreshAdminEnvInput): Env 
       })
     : undefined;
   const writesUsers = AWS_ADMIN_API_PROFILE_WRITES_PII[input.config.profile];
+  const writesTenants = input.config.profile === 'm6_tenants';
   // The users composition and its inputs come together or not at all.
   if (
     writesUsers
@@ -231,6 +291,17 @@ export function createAwsFreshAdminEnv(input: CreateAwsFreshAdminEnvInput): Env 
       : input.databases.corePublication !== undefined || input.tombstoneHmacKeyring !== undefined
   )
     throw new Error(AWS_FRESH_ADMIN_USERS_COMPOSITION_INVALID);
+  if (
+    writesTenants
+      ? !input.issuerOrigin ||
+        !input.loginUiOrigin ||
+        !input.auditStore ||
+        !input.tenantProvisioning?.tokenFamilyId ||
+        !input.tenantProvisioning?.dataKeys
+      : input.tenantProvisioning !== undefined
+  ) {
+    throw new Error('aws_fresh_admin_tenants_composition_invalid');
+  }
   const users =
     writesUsers && input.databases.lookup
       ? ({
@@ -255,7 +326,9 @@ export function createAwsFreshAdminEnv(input: CreateAwsFreshAdminEnvInput): Env 
     LOGIN_UI_ENABLED: 'false',
     ENABLE_LOGIN_RUNTIME_FLOW: 'false',
     SETTINGS: createAwsAdminSettingsStore(input.databases.admin),
-    AUTHRIM_CONFIG: NO_KEYS,
+    AUTHRIM_CONFIG: writesTenants
+      ? createAwsAdminTenantConfigStore(input.databases.admin)
+      : NO_KEYS,
     AUTH_RUNTIME_PORTS: input.auth,
     AUDIT_RUNTIME_PORTS: input.audit,
   } satisfies Record<(typeof AWS_FRESH_ADMIN_BASE_KEYS)[number], unknown>;
@@ -267,32 +340,85 @@ export function createAwsFreshAdminEnv(input: CreateAwsFreshAdminEnvInput): Env 
           UI_URL: httpsOriginOf(input.loginUiOrigin),
           LOGIN_UI_EXECUTION_HOST_MODE: 'dedicated' as const,
         };
+  const verifiedIssuerOrigin =
+    input.issuerOrigin === undefined ? undefined : httpsOriginOf(input.issuerOrigin);
+  const verifiedLoginOrigin =
+    input.loginUiOrigin === undefined ? undefined : httpsOriginOf(input.loginUiOrigin);
   const issuer =
-    input.issuerOrigin === undefined
+    verifiedIssuerOrigin === undefined
       ? {}
       : {
-          TENANT_INFO_ISSUER: createPlatformTenantInfoIssuer(httpsOriginOf(input.issuerOrigin)),
+          TENANT_INFO_ISSUER: createPlatformTenantInfoIssuer(verifiedIssuerOrigin, {
+            multiTenant: writesTenants,
+            ...(verifiedLoginOrigin ? { loginUiOrigin: verifiedLoginOrigin } : {}),
+          }),
         };
+  const tenantProvisioningControl = writesTenants
+    ? createAwsSingleStoreTenantProvisioning({
+        environmentId: input.environmentName,
+        secret: input.loggingCursorHmacSecret,
+        adminDb: input.databases.admin,
+        ...(input.tenantProvisioning?.registryKeys
+          ? { registryKeys: input.tenantProvisioning.registryKeys }
+          : {}),
+      })
+    : undefined;
+  const tenantsEnv =
+    writesTenants &&
+    verifiedIssuerOrigin &&
+    input.auditStore &&
+    input.tenantProvisioning &&
+    tenantProvisioningControl
+      ? {
+          BASE_DOMAIN: new URL(verifiedIssuerOrigin).host,
+          NAKED_DOMAIN_AS_ISSUER: 'true',
+          PRIMARY_TENANT_ID: PLATFORM_TENANT_ID,
+          [AWS_ACCOUNT_CORE_STORE.bindingRef]: input.databases.core,
+          [AWS_ACCOUNT_PII_STORE.bindingRef]: input.databases.pii,
+          TENANT_RUNTIME_REGISTRY: createInMemoryRuntimeRegistryKv(input.databases.admin),
+          TENANT_RUNTIME_REGISTRY_VERIFYING_PUBLIC_JWK:
+            tenantProvisioningControl.verifyingPublicJwkJson,
+          TENANT_RUNTIME_PROVISIONER: createAwsTenantRuntimeProvisioner({
+            issuerHost: new URL(verifiedIssuerOrigin).host,
+            tokenFamilyId: input.tenantProvisioning.tokenFamilyId,
+            dataKeys: input.tenantProvisioning.dataKeys,
+            adminAuditLogEnv: awsAdminAuditLogStoreEnv(input.auditStore),
+            reservedHosts: new Set(
+              [input.config.origin, verifiedIssuerOrigin, verifiedLoginOrigin]
+                .filter((origin): origin is string => typeof origin === 'string' && origin !== '')
+                .map((origin) => new URL(origin).hostname.toLowerCase())
+            ),
+          }),
+        }
+      : {};
   return composeAwsAdminEnv(
-    { ...base, ...login, ...issuer },
+    { ...base, ...login, ...issuer, ...tenantsEnv },
     {
       tenantId: PLATFORM_TENANT_ID,
       config: input.config,
       databases: input.databases,
-      dataPorts: createAwsRuntimeDataPorts([
-        platformInventory(input, input.databases.core, writesUsers),
-      ]),
+      dataPorts: createAwsRuntimeDataPorts(
+        [platformInventory(input, input.databases.core, writesUsers)],
+        writesTenants
+          ? {
+              dynamicTenants: dynamicTenantDataConfig(input, input.databases.core, writesUsers),
+            }
+          : {}
+      ),
       state: input.state,
       loggingCursorHmacSecret: input.loggingCursorHmacSecret,
       audit: input.audit,
-      // Under `m5_users` Control also allocates account routes (stateless: the creation operation's
-      // saved publication is the durable record).
+      // Under `m5_users` / `m6_tenants` Control also allocates account routes (stateless: the
+      // creation operation's saved publication is the durable record).
       ...(control
         ? {
             control: writesUsers
               ? {
                   ...control,
-                  ...createAwsSingleStoreAccountAllocation({ tenantId: PLATFORM_TENANT_ID }),
+                  ...createAwsSingleStoreAccountAllocation({
+                    tenantId: writesTenants ? '*' : PLATFORM_TENANT_ID,
+                  }),
+                  ...(tenantProvisioningControl ? tenantProvisioningControl.control : {}),
                 }
               : control,
           }
@@ -315,12 +441,14 @@ export function createAwsFreshAccountDirectoryEnv(
   const { corePublication, lookup, pii } = input.databases;
   if (!AWS_ADMIN_API_PROFILE_WRITES_PII[input.config.profile] || !corePublication || !lookup)
     throw new Error(AWS_FRESH_ADMIN_USERS_COMPOSITION_INVALID);
+  const writesTenants = input.config.profile === 'm6_tenants';
   return {
     ...env,
     DB: corePublication,
-    RUNTIME_DATA_PORTS: createAwsRuntimeDataPorts([
-      platformInventory(input, corePublication, true),
-    ]),
+    RUNTIME_DATA_PORTS: createAwsRuntimeDataPorts(
+      [platformInventory(input, corePublication, true)],
+      writesTenants ? { dynamicTenants: dynamicTenantDataConfig(input, corePublication, true) } : {}
+    ),
     ACCOUNT_STORES: createAwsSingleStoreAccountResolver({ core: corePublication, pii, lookup }),
   } as unknown as Env;
 }
@@ -371,6 +499,7 @@ export const AWS_FRESH_ADMIN_WRITING_GRANT_PROFILES = {
   m3_directory: 'directory',
   m4_clients: 'clients',
   m5_users: 'users',
+  m6_tenants: 'tenants',
 } as const satisfies Partial<Record<AwsAdminApiConfig['profile'], RuntimeDatabaseProfile>>;
 /** The grant profile of `m1_settings`, the default of assertAwsFreshAdminGrantsReady. */
 export const AWS_FRESH_ADMIN_WRITING_GRANT_PROFILE =
@@ -512,6 +641,7 @@ export const AWS_FRESH_ADMIN_WRITER_LEVELS = {
   m3_directory: 'directory',
   m4_clients: 'clients',
   m5_users: 'users',
+  m6_tenants: 'tenants',
 } as const satisfies Partial<Record<AwsAdminApiConfig['profile'], AdminWriterLevel>>;
 
 /** The writer level of a route profile that writes the Core database; any other throws. */
@@ -561,10 +691,13 @@ export async function assertAwsFreshLookupWriterGrantsReady(
  * exactly its grant set: SELECT as the PII reader has, and the PII writes of creating and deleting
  * a user (assertAwsFreshAdminWriterGrantsReady).
  */
-export async function assertAwsFreshPiiWriterGrantsReady(pii: DatabaseAdapter): Promise<void> {
+export async function assertAwsFreshPiiWriterGrantsReady(
+  pii: DatabaseAdapter,
+  level: Exclude<AdminWriterLevel, 'directory' | 'clients'> = 'users'
+): Promise<void> {
   await assertAwsFreshAdminWriterGrantsReady(pii, {
     manifest: PII_RUNTIME_PERMISSION_MANIFEST,
-    level: 'users',
+    level,
     notReady: AWS_FRESH_ADMIN_PII_WRITER_GRANTS_NOT_READY,
   });
 }
@@ -753,6 +886,8 @@ export interface CreateAwsFreshAdminRuntimeInput {
   issuerOrigin?: string;
   /** The login UI's origin (the manifest's `oidc` block), where the environment has one. */
   loginUiOrigin?: string;
+  /** Required under `m6_tenants`: KMS data keys and token family id for new tenant provisioning. */
+  tenantProvisioning?: CreateAwsFreshAdminEnvInput['tenantProvisioning'];
   /** The state database's AWS runtime schema check (assertAwsRuntimeSchemaReady). */
   assertStateReady(this: void): Promise<void>;
   /** Test seam; production uses the bounded int8-as-number adapter. */
@@ -874,6 +1009,9 @@ export function createAwsFreshAdminRuntime(
       ...(input.adminAuditLogStore ? { auditStore: input.adminAuditLogStore } : {}),
       ...(input.issuerOrigin !== undefined ? { issuerOrigin: input.issuerOrigin } : {}),
       ...(input.loginUiOrigin !== undefined ? { loginUiOrigin: input.loginUiOrigin } : {}),
+      ...(input.config.profile === 'm6_tenants' && input.tenantProvisioning
+        ? { tenantProvisioning: input.tenantProvisioning }
+        : {}),
       // Given to the profile that writes users only (its composition refuses it otherwise).
       ...(AWS_ADMIN_API_PROFILE_WRITES_PII[config.profile] && input.tombstoneHmacKeyring
         ? { tombstoneHmacKeyring: input.tombstoneHmacKeyring }

@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
-	import { ApiError } from '#lib/api/api-error.js';
+	import { ApiError, isUnexposedRouteError } from '#lib/api/api-error.js';
 	import {
 		HOSTNAME_MAX,
 		hostnameValid,
@@ -43,7 +43,7 @@
 
 	let domains = $state<TenantDomain[]>([]);
 	let cloudflareConfigured = $state(false);
-	let phase = $state<'loading' | 'ready' | 'forbidden' | 'failed'>('loading');
+	let phase = $state<'loading' | 'ready' | 'forbidden' | 'unavailable' | 'failed'>('loading');
 	let busy = $state(false);
 
 	async function load(quiet = false) {
@@ -58,7 +58,12 @@
 				toast.error(t('tn.dom.loadFailed'));
 				return;
 			}
-			phase = failure instanceof ApiError && failure.status === 403 ? 'forbidden' : 'failed';
+			phase =
+				failure instanceof ApiError && failure.status === 403
+					? 'forbidden'
+					: isUnexposedRouteError(failure)
+						? 'unavailable'
+						: 'failed';
 		}
 	}
 
@@ -283,116 +288,118 @@
 	{/if}
 {/snippet}
 
-<Card title={t('tn.dom.title')} description={t('tn.dom.desc')} flush>
-	{#snippet actions()}
-		{#if canEdit && phase === 'ready'}
-			<Button size="sm" icon="plus" disabled={busy} onclick={openAdd}>{t('tn.dom.add')}</Button>
-		{/if}
-	{/snippet}
-	{#if phase === 'loading'}
-		<LoadingState label={t('common.loading')} />
-	{:else if phase === 'forbidden'}
-		<EmptyState icon="lock" title={t('tn.dom.noAccess')} />
-	{:else if phase === 'failed'}
-		<EmptyState icon="warningCircle" title={t('tn.dom.loadFailed')}>
-			{#snippet action()}
-				<Button size="sm" onclick={() => load()}>{t('common.retry')}</Button>
-			{/snippet}
-		</EmptyState>
-	{:else}
-		<DataTable
-			caption={t('tn.dom.title')}
-			{columns}
-			rows={domains}
-			rowKey={(row) => row.id}
-			{cell}
-			dense
-		>
-			{#snippet empty()}
-				<EmptyState icon="globe" title={t('tn.dom.empty')} description={t('tn.dom.emptyBody')} />
-			{/snippet}
-		</DataTable>
+{#if phase !== 'unavailable'}
+	<Card title={t('tn.dom.title')} description={t('tn.dom.desc')} flush>
+		{#snippet actions()}
+			{#if canEdit && phase === 'ready'}
+				<Button size="sm" icon="plus" disabled={busy} onclick={openAdd}>{t('tn.dom.add')}</Button>
+			{/if}
+		{/snippet}
+		{#if phase === 'loading'}
+			<LoadingState label={t('common.loading')} />
+		{:else if phase === 'forbidden'}
+			<EmptyState icon="lock" title={t('tn.dom.noAccess')} />
+		{:else if phase === 'failed'}
+			<EmptyState icon="warningCircle" title={t('tn.dom.loadFailed')}>
+				{#snippet action()}
+					<Button size="sm" onclick={() => load()}>{t('common.retry')}</Button>
+				{/snippet}
+			</EmptyState>
+		{:else}
+			<DataTable
+				caption={t('tn.dom.title')}
+				{columns}
+				rows={domains}
+				rowKey={(row) => row.id}
+				{cell}
+				dense
+			>
+				{#snippet empty()}
+					<EmptyState icon="globe" title={t('tn.dom.empty')} description={t('tn.dom.emptyBody')} />
+				{/snippet}
+			</DataTable>
 
-		{#if waiting.length > 0 || failed.length > 0}
-			<div class="waiting">
-				{#if failed.length > 0}
-					<Callout tone="warning">
-						{t('tn.dom.failedNote', {
-							hostnames: failed.map((domain) => domain.hostname).join(', ')
-						})}
-					</Callout>
-				{/if}
-				{#if !cloudflareConfigured && waiting.some((domain) => !domain.managedByCloudflare)}
-					<Callout tone="info">{t('tn.dom.manualNote')}</Callout>
-				{/if}
-				{#each waiting as domain (domain.id)}
-					{#if domain.validationRecords.length > 0}
-						<Disclosure
-							title={t('tn.dom.records.title', { hostname: domain.hostname })}
-							description={t('tn.dom.records.desc')}
-							boxed
-						>
-							<ul class="records">
-								{#each domain.validationRecords as entry, index (index)}
-									{@const labels = recordLabels(entry.type)}
-									<li class="record">
-										<span class="record__kind">{recordKind(entry.kind)} · {entry.type}</span>
-										<span class="record__how">{labels.how}</span>
-										<span class="record__label">{labels.name}</span>
-										<span class="record__value">
-											<code>{entry.name}</code>
-											<CopyButton text={entry.name} label={labels.name} variant="icon" />
-										</span>
-										<span class="record__label">{labels.value}</span>
-										<span class="record__value">
-											<code>{entry.value}</code>
-											<CopyButton text={entry.value} label={labels.value} variant="icon" />
-										</span>
-									</li>
-								{/each}
-							</ul>
-						</Disclosure>
+			{#if waiting.length > 0 || failed.length > 0}
+				<div class="waiting">
+					{#if failed.length > 0}
+						<Callout tone="warning">
+							{t('tn.dom.failedNote', {
+								hostnames: failed.map((domain) => domain.hostname).join(', ')
+							})}
+						</Callout>
 					{/if}
-				{/each}
-			</div>
+					{#if !cloudflareConfigured && waiting.some((domain) => !domain.managedByCloudflare)}
+						<Callout tone="info">{t('tn.dom.manualNote')}</Callout>
+					{/if}
+					{#each waiting as domain (domain.id)}
+						{#if domain.validationRecords.length > 0}
+							<Disclosure
+								title={t('tn.dom.records.title', { hostname: domain.hostname })}
+								description={t('tn.dom.records.desc')}
+								boxed
+							>
+								<ul class="records">
+									{#each domain.validationRecords as entry, index (index)}
+										{@const labels = recordLabels(entry.type)}
+										<li class="record">
+											<span class="record__kind">{recordKind(entry.kind)} · {entry.type}</span>
+											<span class="record__how">{labels.how}</span>
+											<span class="record__label">{labels.name}</span>
+											<span class="record__value">
+												<code>{entry.name}</code>
+												<CopyButton text={entry.name} label={labels.name} variant="icon" />
+											</span>
+											<span class="record__label">{labels.value}</span>
+											<span class="record__value">
+												<code>{entry.value}</code>
+												<CopyButton text={entry.value} label={labels.value} variant="icon" />
+											</span>
+										</li>
+									{/each}
+								</ul>
+							</Disclosure>
+						{/if}
+					{/each}
+				</div>
+			{/if}
 		{/if}
-	{/if}
-</Card>
+	</Card>
 
-<FormDialog
-	open={adding}
-	title={t('tn.dom.add.title')}
-	description={t(cloudflareConfigured ? 'tn.dom.add.descCloudflare' : 'tn.dom.add.descManual')}
-	submitLabel={t('tn.dom.add.submit')}
-	{busy}
-	error={addError}
-	onsubmit={add}
-	oncancel={() => (adding = false)}
->
-	<TextField
-		label={t('tn.dom.f.hostname')}
-		required
-		maxlength={HOSTNAME_MAX}
-		placeholder="login.example.com"
-		hint={t('tn.dom.f.hostnameHint')}
-		error={hostnameError}
-		bind:value={hostname}
+	<FormDialog
+		open={adding}
+		title={t('tn.dom.add.title')}
+		description={t(cloudflareConfigured ? 'tn.dom.add.descCloudflare' : 'tn.dom.add.descManual')}
+		submitLabel={t('tn.dom.add.submit')}
+		{busy}
+		error={addError}
+		onsubmit={add}
+		oncancel={() => (adding = false)}
+	>
+		<TextField
+			label={t('tn.dom.f.hostname')}
+			required
+			maxlength={HOSTNAME_MAX}
+			placeholder="login.example.com"
+			hint={t('tn.dom.f.hostnameHint')}
+			error={hostnameError}
+			bind:value={hostname}
+		/>
+		<Checkbox bind:checked={makePrimary} description={t('tn.dom.f.primaryHint')}>
+			{t('tn.dom.f.primary')}
+		</Checkbox>
+	</FormDialog>
+
+	<ConfirmDialog
+		open={confirming !== null}
+		title={confirmText?.title ?? ''}
+		body={confirmText?.body ?? ''}
+		confirmLabel={confirmText?.label ?? ''}
+		tone={confirmText?.tone ?? 'default'}
+		{busy}
+		onconfirm={confirmPending}
+		oncancel={() => (confirming = null)}
 	/>
-	<Checkbox bind:checked={makePrimary} description={t('tn.dom.f.primaryHint')}>
-		{t('tn.dom.f.primary')}
-	</Checkbox>
-</FormDialog>
-
-<ConfirmDialog
-	open={confirming !== null}
-	title={confirmText?.title ?? ''}
-	body={confirmText?.body ?? ''}
-	confirmLabel={confirmText?.label ?? ''}
-	tone={confirmText?.tone ?? 'default'}
-	{busy}
-	onconfirm={confirmPending}
-	oncancel={() => (confirming = null)}
-/>
+{/if}
 
 <style>
 	.host {

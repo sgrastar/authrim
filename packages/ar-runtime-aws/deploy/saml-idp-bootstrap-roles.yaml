@@ -232,15 +232,15 @@ Resources:
                 StringEquals:
                   kms:ViaService: !Sub 's3.${AWS::Region}.${AWS::URLSuffix}'
             - !Ref 'AWS::NoValue'
-          # The serving function opens the sealed signing-key state (RuntimeKmsPolicy, same context).
+          # The serving function opens and (under m6_tenants) seals signing-key state (RuntimeKmsPolicy).
           - !If
             - HasDbBootstrapSigningKey
             - Sid: BoundSigningKeyStateDecrypt
               Effect: Allow
-              Action: kms:Decrypt
+              Action: [kms:Decrypt, kms:GenerateDataKey]
               Resource: !Ref DbBootstrapSigningKeyKmsKeyArn
               # prettier-ignore
-              Condition: { StringEquals: { kms:EncryptionContext:purpose: authrim-key-manager-state, kms:EncryptionContext:tenant: default } }
+              Condition: { StringEquals: { kms:EncryptionContext:purpose: authrim-key-manager-state } }
             - !Ref 'AWS::NoValue'
           - Sid: DenyFunctionCodeVpcManagement
             Effect: Deny

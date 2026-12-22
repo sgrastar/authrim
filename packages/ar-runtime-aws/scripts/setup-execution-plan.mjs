@@ -39,7 +39,13 @@ import {
   CONSOLE_TEMPLATE,
   normalizeSetupConsole,
 } from './setup-console-config.mjs';
-import { EDGE_STACK, EDGE_TEMPLATE, normalizeSetupOidc } from './setup-guided-hosts.mjs';
+import {
+  EDGE_STACK,
+  EDGE_TEMPLATE,
+  normalizeSetupOidc,
+  TENANT_EDGE_STACK,
+  TENANT_EDGE_TEMPLATE,
+} from './setup-guided-hosts.mjs';
 import {
   LOGIN_UI_ROLES_STACK,
   LOGIN_UI_ROLES_TEMPLATE,
@@ -66,6 +72,7 @@ export const ENVIRONMENT_STACK_SUFFIXES = Object.freeze([
   '-console',
   '-console-roles',
   '-edge',
+  '-tenant-edge',
   '-login',
   '-login-roles',
 ]);
@@ -149,6 +156,7 @@ const PARAMETERS = {
   [CONSOLE_STACK]: [],
   [CONSOLE_ROLES_STACK]: [],
   [EDGE_STACK]: [],
+  [TENANT_EDGE_STACK]: [],
   [LOGIN_UI_STACK]: [],
   [LOGIN_UI_ROLES_STACK]: [],
 };
@@ -164,6 +172,7 @@ export function executionTemplates(config) {
   const taskRoles = config.stacks?.[ADMIN_TASK_ROLES_STACK] !== undefined;
   const signingKeys = config.signingKeyStore !== undefined;
   const withConsole = config.freshEnvironment?.console !== undefined;
+  const tenantEdge = config.stacks?.[TENANT_EDGE_STACK] !== undefined;
   if (!aurora && !taskRoles && !signingKeys && !withConsole) return EXECUTION_TEMPLATES;
   return {
     ...EXECUTION_TEMPLATES,
@@ -175,6 +184,7 @@ export function executionTemplates(config) {
       : {}),
     // The public hosts' distributions: with the console, whose own distribution they replace.
     ...(withConsole ? { [EDGE_STACK]: EDGE_TEMPLATE } : {}),
+    ...(tenantEdge ? { [TENANT_EDGE_STACK]: TENANT_EDGE_TEMPLATE } : {}),
     // The login UI comes with the console (and the public hosts): the edge serves it.
     ...(withConsole
       ? { [LOGIN_UI_STACK]: LOGIN_UI_TEMPLATE, [LOGIN_UI_ROLES_STACK]: LOGIN_UI_ROLES_TEMPLATE }
@@ -277,6 +287,7 @@ export function normalizeExecutionConfig(input) {
     CONSOLE_STACK,
     CONSOLE_ROLES_STACK,
     EDGE_STACK,
+    TENANT_EDGE_STACK,
     LOGIN_UI_STACK,
     LOGIN_UI_ROLES_STACK,
   ]);
@@ -291,6 +302,9 @@ export function normalizeExecutionConfig(input) {
     LOGIN_UI_ROLES_STACK,
   ])
     if (withConsole !== (input.stacks[name] !== undefined)) fail();
+  const tenantEdge = input.stacks[TENANT_EDGE_STACK] !== undefined;
+  if (tenantEdge && (!withConsole || input.stacks[TENANT_EDGE_STACK].disposition !== 'create'))
+    fail();
   const aurora =
     normalizeDatabaseEngineParameters(input.stacks.foundation?.parameters ?? {}, fail) ===
     'aurora-postgresql';
@@ -303,7 +317,7 @@ export function normalizeExecutionConfig(input) {
     fail();
   // The `users` grant profile (with or without the Admin API) only in a new environment that has
   // the admin task roles stack: refused by name before any AWS change, not at a later stage.
-  if (adminDatabase?.profile === 'users' && !taskRoles)
+  if ((adminDatabase?.profile === 'users' || adminDatabase?.profile === 'tenants') && !taskRoles)
     throw new AwsSetupError(SETUP_USERS_REQUIRES_NEW_ENVIRONMENT);
   // The signing-key stack exists exactly when the signing-key store is selected.
   if ((signingKeyStore !== undefined) !== (input.stacks[SIGNING_KEY_STACK] !== undefined)) fail();
@@ -329,7 +343,14 @@ export function normalizeExecutionConfig(input) {
     ...(taskRoles ? [ADMIN_TASK_ROLES_STACK] : []),
     ...(signingKeyStore === undefined ? [] : [SIGNING_KEY_STACK]),
     ...(withConsole
-      ? [CONSOLE_STACK, CONSOLE_ROLES_STACK, EDGE_STACK, LOGIN_UI_STACK, LOGIN_UI_ROLES_STACK]
+      ? [
+          CONSOLE_STACK,
+          CONSOLE_ROLES_STACK,
+          EDGE_STACK,
+          ...(tenantEdge ? [TENANT_EDGE_STACK] : []),
+          LOGIN_UI_STACK,
+          LOGIN_UI_ROLES_STACK,
+        ]
       : []),
   ]) {
     const stack = input.stacks[name];

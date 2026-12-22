@@ -237,13 +237,14 @@ describe('the Admin role grant check of a writing fresh composition', () => {
 });
 
 describe('the grant profile each writing route profile needs', () => {
-  it('pairs m1_settings with settings, m2_admin with administration, m3_directory with directory, m4_clients with clients and m5_users with users, and nothing else', () => {
+  it('pairs m1_settings with settings, m2_admin with administration, m3_directory with directory, m4_clients with clients, m5_users with users and m6_tenants with tenants, and nothing else', () => {
     expect(AWS_FRESH_ADMIN_WRITING_GRANT_PROFILES).toEqual({
       m1_settings: 'settings',
       m2_admin: 'administration',
       m3_directory: 'directory',
       m4_clients: 'clients',
       m5_users: 'users',
+      m6_tenants: 'tenants',
     });
     expect(AWS_FRESH_ADMIN_WRITING_GRANT_PROFILE).toBe('settings');
     const origin = 'https://admin.example.test';
@@ -709,7 +710,9 @@ describe('the SELECT rule of the writer families that read every manifest table'
     ['Core', 'directory'],
     ['Core', 'clients'],
     ['Core', 'users'],
+    ['Core', 'tenants'],
     ['PII', 'users'],
+    ['PII', 'tenants'],
   ] as const)(
     'refuses a %s writer at %s that may also read migration_metadata, table-level or by column',
     async (family, level) => {

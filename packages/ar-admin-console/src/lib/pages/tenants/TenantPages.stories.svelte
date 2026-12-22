@@ -2,6 +2,7 @@
 	import { defineMeta } from '@storybook/sveltekit';
 	import { expect, fn, userEvent, waitFor, within } from 'storybook/test';
 	import { tenantsAccess } from '#lib/access/access.js';
+	import { ApiError } from '#lib/api/api-error.js';
 	import { fakeTenantDomains } from '#lib/api/fake/tenant-domains-fake.js';
 	import { fakeTenants } from '#lib/api/fake/tenants-fake.js';
 	import type { TenantCopyOptions, TenantInput } from '#lib/api/tenants.js';
@@ -103,6 +104,36 @@
 	{#snippet template()}
 		<TenantListPage
 			client={fakeTenants({ singleTenantMode: true, tenants: [] })}
+			access={platform}
+			{onopen}
+		/>
+	{/snippet}
+</Story>
+
+<!-- Shared-pool-only deployment (e.g. single-cluster AWS PostgreSQL) -->
+<Story
+	name="Shared-pool-only deployment"
+	play={async ({ canvasElement }) => {
+		const canvas = within(canvasElement);
+		const body = within(canvasElement.ownerDocument.body);
+		toast.dismissAll();
+		await userEvent.click(await canvas.findByRole('button', { name: t('tn.create') }));
+		const dialog = await body.findByRole('dialog');
+		await userEvent.click(within(dialog).getByText(t('tn.advanced')));
+		await expect(
+			within(dialog).getByRole('radio', { name: new RegExp(t('tn.isolation.shared_pool')) })
+		).toBeChecked();
+		await expect(
+			within(dialog).queryByRole('radio', {
+				name: new RegExp(t('tn.isolation.tenant_exclusive'))
+			})
+		).toBeNull();
+	}}
+>
+	{#snippet template()}
+		<Toaster />
+		<TenantListPage
+			client={fakeTenants({ supportedIsolationPolicies: ['shared_pool'] })}
 			access={platform}
 			{onopen}
 		/>
@@ -546,6 +577,29 @@
 						}
 					]
 				})}
+				tenantId="acme"
+				canEdit
+			/>
+		</div>
+	{/snippet}
+</Story>
+
+<Story
+	name="Custom domains: unexposed route"
+	play={async ({ canvasElement }) => {
+		const canvas = within(canvasElement);
+		await waitFor(() => expect(canvas.queryByText(t('tn.dom.title'))).toBeNull());
+	}}
+>
+	{#snippet template()}
+		<div style="max-width: 880px; padding: 24px;">
+			<TenantDomainsCard
+				client={{
+					...fakeTenantDomains(),
+					list: async () => {
+						throw new ApiError(404, 'not_found', '');
+					}
+				}}
 				tenantId="acme"
 				canEdit
 			/>
