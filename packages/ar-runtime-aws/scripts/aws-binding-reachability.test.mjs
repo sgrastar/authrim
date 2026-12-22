@@ -3,6 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import ts from 'typescript';
 import {
   ALLOWED,
   ENTRIES,
@@ -48,6 +49,122 @@ test('reads the four mounts and the shared library behind them', () => {
   assert.ok(!files.some((file) => /\.test\.ts$/u.test(file)));
 });
 
+function verifyNarrowedRouteRegistrations(source, narrowing) {
+  const sf = ts.createSourceFile('narrowed.ts', source, ts.ScriptTarget.Latest, true);
+  const relativeImported = new Map();
+  const externalImported = new Set();
+  const recordImport = (localName, specifier) => {
+    if (specifier.startsWith('.')) relativeImported.set(localName, specifier);
+    else externalImported.add(localName);
+  };
+
+  for (const stmt of sf.statements) {
+    if (!ts.isImportDeclaration(stmt) || !ts.isStringLiteral(stmt.moduleSpecifier)) continue;
+    const clause = stmt.importClause;
+    if (!clause || clause.isTypeOnly) continue;
+    const specifier = stmt.moduleSpecifier.text;
+    if (clause.name) recordImport(clause.name.text, specifier);
+    if (clause.namedBindings) {
+      if (ts.isNamespaceImport(clause.namedBindings)) {
+        recordImport(clause.namedBindings.name.text, specifier);
+      } else if (ts.isNamedImports(clause.namedBindings)) {
+        for (const el of clause.namedBindings.elements) {
+          if (!el.isTypeOnly) recordImport(el.name.text, specifier);
+        }
+      }
+    }
+  }
+
+  const routePathsInArg = (arg) => {
+    if (!arg) return [];
+    if (ts.isStringLiteralLike(arg)) return [arg.text];
+    if (ts.isArrayLiteralExpression(arg)) {
+      return arg.elements.filter(ts.isStringLiteralLike).map((el) => el.text);
+    }
+    return [];
+  };
+
+  const postRegistrations = new Map();
+  const otherRegistrations = new Map();
+  const visit = (node) => {
+    if (
+      ts.isCallExpression(node) &&
+      ts.isPropertyAccessExpression(node.expression) &&
+      ts.isIdentifier(node.expression.expression) &&
+      node.expression.expression.text === 'app' &&
+      node.arguments.length >= 1
+    ) {
+      const method = node.expression.name.text;
+      const candidateRoutes =
+        method === 'on' ? routePathsInArg(node.arguments[1]) : routePathsInArg(node.arguments[0]);
+      for (const route of candidateRoutes) {
+        if (!narrowing.routes.includes(route)) continue;
+        const isTopLevel = ts.isExpressionStatement(node.parent) && node.parent.parent === sf;
+        if (method === 'post' && isTopLevel) {
+          const list = postRegistrations.get(route) ?? [];
+          list.push(node.arguments.slice(1));
+          postRegistrations.set(route, list);
+        } else if (
+          method === 'post' ||
+          ['get', 'put', 'patch', 'delete', 'options', 'head', 'all', 'on'].includes(method)
+        ) {
+          otherRegistrations.set(route, (otherRegistrations.get(route) ?? 0) + 1);
+        }
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+
+  const assertTrackedIdentifier = (name, route) => {
+    if (relativeImported.has(name)) {
+      assert.ok(narrowing.follow.includes(relativeImported.get(name)), `${route}: ${name}`);
+    } else {
+      assert.ok(externalImported.has(name), `${route}: unresolved ${name}`);
+    }
+  };
+
+  const assertSafeCallArg = (expr, route) => {
+    if (
+      ts.isNumericLiteral(expr) ||
+      ts.isStringLiteralLike(expr) ||
+      expr.kind === ts.SyntaxKind.TrueKeyword ||
+      expr.kind === ts.SyntaxKind.FalseKeyword
+    ) {
+      return;
+    }
+    if (ts.isBinaryExpression(expr)) {
+      assertSafeCallArg(expr.left, route);
+      assertSafeCallArg(expr.right, route);
+      return;
+    }
+    assert.fail(`${route}: unsupported middleware argument ${expr.getText(sf)}`);
+  };
+
+  for (const route of narrowing.routes) {
+    const registrations = postRegistrations.get(route) ?? [];
+    assert.equal(registrations.length, 1, route);
+    const handlerArgs = registrations[0];
+    assert.ok(handlerArgs.length >= 1, route);
+    const names = [];
+    for (const arg of handlerArgs) {
+      if (ts.isIdentifier(arg)) {
+        assertTrackedIdentifier(arg.text, route);
+        names.push(arg.text);
+      } else if (ts.isCallExpression(arg) && ts.isIdentifier(arg.expression)) {
+        assertTrackedIdentifier(arg.expression.text, route);
+        for (const callArg of arg.arguments) assertSafeCallArg(callArg, route);
+        names.push(arg.expression.text);
+      } else {
+        assert.fail(`${route}: unsupported route handler expression ${arg.getText(sf)}`);
+      }
+    }
+    const finalHandler = names[names.length - 1];
+    assert.ok(narrowing.follow.includes(relativeImported.get(finalHandler)), route);
+    assert.equal(otherRegistrations.get(route) ?? 0, 0, route);
+  }
+}
+
 test('narrows a module only where its mount reaches it, for the routes it serves there', () => {
   for (const [file, narrowing] of Object.entries(NARROWED)) {
     assert.ok(narrowing.reason.length > 10, file);
@@ -57,40 +174,60 @@ test('narrows a module only where its mount reaches it, for the routes it serves
     assert.ok(!others.some((reached) => reached.endsWith(file)), file);
     // The mount's routes are registered in it with handlers imported from the modules followed.
     const source = readFileSync(join(REPO, file), 'utf8');
-    const imported = new Map();
-    for (const match of source.matchAll(/import\s*\{([^}]*)\}\s*from\s*'(\.[^']+)'/gu))
-      for (const name of match[1].split(',')) imported.set(name.trim(), match[2]);
-    for (const route of narrowing.routes) {
-      const registered = [
-        ...source.matchAll(new RegExp(String.raw`app\.post\('${route}',\s*([^;\n]+)\)`, 'gu')),
-      ];
-      assert.equal(registered.length, 1, route);
-      const args = registered[0][1]
-        .replace(/\([^()]*\)/gu, '')
-        .split(',')
-        .map((arg) => arg.trim())
-        .filter(Boolean);
-      assert.ok(args.length >= 1, route);
-      for (const name of args) {
-        assert.match(name, /^\w+$/u, route);
-        if (imported.has(name)) {
-          assert.ok(narrowing.follow.includes(imported.get(name)), `${route}: ${name}`);
-        }
-      }
-      assert.ok(narrowing.follow.includes(imported.get(args[args.length - 1])), route);
-    }
-    // No other handler is registered on these routes (any method).
-    for (const route of narrowing.routes)
-      assert.equal(
-        [
-          ...source.matchAll(
-            new RegExp(String.raw`app\.(?:get|put|patch|delete|all|on)\('${route}'`, 'gu')
-          ),
-        ].length,
-        0,
-        route
-      );
+    verifyNarrowedRouteRegistrations(source, narrowing);
   }
+});
+
+test('refuses unfollowed default, aliased or unresolved middleware on a narrowed route', () => {
+  const narrowing = { routes: ['/revoke'], follow: ['./revoke'] };
+  assert.throws(() =>
+    verifyNarrowedRouteRegistrations(
+      "import limit from './unfollowed';\nimport { revokeHandler } from './revoke';\napp.post('/revoke', limit(), revokeHandler);\n",
+      narrowing
+    )
+  );
+  assert.throws(() =>
+    verifyNarrowedRouteRegistrations(
+      "import { mw as aliased } from './unfollowed';\nimport { revokeHandler } from './revoke';\napp.post('/revoke', aliased(), revokeHandler);\n",
+      narrowing
+    )
+  );
+  assert.throws(() =>
+    verifyNarrowedRouteRegistrations(
+      "import { revokeHandler } from './revoke';\napp.post('/revoke', mysteryMiddleware(), revokeHandler);\n",
+      narrowing
+    )
+  );
+  assert.throws(() =>
+    verifyNarrowedRouteRegistrations(
+      "import limit from './unfollowed';\nimport { revokeHandler } from './revoke';\nconst localLimit = limit();\napp.post('/revoke', localLimit, revokeHandler);\n",
+      narrowing
+    )
+  );
+  assert.throws(() =>
+    verifyNarrowedRouteRegistrations(
+      "import limit from './unfollowed';\nimport { revokeHandler } from './revoke';\nconst localLimit = limit();\napp.post('/revoke', (localLimit), revokeHandler);\n",
+      narrowing
+    )
+  );
+  assert.throws(() =>
+    verifyNarrowedRouteRegistrations(
+      "import { revokeHandler } from './revoke';\n{ const revokeHandler = () => {}; app.post('/revoke', revokeHandler); }\n",
+      narrowing
+    )
+  );
+  assert.throws(() =>
+    verifyNarrowedRouteRegistrations(
+      "import { revokeHandler } from './revoke';\napp.post('/revoke', revokeHandler);\napp.options('/revoke', revokeHandler);\n",
+      narrowing
+    )
+  );
+  assert.throws(() =>
+    verifyNarrowedRouteRegistrations(
+      "import { revokeHandler } from './revoke';\napp.post('/revoke', revokeHandler);\napp.on('OPTIONS', '/revoke', revokeHandler);\n",
+      narrowing
+    )
+  );
 });
 
 test('follows runtime imports only', () => {
