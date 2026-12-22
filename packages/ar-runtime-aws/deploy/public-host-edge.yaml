@@ -121,6 +121,11 @@ Parameters:
     Description: Pinned version of LoginOriginVerifySecretArn.
     Default: ''
     AllowedPattern: ^$|^[A-Za-z0-9-]{32,64}$
+  TenantDistributionId:
+    Type: String
+    Description: Optional CloudFront distribution ID serving *.IssuerHost so the login static bucket policy grants it read access too.
+    Default: ''
+    AllowedPattern: ^$|^[A-Z0-9]{10,32}$
 Rules:
   LoginAndAdminHostsNeedTheIssuer:
     Assertions:
@@ -338,6 +343,11 @@ Conditions:
     - Fn::Equals:
       - Ref: LoginOriginVerifySecretArn
       - ''
+  HasTenantDistribution:
+    Fn::Not:
+    - Fn::Equals:
+      - Ref: TenantDistributionId
+      - ''
 Mappings:
   ManagedPolicies:
     Ids:
@@ -431,9 +441,16 @@ Resources:
             StringEquals:
               AWS:SourceArn:
                 Fn::If:
-                - IssuerHostIsLogin
-                - Fn::Sub: arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${IssuerDistribution}
-                - Fn::Sub: arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${LoginDistribution}
+                - HasTenantDistribution
+                - - Fn::If:
+                    - IssuerHostIsLogin
+                    - Fn::Sub: arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${IssuerDistribution}
+                    - Fn::Sub: arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${LoginDistribution}
+                  - Fn::Sub: arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${TenantDistributionId}
+                - Fn::If:
+                  - IssuerHostIsLogin
+                  - Fn::Sub: arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${IssuerDistribution}
+                  - Fn::Sub: arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${LoginDistribution}
         - Sid: DenyInsecureTransport
           Effect: Deny
           Principal: '*'

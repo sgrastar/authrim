@@ -25,6 +25,7 @@ const WRITE_SETS = {
   directory: 'm3_directory',
   clients: 'm4_clients',
   users: 'm5_users',
+  tenants: 'm6_tenants',
 };
 
 /**
@@ -88,7 +89,7 @@ export function normalizeSetupAdminApi(config) {
   const open = value.setupEnrolment === 'open';
   const writes = value.writes !== undefined;
   if (writes) {
-    if (value.writes === 'users' && config.mode !== NEW_ENVIRONMENT)
+    if ((value.writes === 'users' || value.writes === 'tenants') && config.mode !== NEW_ENVIRONMENT)
       throw new AwsSetupError(SETUP_USERS_REQUIRES_NEW_ENVIRONMENT);
     if (database.profile !== value.writes) refuse(`writes_requires_${value.writes}_profile`);
     if (open) refuse('writes_require_closed_enrolment');

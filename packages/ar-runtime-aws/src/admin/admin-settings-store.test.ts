@@ -78,6 +78,22 @@ describe('the fresh admin Env SETTINGS binding', () => {
     expect(await settings.get(KEY, { type: 'json' })).toEqual(data);
     expect(await settings.get('settings:client:default:app:oauth', 'json')).toEqual(oauth);
     expect(await settings.get('settings:tenant:default:oauth')).toBeNull();
+
+    const emailSettings = { strategy: 'priority_failover', providerOrder: [] };
+    await store.create(
+      'email-settings',
+      { type: 'tenant', id: 'acme' },
+      {
+        data: emailSettings,
+        version: generateVersion(emailSettings),
+      }
+    );
+    await expect(
+      settings.put('settings:tenant:acme:email-settings', JSON.stringify(emailSettings))
+    ).resolves.toBeUndefined();
+    expect(await settings.get('settings:tenant:acme:email-settings', 'json')).toEqual(
+      emailSettings
+    );
   });
 
   it('throws for a document that cannot be read, never reads it as absent', async () => {

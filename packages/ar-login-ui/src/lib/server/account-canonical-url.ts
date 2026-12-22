@@ -98,8 +98,17 @@ export function getAccountPageCanonicalRedirectUrl(
 		return null;
 	}
 	const canonicalUrl = new URL(canonicalOrigin);
-	if (canonicalUrl.host.toLowerCase() === getRequestHost(event).toLowerCase()) {
+	const canonicalHost = canonicalUrl.host.toLowerCase();
+	const requestHost = getRequestHost(event).toLowerCase();
+	if (canonicalHost === requestHost) {
 		return null;
+	}
+	const tenantSuffix = `.${canonicalHost}`;
+	if (requestHost.endsWith(tenantSuffix)) {
+		const label = requestHost.slice(0, requestHost.length - tenantSuffix.length);
+		if (/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u.test(label) && label !== 'default') {
+			return null;
+		}
 	}
 
 	const target = new URL(event.url);

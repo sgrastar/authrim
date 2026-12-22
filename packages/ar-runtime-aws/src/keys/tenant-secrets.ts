@@ -28,8 +28,8 @@ import {
   MAX_PORTABLE_SECRETS,
   type KeyManagerTenantBackupSnapshot,
 } from '@authrim/ar-lib-core/services/tenant-portability/key-manager-portability';
-import { coreBatchGuardStatement, refusedByCoreBatchGuard } from '../maintenance/core-batch-guard';
-import { SigningKeyMaintenanceError } from '../maintenance/signing-keys';
+import { coreBatchGuardStatement, refusedByCoreBatchGuard } from './core-batch-guard';
+import { SigningKeyMaintenanceError } from './signing-key-seed';
 import {
   createKeyStateStore,
   KEY_STATE_KEY,

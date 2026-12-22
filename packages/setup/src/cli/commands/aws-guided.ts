@@ -120,7 +120,7 @@ export interface AwsInitDependencies {
 // suffixes of this environment's own stack names, so a name ending in one would collide with
 // another environment's stacks.
 const ENVIRONMENT_NAME =
-  /^(?!.*(?:-bootstrap|-bootstrap-aurora|-bootstrap-kms|-bootstrap-task|-access|-db|-workload|-console|-console-roles|-edge|-login|-login-roles)$)[a-z][a-z0-9-]{0,27}$/u;
+  /^(?!.*(?:-bootstrap|-bootstrap-aurora|-bootstrap-kms|-bootstrap-task|-access|-db|-workload|-console|-console-roles|-edge|-tenant-edge|-login|-login-roles)$)[a-z][a-z0-9-]{0,27}$/u;
 const REGION = GUIDED_REGION;
 const HOST = GUIDED_HOST;
 const MFA_SERIAL = /^arn:aws:iam::\d{12}:mfa\/[A-Za-z0-9+=,.@_/-]{1,512}$/u;

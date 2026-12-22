@@ -58,6 +58,7 @@
 import {
   accountLifecycleAuditStore,
   ensureDatabaseAdapter,
+  isValidTenantIdentifier,
   pruneExpiredAccountWebhookSnapshots,
   accountWebhookSnapshotPruneCursorKey,
   sweepAccountLifecycleIntents,
@@ -65,6 +66,7 @@ import {
   type DatabaseAdapter,
   type Env,
 } from '@authrim/ar-lib-core';
+import { processNextTenantProvisioning } from './admin-tenants';
 import {
   ACCOUNT_DELETION_RECOVERY_CURSOR_KEY,
   processAccountDeletionRecovery,
@@ -173,6 +175,11 @@ export const AWS_ADMIN_TASK_UNIT_KEY = 'admin_task_unit';
 
 /** The settlement stage's cursor (an intent ID; empty: from the start). */
 export const AWS_ADMIN_TASK_SETTLEMENT_CURSOR_KEY = 'account-lifecycle:intent-sweep-cursor';
+/** Multi-tenant prune stage's active-tenant resume cursor (empty: from the first active tenant). */
+export const AWS_ADMIN_TASK_PRUNE_TENANT_CURSOR_KEY =
+  'account-webhook-snapshot:prune-tenant-cursor';
+const PRUNE_TENANT_PAGE_LIMIT = 25;
+const PROVISIONING_FIRST_CHANCE_BUDGET_MS = 30_000;
 
 export type AwsAdminTaskStage =
   | 'prune'
@@ -455,31 +462,112 @@ export function createAwsAdminTaskStages(input: {
   const { env, tenantId, state, log, stateSweep } = input;
   // No in-process directory: removals are left to the routing stage (it runs after recovery).
   const taskEnv = { ...env, ACCOUNT_DIRECTORY: undefined } as Env;
+  const multiTenant = Boolean(taskEnv.BASE_DOMAIN?.trim());
   const stores = accountStoreResolverFromEnv(taskEnv);
-  const piiSources = () => stores.activeSources(tenantId, 'tenant_pii');
+  const piiSources = (targetTenantId = tenantId) =>
+    stores.activeSources(targetTenantId, 'tenant_pii');
+  const activeTenantPage = async (cursor: string): Promise<string[]> => {
+    if (!multiTenant || !taskEnv.DB) return [tenantId];
+    const exclusive = cursor.startsWith('>');
+    const bound = exclusive ? cursor.slice(1) : cursor;
+    const rows = await ensureDatabaseAdapter(taskEnv.DB, 'admin-task-tenants').query<{
+      id: string;
+    }>(
+      `SELECT id FROM tenants
+        WHERE lifecycle_state = 'active' AND ${exclusive ? 'id > ?' : 'id >= ?'}
+        ORDER BY id ASC
+        LIMIT ${PRUNE_TENANT_PAGE_LIMIT}`,
+      [bound]
+    );
+    return rows.map((row) => row.id).filter((id) => isValidTenantIdentifier(id));
+  };
   const routing = createRoutingOutboxProcessor(taskEnv);
   return {
     async prune({ deadlineMs, clock }) {
       let units = 0;
       let failed = 0;
       let more = false;
-      for (const source of await piiSources()) {
-        const result = await pruneExpiredAccountWebhookSnapshots(
-          ensureDatabaseAdapter(source.store, `admin-task-prune:${source.bindingRef}`),
-          tenantId,
-          clock(),
-          { kv: state, bindingRef: source.bindingRef },
-          { deadlineMs, clock }
-        ).catch((error: unknown) => {
-          failed += 1;
-          log.warn('Account webhook snapshot prune deferred', { code: errorCode(error) });
-          return null;
-        });
-        if (!result) continue;
-        units += result.visited;
-        more ||= !result.passComplete;
+      if (!multiTenant || !taskEnv.DB) {
+        for (const source of await piiSources()) {
+          const result = await pruneExpiredAccountWebhookSnapshots(
+            ensureDatabaseAdapter(source.store, `admin-task-prune:${source.bindingRef}`),
+            tenantId,
+            clock(),
+            { kv: state, bindingRef: source.bindingRef },
+            { deadlineMs, clock }
+          ).catch((error: unknown) => {
+            failed += 1;
+            log.warn('Account webhook snapshot prune deferred', { code: errorCode(error) });
+            return null;
+          });
+          if (!result) continue;
+          units += result.visited;
+          more ||= !result.passComplete;
+        }
+        return { units, failed, more };
       }
-      return { units, failed, more };
+
+      const resumeFrom = (await state.get(AWS_ADMIN_TASK_PRUNE_TENANT_CURSOR_KEY)) ?? '';
+      const page = await activeTenantPage(resumeFrom);
+      if (page.length === 0) {
+        if (resumeFrom !== '') {
+          await state.put(AWS_ADMIN_TASK_PRUNE_TENANT_CURSOR_KEY, '');
+          return { units: 0, failed: 0, more: true };
+        }
+        return { units: 0, failed: 0, more: false };
+      }
+      let hasDeferredWork = false;
+      for (const activeTenantId of page) {
+        if (clock() >= deadlineMs) {
+          await state.put(AWS_ADMIN_TASK_PRUNE_TENANT_CURSOR_KEY, activeTenantId);
+          return { units, failed, more: true };
+        }
+        let stoppedForDeadline = false;
+        for (const source of await piiSources(activeTenantId)) {
+          if (clock() >= deadlineMs) {
+            stoppedForDeadline = true;
+            break;
+          }
+          const result = await pruneExpiredAccountWebhookSnapshots(
+            ensureDatabaseAdapter(source.store, `admin-task-prune:${source.bindingRef}`),
+            activeTenantId,
+            clock(),
+            { kv: state, bindingRef: source.bindingRef },
+            { deadlineMs, clock }
+          ).catch((error: unknown) => {
+            failed += 1;
+            log.warn('Account webhook snapshot prune deferred', { code: errorCode(error) });
+            return null;
+          });
+          if (!result) {
+            // Do not pin the outer tenant cursor on a failing tenant: keep its row cursor intact
+            // for the next pass and continue round-robin to subsequent tenants.
+            hasDeferredWork = true;
+            continue;
+          }
+          units += result.visited;
+          if (!result.passComplete) {
+            if (clock() >= deadlineMs) {
+              stoppedForDeadline = true;
+              break;
+            }
+            hasDeferredWork = true;
+          }
+        }
+        if (stoppedForDeadline) {
+          await state.put(AWS_ADMIN_TASK_PRUNE_TENANT_CURSOR_KEY, activeTenantId);
+          return { units, failed, more: true };
+        }
+      }
+      if (page.length >= PRUNE_TENANT_PAGE_LIMIT) {
+        const last = page[page.length - 1];
+        await state.put(AWS_ADMIN_TASK_PRUNE_TENANT_CURSOR_KEY, `>${last}`);
+        return { units, failed, more: true };
+      }
+      if (resumeFrom !== '') {
+        await state.put(AWS_ADMIN_TASK_PRUNE_TENANT_CURSOR_KEY, '');
+      }
+      return { units, failed, more: hasDeferredWork };
     },
     async recovery({ deadlineMs, clock }) {
       const result = await processAccountDeletionRecovery(taskEnv, log, {
@@ -548,9 +636,13 @@ export function createAwsAdminTaskStages(input: {
       return settleAccountLifecycleIntentsUntil({
         store: accountLifecycleAuditStore(taskEnv),
         resolveCore: (intentTenantId, userId) =>
-          intentTenantId === tenantId
-            ? accountStoreHolding(taskEnv, tenantId, userId, { includeDeleted: true })
-            : Promise.resolve(null),
+          multiTenant
+            ? isValidTenantIdentifier(intentTenantId)
+              ? accountStoreHolding(taskEnv, intentTenantId, userId, { includeDeleted: true })
+              : Promise.resolve(null)
+            : intentTenantId === tenantId
+              ? accountStoreHolding(taskEnv, tenantId, userId, { includeDeleted: true })
+              : Promise.resolve(null),
         state,
         deadlineMs,
         clock,
@@ -569,12 +661,27 @@ export function createAwsAdminTaskStages(input: {
       if (stage === 'settlement')
         return (await state.get(AWS_ADMIN_TASK_SETTLEMENT_CURSOR_KEY)) ?? '';
       if (stage === 'prune') {
-        const positions: string[] = [];
-        for (const source of await piiSources())
+        if (!multiTenant || !taskEnv.DB) {
+          const positions: string[] = [];
+          for (const source of await piiSources()) {
+            positions.push(
+              (await state.get(
+                accountWebhookSnapshotPruneCursorKey(tenantId, source.bindingRef)
+              )) ?? ''
+            );
+          }
+          return positions.join('\u0000');
+        }
+        const resumeTenant = (await state.get(AWS_ADMIN_TASK_PRUNE_TENANT_CURSOR_KEY)) ?? '';
+        if (!resumeTenant || !isValidTenantIdentifier(resumeTenant)) return resumeTenant;
+        const positions: string[] = [resumeTenant];
+        for (const source of await piiSources(resumeTenant)) {
           positions.push(
-            (await state.get(accountWebhookSnapshotPruneCursorKey(tenantId, source.bindingRef))) ??
-              ''
+            (await state.get(
+              accountWebhookSnapshotPruneCursorKey(resumeTenant, source.bindingRef)
+            )) ?? ''
           );
+        }
         return positions.join('\u0000');
       }
       // The routing outbox, the prepared passkey routes and the expired state have no cursor of
@@ -588,8 +695,30 @@ export function createAwsAdminTaskStages(input: {
 export async function runAwsAdminTaskTick(
   input: AwsAdminTaskTickInput
 ): Promise<AwsAdminTaskTickResult> {
-  return runTick(
-    input,
+  const clock = input.nowMs ?? Date.now;
+  const start = input.startedAtMs ?? clock();
+  const canRunProvisioning = Boolean(
+    !input.stages &&
+    input.env.TENANT_RUNTIME_PROVISIONER &&
+    typeof input.env.CONTROL?.reserveTenantDefaultRoute === 'function'
+  );
+  // Reserve a guaranteed first-chance slot (bounded by deadlineMs between idempotent sub-steps)
+  // before user-stage backlogs so a waiting_retry tenant provisioning operation always advances,
+  // and offset runTick's start up to 45 s (840 + 45 = 885 s < 900 s Lambda timeout) so prune and
+  // recovery keep their full initial windows even if a statement hit the 6.875 s cap.
+  const firstChanceDeadlineMs = start + PROVISIONING_FIRST_CHANCE_BUDGET_MS;
+  if (canRunProvisioning && clock() < firstChanceDeadlineMs) {
+    await processNextTenantProvisioning(input.env, {
+      deadlineMs: firstChanceDeadlineMs,
+      nowMs: clock,
+    }).catch((error: unknown) => {
+      input.log.warn('admin_task_tenant_provisioning_deferred', { code: errorCode(error) });
+      return false;
+    });
+  }
+  const tickStart = canRunProvisioning ? Math.min(clock(), start + 45_000) : start;
+  const tickResult = await runTick(
+    { ...input, startedAtMs: tickStart, nowMs: clock },
     input.stages ??
       createAwsAdminTaskStages({
         env: input.env,
@@ -599,6 +728,20 @@ export async function runAwsAdminTaskTick(
         ...(input.stateSweep ? { stateSweep: input.stateSweep } : {}),
       })
   );
+  if (canRunProvisioning) {
+    const provisioningDeadlineMs = tickStart + AWS_ADMIN_TASK_BOUNDS_MS.tick - 15_000;
+    for (let count = 0; count < 7 && clock() < provisioningDeadlineMs; count += 1) {
+      const processed = await processNextTenantProvisioning(input.env, {
+        deadlineMs: provisioningDeadlineMs,
+        nowMs: clock,
+      }).catch((error: unknown) => {
+        input.log.warn('admin_task_tenant_provisioning_deferred', { code: errorCode(error) });
+        return false;
+      });
+      if (!processed) break;
+    }
+  }
+  return tickResult;
 }
 
 /** The stages of a tick that has the state sweep and no user writes: the sweep alone. */

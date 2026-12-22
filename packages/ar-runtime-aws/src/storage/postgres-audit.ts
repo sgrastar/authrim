@@ -3,18 +3,29 @@ import { sanitizeEventDetails } from '@authrim/ar-lib-core/services/audit/utils'
 import { DEFAULT_PII_CONFIG } from '@authrim/ar-lib-core/services/audit/types';
 import type { PostgresQueryClient } from './postgres-transient-state';
 
+const VALID_AUDIT_TENANT_ID = /^[a-z0-9][a-z0-9-]*$/u;
+
 /** Durable local delivery for the initial AWS profile; external fanout is unsupported. */
 export function createPostgresAuditRuntimePorts(
   db: PostgresQueryClient,
-  tenantIds: readonly string[]
+  tenantIds: readonly string[] | '*'
 ): AuditRuntimePorts {
-  if (tenantIds.length === 0 || tenantIds.some((id) => !/^[a-z0-9][a-z0-9-]*$/.test(id))) {
+  if (
+    tenantIds !== '*' &&
+    (tenantIds.length === 0 || tenantIds.some((id) => !VALID_AUDIT_TENANT_ID.test(id)))
+  ) {
     throw new Error('aws_audit_tenant_inventory_invalid');
   }
-  const allowed = new Set(tenantIds);
+  const allowed = tenantIds === '*' ? null : new Set(tenantIds);
   return {
     async append(entry) {
-      if (!allowed.has(entry.tenantId)) throw new Error('aws_audit_tenant_unknown');
+      if (
+        allowed !== null
+          ? !allowed.has(entry.tenantId)
+          : !VALID_AUDIT_TENANT_ID.test(entry.tenantId) || entry.tenantId.length > 63
+      ) {
+        throw new Error('aws_audit_tenant_unknown');
+      }
       if (entry.requireDurableFanout) throw new Error('aws_audit_external_fanout_unsupported');
       if (entry.resource === 'session' && !/^sid_[0-9a-f]{64}$/u.test(entry.resourceId)) {
         throw new Error('aws_audit_session_reference_invalid');

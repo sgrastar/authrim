@@ -25,13 +25,15 @@ export type RuntimeDatabaseProfile =
   | 'administration'
   | 'directory'
   | 'clients'
-  | 'users';
+  | 'users'
+  | 'tenants';
 
 /**
  * The level an Admin API writer login role (`<database>_admin_writer`) is granted at: `directory`
- * (`m3_directory`), `clients` (`m4_clients`) or `users`. Each includes the one before it.
+ * (`m3_directory`), `clients` (`m4_clients`), `users` (`m5_users`) or `tenants` (`m6_tenants`).
+ * Each includes the one before it.
  */
-export type AdminWriterLevel = 'directory' | 'clients' | 'users';
+export type AdminWriterLevel = 'directory' | 'clients' | 'users' | 'tenants';
 
 export interface StandbyWriteException {
   table: string;
@@ -85,6 +87,11 @@ export interface RuntimeRolePermissionManifest {
    */
   usersWriteExceptions?: readonly StandbyWriteException[];
   /**
+   * The writes the `tenants` profile adds to `users` (whose lists it also needs). A family
+   * without all five lists refuses the `tenants` profile.
+   */
+  tenantsWriteExceptions?: readonly StandbyWriteException[];
+  /**
    * The writes of the Admin API's own Core login role (`<core database>_admin_writer`): SELECT on
    * every manifest table, as the SELECT-only reader, plus these and nothing else. Never the Core
    * runtime role's profile: none of `readOnlyWriteExceptions` applies to it.
@@ -101,6 +108,11 @@ export interface RuntimeRolePermissionManifest {
    * a user). A family may have this list alone (PII: its writer exists only for that level).
    */
   adminUserWriterExceptions?: readonly StandbyWriteException[];
+  /**
+   * What the same writer login role holds in addition at the `tenants` level (creating and
+   * provisioning a tenant).
+   */
+  adminTenantWriterExceptions?: readonly StandbyWriteException[];
   /**
    * The tables the writer login role may SELECT, where that is fewer than every manifest table and
    * view (Lookup: only the tables its alias statements read). Absent: every manifest table and
@@ -187,18 +199,24 @@ export function buildPostgresRuntimeGrantStatements(
       profile !== 'administration' &&
       profile !== 'directory' &&
       profile !== 'clients' &&
-      profile !== 'users') ||
+      profile !== 'users' &&
+      profile !== 'tenants') ||
     (profile === 'setup' && !manifest.setupWriteExceptions?.length) ||
     (profile === 'settings' && !manifest.settingsWriteExceptions?.length) ||
     ((profile === 'administration' ||
       profile === 'directory' ||
       profile === 'clients' ||
-      profile === 'users') &&
+      profile === 'users' ||
+      profile === 'tenants') &&
       (!manifest.settingsWriteExceptions?.length ||
         !manifest.administrationWriteExceptions?.length)) ||
-    ((profile === 'directory' || profile === 'clients' || profile === 'users') &&
+    ((profile === 'directory' ||
+      profile === 'clients' ||
+      profile === 'users' ||
+      profile === 'tenants') &&
       !manifest.directoryWriteExceptions?.length) ||
-    (profile === 'users' && !manifest.usersWriteExceptions?.length)
+    ((profile === 'users' || profile === 'tenants') && !manifest.usersWriteExceptions?.length) ||
+    (profile === 'tenants' && !manifest.tenantsWriteExceptions?.length)
   ) {
     throw new Error(`runtime_role_permission_invalid_profile:${String(profile)}`);
   }
@@ -244,19 +262,25 @@ function profileWriteExceptions(
     profile === 'administration' ||
     profile === 'directory' ||
     profile === 'clients' ||
-    profile === 'users'
+    profile === 'users' ||
+    profile === 'tenants'
       ? [manifest.settingsWriteExceptions ?? []]
       : []),
     ...(profile === 'administration' ||
     profile === 'directory' ||
     profile === 'clients' ||
-    profile === 'users'
+    profile === 'users' ||
+    profile === 'tenants'
       ? [manifest.administrationWriteExceptions ?? []]
       : []),
-    ...(profile === 'directory' || profile === 'clients' || profile === 'users'
+    ...(profile === 'directory' ||
+    profile === 'clients' ||
+    profile === 'users' ||
+    profile === 'tenants'
       ? [manifest.directoryWriteExceptions ?? []]
       : []),
-    ...(profile === 'users' ? [manifest.usersWriteExceptions ?? []] : []),
+    ...(profile === 'users' || profile === 'tenants' ? [manifest.usersWriteExceptions ?? []] : []),
+    ...(profile === 'tenants' ? [manifest.tenantsWriteExceptions ?? []] : []),
   ];
 }
 
@@ -367,10 +391,17 @@ function adminWriterExceptions(
     throw new Error('runtime_role_permission_invalid_profile:clients');
   if (level === 'users' && !manifest.adminUserWriterExceptions?.length)
     throw new Error('runtime_role_permission_invalid_profile:users');
+  if (
+    level === 'tenants' &&
+    !manifest.adminUserWriterExceptions?.length &&
+    !manifest.adminTenantWriterExceptions?.length
+  )
+    throw new Error('runtime_role_permission_invalid_profile:tenants');
   const exceptions = [
     ...(manifest.adminDirectoryWriterExceptions ?? []),
     ...(level !== 'directory' ? (manifest.adminClientWriterExceptions ?? []) : []),
-    ...(level === 'users' ? (manifest.adminUserWriterExceptions ?? []) : []),
+    ...(level === 'users' || level === 'tenants' ? (manifest.adminUserWriterExceptions ?? []) : []),
+    ...(level === 'tenants' ? (manifest.adminTenantWriterExceptions ?? []) : []),
   ];
   if (!exceptions.length) throw new Error('runtime_role_permission_invalid_profile:directory');
   return exceptions;
@@ -393,7 +424,7 @@ export function adminWriterReadTablesFor(
       throw new Error('runtime_role_permission_invalid_profile:writer_read_tables');
     return undefined;
   }
-  if (level !== 'users') return read;
+  if (level !== 'users' && level !== 'tenants') return read;
   return [...new Set([...read, ...(manifest.adminUserWriterReadTables ?? [])])];
 }
 
@@ -431,7 +462,8 @@ export function buildPostgresAdminDirectoryWriterGrantStatements(
   if (
     !manifest.adminDirectoryWriterExceptions?.length &&
     !manifest.adminClientWriterExceptions?.length &&
-    !manifest.adminUserWriterExceptions?.length
+    !manifest.adminUserWriterExceptions?.length &&
+    !manifest.adminTenantWriterExceptions?.length
   )
     throw new Error('runtime_role_permission_invalid_profile:directory');
   const reader = buildPostgresSelectOnlyGrantStatements(
@@ -845,6 +877,75 @@ export const ADMIN_RUNTIME_PERMISSION_MANIFEST = {
       table: 'admin_coordination_state',
       tablePrivileges: ['INSERT'],
       updatableColumns: ['epoch_or_version'],
+    },
+  ],
+  tenantsWriteExceptions: [
+    {
+      table: 'admin_jobs',
+      tablePrivileges: ['INSERT'],
+      updatableColumns: [
+        'status',
+        'attempt_count',
+        'current_step',
+        'next_run_at',
+        'error_code',
+        'result',
+        'steps_json',
+        'lease_owner',
+        'lease_expires_at',
+        'fencing_token',
+        'started_at',
+        'completed_at',
+        'updated_at',
+      ],
+    },
+    {
+      table: 'admin_coordination_state',
+      updatableColumns: ['correlation_id', 'value_json', 'fencing_token', 'lease_owner'],
+    },
+    {
+      table: 'tenant_database_registry',
+      tablePrivileges: ['INSERT'],
+      updatableColumns: [
+        'is_active_pointer',
+        'pointer_status',
+        'runtime_generation',
+        'provider',
+        'database_id',
+        'database_name',
+        'binding_ref',
+        'connection_ref',
+        'schema_version',
+        'status',
+        'shard_count',
+        'shard_key_strategy',
+        'compute_shard',
+        'deployment_target',
+        'region_hint',
+        'jurisdiction',
+        'signature',
+        'signature_key_id',
+        'metadata_json',
+        'updated_at',
+        'updated_by',
+      ],
+    },
+    {
+      table: 'tenant_runtime_registry_snapshots',
+      tablePrivileges: ['INSERT'],
+      updatableColumns: [
+        'backend_provider',
+        'placement_policy',
+        'placement_policy_generation',
+        'snapshot_version',
+        'status',
+        'object_ref',
+        'published_at',
+        'expires_at',
+        'signature',
+        'signature_key_id',
+        'metadata_json',
+      ],
     },
   ],
 } as const satisfies RuntimeRolePermissionManifest;
@@ -1472,6 +1573,116 @@ export const CORE_RUNTIME_PERMISSION_MANIFEST = {
         'error_code',
         'updated_at',
       ],
+    },
+  ],
+  adminTenantWriterExceptions: [
+    {
+      table: 'tenants',
+      tablePrivileges: ['INSERT'],
+      updatableColumns: ['lifecycle_state'],
+    },
+    {
+      table: 'oauth_clients',
+      updatableColumns: ['request_object_signing_alg'],
+    },
+    {
+      table: 'custom_claim_schemas',
+      tablePrivileges: ['INSERT'],
+      updatableColumns: [
+        'field_key',
+        'display_label',
+        'field_type',
+        'is_pii',
+        'is_required',
+        'is_active',
+        'validation_rules',
+        'include_in_id_token',
+        'include_in_userinfo',
+        'include_in_introspection',
+        'required_scopes',
+        'scope_mode',
+        'is_searchable',
+        'is_exportable',
+        'is_vc_claim',
+        'claim_namespace',
+        'description',
+        'display_order',
+        'schema_version',
+        'operation_status',
+        'operation_detail',
+        'is_system',
+        'created_by',
+        'updated_at',
+        'show_on_registration',
+        'registration_required',
+        'registration_order',
+        'registration_placeholder',
+        'ui_group_key',
+        'ui_group_label',
+        'ui_group_order',
+        'ui_field_order',
+        'examples_json',
+        'cardinality',
+        'usage_bindings_json',
+      ],
+    },
+    {
+      table: 'screens',
+      tablePrivileges: ['INSERT'],
+      updatableColumns: [
+        'display_name',
+        'description',
+        'screen_kind',
+        'fields_json',
+        'localizations_json',
+        'settings_json',
+        'is_active',
+        'is_system',
+        'updated_at',
+        'version',
+      ],
+    },
+    {
+      table: 'flows',
+      tablePrivileges: ['INSERT'],
+      updatableColumns: [
+        'status',
+        'is_active',
+        'is_builtin',
+        'published_version_id',
+        'updated_by',
+        'updated_at',
+      ],
+    },
+    {
+      table: 'flow_versions',
+      tablePrivileges: ['INSERT'],
+    },
+    {
+      table: 'flow_assignments',
+      tablePrivileges: ['INSERT'],
+      updatableColumns: ['flow_id', 'enabled', 'updated_at'],
+    },
+    {
+      table: 'consent_statements',
+      tablePrivileges: ['INSERT'],
+      updatableColumns: ['definition_generation', 'required_consent_version', 'updated_at'],
+    },
+    {
+      table: 'consent_statement_versions',
+      tablePrivileges: ['INSERT'],
+      updatableColumns: [
+        'content_hash',
+        'is_current',
+        'current_statement_guard',
+        'status',
+        'localizations_json',
+        'updated_at',
+      ],
+    },
+    {
+      table: 'core_audit_events',
+      tablePrivileges: ['INSERT'],
     },
   ],
   // The tenant runtime's end-user role (`<core database>_end_user`): SELECT on every table, and

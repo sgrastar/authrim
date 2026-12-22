@@ -445,6 +445,7 @@ export async function executeAwsSetup(
         ...(login === undefined
           ? {}
           : { LoginHost: login, LoginCertificateArn: oidc.certificates.login.regional }),
+        ...(config.stacks.tenantEdge === undefined ? {} : { TenantWildcardEnabled: 'true' }),
         // The serving function opens the sealed signing-key state through the foundation's
         // private KMS endpoint (the store turns it on).
         SigningKeyKmsKeyArn: signingKeyArn(),
@@ -490,7 +491,8 @@ export async function executeAwsSetup(
     // refused at the database stage (before the phase's first stack update) and at the workload.
     const adminTaskParams = () => {
       if (!fresh) return {};
-      const users = normalizeSetupAdminApi(config)?.profile === 'm5_users';
+      const profile = normalizeSetupAdminApi(config)?.profile;
+      const users = profile === 'm5_users' || profile === 'm6_tenants';
       const signIn = config.freshEnvironment.oidc !== undefined;
       if (!users && !signIn) return {};
       const roleArn = state.stages[ADMIN_TASK_ROLES_RECORD]?.outputs?.AdminTaskScheduleRoleArn;
@@ -608,6 +610,10 @@ export async function executeAwsSetup(
             {
               WorkloadStackName: config.stacks.workload.name,
               WorkloadCfnServiceRoleName: boot('WorkloadCfnServiceRoleArn').split('/').at(-1),
+              // The wildcard tenant domain (*.IssuerHost) on the workload API.
+              ...(oidc === undefined || config.stacks.tenantEdge === undefined
+                ? {}
+                : { IssuerHost: publicHost() }),
               // A console host of its own: the workload service role's right to that one
               // API Gateway domain (the bootstrap roles template has no room for it).
               ...(separateAdminHost() === undefined ? {} : { AdminHost: separateAdminHost() }),

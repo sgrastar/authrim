@@ -798,20 +798,20 @@ describe('web wizard AWS path retry after a reload', () => {
     });
     vm.runInContext('stopAwsGuidedPolling()', harness.context);
 
-    // Changing to a different environment name in Step 03 resets writes to 'users'.
+    // Changing to a different environment name in Step 03 resets writes to 'tenants'.
     harness.get('aws-name').value = 'staging';
     await vm.runInContext('awsBasicNext()', harness.context);
-    expect(vm.runInContext('awsGuided.writes', harness.context)).toBe('users');
+    expect(vm.runInContext('awsGuided.writes', harness.context)).toBe('tenants');
     harness.api.mockClear();
     harness.get('btn-aws-email-next').dispatch('click');
     await vi.waitFor(() =>
       expect(harness.api).toHaveBeenCalledWith('/aws/review', {
         method: 'POST',
-        body: { ...NEW_INPUT, name: 'staging', writes: 'users' },
+        body: { ...NEW_INPUT, name: 'staging', writes: 'tenants' },
       })
     );
 
-    // Restore 'clients' again, then click btn-aws-new on Step 02: resets writes to 'users' even for same name.
+    // Restore 'clients' again, then click btn-aws-new on Step 02: resets writes to 'tenants' even for same name.
     vm.runInContext(
       `awsGuided.inputs = null; awsGuided.snapshot = ${JSON.stringify(failed)};`,
       harness.context
@@ -819,7 +819,7 @@ describe('web wizard AWS path retry after a reload', () => {
     await vm.runInContext('awsRetry()', harness.context);
     expect(vm.runInContext('awsGuided.writes', harness.context)).toBe('clients');
     harness.get('btn-aws-new').dispatch('click');
-    expect(vm.runInContext('awsGuided.writes', harness.context)).toBe('users');
+    expect(vm.runInContext('awsGuided.writes', harness.context)).toBe('tenants');
     expect(vm.runInContext('awsGuided.inputs', harness.context)).toBeNull();
   });
 });
@@ -1236,7 +1236,7 @@ describe('web wizard AWS path: the public hosts and the sign-in side', () => {
       ...NEW_INPUT,
       issuerHost: 'auth.example.com',
       loginHost: 'login.example.com',
-      writes: 'users',
+      writes: 'tenants',
     });
   });
 

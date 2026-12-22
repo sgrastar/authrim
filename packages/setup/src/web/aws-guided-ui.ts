@@ -333,7 +333,7 @@ export const AWS_GUIDED_SCRIPT = String.raw`
       profiles: [], profileTouched: false, customMode: false, customProfile: '',
       profileCheckEpoch: 0, profileChecksInFlight: 0, profileLoadEpoch: 0,
       // The issuer and login screen hosts ('' : the default, the same as the host above them).
-      issuerHost: '', loginHost: '', writes: 'users',
+      issuerHost: '', loginHost: '', writes: 'tenants',
       inputs: null, confirmed: false, resume: null, summary: null, snapshot: null,
       timer: null, epoch: 0, linkShown: false, reissuing: false, notices: new Map(),
       // The profile a saved environment runs with (from status / the snapshot), when resuming.
@@ -676,7 +676,7 @@ export const AWS_GUIDED_SCRIPT = String.raw`
       awsNotice('aws-basic', 'info', () => t('awsGuided.status.checking'));
       awsBusy(['btn-aws-basic-next'], true);
       try {
-        if (awsGuided.name !== name) awsGuided.writes = 'users';
+        if (awsGuided.name !== name) awsGuided.writes = 'tenants';
         awsGuided.name = name;
         const status = await awsCall('status', { name });
         if (status.status === 'blocked') { awsShowReason('aws-basic', status); return; }
@@ -756,7 +756,7 @@ export const AWS_GUIDED_SCRIPT = String.raw`
         ...awsHostFields(awsGuided),
         database: document.querySelector('input[name="aws-database"]:checked')?.value === 'aurora-postgresql' ? 'aurora-postgresql' : 'postgresql',
         email,
-        writes: awsGuided.writes === 'clients' ? 'clients' : 'users',
+        writes: awsGuided.writes === 'clients' ? 'clients' : awsGuided.writes === 'users' ? 'users' : 'tenants',
       };
       awsGuided.confirmed = false;
       awsGoTo(7);
@@ -1163,7 +1163,7 @@ export const AWS_GUIDED_SCRIPT = String.raw`
         awsRule('region', inputs.region) && awsRule('host', inputs.host) &&
         [inputs.issuerHost, inputs.loginHost].every((host) => host === undefined || awsRule('host', host)) &&
         awsRule('email', inputs.email) && ['postgresql', 'aurora-postgresql'].includes(inputs.database) &&
-        (inputs.writes === undefined || ['users', 'clients'].includes(inputs.writes));
+        (inputs.writes === undefined || ['tenants', 'users', 'clients'].includes(inputs.writes));
       return valid ? {
         name: inputs.name, profile: inputs.profile, region: inputs.region, host: inputs.host,
         ...(inputs.issuerHost ? { issuerHost: inputs.issuerHost } : {}),
@@ -1196,7 +1196,7 @@ export const AWS_GUIDED_SCRIPT = String.raw`
         const inputs = awsRestorableInputs(snapshot);
         awsGuided.inputs = inputs;
         const hosts = { host: inputs.host, issuerHost: inputs.issuerHost || '', loginHost: inputs.loginHost || '' };
-        const writes = inputs.writes === 'clients' ? 'clients' : 'users';
+        const writes = inputs.writes === 'clients' ? 'clients' : inputs.writes === 'users' ? 'users' : 'tenants';
         Object.assign(awsGuided, { name: inputs.name, profile: inputs.profile, region: inputs.region, ...hosts, checkedHost: awsHostsKey(hosts), writes });
         [['aws-name', inputs.name], ['aws-region', inputs.region], ['aws-host', inputs.host], ['aws-issuer-host', hosts.issuerHost], ['aws-login-host', hosts.loginHost], ['aws-email', inputs.email], ['aws-admin-email', inputs.email]]
           .forEach(([id, value]) => { const element = awsEl(id); if (element) element.value = value; });
@@ -1210,7 +1210,7 @@ export const AWS_GUIDED_SCRIPT = String.raw`
         return;
       }
       if (action === 'inputs') {
-        awsGuided.writes = 'users';
+        awsGuided.writes = 'tenants';
         stopAwsGuidedPolling();
         awsGoTo(3);
         awsNotice('aws-basic', 'info', () => t('awsWeb.review.inputsLost'));
@@ -1345,7 +1345,7 @@ export const AWS_GUIDED_SCRIPT = String.raw`
         on('btn-aws-check-profile', awsCheckProfile);
         on('btn-aws-prereq-next', () => awsGoTo(2));
         on('btn-aws-start-back', () => awsGoTo(1));
-        on('btn-aws-new', () => { awsGuided.savedProfile = ''; awsGuided.inputs = null; awsGuided.writes = 'users'; awsShow('aws-resume-form', false); awsShow('btn-aws-resume-continue', false); awsGoTo(3); });
+        on('btn-aws-new', () => { awsGuided.savedProfile = ''; awsGuided.inputs = null; awsGuided.writes = 'tenants'; awsShow('aws-resume-form', false); awsShow('btn-aws-resume-continue', false); awsGoTo(3); });
         on('btn-aws-resume', () => { awsShow('aws-resume-form', true); awsEl('aws-resume-name')?.focus(); });
         on('btn-aws-read', awsReadSaved);
         on('btn-aws-resume-continue', awsContinueSaved);

@@ -38,17 +38,21 @@ const STORE_BY_ROLE = {
  * methods once a second store exists.
  */
 export function createAwsSingleStoreAccountAllocation(input: {
+  /** Single tenant id, or `'*'` when the multi-tenant console allocates for any valid tenant id. */
   tenantId: string;
 }): AwsSingleStoreAccountAllocation {
-  if (!TENANT_ID.test(input.tenantId)) throw new Error('aws_account_allocation_tenant_invalid');
-  const tenantId = input.tenantId;
+  if (input.tenantId !== '*' && !TENANT_ID.test(input.tenantId))
+    throw new Error('aws_account_allocation_tenant_invalid');
+  const configuredTenantId = input.tenantId;
 
   function allocation(
     request: ControlAccountRouteAllocationRequest
   ): ControlAccountRouteAllocationResult {
     if (
       !request ||
-      request.tenantId !== tenantId ||
+      typeof request.tenantId !== 'string' ||
+      !TENANT_ID.test(request.tenantId) ||
+      (configuredTenantId !== '*' && request.tenantId !== configuredTenantId) ||
       typeof request.idempotencyKey !== 'string' ||
       request.idempotencyKey.length === 0 ||
       request.idempotencyKey.length > MAX_IDEMPOTENCY_KEY_LENGTH ||
@@ -62,14 +66,15 @@ export function createAwsSingleStoreAccountAllocation(input: {
     ) {
       throw new Error('aws_account_allocation_request_invalid');
     }
+    const targetTenantId = request.tenantId;
     return {
-      tenantId,
+      tenantId: targetTenantId,
       residencyPolicyId: request.residencyPolicyId,
       targets: request.dataRoles.map((dataRole) => {
         const store = STORE_BY_ROLE[dataRole];
         return {
           allocationId: `aws-alloc-${createHash('sha256')
-            .update(`${tenantId}\0${request.idempotencyKey}\0${dataRole}`)
+            .update(`${targetTenantId}\0${request.idempotencyKey}\0${dataRole}`)
             .digest('hex')}`,
           dataRole,
           residencyPartition: request.residencyPartition,

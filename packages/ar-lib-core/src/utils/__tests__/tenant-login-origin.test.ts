@@ -83,6 +83,33 @@ describe("a tenant's login origin", () => {
     );
   });
 
+  it('uses TENANT_INFO_ISSUER.loginOriginOf when present after explicit tenant.ui_base_url', async () => {
+    const env = asEnv({
+      BASE_DOMAIN: 'id.example.com',
+      TENANT_INFO_ISSUER: {
+        issuerOf: (tenantId: string) =>
+          tenantId === 'default' ? 'https://id.example.com' : `https://${tenantId}.id.example.com`,
+        loginOriginOf: (tenantId: string) =>
+          tenantId === 'default'
+            ? 'https://login.example.com'
+            : `https://${tenantId}.id.example.com`,
+      },
+      SETTINGS: kv({
+        'settings:tenant:custom:tenant': { 'tenant.ui_base_url': 'https://signin.custom.example' },
+      }),
+      ALLOWED_ORIGINS: 'https://signin.custom.example',
+    });
+    await expect(resolveTenantLoginOrigin(env, 'default')).resolves.toBe(
+      'https://login.example.com'
+    );
+    await expect(resolveTenantLoginOrigin(env, 'acme')).resolves.toBe(
+      'https://acme.id.example.com'
+    );
+    await expect(resolveTenantLoginOrigin(env, 'custom')).resolves.toBe(
+      'https://signin.custom.example'
+    );
+  });
+
   it('throws when no usable origin is configured', async () => {
     await expect(resolveTenantLoginOrigin(asEnv({}), 'default')).rejects.toThrow(
       'tenant_login_origin_unavailable'

@@ -289,6 +289,10 @@ function parameters() {
       'Pinned version of LoginOriginVerifySecretArn.',
       '^$|^[A-Za-z0-9-]{32,64}$'
     ),
+    TenantDistributionId: optional(
+      'Optional CloudFront distribution ID serving *.IssuerHost so the login static bucket policy grants it read access too.',
+      '^$|^[A-Z0-9]{10,32}$'
+    ),
   };
 }
 
@@ -313,6 +317,7 @@ function conditions() {
     HasAdminCertificateArn: set('AdminCertificateArn'),
     HasOriginVerifySecretReference: set('OriginVerifySecretArn'),
     HasLoginOriginVerifySecretReference: set('LoginOriginVerifySecretArn'),
+    HasTenantDistribution: set('TenantDistributionId'),
   };
 }
 
@@ -586,17 +591,30 @@ export function edgeTemplate({ issuer, issuerAdmin, issuerLogin, issuerBoth, adm
               Resource: { 'Fn::Sub': 'arn:${AWS::Partition}:s3:::${LoginStaticBucketName}/*' },
               Condition: {
                 StringEquals: {
-                  'AWS:SourceArn': ifThen(
-                    'IssuerHostIsLogin',
-                    {
-                      'Fn::Sub':
-                        'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${IssuerDistribution}',
-                    },
-                    {
-                      'Fn::Sub':
-                        'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${LoginDistribution}',
-                    }
-                  ),
+                  'AWS:SourceArn': (() => {
+                    const primary = ifThen(
+                      'IssuerHostIsLogin',
+                      {
+                        'Fn::Sub':
+                          'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${IssuerDistribution}',
+                      },
+                      {
+                        'Fn::Sub':
+                          'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${LoginDistribution}',
+                      }
+                    );
+                    return ifThen(
+                      'HasTenantDistribution',
+                      [
+                        primary,
+                        {
+                          'Fn::Sub':
+                            'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${TenantDistributionId}',
+                        },
+                      ],
+                      primary
+                    );
+                  })(),
                 },
               },
             },
@@ -687,6 +705,337 @@ export function edgeTemplate({ issuer, issuerAdmin, issuerLogin, issuerBoth, adm
       LoginDistributionDomainName: {
         Condition: 'HasLoginDistribution',
         Value: { 'Fn::GetAtt': ['LoginDistribution', 'DomainName'] },
+      },
+    },
+  };
+}
+
+/**
+ * Dedicated CloudFormation template (deploy/tenant-host-edge.yaml) for wildcard tenant subdomains
+ * (`*.${IssuerHost}`): routes API paths with viewer Host preserved to TenantWildcardApiDomainName,
+ * and copies viewer Host into `x-authrim-tenant-host` on login-lambda paths via a viewer-request
+ * CloudFront Function while setting `x-authrim-public-host: *.${IssuerHost}` at the origin.
+ */
+export function tenantEdgeTemplate({ issuerLogin }) {
+  const text = (description, extra = {}) => ({
+    Type: 'String',
+    Description: description,
+    ...extra,
+  });
+  const optional = (description, pattern) =>
+    text(description, { Default: '', AllowedPattern: pattern });
+  const empty = (name) => equals(ref(name), '');
+  const set = (name) => not(empty(name));
+  const both = (a, b) => ({ 'Fn::Or': [empty(a), empty(b)] });
+
+  const tenantBehaviourFields = (origin, pathPattern) => {
+    const base = behaviourFields(origin, pathPattern);
+    if (origin === 'login-static') {
+      return {
+        ...base,
+        ResponseHeadersPolicyId: ref('TenantStaticResponseHeadersPolicy'),
+      };
+    }
+    if (origin === 'login-lambda') {
+      return {
+        ...base,
+        FunctionAssociations: [
+          {
+            EventType: 'viewer-request',
+            FunctionARN: { 'Fn::GetAtt': ['TenantViewerHostFunction', 'FunctionARN'] },
+          },
+        ],
+      };
+    }
+    return base;
+  };
+
+  const tenantLoginOrigins = () => [
+    customOrigin('login', ref('LoginOriginDomainName'), {
+      OriginCustomHeaders: [
+        {
+          HeaderName: 'x-authrim-ui-origin-verify',
+          HeaderValue: ifThen(
+            'HasLoginOriginVerifySecretReference',
+            {
+              'Fn::Sub':
+                '{{resolve:secretsmanager:${LoginOriginVerifySecretArn}:SecretString:loginUiOriginVerifySecret::${LoginOriginVerifySecretVersionId}}}',
+            },
+            ref('LoginOriginVerifySecret')
+          ),
+        },
+        { HeaderName: 'x-authrim-public-host', HeaderValue: { 'Fn::Sub': '*.${IssuerHost}' } },
+      ],
+    }),
+    {
+      Id: 'login-static',
+      DomainName: ref('LoginStaticBucketDomainName'),
+      OriginAccessControlId: { 'Fn::GetAtt': ['TenantStaticOriginAccessControl', 'Id'] },
+      S3OriginConfig: { OriginAccessIdentity: '' },
+    },
+  ];
+
+  return {
+    AWSTemplateFormatVersion: '2010-09-09',
+    Description:
+      'Authrim wildcard tenant edge (*.IssuerHost): CloudFront distribution and viewer-request host function generated from the route inventory.',
+    Metadata: {
+      AWSToolsMetrics: {
+        AWSAgentToolkit: 'aws-cloudformation@3',
+      },
+      'com.aws.cloudformation.Context': {
+        must: [
+          'The origin-verify secrets are NoEcho parameters or version-pinned dynamic references; never an output.',
+          'Viewer Host is forwarded natively to the API origin and copied to x-authrim-tenant-host for the login UI origin.',
+          'Generated by scripts/edge-behaviours.mjs; do not edit by hand.',
+        ],
+      },
+    },
+    Parameters: {
+      IssuerHost: text('Public host of the issuer; this distribution serves *.IssuerHost.', {
+        AllowedPattern: HOST_PATTERN,
+      }),
+      IssuerCertificateArn: optional(
+        'us-east-1 ACM certificate covering *.IssuerHost; empty serves only the CloudFront domain.',
+        GLOBAL_CERTIFICATE_PATTERN
+      ),
+      PriceClass: {
+        Type: 'String',
+        Default: 'PriceClass_200',
+        AllowedValues: ['PriceClass_100', 'PriceClass_200', 'PriceClass_All'],
+      },
+      TenantWildcardApiDomainName: text(
+        'Regional domain name of the serving API wildcard custom domain (*.IssuerHost).',
+        { AllowedPattern: API_DOMAIN_PATTERN }
+      ),
+      OriginVerifySecret: {
+        Type: 'String',
+        Default: '',
+        NoEcho: true,
+        AllowedPattern: '^$|^[A-Za-z0-9_-]{43,128}$',
+        Description:
+          'The serving function origin-verify secret, sent to the API origin as x-authrim-origin-verify.',
+      },
+      OriginVerifySecretArn: optional(
+        'In place of OriginVerifySecret: a secret whose awsAdminIngressVerifySecret field CloudFormation reads itself.',
+        '^$|^arn:(aws|aws-cn|aws-us-gov):secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9/_+=.@!-]+$'
+      ),
+      OriginVerifySecretVersionId: optional(
+        'Pinned version of OriginVerifySecretArn.',
+        '^$|^[A-Za-z0-9-]{32,64}$'
+      ),
+      LoginOriginDomainName: optional(
+        'Execute-api domain of the login UI stack; empty while no login UI is deployed.',
+        `^$|${EXECUTE_API_PATTERN}`
+      ),
+      LoginStaticBucketDomainName: optional(
+        'Regional domain of the login UI static bucket; set together with LoginOriginDomainName.',
+        `^$|${BUCKET_DOMAIN_PATTERN.slice(1)}`
+      ),
+      LoginOriginVerifySecret: {
+        Type: 'String',
+        Default: '',
+        NoEcho: true,
+        AllowedPattern: '^$|^[A-Za-z0-9_-]{43,128}$',
+        Description:
+          'The login UI origin-verify secret, sent to the login UI origin as x-authrim-ui-origin-verify.',
+      },
+      LoginOriginVerifySecretArn: optional(
+        'In place of LoginOriginVerifySecret: the login UI secret pinned by LoginOriginVerifySecretVersionId.',
+        '^$|^arn:(aws|aws-cn|aws-us-gov):secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9/_+=.@!-]+$'
+      ),
+      LoginOriginVerifySecretVersionId: optional(
+        'Pinned version of LoginOriginVerifySecretArn.',
+        '^$|^[A-Za-z0-9-]{32,64}$'
+      ),
+    },
+    Rules: {
+      LoginOriginsComeTogether: {
+        Assertions: [
+          {
+            Assert: {
+              'Fn::Or': [
+                {
+                  'Fn::And': [empty('LoginOriginDomainName'), empty('LoginStaticBucketDomainName')],
+                },
+                {
+                  'Fn::And': [
+                    not(empty('LoginOriginDomainName')),
+                    not(empty('LoginStaticBucketDomainName')),
+                  ],
+                },
+              ],
+            },
+            AssertDescription:
+              'LoginOriginDomainName and LoginStaticBucketDomainName must be both empty or both set.',
+          },
+        ],
+      },
+      LoginOriginVerifySecretOneSource: {
+        RuleCondition: not(empty('LoginOriginDomainName')),
+        Assertions: [
+          {
+            Assert: {
+              'Fn::Or': [
+                not(empty('LoginOriginVerifySecret')),
+                not(empty('LoginOriginVerifySecretArn')),
+              ],
+            },
+            AssertDescription:
+              'A login origin needs LoginOriginVerifySecret or LoginOriginVerifySecretArn.',
+          },
+          {
+            Assert: both('LoginOriginVerifySecret', 'LoginOriginVerifySecretArn'),
+            AssertDescription:
+              'Give LoginOriginVerifySecret or LoginOriginVerifySecretArn, not both.',
+          },
+          {
+            Assert: {
+              'Fn::Or': [
+                {
+                  'Fn::And': [
+                    empty('LoginOriginVerifySecretArn'),
+                    empty('LoginOriginVerifySecretVersionId'),
+                  ],
+                },
+                {
+                  'Fn::And': [
+                    not(empty('LoginOriginVerifySecretArn')),
+                    not(empty('LoginOriginVerifySecretVersionId')),
+                  ],
+                },
+              ],
+            },
+            AssertDescription:
+              'LoginOriginVerifySecretArn and LoginOriginVerifySecretVersionId must be both empty or both set.',
+          },
+        ],
+      },
+      OriginVerifySecretOneSource: {
+        Assertions: [
+          {
+            Assert: {
+              'Fn::Or': [not(empty('OriginVerifySecret')), not(empty('OriginVerifySecretArn'))],
+            },
+            AssertDescription: 'Give OriginVerifySecret or OriginVerifySecretArn.',
+          },
+          {
+            Assert: both('OriginVerifySecret', 'OriginVerifySecretArn'),
+            AssertDescription: 'Give OriginVerifySecret or OriginVerifySecretArn, not both.',
+          },
+          {
+            Assert: {
+              'Fn::Or': [
+                {
+                  'Fn::And': [empty('OriginVerifySecretArn'), empty('OriginVerifySecretVersionId')],
+                },
+                {
+                  'Fn::And': [
+                    not(empty('OriginVerifySecretArn')),
+                    not(empty('OriginVerifySecretVersionId')),
+                  ],
+                },
+              ],
+            },
+            AssertDescription:
+              'OriginVerifySecretArn and OriginVerifySecretVersionId must be both empty or both set.',
+          },
+        ],
+      },
+    },
+    Conditions: {
+      HasLoginOrigin: set('LoginOriginDomainName'),
+      HasIssuerCertificateArn: set('IssuerCertificateArn'),
+      HasOriginVerifySecretReference: set('OriginVerifySecretArn'),
+      HasLoginOriginVerifySecretReference: set('LoginOriginVerifySecretArn'),
+    },
+    Mappings: {
+      ManagedPolicies: {
+        Ids: {
+          CachingOptimized: '658327ea-f89d-4fab-a63d-7e88639e58f6',
+          CachingDisabled: '4135ea2d-6df8-44a3-9df3-4b5a84be39ad',
+          AllViewerExceptHostHeader: 'b689b0a8-53d0-40ab-baf2-68738e2966ac',
+          AllViewerAndCloudFrontHeaders: '33f36d7e-f396-46d9-90e0-52428a34d9dc',
+        },
+      },
+    },
+    Resources: {
+      TenantStaticOriginAccessControl: {
+        Type: 'AWS::CloudFront::OriginAccessControl',
+        Properties: {
+          OriginAccessControlConfig: {
+            Name: { 'Fn::Sub': '${AWS::StackName}-static' },
+            OriginAccessControlOriginType: 's3',
+            SigningBehavior: 'always',
+            SigningProtocol: 'sigv4',
+          },
+        },
+      },
+      TenantStaticResponseHeadersPolicy: {
+        Type: 'AWS::CloudFront::ResponseHeadersPolicy',
+        Properties: {
+          ResponseHeadersPolicyConfig: {
+            Name: { 'Fn::Sub': '${AWS::StackName}-static-headers' },
+            SecurityHeadersConfig: { ContentTypeOptions: { Override: true } },
+          },
+        },
+      },
+      TenantViewerHostFunction: {
+        Type: 'AWS::CloudFront::Function',
+        Condition: 'HasLoginOrigin',
+        Properties: {
+          Name: { 'Fn::Sub': '${AWS::StackName}-viewer-host' },
+          AutoPublish: true,
+          FunctionConfig: {
+            Comment: 'Forwards viewer Host as x-authrim-tenant-host to the login UI origin',
+            Runtime: 'cloudfront-js-2.0',
+          },
+          FunctionCode:
+            "function handler(event) {\n  var request = event.request;\n  var host = request.headers.host ? request.headers.host.value : '';\n  request.headers['x-authrim-tenant-host'] = { value: host };\n  return request;\n}\n",
+        },
+      },
+      TenantDistribution: {
+        Type: 'AWS::CloudFront::Distribution',
+        Properties: {
+          Tags: [{ Key: 'authrim:stack', Value: ref('AWS::StackName') }],
+          DistributionConfig: {
+            Enabled: true,
+            HttpVersion: 'http2and3',
+            IPV6Enabled: true,
+            PriceClass: ref('PriceClass'),
+            Aliases: ifThen('HasIssuerCertificateArn', [{ 'Fn::Sub': '*.${IssuerHost}' }]),
+            ViewerCertificate: ifThen(
+              'HasIssuerCertificateArn',
+              {
+                AcmCertificateArn: ref('IssuerCertificateArn'),
+                SslSupportMethod: 'sni-only',
+                MinimumProtocolVersion: 'TLSv1.2_2021',
+              },
+              { CloudFrontDefaultCertificate: true, MinimumProtocolVersion: 'TLSv1' }
+            ),
+            Origins: [
+              apiOrigin('TenantWildcardApiDomainName'),
+              ...tenantLoginOrigins().map((origin) => ifThen('HasLoginOrigin', origin)),
+            ],
+            ...(issuerLogin.behaviours.length > 0
+              ? {
+                  CacheBehaviors: issuerLogin.behaviours.map((item) =>
+                    ifThen('HasLoginOrigin', {
+                      PathPattern: item.pathPattern,
+                      ...tenantBehaviourFields(item.origin, item.pathPattern),
+                    })
+                  ),
+                }
+              : {}),
+            DefaultCacheBehavior: tenantBehaviourFields(issuerLogin.defaultOrigin, undefined),
+          },
+        },
+      },
+    },
+    Outputs: {
+      TenantDistributionId: { Value: ref('TenantDistribution') },
+      TenantDistributionDomainName: {
+        Value: { 'Fn::GetAtt': ['TenantDistribution', 'DomainName'] },
       },
     },
   };

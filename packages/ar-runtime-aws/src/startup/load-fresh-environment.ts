@@ -20,7 +20,10 @@ import { withReplicationSqlQueries } from '@authrim/ar-lib-core/services/deploym
 import { createAuthRuntimePorts } from '../auth-runtime';
 import type { AwsTenantAdminApiInput } from '../bootstrap';
 import { assertAwsRuntimeSchemaReady } from '../import/aws-schema-bootstrap';
-import { createAwsFreshAdminRuntime } from '../admin/admin-fresh-env';
+import {
+  createAwsFreshAdminRuntime,
+  type CreateAwsFreshAdminRuntimeInput,
+} from '../admin/admin-fresh-env';
 import { PLATFORM_TENANT_ID } from '../admin/admin-setup-state';
 import type { AwsPlatformAdminRuntime } from '../http-runtime';
 import type { AwsAdminIngress } from '../admin/admin-http';
@@ -73,6 +76,8 @@ export interface LoadAwsFreshTenantInput {
 
 /** The tenant's own pool on the state database: separate from the console's. */
 export const DEFAULT_TENANT_STATE_POOL_MAX = 4;
+const MAX_CACHED_DYNAMIC_TENANTS = 128;
+const DYNAMIC_TENANT_ACTIVE_TTL_MS = 5_000;
 
 export interface LoadAwsFreshEnvironmentInput {
   environmentName: string;
@@ -114,6 +119,11 @@ export interface LoadAwsFreshEnvironmentDependencies {
   /** See tenant/tenant-readiness.ts; default: the passkey-only tenant-default Flow check. */
   tenantLoginFlow?: AwsTenantLoginFlowCheck;
   tenantOptions?: AwsFreshTenantRuntimeOptions;
+  /** Optional grant-check test seams forwarded to createAwsFreshAdminRuntime. */
+  assertAdminGrantsReady?: CreateAwsFreshAdminRuntimeInput['assertAdminGrantsReady'];
+  assertCoreWriterGrantsReady?: CreateAwsFreshAdminRuntimeInput['assertCoreWriterGrantsReady'];
+  assertLookupWriterGrantsReady?: CreateAwsFreshAdminRuntimeInput['assertLookupWriterGrantsReady'];
+  assertPiiWriterGrantsReady?: CreateAwsFreshAdminRuntimeInput['assertPiiWriterGrantsReady'];
 }
 
 export interface LoadedAwsFreshEnvironment {
@@ -163,6 +173,27 @@ export async function loadAwsFreshEnvironment(
     const stateDb = (dependencies.createStateDb ?? createStateDb)(input.state.connectionString);
     cleanup.push(() => stateDb.end());
     const stores = createAwsStateStores({ backend: 'postgresql', db: stateDb });
+    const multiTenant = input.adminApi.config.profile === 'm6_tenants';
+    let cachedDataKeys: ReturnType<typeof createKmsKeyStateDataKeys> | undefined;
+    const ensureDataKeys = () => {
+      if (!input.tenant) throw new Error('aws_fresh_tenant_input_invalid');
+      cachedDataKeys ??= createKmsKeyStateDataKeys({
+        client: (dependencies.createKmsClient ?? createKmsClient)(),
+        keyId: input.tenant.manifest.keyState.kmsKeyArn,
+      });
+      return cachedDataKeys;
+    };
+    const lazyDataKeys =
+      input.tenant !== undefined
+        ? {
+            generateDataKey: (
+              ...args: Parameters<ReturnType<typeof createKmsKeyStateDataKeys>['generateDataKey']>
+            ) => ensureDataKeys().generateDataKey(...args),
+            unwrapDataKey: (
+              ...args: Parameters<ReturnType<typeof createKmsKeyStateDataKeys>['unwrapDataKey']>
+            ) => ensureDataKeys().unwrapDataKey(...args),
+          }
+        : undefined;
     const admin = createAwsFreshAdminRuntime({
       config: input.adminApi.config,
       environmentName: input.environmentName,
@@ -179,7 +210,7 @@ export async function loadAwsFreshEnvironment(
         // The platform admin runtime serves no end-user accounts: no Core lifecycle to read.
         lifecycleCore: null,
       }),
-      audit: createPostgresAuditRuntimePorts(stateDb, [PLATFORM_TENANT_ID]),
+      audit: createPostgresAuditRuntimePorts(stateDb, multiTenant ? '*' : [PLATFORM_TENANT_ID]),
       lookupReadKeys: input.lookupReadKeys,
       adminDatabaseUrl: input.adminApi.adminDatabaseUrl,
       adminCoreDatabaseUrl: input.adminApi.adminCoreDatabaseUrl,
@@ -205,10 +236,30 @@ export async function loadAwsFreshEnvironment(
         ? {
             issuerOrigin: input.tenant.manifest.issuerOrigin,
             loginUiOrigin: input.tenant.manifest.loginUiOrigin,
+            ...(multiTenant && lazyDataKeys
+              ? {
+                  tenantProvisioning: {
+                    tokenFamilyId: input.tenant.manifest.tokenFamilyId,
+                    dataKeys: lazyDataKeys,
+                  },
+                }
+              : {}),
           }
         : {}),
       assertStateReady: () => assertAwsRuntimeSchemaReady(stateDb),
       ...(dependencies.createDatabase ? { createDatabase: dependencies.createDatabase } : {}),
+      ...(dependencies.assertAdminGrantsReady
+        ? { assertAdminGrantsReady: dependencies.assertAdminGrantsReady }
+        : {}),
+      ...(dependencies.assertCoreWriterGrantsReady
+        ? { assertCoreWriterGrantsReady: dependencies.assertCoreWriterGrantsReady }
+        : {}),
+      ...(dependencies.assertLookupWriterGrantsReady
+        ? { assertLookupWriterGrantsReady: dependencies.assertLookupWriterGrantsReady }
+        : {}),
+      ...(dependencies.assertPiiWriterGrantsReady
+        ? { assertPiiWriterGrantsReady: dependencies.assertPiiWriterGrantsReady }
+        : {}),
     });
     cleanup.push(() => admin.close());
     await admin.assertReady();
@@ -216,10 +267,15 @@ export async function loadAwsFreshEnvironment(
     // delay or fail the console's startup (its connections open on first use).
     const tenant =
       input.tenant !== undefined && dependencies.withoutTenant !== true
-        ? openTenant(input, input.tenant, dependencies, cleanup)
+        ? openTenant(input, input.tenant, dependencies, cleanup, ensureDataKeys())
         : undefined;
     return {
-      platformAdmin: { tenantId: PLATFORM_TENANT_ID, admin, ingress: { ...input.ingress } },
+      platformAdmin: {
+        tenantId: PLATFORM_TENANT_ID,
+        admin,
+        ingress: { ...input.ingress },
+        ...(multiTenant ? { multiTenant: true } : {}),
+      },
       transientState: stores.state,
       stateSweep: createAwsAdminTaskStateSweep(stateDb),
       ...(tenant ? { tenant, freshIngress: tenant.freshIngress } : {}),
@@ -235,7 +291,8 @@ function openTenant(
   input: LoadAwsFreshEnvironmentInput,
   tenant: LoadAwsFreshTenantInput,
   dependencies: LoadAwsFreshEnvironmentDependencies,
-  cleanup: Array<() => Promise<void>>
+  cleanup: Array<() => Promise<void>>,
+  dataKeys: ReturnType<typeof createKmsKeyStateDataKeys>
 ): AwsFreshTenantRuntime {
   const poolMax = dependencies.tenantStatePoolMax ?? DEFAULT_TENANT_STATE_POOL_MAX;
   if (!Number.isSafeInteger(poolMax) || poolMax < 1 || poolMax > 32)
@@ -262,7 +319,87 @@ function openTenant(
   cleanup.push(() => identityMappingReaderDb.close());
   const identityMappingReviewWriterDb = openDatabase(tenant.identityMappingReviewWriterDatabaseUrl);
   cleanup.push(() => identityMappingReviewWriterDb.close());
-  return createAwsFreshTenantRuntime({
+  const stateStores = createAwsStateStores({ backend: 'postgresql', db: stateDb });
+  const audit = createPostgresAuditRuntimePorts(stateDb, '*');
+  const assertStateReady = () => assertAwsRuntimeSchemaReady(stateDb);
+  const issuerHost = new URL(tenant.manifest.issuerOrigin).host;
+  const dynamicCache = new Map<
+    string,
+    { runtime: AwsFreshTenantRuntime; verifiedActiveUntilMs: number }
+  >();
+
+  async function resolveDynamicTenant(tenantId: string) {
+    if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u.test(tenantId) || tenantId === 'default') {
+      return undefined;
+    }
+    const nowMs = Date.now();
+    const cached = dynamicCache.get(tenantId);
+    if (cached && nowMs < cached.verifiedActiveUntilMs) {
+      dynamicCache.delete(tenantId);
+      dynamicCache.set(tenantId, cached);
+      return {
+        ...cached.runtime,
+        readiness: cached.runtime.freshIngress.readiness,
+      };
+    }
+    const row = await coreEndUserDb.queryOne<{ lifecycle_state: string }>(
+      'SELECT lifecycle_state FROM tenants WHERE id = ? LIMIT 1',
+      [tenantId]
+    );
+    if (!row || row.lifecycle_state !== 'active') {
+      dynamicCache.delete(tenantId);
+      return undefined;
+    }
+    if (cached) {
+      dynamicCache.delete(tenantId);
+      const refreshed = { ...cached, verifiedActiveUntilMs: nowMs + DYNAMIC_TENANT_ACTIVE_TTL_MS };
+      dynamicCache.set(tenantId, refreshed);
+      return {
+        ...refreshed.runtime,
+        readiness: refreshed.runtime.freshIngress.readiness,
+      };
+    }
+    const tenantOrigin = `https://${tenantId}.${issuerHost}`;
+    const built = createAwsFreshTenantRuntime({
+      manifest: {
+        ...tenant.manifest,
+        tenantId,
+        issuerOrigin: tenantOrigin,
+        loginUiOrigin: tenantOrigin,
+      },
+      environmentName: input.environmentName,
+      coreEndUserDb,
+      settingsReaderDb,
+      piiEndUserDb,
+      coreEndUserPublicationDb,
+      lookupEndUserPublicationDb,
+      identityMappingReaderDb,
+      identityMappingReviewWriterDb,
+      stateStores,
+      audit,
+      assertStateReady,
+      lookupReadKeys: input.lookupReadKeys,
+      dataKeys,
+      flowHmacSecret: tenant.flowHmacSecret,
+      loginUiProxySecret: tenant.loginUiProxySecret,
+      ...(dependencies.tenantLoginFlow ? { loginFlow: dependencies.tenantLoginFlow } : {}),
+      ...(dependencies.tenantOptions ? { options: dependencies.tenantOptions } : {}),
+    });
+    if (dynamicCache.size >= MAX_CACHED_DYNAMIC_TENANTS) {
+      const oldestKey = dynamicCache.keys().next().value;
+      if (oldestKey !== undefined) dynamicCache.delete(oldestKey);
+    }
+    dynamicCache.set(tenantId, {
+      runtime: built,
+      verifiedActiveUntilMs: nowMs + DYNAMIC_TENANT_ACTIVE_TTL_MS,
+    });
+    return {
+      ...built,
+      readiness: built.freshIngress.readiness,
+    };
+  }
+
+  const defaultTenant = createAwsFreshTenantRuntime({
     manifest: tenant.manifest,
     environmentName: input.environmentName,
     coreEndUserDb,
@@ -272,17 +409,21 @@ function openTenant(
     lookupEndUserPublicationDb,
     identityMappingReaderDb,
     identityMappingReviewWriterDb,
-    stateStores: createAwsStateStores({ backend: 'postgresql', db: stateDb }),
-    audit: createPostgresAuditRuntimePorts(stateDb, [tenant.manifest.tenantId]),
-    assertStateReady: () => assertAwsRuntimeSchemaReady(stateDb),
+    stateStores,
+    audit,
+    assertStateReady,
     lookupReadKeys: input.lookupReadKeys,
-    dataKeys: createKmsKeyStateDataKeys({
-      client: (dependencies.createKmsClient ?? createKmsClient)(),
-      keyId: tenant.manifest.keyState.kmsKeyArn,
-    }),
+    dataKeys,
     flowHmacSecret: tenant.flowHmacSecret,
     loginUiProxySecret: tenant.loginUiProxySecret,
     ...(dependencies.tenantLoginFlow ? { loginFlow: dependencies.tenantLoginFlow } : {}),
     ...(dependencies.tenantOptions ? { options: dependencies.tenantOptions } : {}),
   });
+  return {
+    ...defaultTenant,
+    freshIngress: {
+      ...defaultTenant.freshIngress,
+      resolveDynamicTenant,
+    },
+  };
 }

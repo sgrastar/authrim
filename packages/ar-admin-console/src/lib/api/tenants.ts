@@ -48,6 +48,8 @@ export interface TenantList {
 	tenants: Tenant[];
 	/** The deployment runs one tenant only: tenants cannot be created, copied or deleted. */
 	singleTenantMode: boolean;
+	/** Storage isolation policies supported by this deployment (both when omitted). */
+	supportedIsolationPolicies?: readonly TenantIsolationPolicy[];
 }
 
 export interface TenantFlowPreset {
@@ -212,9 +214,16 @@ export function httpTenants(): TenantsClient {
 	return {
 		async list(signal) {
 			const body = await readJson(await get(base, signal));
+			const rawPolicies = Array.isArray(body.supported_isolation_policies)
+				? body.supported_isolation_policies.filter(
+						(item): item is TenantIsolationPolicy =>
+							item === 'tenant_exclusive' || item === 'shared_pool'
+					)
+				: [];
 			return {
 				tenants: (Array.isArray(body.tenants) ? body.tenants : []).map(tenantFromRow),
-				singleTenantMode: body.single_tenant_mode === true
+				singleTenantMode: body.single_tenant_mode === true,
+				...(rawPolicies.length > 0 ? { supportedIsolationPolicies: rawPolicies } : {})
 			};
 		},
 		async get(tenantId, signal) {

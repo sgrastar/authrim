@@ -17,14 +17,42 @@ export interface AuthConfig {
 	clientId: string;
 }
 
+const TENANT_SUBDOMAIN_LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u;
+
+function resolveTenantSubdomainOrigin(configuredIssuer: string): string | null {
+	if (!browser || typeof window === 'undefined') return null;
+	try {
+		const issuerHost = new URL(configuredIssuer).hostname.toLowerCase();
+		const currentHost = window.location.hostname.toLowerCase();
+		try {
+			const configuredApiUrl = import.meta.env.PUBLIC_API_BASE_URL;
+			if (configuredApiUrl) {
+				const apiHost = new URL(configuredApiUrl).hostname.toLowerCase();
+				if (apiHost !== issuerHost && currentHost === apiHost) return null;
+			}
+		} catch {
+			// Optional; ignore invalid or unset PUBLIC_API_BASE_URL.
+		}
+		const suffix = `.${issuerHost}`;
+		if (!currentHost.endsWith(suffix)) return null;
+		const label = currentHost.slice(0, currentHost.length - suffix.length);
+		if (!TENANT_SUBDOMAIN_LABEL.test(label) || label === 'default') return null;
+		return window.location.origin;
+	} catch {
+		return null;
+	}
+}
+
 /**
  * Get the issuer URL from environment or current origin.
- * Resolution: PUBLIC_AUTHRIM_ISSUER → PUBLIC_API_BASE_URL → window.origin → localhost
+ * Resolution: tenant subdomain of PUBLIC_AUTHRIM_ISSUER → PUBLIC_AUTHRIM_ISSUER → PUBLIC_API_BASE_URL → window.origin → localhost
  */
 function getIssuer(): string {
 	try {
 		const envIssuer = import.meta.env.PUBLIC_AUTHRIM_ISSUER;
-		if (envIssuer) return envIssuer;
+		if (envIssuer) {
+			return resolveTenantSubdomainOrigin(envIssuer) ?? envIssuer;
+		}
 	} catch {
 		// Environment variable not set
 	}

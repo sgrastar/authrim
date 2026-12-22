@@ -297,7 +297,7 @@ export function composeAwsAdminEnv(
     CONTROL: input.control ?? createNoRolloutControlReadPort({ env: { ADMIN_API_MODE: mode } }),
     // Never the base's: a restored tenant's event port takes three-segment types only.
     EVENT_RUNTIME_PORTS: createAwsEventRuntimePorts({
-      tenantId: input.tenantId,
+      tenantId: config.profile === 'm6_tenants' ? '*' : input.tenantId,
       audit: input.audit,
       typePattern: ADMIN_EVENT_TYPE,
     }),

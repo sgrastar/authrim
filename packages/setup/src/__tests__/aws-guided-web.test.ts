@@ -597,7 +597,7 @@ describe('AWS web runner with a fake engine', () => {
     expect(done).toMatchObject({
       state: 'done',
       phase: 'complete',
-      writes: 'users',
+      writes: 'tenants',
       consoleUrl: 'https://console.example.com',
       statePath: join(root, '.authrim', 'aws', 'prod'),
     });
@@ -636,7 +636,7 @@ describe('AWS web runner with a fake engine', () => {
       '--name',
       'prod',
       '--writes',
-      'users',
+      'tenants',
     ]);
 
     // The setup URL: in the one /issue-admin response, nowhere else.
@@ -758,7 +758,7 @@ describe('AWS web runner with a fake engine', () => {
     expect(JSON.stringify(status.summary)).toContain(row('clients'));
     const older = fakeEngine(root, { steps: { configured: true } });
     const before = await client(setupRunner(root, older)).json('/status', { name: 'prod' });
-    expect(JSON.stringify(before.summary)).toContain(row('users'));
+    expect(JSON.stringify(before.summary)).toContain(row('tenants'));
   });
 
   it('a started environment saved with another write set than the review is refused', async () => {

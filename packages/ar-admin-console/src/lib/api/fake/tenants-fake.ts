@@ -11,6 +11,7 @@ import type {
 	Tenant,
 	TenantCopyOptions,
 	TenantInput,
+	TenantIsolationPolicy,
 	TenantProvisioningStatus,
 	TenantsClient
 } from '../tenants';
@@ -22,6 +23,7 @@ export interface FakeTenantsOptions {
 	delay?: number;
 	failOn?: Partial<Record<FakeTenantsCall, 403 | 404 | 500>>;
 	singleTenantMode?: boolean;
+	supportedIsolationPolicies?: readonly TenantIsolationPolicy[];
 	/** Deleting and copying with a step-up run into one the admin cancels. */
 	cancelStepUp?: boolean;
 	/** Every copy request the fake was given, newest last. */
@@ -126,7 +128,10 @@ export function fakeTenants(options: FakeTenantsOptions = {}): TenantsClient {
 			await fail('list');
 			return {
 				tenants: tenants.map((tenant) => ({ ...tenant })),
-				singleTenantMode: options.singleTenantMode ?? false
+				singleTenantMode: options.singleTenantMode ?? false,
+				...(options.supportedIsolationPolicies
+					? { supportedIsolationPolicies: [...options.supportedIsolationPolicies] }
+					: {})
 			};
 		},
 		async get(tenantId) {

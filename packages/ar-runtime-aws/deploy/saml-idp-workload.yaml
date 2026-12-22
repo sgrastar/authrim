@@ -209,6 +209,11 @@ Parameters:
     Default: ''
     AllowedPattern: '^$|^arn:(aws|aws-cn|aws-us-gov):iam::[0-9]{12}:role/authrim-dr/workload/[A-Za-z0-9-]{1,64}$'
     Description: The admin task stack's schedule role; required with AdminTaskEnabled.
+  TenantWildcardEnabled:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Opt-in wildcard API custom domain (*.IssuerHost) when CertificateArn covers *.IssuerHost and tenant-host-edge is configured.
 
 Rules:
   SeparateAdminHostNeedsCertificate:
@@ -260,6 +265,11 @@ Rules:
         AssertDescription: The admin task runs in a new environment only.
       - Assert: !Not [!Equals [!Ref AdminTaskScheduleRoleArn, '']]
         AssertDescription: The admin task requires the schedule role.
+  TenantWildcardOnlyForFreshEnvironment:
+    RuleCondition: !Equals [!Ref TenantWildcardEnabled, 'true']
+    Assertions:
+      - Assert: !Equals [!Ref DeploymentKind, fresh_environment]
+        AssertDescription: The wildcard tenant domain runs in a new environment only.
   RequireAuthStateEndpoint:
     RuleCondition: !Not [!Equals [!Ref AuthStateTableArn, '']]
     Assertions:
@@ -290,6 +300,7 @@ Conditions:
   HasSeparateLoginHost: !Not [!Equals [!Ref LoginHost, '']]
   HasSigningKeyStore: !Not [!Equals [!Ref SigningKeyKmsKeyArn, '']]
   HasAdminTask: !Equals [!Ref AdminTaskEnabled, 'true']
+  HasTenantWildcardDomain: !Equals [!Ref TenantWildcardEnabled, 'true']
 
 Resources:
   AuthStateRuntimeEgress:
@@ -545,9 +556,9 @@ Resources:
     Condition: HasSigningKeyStore
     Metadata:
       com.aws.cloudformation.Context:
-        why: Lets the serving function open (decrypt) the sealed signing-key state; it never creates data keys.
+        why: Lets the serving function open sealed signing-key state and seal keys for newly provisioned tenants.
         must:
-          - Decrypt only on the configured key, only for the key-state purpose and the default tenant.
+          - Scoped to the configured key and only the authrim-key-manager-state encryption context.
     Properties:
       PolicyName: runtime-signing-key-decrypt
       Roles:
@@ -556,12 +567,13 @@ Resources:
         Version: '2012-10-17'
         Statement:
           - Effect: Allow
-            Action: kms:Decrypt
+            Action:
+              - kms:Decrypt
+              - kms:GenerateDataKey
             Resource: !Ref SigningKeyKmsKeyArn
             Condition:
               StringEquals:
                 kms:EncryptionContext:purpose: authrim-key-manager-state
-                kms:EncryptionContext:tenant: default
 
   RuntimeFunction:
     Type: AWS::Lambda::Function
@@ -857,6 +869,41 @@ Resources:
       DomainName: !Ref AdminDomain
       Stage: !Ref ApiStage
 
+  TenantWildcardDomain:
+    Type: AWS::ApiGatewayV2::DomainName
+    Condition: HasTenantWildcardDomain
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Serves tenant subdomains (<tenant>.<IssuerHost>) on the same regional HTTP API without stack updates per tenant.
+        must:
+          - Certificate must cover *.IssuerHost in the stack Region.
+    Properties:
+      DomainName: !Sub '*.${IssuerHost}'
+      RoutingMode: API_MAPPING_ONLY
+      DomainNameConfigurations:
+        - EndpointType: REGIONAL
+          CertificateArn: !Ref CertificateArn
+          SecurityPolicy: TLS_1_2
+      Tags:
+        authrim:stack: !Ref 'AWS::StackName'
+
+  TenantWildcardApiMapping:
+    Type: AWS::ApiGatewayV2::ApiMapping
+    Condition: HasTenantWildcardDomain
+    DependsOn:
+      - DenyFunctionCodeVpcApis
+      - DefaultRoute
+      - InvokePermission
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Maps tenant subdomains to the same API root; the runtime resolves and checks active tenant lifecycle per request.
+        must:
+          - No path prefix; unknown or inactive tenants fail closed at ingress.
+    Properties:
+      ApiId: !Ref HttpApiId
+      DomainName: !Ref TenantWildcardDomain
+      Stage: !Ref ApiStage
+
   LambdaErrorAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
@@ -937,6 +984,10 @@ Outputs:
     Condition: HasSeparateLoginHost
     Description: Regional API Gateway DNS target of the separate login host (the edge stack's LoginApiDomainName).
     Value: !GetAtt LoginDomain.RegionalDomainName
+  TenantWildcardRegionalDomainName:
+    Condition: HasTenantWildcardDomain
+    Description: Regional API Gateway DNS target for wildcard tenant subdomains (*.IssuerHost).
+    Value: !GetAtt TenantWildcardDomain.RegionalDomainName
   LambdaSecurityGroupId:
     Description: Database and Secrets Manager endpoint ingress rules reference this group.
     Value: !Ref RuntimeSecurityGroup

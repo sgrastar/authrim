@@ -40,7 +40,12 @@ import {
   OPERATOR_ASSUME_ROLE,
 } from './setup-execution-plan.mjs';
 import { ENVIRONMENT_NAME } from './setup-guided-layout.mjs';
-import { EDGE_STACK, GUIDED_TENANT_ID, guidedHostLayout } from './setup-guided-hosts.mjs';
+import {
+  EDGE_STACK,
+  GUIDED_TENANT_ID,
+  guidedHostLayout,
+  TENANT_EDGE_STACK,
+} from './setup-guided-hosts.mjs';
 import {
   LOGIN_UI_ROLES_STACK,
   LOGIN_UI_STACK,
@@ -312,6 +317,7 @@ export function guidedConfiguration(
       [CONSOLE_STACK]: { name: `${answers.name}-console`, disposition: 'create' },
       [CONSOLE_ROLES_STACK]: { name: `${answers.name}-console-roles`, disposition: 'create' },
       [EDGE_STACK]: { name: `${answers.name}-edge`, disposition: 'create' },
+      [TENANT_EDGE_STACK]: { name: `${answers.name}-tenant-edge`, disposition: 'create' },
       [LOGIN_UI_STACK]: { name: `${answers.name}-login`, disposition: 'create' },
       [LOGIN_UI_ROLES_STACK]: { name: `${answers.name}-login-roles`, disposition: 'create' },
     },

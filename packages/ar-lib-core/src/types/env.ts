@@ -456,6 +456,32 @@ export interface ClientOwnedConfigurationPort {
  */
 export interface TenantInfoIssuerPort {
   issuerOriginOf(tenantId: string): string | undefined;
+  loginOriginOf?(tenantId: string): string | undefined;
+}
+
+export interface TenantRuntimeProvisionerPort {
+  /** Isolation policies supported by this deployment's storage backend (defaults to both). */
+  readonly supportedIsolationPolicies?: readonly ('shared_pool' | 'tenant_exclusive')[];
+  seedTenantRuntime(input: {
+    tenantId: string;
+    coreAdapter: import('../db/adapter').DatabaseAdapter;
+    adminAdapter: import('../db/adapter').DatabaseAdapter;
+    hasSelectedLoginFlow: boolean;
+    nowMs: number;
+    shouldYield?: () => boolean;
+    resumeFromSubstep?: number;
+    substepBase?: number;
+  }): Promise<void>;
+  activateTenantRuntime?(input: {
+    tenantId: string;
+    coreAdapter: import('../db/adapter').DatabaseAdapter;
+    adminAdapter: import('../db/adapter').DatabaseAdapter;
+    nowMs: number;
+  }): Promise<void>;
+  readAppliedSchemaVersion?(input: {
+    bindingRef: string;
+    source: import('../db').DatabaseSource;
+  }): Promise<{ provider: 'd1' | 'postgres'; schemaVersion: number }>;
 }
 
 export interface Env extends LogIcebergSettingsEnv {
@@ -516,6 +542,8 @@ export interface Env extends LogIcebergSettingsEnv {
   LOOKUP_HMAC_KEYS?: LookupHmacKeyProvider;
   /** Optional account lifecycle event targets without a plugin runner (absent on Cloudflare). */
   ACCOUNT_EVENT_TARGETS?: AccountEventTargetResolver;
+  /** Optional tenant runtime provisioner for non-Worker runtimes (absent on Cloudflare). */
+  TENANT_RUNTIME_PROVISIONER?: TenantRuntimeProvisionerPort;
   /** Setup-generated binding identity metadata; not a user-configurable backup option. */
   AUTHRIM_FIXED_DATABASE_IDS?: string;
   // D1 Databases

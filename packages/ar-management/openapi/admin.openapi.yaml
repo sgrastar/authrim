@@ -63387,6 +63387,14 @@ components:
           type:
             - string
             - 'null'
+        supported_isolation_policies:
+          type: array
+          description: Isolation policies supported by this deployment when creating or cloning tenants.
+          items:
+            type: string
+            enum:
+              - tenant_exclusive
+              - shared_pool
       example:
         tenants:
           - id: default

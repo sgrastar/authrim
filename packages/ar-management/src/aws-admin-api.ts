@@ -314,6 +314,32 @@ const M5_USERS: AwsAdminApiProfile = {
   ],
 };
 
+/**
+ * M6 (tenants): M5 plus multi-tenant creation, detail, provisioning inspection/retry, and
+ * service-flow preset choices for a new tenant:
+ *
+ * - `POST /api/admin/tenants`: create and provision a tenant (immediately served on
+ *   `https://<tenant>.<IssuerHost>` once active).
+ * - `GET /api/admin/tenants/:id`: a tenant's detail.
+ * - `GET /api/admin/tenants/:id/provisioning` and `POST /api/admin/tenants/:id/provisioning/retry`:
+ *   inspect or retry a tenant's provisioning operation.
+ * - `GET /api/admin/tenant-flow-presets`: published service-flow choices when copying from an
+ *   existing tenant during creation.
+ */
+const M6_TENANTS: AwsAdminApiProfile = {
+  exact: new Set([
+    ...M5_USERS.exact,
+    'POST /api/admin/tenants',
+    'GET /api/admin/tenant-flow-presets',
+  ]),
+  patterns: [
+    ...M5_USERS.patterns,
+    shape('GET', '/api/admin/tenants/:id'),
+    shape('GET', '/api/admin/tenants/:id/provisioning'),
+    shape('POST', '/api/admin/tenants/:id/provisioning/retry'),
+  ],
+};
+
 export const AWS_ADMIN_API_PROFILES = {
   m0: M0,
   m1_settings: M1_SETTINGS,
@@ -321,6 +347,7 @@ export const AWS_ADMIN_API_PROFILES = {
   m3_directory: M3_DIRECTORY,
   m4_clients: M4_CLIENTS,
   m5_users: M5_USERS,
+  m6_tenants: M6_TENANTS,
 } as const satisfies Record<string, AwsAdminApiProfile>;
 
 export type AwsAdminApiProfileName = keyof typeof AWS_ADMIN_API_PROFILES;
@@ -353,7 +380,10 @@ export function isAwsAdminApiRoute(
 }
 
 /** The profiles that create and delete end users (and need the in-process account directory). */
-const USER_WRITE_PROFILES: ReadonlySet<AwsAdminApiProfileName> = new Set(['m5_users']);
+const USER_WRITE_PROFILES: ReadonlySet<AwsAdminApiProfileName> = new Set([
+  'm5_users',
+  'm6_tenants',
+]);
 
 /** How long a request may wait for the in-process account directory (publish or remove). */
 export const AWS_ADMIN_ACCOUNT_DIRECTORY_BUDGET_MS = 20_000;

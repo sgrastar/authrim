@@ -910,8 +910,12 @@ test('the login static bucket admits only the distribution that serves the login
   assert.deepEqual(allow.Principal, { Service: 'cloudfront.amazonaws.com' });
   assert.equal(allow.Action, 's3:GetObject');
   assert.equal(allow.Resource['Fn::Sub'], 'arn:${AWS::Partition}:s3:::${LoginStaticBucketName}/*');
-  const [condition, whenIssuer, whenLogin] =
+  const [tenantCond, withTenant, primaryOnly] =
     allow.Condition.StringEquals['AWS:SourceArn']['Fn::If'];
+  assert.equal(tenantCond, 'HasTenantDistribution');
+  assert.equal(withTenant.length, 2);
+  assert.match(withTenant[1]['Fn::Sub'], /distribution\/\$\{TenantDistributionId\}$/u);
+  const [condition, whenIssuer, whenLogin] = primaryOnly['Fn::If'];
   assert.equal(condition, 'IssuerHostIsLogin');
   assert.match(whenIssuer['Fn::Sub'], /distribution\/\$\{IssuerDistribution\}$/u);
   assert.match(whenLogin['Fn::Sub'], /distribution\/\$\{LoginDistribution\}$/u);

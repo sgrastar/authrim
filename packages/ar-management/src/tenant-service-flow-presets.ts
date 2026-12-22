@@ -84,6 +84,10 @@ function json(value: unknown): unknown {
 }
 
 export async function tenantFlowSource(env: Env, tenantId: string): Promise<DatabaseAdapter> {
+  if (env.RUNTIME_DATA_PORTS) {
+    const tenant = await env.RUNTIME_DATA_PORTS.resolveTenant(tenantId);
+    return ensureDatabaseAdapter(tenant.coreDb, `tenant-flow-presets:${tenantId}`);
+  }
   const source = await resolveTenantDatabaseSourceFromRegistry(env, {
     tenantId,
     role: 'tenant_core',

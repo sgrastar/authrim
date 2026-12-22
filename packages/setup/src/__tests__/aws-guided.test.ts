@@ -1069,7 +1069,7 @@ describe('which Admin API writes are enabled', () => {
     // Without a saved choice (an environment configured before), the default is used.
     const older = harness(root, { steps: { ...done, closed: false, finalized: 'absent' } });
     expect(await older.execute({ writes: undefined })).toBe(0);
-    expect(older.calls.find((call) => call.sub === 'finalize')?.args.at(-1)).toBe('users');
+    expect(older.calls.find((call) => call.sub === 'finalize')?.args.at(-1)).toBe('tenants');
   });
 
   it('a finalize that already started keeps its writes', async () => {

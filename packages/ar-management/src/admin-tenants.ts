@@ -33,6 +33,7 @@ import {
   getPrimaryTenantId,
   getTenantIdFromContext,
   isReservedPlatformTenantId,
+  isReservedUiHost,
   // Contract provisioning
   TENANT_POLICY_PRESETS,
   type TenantContract,
@@ -88,6 +89,7 @@ import {
 import {
   decodeTenantProvisioningRoute,
   runTenantProvisioningSaga,
+  TenantProvisioningYieldError,
   type TenantProvisioningSagaDependencies,
 } from './tenant-provisioning-orchestrator';
 import { createControlRuntimeRegistrySigner } from './control-runtime-registry-signer';
@@ -463,9 +465,47 @@ const CreateTenantSchema = z.object({
     .refine((code) => !isReservedPlatformTenantId(code), 'tenant_code is reserved')
     .optional(),
   description: z.string().max(500).optional(),
-  isolation_policy: z.enum(['shared_pool', 'tenant_exclusive']).default('tenant_exclusive'),
+  isolation_policy: z.enum(['shared_pool', 'tenant_exclusive']).optional(),
   service_flows: TenantServiceFlowsSchema.default({ mode: 'none' }),
 });
+
+const DEFAULT_SUPPORTED_ISOLATION_POLICIES = ['tenant_exclusive', 'shared_pool'] as const;
+
+function supportedTenantIsolationPolicies(
+  env: Env
+): readonly ('tenant_exclusive' | 'shared_pool')[] {
+  const configured = env.TENANT_RUNTIME_PROVISIONER?.supportedIsolationPolicies;
+  return configured && configured.length > 0 ? configured : DEFAULT_SUPPORTED_ISOLATION_POLICIES;
+}
+
+function tryOriginHostname(origin: string | undefined): string | null {
+  if (!origin) return null;
+  try {
+    return new URL(origin).hostname.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+function isConflictingTenantHost(env: Env, tenantId: string): boolean {
+  if (!env.BASE_DOMAIN?.trim()) return false;
+  let candidateHost: string;
+  try {
+    candidateHost = new URL(buildIssuerUrl(env, tenantId)).hostname.toLowerCase();
+  } catch {
+    return false;
+  }
+  if (isReservedUiHost(env, candidateHost)) return true;
+  const primaryId = getPrimaryTenantId(env);
+  const reserved = [
+    tryOriginHostname(env.ISSUER_URL),
+    tryOriginHostname(env.UI_URL),
+    tryOriginHostname(env.ADMIN_UI_URL),
+    tryOriginHostname(env.TENANT_INFO_ISSUER?.issuerOriginOf(primaryId)),
+    tryOriginHostname(env.TENANT_INFO_ISSUER?.loginOriginOf?.(primaryId)),
+  ];
+  return reserved.some((host) => host !== null && host === candidateHost);
+}
 
 const UpdateTenantSchema = z
   .object({
@@ -628,7 +668,9 @@ async function seedTenantDefaultSettings(env: Env, tenantId: string) {
       `settings:tenant:${tenantId}:email-settings`,
       JSON.stringify(emailSettings)
     ),
-    materializeDisabledTenantEmailProviderOrder(env, tenantId),
+    env.PLUGIN_RUNNER
+      ? materializeDisabledTenantEmailProviderOrder(env, tenantId)
+      : Promise.resolve(null),
     seedCanonical('tenant', tenantSettings),
     seedCanonical('email-settings', emailSettings),
     seedCanonical('login-ui', { 'login-ui.brand_name': tenantId }),
@@ -691,12 +733,16 @@ async function cleanupTenantProvisioningArtifacts(
   }
 }
 
-function tenantDefaultDatabase(env: Env, route: ControlTenantDefaultRouteAllocation): D1Database {
+function tenantDefaultAdapter(
+  env: Env,
+  route: ControlTenantDefaultRouteAllocation,
+  label: string
+): DatabaseAdapter {
   const value = (env as unknown as Record<string, unknown>)[route.target.bindingRef];
-  if (!value || typeof value !== 'object' || typeof (value as D1Database).prepare !== 'function') {
+  if (!isDatabaseSource(value)) {
     throw new Error('tenant_provisioning_default_binding_unavailable');
   }
-  return value as D1Database;
+  return ensureDatabaseAdapter(value, label);
 }
 
 function aliasInput(
@@ -877,40 +923,53 @@ async function publishProvisionedTenantRegistry(
   }
   // The registry must carry the schema version the database is actually migrated to; a stale
   // version makes the deep health check mark the store degraded.
-  const appliedSchemaVersions = new Map<string, number>();
+  const appliedSchemaVersions = new Map<string, { provider: 'd1' | 'postgres'; version: number }>();
   for (const bindingRef of new Set(targets.map((target) => target.bindingRef))) {
     const source = (env as unknown as Record<string, unknown>)[bindingRef];
     if (!isDatabaseSource(source)) {
       throw new Error('tenant_provisioning_schema_version_unavailable');
     }
+    let provider: 'd1' | 'postgres' = 'd1';
     let version: number;
     try {
-      version = await readTenantDatabaseAppliedSchemaVersion(source);
+      if (env.TENANT_RUNTIME_PROVISIONER?.readAppliedSchemaVersion) {
+        const applied = await env.TENANT_RUNTIME_PROVISIONER.readAppliedSchemaVersion({
+          bindingRef,
+          source,
+        });
+        provider = applied.provider;
+        version = applied.schemaVersion;
+      } else {
+        version = await readTenantDatabaseAppliedSchemaVersion(source);
+      }
     } catch {
       throw new Error('tenant_provisioning_schema_version_unavailable');
     }
     if (!Number.isSafeInteger(version) || version < 1) {
       throw new Error('tenant_provisioning_schema_version_unavailable');
     }
-    appliedSchemaVersions.set(bindingRef, version);
+    appliedSchemaVersions.set(bindingRef, { provider, version });
   }
-  const appliedSchemaVersion = (bindingRef: string): number => {
-    const version = appliedSchemaVersions.get(bindingRef);
-    if (version === undefined) throw new Error('tenant_provisioning_schema_version_unavailable');
-    return version;
+  const appliedSchemaVersion = (
+    bindingRef: string
+  ): { provider: 'd1' | 'postgres'; version: number } => {
+    const entry = appliedSchemaVersions.get(bindingRef);
+    if (entry === undefined) throw new Error('tenant_provisioning_schema_version_unavailable');
+    return entry;
   };
   for (const target of targets) {
     const role = target.dataRole === 'tenant_pii' ? 'tenant_pii' : 'tenant_core';
     const shardGroup = target.dataRole === 'tenant_core/users' ? 'users' : 'default';
+    const applied = appliedSchemaVersion(target.bindingRef);
     await repository.upsertRegistryRow({
       tenant_id: operation.tenantId,
       role,
       generation: target.routeGeneration,
-      provider: 'd1',
+      provider: applied.provider,
       database_id: target.databaseId,
       database_name: target.databaseName,
       binding_ref: target.bindingRef,
-      schema_version: appliedSchemaVersion(target.bindingRef),
+      schema_version: applied.version,
       status: 'active',
       shard_group: shardGroup,
       shard_index: 0,
@@ -1033,7 +1092,8 @@ export async function activateProvisionedTenantLifecycle(input: {
 function tenantProvisioningDependencies(
   env: Env,
   platformAdapter: DatabaseAdapter,
-  adminAdapter: DatabaseAdapter
+  adminAdapter: DatabaseAdapter,
+  shouldYield?: () => boolean
 ): TenantProvisioningSagaDependencies {
   return {
     async validatePlatformDraft(operation) {
@@ -1068,58 +1128,118 @@ function tenantProvisioningDependencies(
       }
     },
     async seedTenant(operation, route) {
-      const now = Math.floor(Date.now() / 1000);
-      const tenantAdapter = createD1Adapter(
-        tenantDefaultDatabase(env, route),
+      const nowMs = Date.now();
+      const now = Math.floor(nowMs / 1000);
+      const tenantAdapter = tenantDefaultAdapter(
+        env,
+        route,
         `tenant-provisioning:${operation.tenantId}`
       );
-      await upsertTenantRow(tenantAdapter, {
-        id: operation.tenantId,
-        tenantCode: operation.tenantCode,
-        name: operation.tenantName,
-        description: operation.tenantDescription,
-        isolationPolicy: operation.isolationPolicy,
-        lifecycleState: 'provisioning',
-        nowTs: now,
-      });
-      await seedBuiltinProfileClaimSchemas({
-        db: tenantAdapter,
-        tenantId: operation.tenantId,
-        now,
-      });
-      await env.AUTHRIM_CONFIG?.put(
-        buildContractKey(env, 'tenant', operation.tenantId),
-        JSON.stringify(buildDefaultTenantContract(operation.tenantId))
-      );
-      await seedTenantDefaultSettings(env, operation.tenantId);
-      await initTenantKeyManager(env.KEY_MANAGER, operation.tenantId);
-      // Seed screens, then install only the explicitly selected published service-flow snapshots.
-      const [{ ensureDefaultScreensIn }, { seedDefaultRegistrationFlow }] = await Promise.all([
-        import('./admin-screens'),
-        import('./admin-flows'),
-      ]);
-      await ensureDefaultScreensIn(tenantAdapter, operation.tenantId);
-      const selection = operation.serviceFlows?.selection;
-      if (selection) {
-        const snapshot = operation.serviceFlows?.snapshot as TenantFlowSnapshot | undefined;
-        if (!snapshot) throw new Error('tenant_provisioning_service_flow_snapshot_missing');
-        await installTenantFlows(
-          tenantAdapter,
-          adminAdapter,
-          operation.tenantId,
-          snapshot,
-          operation.createdBy,
-          now,
-          env
-        );
-      } else {
-        // Resume operations accepted before explicit service-flow selection was introduced.
-        await seedDefaultRegistrationFlow(tenantAdapter, operation.tenantId, now);
+      let completed = operation.seedSubstep ?? 0;
+      const checkSeedYield = () => {
+        if (shouldYield?.() === true) {
+          throw new TenantProvisioningYieldError(completed);
+        }
+      };
+      checkSeedYield();
+      if (completed < 1) {
+        await upsertTenantRow(tenantAdapter, {
+          id: operation.tenantId,
+          tenantCode: operation.tenantCode,
+          name: operation.tenantName,
+          description: operation.tenantDescription,
+          isolationPolicy: operation.isolationPolicy,
+          lifecycleState: 'provisioning',
+          nowTs: now,
+        });
+        completed = 1;
+        checkSeedYield();
       }
-      // Its terms of service and privacy policy, published, for its flows to ask.
-      await seedDefaultConsentStatements(tenantAdapter, operation.tenantId);
-      // The client the Login UI signs people in with, so the tenant's own sign-in page works.
-      await ensureTenantLoginUiClient(env, tenantAdapter, operation.tenantId);
+      if (completed < 2) {
+        await seedBuiltinProfileClaimSchemas({
+          db: tenantAdapter,
+          tenantId: operation.tenantId,
+          now,
+        });
+        completed = 2;
+        checkSeedYield();
+      }
+      if (completed < 3) {
+        await env.AUTHRIM_CONFIG?.put(
+          buildContractKey(env, 'tenant', operation.tenantId),
+          JSON.stringify(buildDefaultTenantContract(operation.tenantId))
+        );
+        await seedTenantDefaultSettings(env, operation.tenantId);
+        completed = 3;
+        checkSeedYield();
+      }
+      if (completed < 4) {
+        if (!env.TENANT_RUNTIME_PROVISIONER) {
+          await initTenantKeyManager(env.KEY_MANAGER, operation.tenantId);
+        }
+        completed = 4;
+        checkSeedYield();
+      }
+      if (completed < 5) {
+        const { ensureDefaultScreensIn } = await import('./admin-screens');
+        await ensureDefaultScreensIn(tenantAdapter, operation.tenantId);
+        completed = 5;
+        checkSeedYield();
+      }
+      const selection = operation.serviceFlows?.selection;
+      let hasSelectedLoginFlow = false;
+      let snapshot: TenantFlowSnapshot | undefined;
+      if (selection) {
+        snapshot = operation.serviceFlows?.snapshot as TenantFlowSnapshot | undefined;
+        if (!snapshot) throw new Error('tenant_provisioning_service_flow_snapshot_missing');
+        hasSelectedLoginFlow = snapshot.flows.some(
+          (entry) =>
+            entry.default &&
+            entry.row.client_id == null &&
+            (typeof entry.row.kind === 'string' ? entry.row.kind : 'login') === 'login'
+        );
+      }
+      if (completed < 6) {
+        if (selection && snapshot) {
+          await installTenantFlows(
+            tenantAdapter,
+            adminAdapter,
+            operation.tenantId,
+            snapshot,
+            operation.createdBy,
+            now,
+            env
+          );
+        } else {
+          // Resume operations accepted before explicit service-flow selection was introduced.
+          const { seedDefaultRegistrationFlow } = await import('./admin-flows');
+          await seedDefaultRegistrationFlow(tenantAdapter, operation.tenantId, now);
+        }
+        completed = 6;
+        checkSeedYield();
+      }
+      if (completed < 7) {
+        // Its terms of service and privacy policy, published, for its flows to ask.
+        await seedDefaultConsentStatements(tenantAdapter, operation.tenantId);
+        completed = 7;
+        checkSeedYield();
+      }
+      const RUNTIME_SEED_BASE = 7;
+      if (env.TENANT_RUNTIME_PROVISIONER) {
+        await env.TENANT_RUNTIME_PROVISIONER.seedTenantRuntime({
+          tenantId: operation.tenantId,
+          coreAdapter: tenantAdapter,
+          adminAdapter,
+          hasSelectedLoginFlow,
+          nowMs,
+          resumeFromSubstep: Math.max(0, completed - RUNTIME_SEED_BASE),
+          substepBase: RUNTIME_SEED_BASE,
+          ...(shouldYield ? { shouldYield } : {}),
+        });
+      } else if (completed < 8) {
+        // The client the Login UI signs people in with, so the tenant's own sign-in page works.
+        await ensureTenantLoginUiClient(env, tenantAdapter, operation.tenantId);
+      }
     },
     publishRegistry(operation, route) {
       return publishProvisionedTenantRegistry(env, adminAdapter, operation, route);
@@ -1160,11 +1280,21 @@ function tenantProvisioningDependencies(
       return activateTenantAliasDirectory(env, aliasInput(operation, route));
     },
     async activateTenant(operation, route) {
-      const now = Math.floor(Date.now() / 1000);
-      const tenantAdapter = createD1Adapter(
-        tenantDefaultDatabase(env, route),
+      const nowMs = Date.now();
+      const now = Math.floor(nowMs / 1000);
+      const tenantAdapter = tenantDefaultAdapter(
+        env,
+        route,
         `tenant-provisioning:${operation.tenantId}`
       );
+      if (env.TENANT_RUNTIME_PROVISIONER?.activateTenantRuntime) {
+        await env.TENANT_RUNTIME_PROVISIONER.activateTenantRuntime({
+          tenantId: operation.tenantId,
+          coreAdapter: tenantAdapter,
+          adminAdapter,
+          nowMs,
+        });
+      }
       await activateProvisionedTenantLifecycle({
         platformAdapter,
         tenantAdapter,
@@ -1201,7 +1331,14 @@ function tenantProvisioningDependencies(
   };
 }
 
-export async function processNextTenantProvisioning(env: Env): Promise<boolean> {
+export async function processNextTenantProvisioning(
+  env: Env,
+  options: { deadlineMs?: number; nowMs?: () => number } = {}
+): Promise<boolean> {
+  const clock = options.nowMs ?? Date.now;
+  const { deadlineMs } = options;
+  const shouldYield = deadlineMs !== undefined ? () => clock() >= deadlineMs : undefined;
+  if (shouldYield?.() === true) return false;
   const environmentId = env.AUTHRIM_ENVIRONMENT_NAME;
   if (!environmentId) throw new Error('tenant_provisioning_environment_missing');
   const adminAdapter = requireAdminDatabaseAdapter(env, 'tenant-provisioning-saga');
@@ -1210,15 +1347,16 @@ export async function processNextTenantProvisioning(env: Env): Promise<boolean> 
   const lease = await repository.claimNext(
     environmentId,
     `management:${crypto.randomUUID()}`,
-    Math.floor(Date.now() / 1000)
+    Math.floor(clock() / 1000)
   );
   if (!lease) return false;
   await runTenantProvisioningSaga({
     env,
     repository,
     lease,
-    dependencies: tenantProvisioningDependencies(env, platformAdapter, adminAdapter),
-    now: () => Math.floor(Date.now() / 1000),
+    dependencies: tenantProvisioningDependencies(env, platformAdapter, adminAdapter, shouldYield),
+    now: () => Math.floor(clock() / 1000),
+    ...(shouldYield ? { shouldYield } : {}),
   });
   return true;
 }
@@ -1624,6 +1762,7 @@ export async function adminTenantsListHandler(c: Context<{ Bindings: Env }>) {
         []
       );
     }
+    const customSupportedPolicies = c.env.TENANT_RUNTIME_PROVISIONER?.supportedIsolationPolicies;
     return c.json({
       tenants: rows.map(formatTenant),
       total: rows.length,
@@ -1631,6 +1770,9 @@ export async function adminTenantsListHandler(c: Context<{ Bindings: Env }>) {
       single_tenant_reason: singleTenantMode
         ? 'API custom domain is not configured. This deployment runs in single-tenant mode.'
         : null,
+      ...(customSupportedPolicies && customSupportedPolicies.length > 0
+        ? { supported_isolation_policies: [...customSupportedPolicies] }
+        : {}),
     });
   } catch (error) {
     const log = getLogger(c).module('ADMIN-TENANTS');
@@ -1669,7 +1811,25 @@ export async function adminTenantCreateHandler(c: Context<{ Bindings: Env }>) {
       });
     }
 
-    const { id, name, description, isolation_policy } = parseResult.data;
+    const { id, name, description } = parseResult.data;
+    const supportedPolicies = supportedTenantIsolationPolicies(c.env);
+    const isolation_policy = parseResult.data.isolation_policy ?? supportedPolicies[0];
+    if (!supportedPolicies.includes(isolation_policy)) {
+      return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_VALUE, {
+        variables: {
+          field: 'isolation_policy',
+          reason: `isolation_policy '${isolation_policy}' is not supported on this deployment`,
+        },
+      });
+    }
+    if (isConflictingTenantHost(c.env, id)) {
+      return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_VALUE, {
+        variables: {
+          field: 'id',
+          reason: 'id conflicts with a reserved deployment hostname',
+        },
+      });
+    }
     const tenantCode = parseResult.data.tenant_code || id;
     const started = await beginTenantProvisioning(c, {
       id,
@@ -2618,8 +2778,9 @@ export async function adminTenantProvisioningCleanupHandler(c: Context<{ Binding
         await cleanupTenantCloneKvArtifacts(c.env, id);
       }
       if (route) {
-        const tenantAdapter = createD1Adapter(
-          tenantDefaultDatabase(c.env, route),
+        const tenantAdapter = tenantDefaultAdapter(
+          c.env,
+          route,
           `tenant-provisioning-cleanup:${id}`
         );
         // The Login UI client the seed step made (its web origins go with it); the tenant row

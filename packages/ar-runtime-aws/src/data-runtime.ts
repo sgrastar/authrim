@@ -156,10 +156,28 @@ function chooseTarget(
  * Build the portability port from explicit database mappings and an already verified export.
  * The caller must verify snapshot integrity/freshness before serving traffic.
  */
+export interface AwsDynamicMultiTenantDataConfig {
+  metadataCoreDb: DatabaseAdapter;
+  accountCoreByBindingRef: Readonly<Record<string, DatabaseAdapter>>;
+  accountPiiByBindingRef: Readonly<Record<string, DatabaseAdapter>>;
+  lookupReadKeys: readonly LookupBlindIndexKey[];
+  lookupMembershipReader?: LookupMembershipReader;
+}
+
 export function createAwsRuntimeDataPorts(
-  inventories: readonly AwsDataTenantInventory[]
+  inventories: readonly AwsDataTenantInventory[],
+  options: { dynamicTenants?: AwsDynamicMultiTenantDataConfig } = {}
 ): RuntimeDataPorts & Required<Pick<RuntimeDataPorts, 'resolveAccountCoreForLifecycleGate'>> {
-  if (inventories.length === 0) throw new Error('aws_data_inventory_required');
+  const dynamic = options.dynamicTenants;
+  if (inventories.length === 0 && !dynamic) throw new Error('aws_data_inventory_required');
+  if (dynamic) {
+    if (dynamic.lookupReadKeys.length < 1 || dynamic.lookupReadKeys.length > 2) {
+      throw new Error('aws_data_lookup_key_inventory_invalid');
+    }
+    requirePostgres(dynamic.metadataCoreDb);
+    for (const db of Object.values(dynamic.accountCoreByBindingRef)) requirePostgres(db);
+    for (const db of Object.values(dynamic.accountPiiByBindingRef)) requirePostgres(db);
+  }
   const tenants = new Map<
     string,
     AwsDataTenantInventory & { rowsByIndex: Map<string, LookupIdentifierRow[]> }
@@ -210,10 +228,28 @@ export function createAwsRuntimeDataPorts(
     tenants.set(inventory.tenantId, { ...inventory, rowsByIndex });
   }
 
+  const emptyRows = new Map<string, LookupIdentifierRow[]>();
+
   function requireTenant(tenantId: string) {
     const tenant = tenants.get(tenantId);
-    if (!tenant) throw new Error('aws_data_tenant_not_found');
-    return tenant;
+    if (tenant) return tenant;
+    if (dynamic && TENANT_ID.test(tenantId) && tenantId.length <= 63) {
+      return {
+        tenantId,
+        allocationScope: 'shared_pool' as const,
+        metadataCoreDb: dynamic.metadataCoreDb,
+        accountCoreByBindingRef: dynamic.accountCoreByBindingRef,
+        accountPiiByBindingRef: dynamic.accountPiiByBindingRef,
+        lookupRows: [],
+        coreAccountRouteGenerations: {},
+        lookupReadKeys: dynamic.lookupReadKeys,
+        ...(dynamic.lookupMembershipReader
+          ? { lookupMembershipReader: dynamic.lookupMembershipReader }
+          : {}),
+        rowsByIndex: emptyRows,
+      };
+    }
+    throw new Error('aws_data_tenant_not_found');
   }
 
   async function resolveMembership(input: Parameters<RuntimeDataPorts['resolveAccount']>[0]) {
@@ -299,12 +335,35 @@ export function createAwsRuntimeDataPorts(
   return {
     accountDirectory: createAwsAccountDirectoryReadPort({ requireTenant, resolveMembership }),
     async resolveTenant(tenantId) {
-      const tenant = requireTenant(tenantId);
+      const configured = tenants.get(tenantId);
+      if (configured) {
+        return {
+          runtimeKind: 'portable',
+          tenantId,
+          coreDb: configured.metadataCoreDb,
+          route: { allocationScope: configured.allocationScope },
+        };
+      }
+      if (!dynamic || !TENANT_ID.test(tenantId) || tenantId.length > 63) {
+        throw new Error('aws_data_tenant_not_found');
+      }
+      const row = await dynamic.metadataCoreDb.queryOne<{
+        id: string;
+        isolation_policy: string;
+      }>(
+        `SELECT id, isolation_policy FROM tenants WHERE id = ? AND lifecycle_state = 'active' LIMIT 1`,
+        [tenantId]
+      );
+      if (!row || row.id !== tenantId) {
+        throw new Error('aws_data_tenant_not_found');
+      }
+      const allocationScope =
+        row.isolation_policy === 'shared_pool' ? 'shared_pool' : 'tenant_exclusive';
       return {
         runtimeKind: 'portable',
         tenantId,
-        coreDb: tenant.metadataCoreDb,
-        route: { allocationScope: tenant.allocationScope },
+        coreDb: dynamic.metadataCoreDb,
+        route: { allocationScope },
       };
     },
     async resolveAccount(input) {

@@ -108,7 +108,7 @@ export interface ResolvedTenantStore {
   shardIndex: number;
   shardCount: number;
   shardKeyStrategy: string;
-  driver: 'd1';
+  driver: 'd1' | 'postgres';
   bindingRef: string;
   deploymentTarget: string | null;
   healthStatus: 'active' | 'degraded' | 'degraded_pending_snapshot';
@@ -637,7 +637,7 @@ function parseRuntimeRegistrySnapshot(value: string | null): TenantRuntimeRegist
       JSON.stringify(parsed.metadata.roles) !== JSON.stringify(roles) ||
       new Set(routeKeys).size !== routeKeys.length ||
       !hasPhysicalCorePiiDatabaseSeparation(parsed.stores) ||
-      parsed.backend?.provider !== 'd1' ||
+      (parsed.backend?.provider !== 'd1' && parsed.backend?.provider !== 'postgres') ||
       parsed.backend.resolver !== 'control-plane' ||
       (parsed.placement?.isolationPolicy !== 'shared_pool' &&
         parsed.placement?.isolationPolicy !== 'tenant_exclusive') ||
@@ -660,8 +660,8 @@ function parseRuntimeRegistrySnapshot(value: string | null): TenantRuntimeRegist
           !Number.isSafeInteger(store.shardCount) ||
           store.shardCount < 1 ||
           store.shardIndex >= store.shardCount ||
-          store.provider !== 'd1' ||
-          store.driver !== 'd1' ||
+          store.provider !== parsed.backend.provider ||
+          store.driver !== parsed.backend.provider ||
           !isResolvableRegistryStatus(store.status) ||
           (store.deploymentTarget !== null && store.deploymentTarget !== parsed.deploymentTarget) ||
           (store.dataRole !== 'tenant_core/default' &&
@@ -1021,10 +1021,10 @@ async function resolveTenantDatabaseSourceFromRuntimeSnapshot(
       }
     );
   }
-  if (row.provider !== 'd1') {
+  if (row.provider !== 'd1' && row.provider !== 'postgres') {
     throw new TenantDatabaseResolverError(
       'unsupported_provider',
-      `Tenant database provider ${row.provider} is not supported by the D1 resolver`,
+      `Tenant database provider ${row.provider} is not supported by the runtime resolver`,
       { tenantId: options.tenantId, role: options.role, provider: row.provider }
     );
   }
@@ -1069,7 +1069,7 @@ async function resolveTenantDatabaseSourceFromRuntimeSnapshot(
       shardIndex: row.shard_index,
       shardCount: row.shard_count,
       shardKeyStrategy: row.shard_key_strategy,
-      driver: 'd1',
+      driver: row.provider,
       bindingRef: row.binding_ref,
       deploymentTarget: row.deployment_target,
       healthStatus:
@@ -1494,10 +1494,10 @@ export async function resolveTenantDatabaseSourceFromControlRegistry(
     );
   }
 
-  if (row.provider !== 'd1') {
+  if (row.provider !== 'd1' && row.provider !== 'postgres') {
     throw new TenantDatabaseResolverError(
       'unsupported_provider',
-      `Tenant database provider ${row.provider} is not supported by the D1 resolver`,
+      `Tenant database provider ${row.provider} is not supported by the runtime resolver`,
       { tenantId: options.tenantId, role: options.role, provider: row.provider }
     );
   }
@@ -1541,7 +1541,7 @@ export async function resolveTenantDatabaseSourceFromControlRegistry(
     shardIndex: row.shard_index,
     shardCount: row.shard_count,
     shardKeyStrategy: row.shard_key_strategy,
-    driver: 'd1',
+    driver: row.provider,
     bindingRef: row.binding_ref,
     deploymentTarget: row.deployment_target,
     healthStatus:

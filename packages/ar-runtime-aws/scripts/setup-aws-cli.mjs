@@ -102,11 +102,20 @@ const exactKeys = (value, required, optional = []) =>
   required.every((key) => Object.hasOwn(value, key));
 
 const lowerName = (value) =>
-  typeof value === 'string' ? value.toLowerCase().replace(/\.$/u, '') : '';
+  typeof value === 'string'
+    ? value
+        .toLowerCase()
+        .replace(/^\\052\./u, '*.')
+        .replace(/\.$/u, '')
+    : '';
 /** A validation record name ACM gives: one underscore label in front of the console host. */
 const validationName = (value, host) => {
   const name = lowerName(value);
   return name.endsWith(`.${host}`) && /^_[a-z0-9]{1,63}$/u.test(name.slice(0, -host.length - 1));
+};
+const hostOrWildcard = (value, host) => {
+  const name = lowerName(value);
+  return name === host || name === `*.${host}`;
 };
 
 /**
@@ -130,9 +139,16 @@ function validDomainInput(operation, input, region, scope) {
   }
   if (operation === 'acm/request-certificate') {
     const [environment, request] = Array.isArray(input.Tags) ? input.Tags : [];
+    const sans = input.SubjectAlternativeNames;
     return (
-      exactKeys(input, ['DomainName', 'ValidationMethod', 'IdempotencyToken', 'Tags']) &&
+      exactKeys(
+        input,
+        ['DomainName', 'ValidationMethod', 'IdempotencyToken', 'Tags'],
+        ['SubjectAlternativeNames']
+      ) &&
       input.DomainName === host &&
+      (sans === undefined ||
+        (Array.isArray(sans) && sans.length === 1 && sans[0] === `*.${host}`)) &&
       input.ValidationMethod === 'DNS' &&
       /^[A-Za-z0-9]{1,32}$/u.test(input.IdempotencyToken ?? '') &&
       input.Tags.length === 2 &&
@@ -168,7 +184,8 @@ function validDomainInput(operation, input, region, scope) {
   if (operation === 'route53/list-resource-record-sets')
     return (
       exactKeys(input, ['HostedZoneId', 'StartRecordName', 'MaxItems']) &&
-      (lowerName(input.StartRecordName) === host || validationName(input.StartRecordName, host)) &&
+      (hostOrWildcard(input.StartRecordName, host) ||
+        validationName(input.StartRecordName, host)) &&
       input.MaxItems === '20'
     );
   const changes = input.ChangeBatch?.Changes;
@@ -179,7 +196,7 @@ function validDomainInput(operation, input, region, scope) {
     /^[A-Za-z0-9 .,:()/_-]{1,256}$/u.test(input.ChangeBatch.Comment) &&
     Array.isArray(changes) &&
     changes.length >= 1 &&
-    changes.length <= 2 &&
+    changes.length <= 4 &&
     changes.every((change) => {
       const set = change?.ResourceRecordSet;
       if (!exactKeys(change ?? {}, ['Action', 'ResourceRecordSet']) || change.Action !== 'CREATE')
@@ -199,7 +216,7 @@ function validDomainInput(operation, input, region, scope) {
       return (
         ['A', 'AAAA'].includes(set?.Type) &&
         exactKeys(set, ['Name', 'Type', 'AliasTarget']) &&
-        lowerName(set.Name) === host &&
+        hostOrWildcard(set.Name, host) &&
         exactKeys(set.AliasTarget ?? {}, ['HostedZoneId', 'DNSName', 'EvaluateTargetHealth']) &&
         set.AliasTarget.HostedZoneId === CLOUDFRONT_HOSTED_ZONE_ID &&
         /^d[a-z0-9]{1,32}\.cloudfront\.net\.?$/u.test(set.AliasTarget.DNSName ?? '') &&

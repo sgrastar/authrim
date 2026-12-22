@@ -259,6 +259,7 @@ test('admin task roles: the schedule role invokes only the task function; the wo
     'WorkloadSchedulePolicy',
     'WorkloadAdminDomainPolicy',
     'WorkloadLoginDomainPolicy',
+    'WorkloadTenantWildcardDomainPolicy',
   ]);
   const role = template.Resources.AdminTaskScheduleRole;
   assert.equal(role.Type, 'AWS::IAM::Role');
@@ -472,12 +473,11 @@ test('bootstrap roles: the KMS endpoint ingress and the serving decrypt exist on
   assert.deepEqual(statement, {
     Sid: 'BoundSigningKeyStateDecrypt',
     Effect: 'Allow',
-    Action: 'kms:Decrypt',
+    Action: ['kms:Decrypt', 'kms:GenerateDataKey'],
     Resource: key,
     Condition: {
       StringEquals: {
         'kms:EncryptionContext:purpose': 'authrim-key-manager-state',
-        'kms:EncryptionContext:tenant': 'default',
       },
     },
   });
@@ -486,11 +486,11 @@ test('bootstrap roles: the KMS endpoint ingress and the serving decrypt exist on
   const [granted] = runtime.PolicyDocument.Statement;
   assert.deepEqual(granted.Action, statement.Action);
   assert.deepEqual(granted.Condition, statement.Condition);
-  // Never a data key: the boundary grants no GenerateDataKey and no other KMS key use.
+  // Only Decrypt and GenerateDataKey under the key-manager-state encryption context.
   const kms = evaluate(template, statements(boundary), {
     DbBootstrapSigningKeyKmsKeyArn: key,
   }).filter((item) => JSON.stringify(item.Action).includes('kms:'));
-  assert.ok(!JSON.stringify(kms).includes('GenerateDataKey'));
+  assert.ok(!JSON.stringify(kms).includes('CreateKey'));
   assert.deepEqual(
     kms.map((item) => item.Sid),
     ['BoundSigningKeyStateDecrypt']

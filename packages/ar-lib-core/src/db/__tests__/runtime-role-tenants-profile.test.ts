@@ -1,0 +1,113 @@
+import { describe, expect, it } from 'vitest';
+import {
+  ADMIN_RUNTIME_PERMISSION_MANIFEST,
+  CORE_RUNTIME_PERMISSION_MANIFEST,
+  LOOKUP_RUNTIME_PERMISSION_MANIFEST,
+  PII_RUNTIME_PERMISSION_MANIFEST,
+  adminDirectoryWriterPrivileges,
+  adminWriterReadTablesFor,
+  buildPostgresAdminDirectoryWriterGrantStatements,
+  buildPostgresRuntimeGrantStatements,
+  runtimeRolePrivileges,
+} from '../runtime-role-permissions';
+
+const ADMIN_ROLE = 'p_admin_runtime';
+const CORE_WRITER = 'p_core_admin_writer';
+const LOOKUP_WRITER = 'p_lookup_admin_writer';
+const PII_WRITER = 'p_pii_admin_writer';
+const FORBIDDEN = /TRUNCATE|ALL PRIVILEGES|REFERENCES|TRIGGER|migration_metadata/u;
+
+describe('the Admin tenants grant profile and writer level', () => {
+  it('extends the Admin users grants with tenant provisioning tables and nothing forbidden', () => {
+    const users = buildPostgresRuntimeGrantStatements(
+      ADMIN_RUNTIME_PERMISSION_MANIFEST,
+      ADMIN_ROLE,
+      'users'
+    );
+    const tenants = buildPostgresRuntimeGrantStatements(
+      ADMIN_RUNTIME_PERMISSION_MANIFEST,
+      ADMIN_ROLE,
+      'tenants'
+    );
+    expect(tenants.slice(0, users.length)).toEqual(users);
+    expect(tenants.join('\n')).not.toMatch(FORBIDDEN);
+
+    const added = runtimeRolePrivileges(ADMIN_RUNTIME_PERMISSION_MANIFEST, 'tenants').slice(
+      runtimeRolePrivileges(ADMIN_RUNTIME_PERMISSION_MANIFEST, 'users').length
+    );
+    expect(added.map((item) => item.table)).toEqual(
+      expect.arrayContaining([
+        'admin_jobs',
+        'admin_coordination_state',
+        'tenant_database_registry',
+        'tenant_runtime_registry_snapshots',
+      ])
+    );
+  });
+
+  it('extends the Core writer level with tenant creation, seeding and flow preset tables while preserving Lookup and PII writer sets', () => {
+    const coreUsers = buildPostgresAdminDirectoryWriterGrantStatements(
+      CORE_RUNTIME_PERMISSION_MANIFEST,
+      CORE_WRITER,
+      true,
+      'users'
+    );
+    const coreTenants = buildPostgresAdminDirectoryWriterGrantStatements(
+      CORE_RUNTIME_PERMISSION_MANIFEST,
+      CORE_WRITER,
+      true,
+      'tenants'
+    );
+    expect(coreTenants.slice(0, coreUsers.length)).toEqual(coreUsers);
+    expect(coreTenants.join('\n')).not.toMatch(FORBIDDEN);
+
+    const corePrivileges = adminDirectoryWriterPrivileges(
+      CORE_RUNTIME_PERMISSION_MANIFEST,
+      'tenants'
+    );
+    expect(corePrivileges).toEqual(
+      expect.arrayContaining([
+        { table: 'tenants', privilege: 'INSERT' },
+        { table: 'custom_claim_schemas', privilege: 'INSERT' },
+        { table: 'flows', privilege: 'INSERT' },
+        { table: 'flow_versions', privilege: 'INSERT' },
+        { table: 'flow_assignments', privilege: 'INSERT' },
+        { table: 'core_audit_events', privilege: 'INSERT' },
+      ])
+    );
+
+    expect(
+      buildPostgresAdminDirectoryWriterGrantStatements(
+        LOOKUP_RUNTIME_PERMISSION_MANIFEST,
+        LOOKUP_WRITER,
+        true,
+        'tenants'
+      )
+    ).toEqual(
+      buildPostgresAdminDirectoryWriterGrantStatements(
+        LOOKUP_RUNTIME_PERMISSION_MANIFEST,
+        LOOKUP_WRITER,
+        true,
+        'users'
+      )
+    );
+    expect(
+      buildPostgresAdminDirectoryWriterGrantStatements(
+        PII_RUNTIME_PERMISSION_MANIFEST,
+        PII_WRITER,
+        true,
+        'tenants'
+      )
+    ).toEqual(
+      buildPostgresAdminDirectoryWriterGrantStatements(
+        PII_RUNTIME_PERMISSION_MANIFEST,
+        PII_WRITER,
+        true,
+        'users'
+      )
+    );
+    expect(adminWriterReadTablesFor(LOOKUP_RUNTIME_PERMISSION_MANIFEST, 'tenants')).toEqual(
+      adminWriterReadTablesFor(LOOKUP_RUNTIME_PERMISSION_MANIFEST, 'users')
+    );
+  });
+});

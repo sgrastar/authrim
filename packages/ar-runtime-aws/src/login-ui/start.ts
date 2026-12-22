@@ -41,6 +41,12 @@ export const LOGIN_UI_READINESS_PATH = '/__authrim_login_entry_ready';
 export const LOGIN_UI_ORIGIN_VERIFY_HEADER = 'x-authrim-ui-origin-verify';
 /** CloudFront origin custom header carrying the login host (the execute-api Host is not it). */
 export const LOGIN_UI_PUBLIC_HOST_HEADER = 'x-authrim-public-host';
+/** CloudFront viewer-request function header carrying the viewer Host on wildcard tenant domains. */
+export const LOGIN_UI_TENANT_HOST_HEADER = 'x-authrim-tenant-host';
+/** Gate-only verified protocol header consumed by SvelteKit adapter-node (PROTOCOL_HEADER). */
+export const LOGIN_UI_VERIFIED_PROTO_HEADER = 'x-authrim-verified-proto';
+/** Gate-only verified host header consumed by SvelteKit adapter-node (HOST_HEADER). */
+export const LOGIN_UI_VERIFIED_HOST_HEADER = 'x-authrim-verified-host';
 /** The login UI server's signed statement to the API; never accepted from outside. */
 export const LOGIN_UI_ASSERTION_HEADER = 'x-authrim-login-ui-assertion';
 /** The runtime value the UI's server reads its HMAC secret from. */
@@ -48,6 +54,7 @@ export const LOGIN_UI_PROXY_SECRET_ENV = 'AUTHRIM_LOGIN_UI_PROXY_SECRET';
 
 const SECRET_SHAPE = /^[A-Za-z0-9_-]{43,128}$/u;
 const HOST_SHAPE = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]*[a-z0-9]$/u;
+const TENANT_LABEL_SHAPE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u;
 const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 
 /** Headers a visitor could send to claim something only CloudFront or an entry may say. */
@@ -69,6 +76,13 @@ export interface LoginUiGateConfig {
   originVerifySecret: string;
   /** The login host, lowercase, no scheme or port. */
   publicHost: string;
+  /**
+   * Optional issuer host whose single-label tenant subdomains (`<tenant>.<tenantBaseHost>`) reach
+   * the login UI through the wildcard tenant distribution (`x-authrim-public-host: *.<base>`).
+   */
+  tenantBaseHost?: string;
+  /** Hosts (such as a separate admin console host) that must never match as a tenant subdomain. */
+  excludedHosts?: readonly string[];
   stage?: AwsRuntimeStage;
 }
 
@@ -138,21 +152,47 @@ export function routeLoginUiPath(
  * over. Nothing in it reads anything but the request and the configuration.
  */
 export function createLoginUiRequestGate(config: LoginUiGateConfig) {
-  if (!SECRET_SHAPE.test(config.originVerifySecret) || !HOST_SHAPE.test(config.publicHost))
+  if (
+    !SECRET_SHAPE.test(config.originVerifySecret) ||
+    !HOST_SHAPE.test(config.publicHost) ||
+    (config.tenantBaseHost !== undefined && !HOST_SHAPE.test(config.tenantBaseHost))
+  )
     throw new Error('aws_login_ui_gate_configuration_invalid');
-  const publicOrigin = `https://${config.publicHost}`;
+  const defaultOrigin = `https://${config.publicHost}`;
+  const wildcardMarker = config.tenantBaseHost ? `*.${config.tenantBaseHost}` : null;
+  const wildcardSuffix = config.tenantBaseHost ? `.${config.tenantBaseHost}` : null;
+  const excluded = new Set(
+    (config.excludedHosts ?? []).map((host) => host.toLowerCase()).filter(Boolean)
+  );
   const stage = config.stage ?? AWS_RUNTIME_STAGE;
+  const resolveVerifiedHost = (headers: IncomingHttpHeaders): string | null => {
+    const publicHost = single(headers[LOGIN_UI_PUBLIC_HOST_HEADER]);
+    if (publicHost === config.publicHost) return config.publicHost;
+    if (!wildcardMarker || !wildcardSuffix || publicHost !== wildcardMarker) return null;
+    const rawTenantHost = single(headers[LOGIN_UI_TENANT_HOST_HEADER]);
+    if (!rawTenantHost) return null;
+    const tenantHost = rawTenantHost.toLowerCase();
+    if (
+      !tenantHost.endsWith(wildcardSuffix) ||
+      tenantHost === config.publicHost ||
+      excluded.has(tenantHost)
+    )
+      return null;
+    const label = tenantHost.slice(0, -wildcardSuffix.length);
+    if (!TENANT_LABEL_SHAPE.test(label) || label === 'default') return null;
+    return tenantHost;
+  };
   return (request: GateRequest): GateResult => {
     const method = request.method.toUpperCase();
     // A request target is a path here; any other form (absolute, `*`) is nothing the UI serves.
     if (!request.url.startsWith('/')) return refuse('not_found', 404);
     let url: URL;
     try {
-      url = new URL(request.url, publicOrigin);
+      url = new URL(request.url, defaultOrigin);
     } catch {
       return refuse('not_found', 404);
     }
-    if (url.origin !== publicOrigin) return refuse('not_found', 404);
+    if (url.origin !== defaultOrigin) return refuse('not_found', 404);
     // The Web Adapter asks from inside the execution environment, without CloudFront's headers.
     // This exact path and method only; it says nothing but that the server runs.
     if (url.pathname === LOGIN_UI_READINESS_PATH && url.search === '')
@@ -162,8 +202,9 @@ export function createLoginUiRequestGate(config: LoginUiGateConfig) {
     const headers = request.headers;
     if (!secretMatches(single(headers[LOGIN_UI_ORIGIN_VERIFY_HEADER]), config.originVerifySecret))
       return refuse('untrusted_ingress', 403);
-    if (single(headers[LOGIN_UI_PUBLIC_HOST_HEADER]) !== config.publicHost)
-      return refuse('untrusted_ingress', 403);
+    const verifiedHost = resolveVerifiedHost(headers);
+    if (!verifiedHost) return refuse('untrusted_ingress', 403);
+    const publicOrigin = `https://${verifiedHost}`;
     const clientIp = parseViewerAddress(single(headers[VIEWER_ADDRESS_HEADER]));
     if (!clientIp) return refuse('untrusted_ingress', 400);
     // The UI's own statement to the API is never something a request brings in.
@@ -184,6 +225,8 @@ export function createLoginUiRequestGate(config: LoginUiGateConfig) {
       clientIp,
       publicOrigin,
     });
+    forwarded[LOGIN_UI_VERIFIED_PROTO_HEADER] = 'https';
+    forwarded[LOGIN_UI_VERIFIED_HOST_HEADER] = verifiedHost;
     return { kind: 'forward', headers: forwarded };
   };
 }
@@ -288,11 +331,32 @@ export async function startLoginUi(options: {
   if (environment.ORIGIN !== `https://${publicHost}`)
     throw new Error('aws_login_ui_configuration_invalid');
   const secrets = await loadLoginUiSecrets(environment, options.getSecretString);
+  let tenantBaseHost: string | undefined;
+  if (typeof environment.PUBLIC_AUTHRIM_ISSUER === 'string' && environment.PUBLIC_AUTHRIM_ISSUER) {
+    try {
+      const issuerUrl = new URL(environment.PUBLIC_AUTHRIM_ISSUER);
+      if (
+        issuerUrl.protocol === 'https:' &&
+        issuerUrl.port === '' &&
+        HOST_SHAPE.test(issuerUrl.hostname)
+      ) {
+        tenantBaseHost = issuerUrl.hostname;
+      }
+    } catch {
+      // Optional; leave unset when malformed.
+    }
+  }
   const gate = createLoginUiRequestGate({
     originVerifySecret: secrets.originVerifySecret,
     publicHost,
+    ...(tenantBaseHost ? { tenantBaseHost } : {}),
   });
   environment[LOGIN_UI_PROXY_SECRET_ENV] = secrets.proxySecret;
+  // adapter-node resolves each request's public origin from the gate's verified headers so both
+  // the primary login host and `<tenant>.<issuerHost>` receive matching origins for SSR and CSRF.
+  delete environment.ORIGIN;
+  environment.PROTOCOL_HEADER = LOGIN_UI_VERIFIED_PROTO_HEADER;
+  environment.HOST_HEADER = LOGIN_UI_VERIFIED_HOST_HEADER;
   // Before the UI loads: from now on it reads the edge context header, which only the gate sets.
   markEdgeEntry();
   let loaded: { handler?: unknown };

@@ -24,8 +24,11 @@ const TENANT_EVENT_TYPE = /^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*){2,}$/u;
  */
 export const OIDC_TENANT_EVENT_TYPE = /^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)+$/u;
 
+const TENANT_ID = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u;
+
 /** One durable local audit event; external fanout and dispatcher options are unsupported. */
 export function createAwsEventRuntimePorts(input: {
+  /** Single tenant id, or `'*'` when the multi-tenant Admin API records events for any valid tenant id. */
   tenantId: string;
   audit: AuditRuntimePorts;
   /**
@@ -37,8 +40,12 @@ export function createAwsEventRuntimePorts(input: {
   const typePattern = input.typePattern ?? TENANT_EVENT_TYPE;
   return {
     async publish(payload, options) {
+      const tenantMatches =
+        input.tenantId === '*'
+          ? typeof payload.tenantId === 'string' && TENANT_ID.test(payload.tenantId)
+          : payload.tenantId === input.tenantId;
       if (
-        payload.tenantId !== input.tenantId ||
+        !tenantMatches ||
         !typePattern.test(payload.type) ||
         (options && Object.keys(options).length > 0)
       ) {

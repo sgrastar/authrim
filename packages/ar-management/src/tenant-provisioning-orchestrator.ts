@@ -339,6 +339,33 @@ function sameRouteTarget(
   );
 }
 
+export class TenantProvisioningYieldError extends Error {
+  readonly seedSubstep?: number;
+
+  constructor(seedSubstep?: number) {
+    super('tenant_provisioning_yield_for_deadline');
+    this.name = 'TenantProvisioningYieldError';
+    if (seedSubstep !== undefined) {
+      this.seedSubstep = seedSubstep;
+    }
+  }
+}
+
+export function isTenantProvisioningYieldError(error: unknown): boolean {
+  return (
+    error instanceof TenantProvisioningYieldError ||
+    (error instanceof Error && error.message === 'tenant_provisioning_yield_for_deadline')
+  );
+}
+
+function extractYieldSeedSubstep(error: unknown): number | undefined {
+  if (!error || typeof error !== 'object') return undefined;
+  const candidate = (error as { seedSubstep?: unknown }).seedSubstep;
+  return typeof candidate === 'number' && Number.isSafeInteger(candidate) && candidate >= 0
+    ? candidate
+    : undefined;
+}
+
 async function checkpointSucceeded(
   repository: TenantProvisioningOperationRepository,
   lease: TenantProvisioningLease,
@@ -350,16 +377,21 @@ async function checkpointSucceeded(
     defaultRouteAllocation?: Record<string, unknown>;
     preparationResult?: Record<string, unknown>;
     observedResourceId?: string;
-  } = {}
-): Promise<void> {
+    seedSubstep?: number | null;
+  } = {},
+  shouldYield?: () => boolean
+): Promise<boolean> {
+  const yielding = shouldYield?.() === true;
   await repository.checkpoint(lease, {
     step,
     nextStep,
     stepStatus: 'succeeded',
-    operationStatus: 'running',
+    operationStatus: yielding ? 'waiting_retry' : 'running',
+    ...(yielding ? { nextAttemptAt: now } : {}),
     now,
     ...extra,
   });
+  return yielding;
 }
 
 async function ensureCapacity(
@@ -406,6 +438,7 @@ export async function runTenantProvisioningSaga(input: {
   lease: TenantProvisioningLease;
   dependencies: TenantProvisioningSagaDependencies;
   now: () => number;
+  shouldYield?: () => boolean;
 }): Promise<void> {
   let operation = input.lease.operation;
   let route: ControlTenantDefaultRouteAllocation | null = null;
@@ -415,8 +448,14 @@ export async function runTenantProvisioningSaga(input: {
     if (route?.state === 'released') {
       throw new Error('tenant_provisioning_default_route_released');
     }
+    const assertWithinBudget = () => {
+      if (input.shouldYield?.() === true) {
+        throw new TenantProvisioningYieldError();
+      }
+    };
     if (currentStep === 'request_accepted' || currentStep === 'capacity_check') {
       currentStep = 'capacity_check';
+      assertWithinBudget();
       validatePlacementPolicy(
         await control(input.env).registerTenantPlacementPolicy({
           tenantId: operation.tenantId,
@@ -462,18 +501,24 @@ export async function runTenantProvisioningSaga(input: {
         });
         return;
       }
-      await checkpointSucceeded(
-        input.repository,
-        input.lease,
-        'capacity_check',
-        'reserve_default_route',
-        input.now(),
-        { capacityOperationIds }
-      );
+      if (
+        await checkpointSucceeded(
+          input.repository,
+          input.lease,
+          'capacity_check',
+          'reserve_default_route',
+          input.now(),
+          { capacityOperationIds },
+          input.shouldYield
+        )
+      ) {
+        return;
+      }
       currentStep = 'reserve_default_route';
     }
 
     if (currentStep === 'reserve_default_route') {
+      assertWithinBudget();
       route = decodeTenantProvisioningRoute(
         await control(input.env).reserveTenantDefaultRoute({
           tenantId: operation.tenantId,
@@ -485,81 +530,123 @@ export async function runTenantProvisioningSaga(input: {
       );
       if (!route) throw new Error('tenant_provisioning_default_route_invalid');
       if (route.state === 'released') throw new Error('tenant_provisioning_default_route_released');
-      await checkpointSucceeded(
-        input.repository,
-        input.lease,
-        'reserve_default_route',
-        'tenant_seed',
-        input.now(),
-        {
-          defaultRouteAllocation: route as unknown as Record<string, unknown>,
-          observedResourceId: route.target.databaseId,
-        }
-      );
+      if (
+        await checkpointSucceeded(
+          input.repository,
+          input.lease,
+          'reserve_default_route',
+          'tenant_seed',
+          input.now(),
+          {
+            defaultRouteAllocation: route as unknown as Record<string, unknown>,
+            observedResourceId: route.target.databaseId,
+          },
+          input.shouldYield
+        )
+      ) {
+        return;
+      }
       currentStep = 'tenant_seed';
     }
     if (!route) throw new Error('tenant_provisioning_default_route_invalid');
 
     if (currentStep === 'tenant_seed') {
+      if (input.shouldYield?.() === true) {
+        throw new TenantProvisioningYieldError(operation.seedSubstep);
+      }
       await input.dependencies.seedTenant(operation, route);
-      await checkpointSucceeded(
-        input.repository,
-        input.lease,
-        'tenant_seed',
-        'registry_publish',
-        input.now()
-      );
+      if (
+        await checkpointSucceeded(
+          input.repository,
+          input.lease,
+          'tenant_seed',
+          'registry_publish',
+          input.now(),
+          { seedSubstep: null },
+          input.shouldYield
+        )
+      ) {
+        return;
+      }
       currentStep = 'registry_publish';
     }
     if (currentStep === 'registry_publish') {
+      assertWithinBudget();
       await input.dependencies.publishRegistry(operation, route);
-      await checkpointSucceeded(
-        input.repository,
-        input.lease,
-        'registry_publish',
-        'tenant_smoke',
-        input.now()
-      );
+      if (
+        await checkpointSucceeded(
+          input.repository,
+          input.lease,
+          'registry_publish',
+          'tenant_smoke',
+          input.now(),
+          {},
+          input.shouldYield
+        )
+      ) {
+        return;
+      }
       currentStep = 'tenant_smoke';
     }
     if (currentStep === 'tenant_smoke') {
+      assertWithinBudget();
       await input.dependencies.smokeTenant(operation, route);
-      await checkpointSucceeded(
-        input.repository,
-        input.lease,
-        'tenant_smoke',
-        'tenant_prepare',
-        input.now()
-      );
+      if (
+        await checkpointSucceeded(
+          input.repository,
+          input.lease,
+          'tenant_smoke',
+          'tenant_prepare',
+          input.now(),
+          {},
+          input.shouldYield
+        )
+      ) {
+        return;
+      }
       currentStep = 'tenant_prepare';
     }
     if (currentStep === 'tenant_prepare') {
+      assertWithinBudget();
       const preparationResult = await input.dependencies.prepareTenant(operation, route);
-      await checkpointSucceeded(
-        input.repository,
-        input.lease,
-        'tenant_prepare',
-        'lookup_activate',
-        input.now(),
-        preparationResult ? { preparationResult } : {}
-      );
       if (preparationResult) {
         operation = { ...operation, preparationResult };
+      }
+      if (
+        await checkpointSucceeded(
+          input.repository,
+          input.lease,
+          'tenant_prepare',
+          'lookup_activate',
+          input.now(),
+          preparationResult ? { preparationResult } : {},
+          input.shouldYield
+        )
+      ) {
+        return;
       }
       currentStep = 'lookup_activate';
     }
     if (currentStep === 'lookup_activate') {
+      assertWithinBudget();
       await input.dependencies.activateLookup(operation, route);
-      await checkpointSucceeded(
-        input.repository,
-        input.lease,
-        'lookup_activate',
-        'tenant_active',
-        input.now()
-      );
+      if (
+        await checkpointSucceeded(
+          input.repository,
+          input.lease,
+          'lookup_activate',
+          'tenant_active',
+          input.now(),
+          {},
+          input.shouldYield
+        )
+      ) {
+        return;
+      }
       currentStep = 'tenant_active';
     }
     if (currentStep === 'tenant_active') {
+      assertWithinBudget();
       const committed = decodeTenantProvisioningRoute(
         await control(input.env).commitTenantDefaultRoute({
           allocationId: route.allocationId,
@@ -592,6 +679,19 @@ export async function runTenantProvisioningSaga(input: {
     }
   } catch (error) {
     const now = input.now();
+    if (isTenantProvisioningYieldError(error)) {
+      const seedSubstep = extractYieldSeedSubstep(error);
+      await input.repository.checkpoint(input.lease, {
+        step: currentStep,
+        stepStatus: 'waiting_retry',
+        operationStatus: 'waiting_retry',
+        now,
+        nextAttemptAt: now,
+        errorCode: null,
+        ...(seedSubstep !== undefined ? { seedSubstep } : {}),
+      });
+      return;
+    }
     const code = safeErrorCode(error);
     // A rolling Service Binding update can yield one malformed capacity response while the
     // deterministic child operations continue. Retrying remains fail closed and reuses the same

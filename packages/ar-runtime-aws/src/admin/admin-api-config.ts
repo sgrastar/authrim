@@ -30,7 +30,8 @@ export type AwsAdminApiRouteProfile =
   | 'm2_admin'
   | 'm3_directory'
   | 'm4_clients'
-  | 'm5_users';
+  | 'm5_users'
+  | 'm6_tenants';
 
 export interface AwsAdminApiConfig {
   /**
@@ -56,6 +57,7 @@ const PROFILES: ReadonlySet<string> = new Set<AwsAdminApiRouteProfile>([
   'm3_directory',
   'm4_clients',
   'm5_users',
+  'm6_tenants',
 ]);
 const MODES: ReadonlySet<string> = new Set(['read_only', 'read_write']);
 export const AWS_ADMIN_API_MODE_PROFILE_MISMATCH = 'aws_admin_api_mode_profile_mismatch';
@@ -107,6 +109,7 @@ export const AWS_ADMIN_API_PROFILE_WRITES = {
   m3_directory: true,
   m4_clients: true,
   m5_users: true,
+  m6_tenants: true,
 } as const satisfies Record<AwsAdminApiRouteProfile, boolean>;
 
 /**
@@ -121,6 +124,7 @@ export const AWS_ADMIN_API_PROFILE_WRITES_CORE = {
   m3_directory: true,
   m4_clients: true,
   m5_users: true,
+  m6_tenants: true,
 } as const satisfies Record<AwsAdminApiRouteProfile, boolean>;
 
 export const AWS_ADMIN_API_CORE_WRITER_DATABASE_URL_REQUIRED =
@@ -138,6 +142,7 @@ export const AWS_ADMIN_API_PROFILE_WRITES_LOOKUP = {
   m3_directory: false,
   m4_clients: true,
   m5_users: true,
+  m6_tenants: true,
 } as const satisfies Record<AwsAdminApiRouteProfile, boolean>;
 
 export const AWS_ADMIN_API_LOOKUP_WRITER_DATABASE_URL_REQUIRED =
@@ -156,6 +161,7 @@ export const AWS_ADMIN_API_PROFILE_WRITES_PII = {
   m3_directory: false,
   m4_clients: false,
   m5_users: true,
+  m6_tenants: true,
 } as const satisfies Record<AwsAdminApiRouteProfile, boolean>;
 
 export const AWS_ADMIN_API_PII_WRITER_DATABASE_URL_REQUIRED =

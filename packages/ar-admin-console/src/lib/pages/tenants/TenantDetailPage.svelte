@@ -75,6 +75,7 @@
 	 * read; copying and deleting are offered only once it is known that they can work.
 	 */
 	let multiTenant = $state<boolean | null>(null);
+	let supportedIsolationPolicies = $state<readonly TenantIsolationPolicy[] | undefined>(undefined);
 	/** Ids and codes in use, so a copy's id and code are checked before it is sent. */
 	let taken = $state<TakenIdentifiers>(takenIdentifiers([]));
 
@@ -94,6 +95,7 @@
 			]);
 			tenant = current;
 			multiTenant = list ? !list.singleTenantMode : null;
+			supportedIsolationPolicies = list?.supportedIsolationPolicies;
 			taken = takenIdentifiers(list?.tenants ?? []);
 			await loadProvisioning(current);
 			phase = 'ready';
@@ -148,7 +150,10 @@
 		id = suggestTenantId(`${tenant.id}-copy`);
 		code = '';
 		description = tenant.description ?? '';
-		isolationPolicy = tenant.isolationPolicy;
+		isolationPolicy =
+			supportedIsolationPolicies && !supportedIsolationPolicies.includes(tenant.isolationPolicy)
+				? (supportedIsolationPolicies[0] ?? tenant.isolationPolicy)
+				: tenant.isolationPolicy;
 		advancedOpen = false;
 		copy = defaultCopyOptions();
 		error = nameError = idError = codeError = '';
@@ -339,6 +344,7 @@
 			bind:description
 			bind:isolationPolicy
 			bind:advancedOpen
+			{supportedIsolationPolicies}
 			{nameError}
 			{idError}
 			{codeError}

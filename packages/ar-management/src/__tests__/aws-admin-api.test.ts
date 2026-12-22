@@ -631,3 +631,23 @@ describe('AWS Admin API M5 user update and lifecycle requests', () => {
     expect(await forwarded.text()).toBe('{not json');
   });
 });
+
+describe('AWS Admin API M6 tenant creation and provisioning surface', () => {
+  beforeEach(() => vi.mocked(worker.fetch).mockReset().mockResolvedValue(new Response('{}')));
+
+  it.each([
+    ['POST', '/api/admin/tenants'],
+    ['GET', '/api/admin/tenant-flow-presets'],
+    ['GET', '/api/admin/tenants/acme'],
+    ['GET', '/api/admin/tenants/acme/provisioning'],
+    ['POST', '/api/admin/tenants/acme/provisioning/retry'],
+  ])('exposes %s %s under m6_tenants and refuses it under m5_users', async (method, path) => {
+    expect(isAwsAdminApiRoute(method, path, 'm5_users')).toBe(false);
+    expect(isAwsAdminApiRoute(method, path, 'm6_tenants')).toBe(true);
+    const directoryEnv = { ACCOUNT_STORES: { byBindingRef: () => null } } as unknown as Env;
+    await fetchAwsAdminApi(request(method, path), env, execution, 'm6_tenants', {
+      accountDirectoryEnv: directoryEnv,
+    });
+    expect(worker.fetch).toHaveBeenCalledTimes(1);
+  });
+});

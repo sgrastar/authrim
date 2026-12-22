@@ -28,12 +28,21 @@ test('one regional custom domain and one mapping per host that carries API paths
   // login UI's API paths.
   assert.deepEqual(
     ofType('AWS::ApiGatewayV2::DomainName').map(([name]) => name),
-    ['IssuerDomain', 'AdminDomain', 'LoginDomain']
+    ['IssuerDomain', 'AdminDomain', 'LoginDomain', 'TenantWildcardDomain']
   );
   assert.deepEqual(
     ofType('AWS::ApiGatewayV2::ApiMapping').map(([name]) => name),
-    ['RootApiMapping', 'LoginApiMapping', 'AdminApiMapping']
+    ['RootApiMapping', 'LoginApiMapping', 'AdminApiMapping', 'TenantWildcardApiMapping']
   );
+  assert.equal(resources.TenantWildcardDomain.Condition, 'HasTenantWildcardDomain');
+  assert.equal(resources.TenantWildcardApiMapping.Condition, 'HasTenantWildcardDomain');
+  assert.deepEqual(conditions.HasTenantWildcardDomain, {
+    'Fn::Equals': [{ Ref: 'TenantWildcardEnabled' }, 'true'],
+  });
+  assert.equal(parameters.TenantWildcardEnabled.Default, 'false');
+  assert.deepEqual(resources.TenantWildcardDomain.Properties.DomainName, {
+    'Fn::Sub': '*.${IssuerHost}',
+  });
   assert.equal(resources.LoginDomain.Condition, 'HasSeparateLoginHost');
   assert.equal(resources.LoginApiMapping.Condition, 'HasSeparateLoginHost');
   assert.deepEqual(conditions.HasSeparateLoginHost, {
@@ -68,6 +77,7 @@ test('each mapping puts its domain on the same API and stage, with no path prefi
     ['RootApiMapping', 'IssuerDomain'],
     ['AdminApiMapping', 'AdminDomain'],
     ['LoginApiMapping', 'LoginDomain'],
+    ['TenantWildcardApiMapping', 'TenantWildcardDomain'],
   ]) {
     const properties = resources[name].Properties;
     assert.deepEqual(properties.ApiId, { Ref: 'HttpApiId' });
@@ -141,6 +151,13 @@ test('outputs give the DNS target of every API host', () => {
   assert.equal(workload.Outputs.LoginRegionalDomainName.Condition, 'HasSeparateLoginHost');
   assert.deepEqual(workload.Outputs.LoginRegionalDomainName.Value, {
     'Fn::GetAtt': ['LoginDomain', 'RegionalDomainName'],
+  });
+  assert.equal(
+    workload.Outputs.TenantWildcardRegionalDomainName.Condition,
+    'HasTenantWildcardDomain'
+  );
+  assert.deepEqual(workload.Outputs.TenantWildcardRegionalDomainName.Value, {
+    'Fn::GetAtt': ['TenantWildcardDomain', 'RegionalDomainName'],
   });
 });
 

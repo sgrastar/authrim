@@ -29,6 +29,7 @@ import {
   LOGIN_DISTRIBUTION,
   NAME,
   REGION,
+  TENANT_DISTRIBUTION,
   TOKEN_FAMILY_ID,
   VALIDATION,
   ZONE_ID,
@@ -144,6 +145,7 @@ test('zone in the account: certificates, records, the console stack and readines
       { ...call.input, IdempotencyToken: undefined },
       {
         DomainName: HOST,
+        SubjectAlternativeNames: [`*.${HOST}`],
         ValidationMethod: 'DNS',
         IdempotencyToken: undefined,
         Tags: [
@@ -222,6 +224,8 @@ test('zone in the account: certificates, records, the console stack and readines
     ),
     [
       ['CREATE', 'CNAME'],
+      ['CREATE', 'A'],
+      ['CREATE', 'AAAA'],
       ['CREATE', 'A'],
       ['CREATE', 'AAAA'],
     ]
@@ -351,6 +355,7 @@ test('zone in the account: certificates, records, the console stack and readines
       LoginStaticBucketDomainName: `${NAME}-login-static.s3.${REGION}.amazonaws.com`,
       LoginOriginVerifySecretArn: loginUiConfig.secretArn,
       LoginOriginVerifySecretVersionId: loginUiConfig.secretVersionId,
+      TenantDistributionId: 'E4234567890ABC',
     }
   );
   // The login UI: its roles stack by the bootstrap identity, the stack by the operator through
@@ -581,7 +586,7 @@ test('explicit certificate ARNs are used as is: nothing requested, no validation
   );
   assert.deepEqual(
     records.map((change) => change.ResourceRecordSet.Type),
-    ['A', 'AAAA']
+    ['A', 'AAAA', 'A', 'AAAA']
   );
   const workload = Object.fromEntries(
     changeSet('workload')[0].Parameters.map((p) => [p.ParameterKey, p.ParameterValue])
@@ -705,6 +710,8 @@ test('the alias change is waited for until Route 53 reports it in sync, never se
   assert.deepEqual(
     done.stages['console-dns'].records.map(({ type, state }) => [type, state]),
     [
+      ['A', 'created'],
+      ['AAAA', 'created'],
       ['A', 'created'],
       ['AAAA', 'created'],
     ]
@@ -1387,6 +1394,7 @@ test('separate issuer and login hosts: certificates, the edge, the login UI, eve
   assert.deepEqual(aliases, [
     [`${HOST}.`, `${ADMIN_DISTRIBUTION}.`],
     [`${ISSUER}.`, `${DISTRIBUTION}.`],
+    [`*.${ISSUER}.`, `${TENANT_DISTRIBUTION}.`],
     [`${LOGIN}.`, `${LOGIN_DISTRIBUTION}.`],
   ]);
   const state = await read('console-state.json');

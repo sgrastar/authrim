@@ -47,18 +47,17 @@ test('the KMS resources exist only while the key ARN is set', () => {
     assert.equal(resources[name].Condition, 'HasSigningKeyStore', name);
 });
 
-test('the serving role may only decrypt under the key, for the key-state purpose and tenant', () => {
+test('the serving role may only decrypt and generate data keys under the key, for the key-state purpose', () => {
   const policy = resources.RuntimeKmsPolicy.Properties;
   assert.deepEqual(policy.Roles, [{ Ref: 'RuntimeRole' }]);
   assert.deepEqual(policy.PolicyDocument.Statement, [
     {
       Effect: 'Allow',
-      Action: 'kms:Decrypt',
+      Action: ['kms:Decrypt', 'kms:GenerateDataKey'],
       Resource: { Ref: 'SigningKeyKmsKeyArn' },
       Condition: {
         StringEquals: {
           'kms:EncryptionContext:purpose': 'authrim-key-manager-state',
-          'kms:EncryptionContext:tenant': 'default',
         },
       },
     },
