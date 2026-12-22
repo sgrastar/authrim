@@ -6,6 +6,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import type { Context } from 'hono';
 import type { Env } from '@authrim/ar-lib-core';
 
 // Hoist mock functions
@@ -299,7 +300,7 @@ function createMockContext(options: {
       const response = new Response(JSON.stringify(body), { status });
       return response;
     }),
-  } as any;
+  } as unknown as Context<{ Bindings: Env }>;
 
   return c;
 }
@@ -337,7 +338,7 @@ describe('User Consents API', () => {
     it('should authenticate with Bearer token', async () => {
       mockIntrospectTokenFromContext.mockResolvedValue({
         valid: true,
-        claims: { sub: 'user-123' },
+        claims: { sub: 'user-123', client_id: 'client-abc' },
       });
       mockCoreAdapter.query.mockResolvedValue([]);
 
@@ -353,7 +354,11 @@ describe('User Consents API', () => {
     it('acts for the account a pairwise app’s token is for, never the sub it was given', async () => {
       mockIntrospectTokenFromContext.mockResolvedValue({
         valid: true,
-        claims: { sub: 'sub-the-app-was-given', authrim_subject_ref: 'sr1.a.b' },
+        claims: {
+          sub: 'sub-the-app-was-given',
+          client_id: 'client-abc',
+          authrim_subject_ref: 'sr1.a.b',
+        },
         accountUserId: 'user-real',
       });
       mockCoreAdapter.query.mockResolvedValue([]);
@@ -456,7 +461,7 @@ describe('User Consents API', () => {
     beforeEach(() => {
       mockIntrospectTokenFromContext.mockResolvedValue({
         valid: true,
-        claims: { sub: 'user-123' },
+        claims: { sub: 'user-123', client_id: 'client-abc' },
       });
     });
 
@@ -536,6 +541,10 @@ describe('User Consents API', () => {
     });
 
     it('should handle consents without policy versions', async () => {
+      mockIntrospectTokenFromContext.mockResolvedValue({
+        valid: true,
+        claims: { sub: 'user-123', client_id: 'client-xyz' },
+      });
       mockCoreAdapter.query.mockResolvedValue([
         {
           id: 'consent-2',
@@ -563,6 +572,10 @@ describe('User Consents API', () => {
     });
 
     it('reads consents from the account database and client names from tenant metadata', async () => {
+      mockIntrospectTokenFromContext.mockResolvedValue({
+        valid: true,
+        claims: { sub: 'user-123', client_id: 'client-routed' },
+      });
       mockCoreAdapter.query.mockResolvedValue([
         {
           id: 'consent-routed',
@@ -616,13 +629,71 @@ describe('User Consents API', () => {
       expect(await response.json()).toEqual({ consents: [], total: 0 });
       expect(mockCoreAdapter.query).not.toHaveBeenCalled();
     });
+
+    it('filters Bearer consent listing to the calling client_id while allowing full listing for session cookies', async () => {
+      mockCoreAdapter.query.mockResolvedValue([
+        {
+          id: 'consent-1',
+          client_id: 'client-abc',
+          scope: 'openid',
+          selected_scopes: null,
+          granted_at: 1700000000000,
+          expires_at: null,
+          privacy_policy_version: null,
+          tos_version: null,
+          consent_version: 1,
+        },
+        {
+          id: 'consent-2',
+          client_id: 'other-client',
+          scope: 'openid email',
+          selected_scopes: null,
+          granted_at: 1700000000000,
+          expires_at: null,
+          privacy_policy_version: null,
+          tos_version: null,
+          consent_version: 1,
+        },
+      ]);
+
+      const bearerRes = await userConsentsListHandler(
+        createMockContext({ headers: { Authorization: 'Bearer token' } })
+      );
+      expect(bearerRes.status).toBe(200);
+      const bearerBody = await bearerRes.json<{
+        total: number;
+        consents: Array<{ clientId: string }>;
+      }>();
+      expect(bearerBody.total).toBe(1);
+      expect(bearerBody.consents.map((item) => item.clientId)).toEqual(['client-abc']);
+
+      mockGetSessionStoreBySessionId.mockReturnValue({
+        stub: {
+          getSessionRpc: vi.fn().mockResolvedValue({
+            id: SESSION_ID,
+            userId: 'user-123',
+            tenantId: 'default',
+            expiresAt: Date.now() + 60_000,
+          }),
+        },
+      });
+      const cookieRes = await userConsentsListHandler(
+        createMockContext({ cookies: { authrim_session: SESSION_ID } })
+      );
+      expect(cookieRes.status).toBe(200);
+      const cookieBody = await cookieRes.json<{
+        total: number;
+        consents: Array<{ clientId: string }>;
+      }>();
+      expect(cookieBody.total).toBe(2);
+    });
   });
 
   describe('userConsentRevokeHandler', () => {
     beforeEach(() => {
       mockIntrospectTokenFromContext.mockResolvedValue({
         valid: true,
-        claims: { sub: 'user-123' },
+        claims: { sub: 'user-123', client_id: 'client-abc' },
       });
     });
 
@@ -739,6 +810,10 @@ describe('User Consents API', () => {
     });
 
     it('should return 404 if consent not found', async () => {
+      mockIntrospectTokenFromContext.mockResolvedValue({
+        valid: true,
+        claims: { sub: 'user-123', client_id: 'nonexistent-client' },
+      });
       mockCoreAdapter.query.mockResolvedValue([]);
 
       const c = createMockContext({
@@ -889,6 +964,35 @@ describe('User Consents API', () => {
 
       const response = await userConsentRevokeHandler(c);
       expect(response.status).toBe(401);
+    });
+
+    it('forbids a Bearer token from revoking another client’s consent while allowing session cookie revocation', async () => {
+      const account = createConsentDatabase();
+      account.seedConsent('other-client');
+
+      const crossClientRes = await userConsentRevokeHandler(
+        createMockContext({
+          method: 'DELETE',
+          headers: { Authorization: 'Bearer token' },
+          params: { clientId: 'other-client' },
+        })
+      );
+      expect(crossClientRes.status).toBe(403);
+      expect(await crossClientRes.json()).toMatchObject({ error: 'insufficient_scope' });
+      expect(account.consents()).toEqual([{ client_id: 'other-client' }]);
+
+      mockIntrospectTokenFromContext.mockResolvedValue({
+        valid: true,
+        claims: { sub: 'user-123' },
+      });
+      const missingClientRes = await userConsentRevokeHandler(
+        createMockContext({
+          method: 'DELETE',
+          headers: { Authorization: 'Bearer token' },
+          params: { clientId: 'other-client' },
+        })
+      );
+      expect(missingClientRes.status).toBe(403);
     });
   });
 });

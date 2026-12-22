@@ -160,20 +160,24 @@ export function extractEntityDescriptorXmls(
   return results;
 }
 
+const PRODUCTION_ENV_NAME_PATTERN = /(?:^|[-_])prod(?:uction)?(?:$|[-_])/;
+const NON_PRODUCTION_ENV_NAME_PATTERN =
+  /^(?:dev|development|test|testing|local|staging|preview)(?:[-_].*)?$|^.*[-_](?:dev|development|test|testing|local|staging|preview)$/;
+
 export function resolveAggregateSignaturePolicy(env: Env): SAMLMetadataVerificationPolicy {
   const raw = env.SAML_AGGREGATE_METADATA_SIGNATURE_POLICY?.trim().toLowerCase();
   if (raw === 'strict' || raw === 'warn' || raw === 'disabled') {
     return raw;
   }
 
-  const deploymentTarget = (env as unknown as Record<string, string | undefined>)
-    .AUTHRIM_DEPLOYMENT_TARGET;
-  const environment = (env as unknown as Record<string, string | undefined>).ENVIRONMENT;
+  const envVars = env as unknown as Record<string, string | undefined>;
+  const deploymentTarget = envVars.AUTHRIM_DEPLOYMENT_TARGET?.trim().toLowerCase();
+  const environment = envVars.ENVIRONMENT?.trim().toLowerCase();
+  const environmentName = envVars.AUTHRIM_ENVIRONMENT_NAME?.trim().toLowerCase();
   const isProduction =
-    deploymentTarget === 'prod' ||
-    deploymentTarget === 'production' ||
-    environment === 'prod' ||
-    environment === 'production';
+    Boolean(deploymentTarget && PRODUCTION_ENV_NAME_PATTERN.test(deploymentTarget)) ||
+    Boolean(environment && PRODUCTION_ENV_NAME_PATTERN.test(environment)) ||
+    Boolean(environmentName && !NON_PRODUCTION_ENV_NAME_PATTERN.test(environmentName));
   return isProduction ? 'strict' : 'warn';
 }
 

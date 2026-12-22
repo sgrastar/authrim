@@ -40,11 +40,16 @@ import {
   projection,
 } from './helpers/customer-profile-write-harness';
 
-/** An ordinary issuer-audience user access token for `sub`. */
+/** An authorized customer-profile write access token for `sub`. */
 function signInAs(sub: string) {
   mocks.introspectTokenFromContext.mockResolvedValue({
     valid: true,
-    claims: { sub, aud: 'https://tenant.example.com', client_id: 'rp-1', scope: 'openid' },
+    claims: {
+      sub,
+      aud: 'svc://op-userinfo/customer-profile',
+      client_id: 'rp-1',
+      scope: 'openid customer_profile:write',
+    },
   });
 }
 
@@ -185,8 +190,10 @@ describe('customer profile delegated write: actor–subject authorization', () =
       });
 
       expect(response.status).toBe(401);
-      // Asked without allowing a subject reference.
-      expect(mocks.introspectTokenFromContext.mock.calls.at(-1)?.[1]).toBeUndefined();
+      // Asked for the explicit protected customer-profile audience without allowing a subject reference.
+      expect(mocks.introspectTokenFromContext.mock.calls.at(-1)?.[1]).toEqual({
+        audience: 'svc://op-userinfo/customer-profile',
+      });
       expect(challengeStore.challenges.size).toBe(0);
       expect(mocks.syncUser).not.toHaveBeenCalled();
     }
@@ -248,6 +255,116 @@ describe('customer profile delegated write: actor–subject authorization', () =
     await expect(response.json()).resolves.toMatchObject({
       customer_profile: { sub: 'user-self' },
     });
+  });
+
+  it('refuses an ordinary issuer-audience auth-code token or a token lacking customer_profile:write before issuing step-up', async () => {
+    const { env, challengeStore } = createEnv();
+    const app = createApp();
+
+    mocks.introspectTokenFromContext.mockResolvedValueOnce({
+      valid: true,
+      claims: {
+        sub: 'user-self',
+        aud: 'https://tenant.example.com',
+        client_id: 'dcr-rp',
+        scope: 'openid profile email',
+      },
+    });
+    const wrongAud = await patch(app, env, {
+      userId: 'user-self',
+      idempotencyKey: 'ordinary-rp-token',
+      body: { input: { name: 'Attacker' } },
+    });
+    expect(wrongAud.status).toBe(403);
+    await expect(wrongAud.json()).resolves.toMatchObject({ error: 'access_denied' });
+
+    mocks.introspectTokenFromContext.mockResolvedValueOnce({
+      valid: true,
+      claims: {
+        sub: 'user-self',
+        aud: 'svc://op-userinfo/customer-profile',
+        client_id: 'dcr-rp',
+        scope: 'openid profile',
+      },
+    });
+    const missingScope = await patch(app, env, {
+      userId: 'user-self',
+      idempotencyKey: 'missing-write-scope',
+      body: { input: { name: 'Attacker' } },
+    });
+    expect(missingScope.status).toBe(403);
+    await expect(missingScope.json()).resolves.toMatchObject({ error: 'access_denied' });
+    expect(challengeStore.challenges.size).toBe(0);
+    expect(mocks.syncUser).not.toHaveBeenCalled();
+  });
+
+  it('refuses a self-asserted portal_confirm receipt and refuses changing email without ownership verification', async () => {
+    const { env } = createEnv();
+    const app = createApp();
+    signInAs('user-self');
+
+    const { issueStepUpToken, startStepUpAction, completeStepUpAction, createStepUpOperationHash } =
+      await import('@authrim/ar-lib-core');
+    const { createCustomerProfileDelegatedWriteOperation } =
+      await import('../protected-customer-profile');
+
+    const nameInput = { name: 'Portal Confirm Attempt' };
+    const nameOpHash = await createStepUpOperationHash(
+      createCustomerProfileDelegatedWriteOperation({
+        subjectUserId: 'user-self',
+        input: nameInput,
+      })
+    );
+    const portalReq = await issueStepUpToken(env, {
+      tenantId: 'tenant-a',
+      actorId: 'user-self',
+      subjectId: 'user-self',
+      operationHash: nameOpHash,
+      idempotencyKey: 'portal-confirm-rejected',
+      acceptableMethods: { methods: ['portal_confirm'] },
+    });
+    const portalAction = await startStepUpAction(env, {
+      stepUpToken: portalReq.step_up_token,
+      tenantId: 'tenant-a',
+    });
+    const portalCompleted = await completeStepUpAction(env, {
+      actionId: portalAction.action_id,
+      tenantId: 'tenant-a',
+      method: 'portal_confirm',
+      input: { confirmed: true },
+    });
+    const portalRes = await patch(app, env, {
+      userId: 'user-self',
+      idempotencyKey: 'portal-confirm-rejected',
+      body: { input: nameInput },
+      receipt: portalCompleted.step_up_receipt,
+    });
+    expect(portalRes.status).toBe(403);
+    expect(mocks.syncUser).not.toHaveBeenCalled();
+
+    // Reauth receipt (without OTP proof of the new email) cannot overwrite email.
+    const emailInput = { email: 'unverified-new@example.com' };
+    const reauthReceipt = await mintReceipt({
+      env,
+      actorId: 'user-self',
+      subjectUserId: 'user-self',
+      idempotencyKey: 'unverified-email-change',
+      bodyInput: emailInput,
+      method: 'reauth',
+    });
+    const unverifiedEmailRes = await patch(app, env, {
+      userId: 'user-self',
+      idempotencyKey: 'unverified-email-change',
+      body: { input: emailInput },
+      receipt: reauthReceipt,
+    });
+    expect(unverifiedEmailRes.status).toBe(400);
+    await expect(unverifiedEmailRes.json()).resolves.toMatchObject({
+      error: 'invalid_request',
+      code: 'contact_verification_required',
+      field: 'input.email',
+    });
+    expect(mocks.syncUser).not.toHaveBeenCalled();
   });
 
   securityRegressionIt(

@@ -1,4 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { createRequire } from 'node:module';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 
 const fx = await vi.hoisted(async () =>
   (await import('./helpers/mut-admin-agent-oauth-fixture')).createAgentOAuthFixture()
@@ -32,7 +36,9 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
     getPARRequestStoreForNewRequest: fx.getPARRequestStoreForNewRequest,
     getTenantIdFromContext: vi.fn(() => 'tenant-1'),
     safeFetchJson: fx.safeFetchJson,
-    createAuthContextFromHono: vi.fn(() => ({ coreAdapter: { execute: fx.coreExecute } })),
+    createAuthContextFromHono: vi.fn(() => ({
+      coreAdapter: { execute: fx.coreExecute, queryOne: fx.coreQueryOne },
+    })),
     ClientRepository: class {
       create = fx.clientCreate;
     },
@@ -217,7 +223,7 @@ describe('client ID metadata documents', () => {
     expect(params[1]).toBe(CIMD);
     expect(params[2]).toMatch(/^[A-Za-z0-9_-]{43}$/);
     expect(params[4]).toBe(Math.max(Number(params[3]), 1001));
-    expect(params.slice(5)).toEqual(['tenant-1', CIMD, 1000]);
+    expect(params.slice(5)).toEqual(['tenant-1', CIMD, 1000, 'tenant-1', Number(params[3]), 20]);
     expect(Number(params[3])).toBeGreaterThanOrEqual(before);
   });
 
@@ -402,5 +408,242 @@ describe('client ID metadata documents', () => {
   ])('extends registered %s to %s', async (registered, redirectUri) => {
     fx.safeFetchJson.mockResolvedValue(document({ redirect_uris: [registered] }));
     expect((await direct(query({ client_id: CIMD, redirect_uri: redirectUri }))).status).toBe(302);
+  });
+
+  it('enforces the per-tenant active CIMD client quota before fetching external metadata', async () => {
+    fx.coreQueryOne.mockResolvedValueOnce({ total: 20 });
+    const result = await direct(query({ client_id: CIMD }));
+    expect(result.status).toBe(400);
+    expect(result.body).toMatchObject({ error: 'unauthorized_client' });
+    expect(fx.safeFetchJson).not.toHaveBeenCalled();
+    expect(fx.clientCreate).not.toHaveBeenCalled();
+  });
+
+  it('enforces the 20-client CIMD quota atomically across two concurrent SQLite connections and on expired reactivation', async () => {
+    type SQLValue = null | number | bigint | string | Uint8Array;
+    interface SyncStmt {
+      run(...args: SQLValue[]): { changes: number | bigint };
+      get(...args: SQLValue[]): Record<string, unknown> | undefined;
+    }
+    interface SyncDb {
+      exec(sql: string): void;
+      prepare(sql: string): SyncStmt;
+      close(): void;
+    }
+    const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite') as {
+      DatabaseSync: new (filename: string) => SyncDb;
+    };
+    const migrationSql = readFileSync(
+      resolve(__dirname, '../../../../migrations/core/d1/008_consolidate_core_schema.sql'),
+      'utf8'
+    );
+    const createTableSql = /CREATE TABLE oauth_clients \([\s\S]*?\n\);/u.exec(migrationSql)?.[0];
+    if (!createTableSql) {
+      throw new Error('Missing CREATE TABLE oauth_clients in consolidated core schema');
+    }
+
+    const dir = mkdtempSync(join(tmpdir(), 'authrim-cimd-quota-'));
+    const dbPath = join(dir, 'core.sqlite');
+    const connA = new DatabaseSync(dbPath);
+    const connB = new DatabaseSync(dbPath);
+    const { arrayBufferToBase64Url, createAuthContextFromHono } =
+      await import('@authrim/ar-lib-core');
+
+    try {
+      for (const conn of [connA, connB]) {
+        conn.exec('PRAGMA foreign_keys = ON;');
+        conn.exec('PRAGMA journal_mode = WAL;');
+        conn.exec('PRAGMA busy_timeout = 5000;');
+      }
+      connA.exec(createTableSql);
+
+      const now = Date.now();
+      const seedClient = (id: string, expiresAt: number, metadataHash = 'seeded-hash') => {
+        connA
+          .prepare(
+            `INSERT INTO oauth_clients (
+              client_id, client_name, redirect_uris, grant_types, response_types,
+              token_endpoint_auth_method, created_at, updated_at, tenant_id,
+              agent_access_registration_mode, agent_access_expires_at,
+              client_metadata_url, client_metadata_hash, client_metadata_fetched_at, enabled
+            ) VALUES (?, ?, ?, ?, ?, 'none', ?, ?, 'tenant-1', 'cimd', ?, ?, ?, ?, 1)`
+          )
+          .run(
+            id,
+            `Seed ${id}`,
+            JSON.stringify(['http://localhost/callback']),
+            JSON.stringify(['authorization_code', 'refresh_token']),
+            JSON.stringify(['code']),
+            now - 10_000,
+            now - 10_000,
+            expiresAt,
+            id,
+            metadataHash,
+            now - 10_000
+          );
+      };
+
+      for (let i = 0; i < 19; i++) {
+        seedClient(`https://seed-${i}.example.com/cimd.json`, now + 3_600_000);
+      }
+
+      const toSqlVal = (v: unknown): SQLValue => {
+        if (
+          v === null ||
+          typeof v === 'number' ||
+          typeof v === 'bigint' ||
+          typeof v === 'string' ||
+          v instanceof Uint8Array
+        ) {
+          return v;
+        }
+        if (v === undefined) return null;
+        if (typeof v === 'boolean') return v ? 1 : 0;
+        return JSON.stringify(v);
+      };
+
+      const makeAdapter = (conn: SyncDb) => ({
+        queryOne: async <T>(sql: string, params: unknown[] = []): Promise<T | null> =>
+          (conn.prepare(sql).get(...params.map(toSqlVal)) as T | undefined) ?? null,
+        execute: async (sql: string, params: unknown[] = []) => {
+          const res = conn.prepare(sql).run(...params.map(toSqlVal));
+          return { rowsAffected: Number(res.changes) };
+        },
+      });
+
+      const adapterA = makeAdapter(connA);
+      const adapterB = makeAdapter(connB);
+      const cimdA = 'https://concurrent-a.example.com/cimd.json';
+      const cimdB = 'https://concurrent-b.example.com/cimd.json';
+
+      let releaseFetch!: () => void;
+      const fetchBarrier = new Promise<void>((r) => {
+        releaseFetch = r;
+      });
+      let arrivedAtFetch = 0;
+
+      let nextConn = 0;
+      vi.mocked(createAuthContextFromHono).mockImplementation(
+        () =>
+          ({
+            coreAdapter: nextConn++ % 2 === 0 ? adapterA : adapterB,
+          }) as never
+      );
+      fx.clientCreate.mockImplementation(async (input: Record<string, unknown>) => {
+        const cid = typeof input.client_id === 'string' ? input.client_id : '';
+        const conn = cid === cimdA ? connA : connB;
+        const createdAt = Date.now();
+        conn
+          .prepare(
+            `INSERT INTO oauth_clients (
+              client_id, client_name, redirect_uris, grant_types, response_types,
+              token_endpoint_auth_method, created_at, updated_at, tenant_id, enabled
+            ) VALUES (?, ?, ?, ?, ?, 'none', ?, ?, 'tenant-1', 1)`
+          )
+          .run(
+            cid,
+            typeof input.client_name === 'string' ? input.client_name : 'Agent',
+            JSON.stringify(input.redirect_uris ?? []),
+            JSON.stringify(input.grant_types ?? []),
+            JSON.stringify(input.response_types ?? ['code']),
+            createdAt,
+            createdAt
+          );
+        return { ...input, created_at: createdAt, updated_at: createdAt };
+      });
+      fx.safeFetchJson.mockImplementation(async (url: string) => {
+        arrivedAtFetch += 1;
+        if (arrivedAtFetch === 2) {
+          releaseFetch();
+        }
+        await fetchBarrier;
+        return document({ client_id: url });
+      });
+
+      const [resA, resB] = await Promise.all([
+        direct(query({ client_id: cimdA, redirect_uri: 'http://localhost:41001/callback' })),
+        direct(query({ client_id: cimdB, redirect_uri: 'http://localhost:41002/callback' })),
+      ]);
+
+      expect([resA.status, resB.status].sort()).toEqual([302, 400]);
+      const activeAfterRace = connA
+        .prepare(
+          `SELECT COUNT(*) AS total FROM oauth_clients
+            WHERE tenant_id = 'tenant-1' AND agent_access_registration_mode = 'cimd'
+              AND (agent_access_expires_at IS NULL OR agent_access_expires_at > ?)`
+        )
+        .get(Date.now()) as { total: number };
+      expect(activeAfterRace.total).toBe(20);
+
+      // Unactivated loser row was cleaned up rather than left behind.
+      const unactivated = connA
+        .prepare(
+          `SELECT COUNT(*) AS total FROM oauth_clients
+            WHERE tenant_id = 'tenant-1' AND agent_access_registration_mode IS NULL`
+        )
+        .get() as { total: number };
+      expect(unactivated.total).toBe(0);
+
+      // Also verify expired CIMD reactivation is refused when 20 active CIMD clients already exist.
+      const expiredCimd = 'https://expired-reactivate.example.com/cimd.json';
+      const expiredDoc = document({ client_id: expiredCimd });
+      const canonicalDocJson = JSON.stringify({
+        client_id: expiredCimd,
+        client_name: 'Claude Code',
+        redirect_uris: ['http://localhost/callback'],
+        grant_types: ['authorization_code', 'refresh_token'],
+        response_types: ['code'],
+        token_endpoint_auth_method: 'none',
+        scope: 'agent:read agent:user-data:read agent:write',
+        dpop_bound_access_tokens: false,
+      });
+      const digestBuf = await crypto.subtle.digest(
+        'SHA-256',
+        new TextEncoder().encode(canonicalDocJson)
+      );
+      const docHash = arrayBufferToBase64Url(digestBuf);
+      seedClient(expiredCimd, now - 5_000, docHash);
+
+      fx.getClientCached.mockResolvedValueOnce({
+        enabled: true,
+        client_id: expiredCimd,
+        client_name: 'Claude Code',
+        redirect_uris: ['http://localhost/callback'],
+        grant_types: ['authorization_code', 'refresh_token'],
+        response_types: ['code'],
+        scope: 'agent:read agent:user-data:read agent:write',
+        requestable_scopes: ['agent:read', 'agent:user-data:read', 'agent:write'],
+        token_endpoint_auth_method: 'none',
+        require_pkce: true,
+        application_type: 'native',
+        agent_access_registration_mode: 'cimd',
+        agent_access_expires_at: now - 5_000,
+        client_metadata_url: expiredCimd,
+        client_metadata_hash: docHash,
+        client_metadata_fetched_at: now - 30 * 60 * 1000,
+        created_at: now - 60_000,
+        updated_at: now - 60_000,
+      });
+      fx.safeFetchJson.mockResolvedValueOnce(expiredDoc);
+      vi.mocked(createAuthContextFromHono).mockReturnValue({
+        coreAdapter: adapterA,
+      } as never);
+
+      const reactivateRes = await direct(
+        query({ client_id: expiredCimd, redirect_uri: 'http://localhost:41003/callback' })
+      );
+      expect(reactivateRes.status).toBe(400);
+      expect(reactivateRes.body).toMatchObject({ error: 'unauthorized_client' });
+    } finally {
+      vi.mocked(createAuthContextFromHono).mockImplementation(
+        () =>
+          ({
+            coreAdapter: { execute: fx.coreExecute, queryOne: fx.coreQueryOne },
+          }) as never
+      );
+      connA.close();
+      connB.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

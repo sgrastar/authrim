@@ -258,6 +258,7 @@ export async function mintReceipt(input: {
   subjectUserId: string;
   idempotencyKey: string;
   bodyInput: Record<string, unknown>;
+  method?: 'reauth' | 'email_otp' | 'sms_otp';
 }): Promise<string> {
   const operationHash = await createStepUpOperationHash(
     createCustomerProfileDelegatedWriteOperation({
@@ -265,28 +266,67 @@ export async function mintReceipt(input: {
       input: input.bodyInput,
     })
   );
+  const targetEmail =
+    typeof input.bodyInput.email === 'string' && input.bodyInput.email.trim().length > 0
+      ? input.bodyInput.email.trim().toLowerCase()
+      : undefined;
+  const targetPhone =
+    typeof input.bodyInput.phone_number === 'string' &&
+    input.bodyInput.phone_number.trim().length > 0
+      ? input.bodyInput.phone_number.trim()
+      : undefined;
+  const verificationTargets =
+    targetEmail || targetPhone
+      ? {
+          ...(targetEmail ? { email: targetEmail } : {}),
+          ...(targetPhone ? { phone_number: targetPhone } : {}),
+        }
+      : undefined;
+  const preferred =
+    input.method ?? (targetEmail ? 'email_otp' : targetPhone ? 'sms_otp' : 'reauth');
   const requirement = await issueStepUpToken(input.env, {
     tenantId: 'tenant-a',
     actorId: input.actorId,
     subjectId: input.subjectUserId,
     operationHash,
     idempotencyKey: input.idempotencyKey,
+    acceptableMethods: { methods: [preferred] },
+    ...(verificationTargets ? { verificationTargets } : {}),
   });
   return completeStepUp(input.env, requirement.step_up_token);
 }
 
-/** Completes a step-up token (as the client would after step_up_required) and returns the receipt. */
+/** Completes a step-up token via verified reauth or OTP and returns the receipt. */
 export async function completeStepUp(env: Env, stepUpToken: string): Promise<string> {
   const action = await startStepUpAction(env, {
     stepUpToken,
     tenantId: 'tenant-a',
   });
-  const completed = await completeStepUpAction(env, {
-    actionId: action.action_id,
-    tenantId: 'tenant-a',
-    method: 'portal_confirm',
-    input: { confirmed: true },
-  });
+  const store = env.CHALLENGE_STORE.get(env.CHALLENGE_STORE.idFromName('mock')) as unknown as {
+    challenges: Map<string, { challenge: string; userId?: string }>;
+  };
+  const stored = store.challenges.get(action.action_id);
+  const method = action.status.method;
+  const completed =
+    method === 'reauth'
+      ? await completeStepUpAction(env, {
+          actionId: action.action_id,
+          tenantId: 'tenant-a',
+          method: 'reauth',
+          input: {},
+          verifiedSession: {
+            actorId: stored?.userId ?? 'user-self',
+            tenantId: 'tenant-a',
+            sessionId: 'sess-verified',
+            authenticatedAt: Date.now(),
+          },
+        })
+      : await completeStepUpAction(env, {
+          actionId: action.action_id,
+          tenantId: 'tenant-a',
+          method: typeof method === 'string' ? method : 'email_otp',
+          input: { code: stored?.challenge ?? '' },
+        });
   if (!completed.step_up_receipt) {
     throw new Error('expected a step-up receipt');
   }

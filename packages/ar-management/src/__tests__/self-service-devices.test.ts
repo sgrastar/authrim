@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import type { Context } from 'hono';
 import type { Env } from '@authrim/ar-lib-core';
 import { exportJWK, generateKeyPair } from 'jose';
 
@@ -153,7 +154,7 @@ function createMockContext(options: MockContextOptions = {}) {
         },
       }),
     get: vi.fn().mockReturnValue(undefined),
-  } as any;
+  } as unknown as Context<{ Bindings: Env }>;
 }
 
 const accessClaims = {
@@ -666,6 +667,52 @@ describe('/me/devices handlers', () => {
       signed_out_required: false,
       status: 'completed',
     });
+  });
+
+  it('prevents a Bearer token for another client from listing, renaming, or unlinking unrelated client devices', async () => {
+    mockIntrospectTokenFromContext.mockResolvedValue({
+      valid: true,
+      claims: {
+        sub: 'user-001',
+        client_id: 'unrelated-dcr-client',
+        sid: 'sid-unrelated',
+      },
+    });
+    mockRepo.findByUserId.mockResolvedValue([otherDevice, currentDevice]);
+    mockInstallationRepo.findByUserId.mockResolvedValue([currentInstallation, targetInstallation]);
+    mockInstallationRepo.findById.mockResolvedValue(currentInstallation);
+
+    const listRes = await listMyDevicesHandler(createMockContext());
+    expect(listRes.status).toBe(200);
+    expect(await listRes.json()).toEqual({ devices: [] });
+
+    const renameRes = await updateMyDeviceHandler(
+      createMockContext({
+        params: { id: 'inst-current' },
+        body: { display_name: 'Hijacked Name' },
+      })
+    );
+    expect(renameRes.status).toBe(404);
+    expect(mockInstallationRepo.updateDisplayName).not.toHaveBeenCalled();
+    expect(mockRepo.update).not.toHaveBeenCalled();
+
+    const deleteRes = await deleteMyDeviceHandler(
+      createMockContext({ params: { id: 'inst-current' } })
+    );
+    expect(deleteRes.status).toBe(404);
+    expect(mockInstallationRepo.revoke).not.toHaveBeenCalled();
+    expect(mockRepo.revoke).not.toHaveBeenCalled();
+  });
+
+  it('rejects a Bearer token without client_id on /me/devices', async () => {
+    mockIntrospectTokenFromContext.mockResolvedValue({
+      valid: true,
+      claims: { sub: 'user-001' },
+    });
+
+    const res = await listMyDevicesHandler(createMockContext());
+    expect(res.status).toBe(403);
+    expect(await res.json()).toMatchObject({ error: 'insufficient_scope' });
   });
 });
 

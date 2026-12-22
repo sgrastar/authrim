@@ -83,16 +83,39 @@ function admin(): AdminAuthContext {
   };
 }
 
-function run(overrides: Partial<typeof input> = {}) {
+async function run(overrides: Partial<typeof input> = {}) {
   const authCodeStore = {
     get: vi.fn(() => ({ storeCodeRpc: mocks.storeCode })),
     idFromName: vi.fn((name: string) => name),
   };
   const app = new Hono<{ Bindings: Env }>();
   app.all('*', (c) => handleAdminCredentialAuthorize(c, { ...input, ...overrides }));
-  return app.request(
-    '/authorize',
+  const getResponse = await app.request(
+    'https://op.example.com/authorize',
     { method: 'GET', headers: { Cookie: 'authrim_admin_session=sess' } },
+    { AUTH_CODE_STORE: authCodeStore }
+  );
+  expect(getResponse.status).toBe(200);
+  const html = await getResponse.text();
+  const confirmCookie = (getResponse.headers.get('Set-Cookie') ?? '').split(';')[0] ?? '';
+  const csrfToken = html.match(/name="csrf_token"\s+value="([^"]+)"/u)?.[1] ?? '';
+  const merged = { ...input, ...overrides };
+  return app.request(
+    'https://op.example.com/authorize',
+    {
+      method: 'POST',
+      headers: {
+        Cookie: `authrim_admin_session=sess; ${confirmCookie}`,
+        Origin: 'https://op.example.com',
+        'Content-Type': 'application/x-www-form-urlencoded',
+      },
+      body: new URLSearchParams({
+        client_id: merged.clientId,
+        request_uri: merged.requestUri,
+        csrf_token: csrfToken,
+        decision: 'approve',
+      }).toString(),
+    },
     { AUTH_CODE_STORE: authCodeStore }
   );
 }

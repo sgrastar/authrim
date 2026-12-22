@@ -62,10 +62,10 @@ import {
   tenantKeepsAdminGuard,
 } from './last-tenant-admin';
 import {
-  countActiveRoleHolders,
   lastPlatformAdminResponse,
   platformAdminKeptGuard,
   roleKeepsHolderGuard,
+  wouldLeaveNoPlatformAdmin,
 } from './last-platform-admin';
 
 // Create router
@@ -134,22 +134,14 @@ function normalizeAdminAssignmentScope(
   return { scopeType: 'tenant', scopeId: normalizedScopeId };
 }
 
-function countActivePlatformAdmins(
-  adapter: ReturnType<typeof getAdminAdapter>,
-  tenantId: string,
-  roleId: string
-): Promise<number> {
-  return countActiveRoleHolders(adapter, tenantId, roleId, true);
-}
-
-async function userHasActivePlatformAdminRole(
+async function userPlatformAdminRoleStatus(
   adapter: ReturnType<typeof getAdminAdapter>,
   tenantId: string,
   adminUserId: string
-): Promise<boolean> {
+): Promise<{ active: boolean; permanent: boolean }> {
   const now = Date.now();
-  const row = await adapter.queryOne<{ id: string }>(
-    `SELECT ra.id
+  const row = await adapter.queryOne<{ id: string; expires_at?: number | null }>(
+    `SELECT ra.id, ra.expires_at
      FROM admin_role_assignments ra
      JOIN admin_roles r
        ON r.id = ra.admin_role_id
@@ -162,10 +154,14 @@ async function userHasActivePlatformAdminRole(
        AND r.name = ?
        AND ra.scope_type = 'global'
        AND (ra.expires_at IS NULL OR ra.expires_at > ?)
+     ORDER BY CASE WHEN ra.expires_at IS NULL THEN 0 ELSE 1 END
      LIMIT 1`,
     [tenantId, adminUserId, ADMIN_ROLES.SUPER_ADMIN, now]
   );
-  return !!row;
+  if (!row) {
+    return { active: false, permanent: false };
+  }
+  return { active: true, permanent: row.expires_at === null || row.expires_at === undefined };
 }
 
 async function ensureNotRemovingLastPlatformAdmin(
@@ -174,8 +170,8 @@ async function ensureNotRemovingLastPlatformAdmin(
   tenantId: string,
   adminUserId: string
 ): Promise<Response | null> {
-  const hasPlatformAdminRole = await userHasActivePlatformAdminRole(adapter, tenantId, adminUserId);
-  if (!hasPlatformAdminRole) {
+  const status = await userPlatformAdminRoleStatus(adapter, tenantId, adminUserId);
+  if (!status.active) {
     return null;
   }
 
@@ -187,8 +183,16 @@ async function ensureNotRemovingLastPlatformAdmin(
     return null;
   }
 
-  const activePlatformAdmins = await countActivePlatformAdmins(adapter, tenantId, platformRole.id);
-  if (activePlatformAdmins > 1) {
+  if (
+    !(await wouldLeaveNoPlatformAdmin(
+      adapter,
+      tenantId,
+      platformRole.id,
+      true,
+      { adminUserId },
+      status.permanent
+    ))
+  ) {
     return null;
   }
 
@@ -1220,8 +1224,18 @@ adminUsersRouter.delete('/:id/role-assignments/:assignmentId', async (c) => {
     }
 
     if (isPlatformAdminRole(role.name)) {
-      const activePlatformAdmins = await countActivePlatformAdmins(adapter, tenantId, role.id);
-      if (activePlatformAdmins <= 1) {
+      const assignmentPermanent =
+        assignment.expires_at === null || assignment.expires_at === undefined;
+      if (
+        await wouldLeaveNoPlatformAdmin(
+          adapter,
+          tenantId,
+          role.id,
+          true,
+          { assignmentId },
+          assignmentPermanent
+        )
+      ) {
         return lastPlatformAdminResponse(c, 'role');
       }
       if (id === authContext.userId) {
@@ -1258,7 +1272,7 @@ adminUsersRouter.delete('/:id/role-assignments/:assignmentId', async (c) => {
           assignmentId,
           allOfGuards(
             isPlatformAdminRole(role.name)
-              ? roleKeepsHolderGuard(db, tenantId, role.id, true)
+              ? roleKeepsHolderGuard(db, tenantId, role.id, true, { assignmentId })
               : undefined,
             role.name === ADMIN_ROLES.TENANT_ADMIN
               ? tenantKeepsAdminGuard(db, tenantId, { assignmentId })
@@ -1276,7 +1290,14 @@ adminUsersRouter.delete('/:id/role-assignments/:assignmentId', async (c) => {
           return {
             value:
               isPlatformAdminRole(role.name) &&
-              (await countActivePlatformAdmins(db, tenantId, role.id)) <= 1
+              (await wouldLeaveNoPlatformAdmin(
+                db,
+                tenantId,
+                role.id,
+                true,
+                { assignmentId },
+                assignment.expires_at === null || assignment.expires_at === undefined
+              ))
                 ? lastPlatformAdminResponse(c, 'role')
                 : lastTenantAdminResponse(c),
             audit: null,
@@ -1351,8 +1372,19 @@ adminUsersRouter.delete('/:id/roles/:roleId', async (c) => {
     }
 
     if (isPlatformAdminRole(role.name)) {
-      const activePlatformAdmins = await countActivePlatformAdmins(adapter, tenantId, roleId);
-      if (activePlatformAdmins <= 1) {
+      const heldPermanent =
+        held.length === 0 ||
+        held.some((item) => item.expires_at === null || item.expires_at === undefined);
+      if (
+        await wouldLeaveNoPlatformAdmin(
+          adapter,
+          tenantId,
+          roleId,
+          true,
+          { adminUserId: id },
+          heldPermanent
+        )
+      ) {
         return lastPlatformAdminResponse(c, 'role');
       }
     }
@@ -1399,7 +1431,7 @@ adminUsersRouter.delete('/:id/roles/:roleId', async (c) => {
           undefined,
           allOfGuards(
             isPlatformAdminRole(role.name)
-              ? roleKeepsHolderGuard(db, tenantId, roleId, true)
+              ? roleKeepsHolderGuard(db, tenantId, roleId, true, { adminUserId: id })
               : undefined,
             role.name === ADMIN_ROLES.TENANT_ADMIN
               ? tenantKeepsAdminGuard(db, tenantId, { adminUserId: id, directOnly: true })
@@ -1421,7 +1453,14 @@ adminUsersRouter.delete('/:id/roles/:roleId', async (c) => {
           return {
             value:
               isPlatformAdminRole(role.name) &&
-              (await countActivePlatformAdmins(db, tenantId, roleId)) <= 1
+              (await wouldLeaveNoPlatformAdmin(
+                db,
+                tenantId,
+                roleId,
+                true,
+                { adminUserId: id },
+                true
+              ))
                 ? lastPlatformAdminResponse(c, 'role')
                 : lastTenantAdminResponse(c),
             audit: null,

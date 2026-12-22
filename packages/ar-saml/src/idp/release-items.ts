@@ -32,7 +32,7 @@ import {
   createStoredIdentifierLookup,
   prepareMappedIdentifiers,
   createIdentifierExceptionReader,
-  readImportedIdentifierSalt,
+  readTenantImportedIdentifierSalt,
   filterSamlAttributesByDestinationProfileDescriptor,
   requireAdminDatabaseAdapter,
   RELEASE_APPROVE_ALL,
@@ -375,7 +375,7 @@ async function prepareSAMLMappedIdentifiers(input: {
           )) ?? null,
         // Read only, never made: an imported salt that is not there stops the release.
         loadImportedSalt: (name) =>
-          readImportedIdentifierSalt(input.env.KEY_MANAGER, input.tenantId, name),
+          readTenantImportedIdentifierSalt(input.env, input.tenantId, name),
         lookupStoredIdentifier: (store, audience, accountId) =>
           createStoredIdentifierLookup(
             requireAdminDatabaseAdapter(input.env, 'saml-mapped-identifier-store'),
@@ -550,8 +550,7 @@ export async function resolveSAMLMappedNameID(input: {
           input.tenantId,
           DEFAULT_IDENTIFIER_SALT_REF
         )) ?? null,
-      loadImportedSalt: (name) =>
-        readImportedIdentifierSalt(input.env.KEY_MANAGER, input.tenantId, name),
+      loadImportedSalt: (name) => readTenantImportedIdentifierSalt(input.env, input.tenantId, name),
       lookupStoredIdentifier: (store, audience, accountId) =>
         createStoredIdentifierLookup(
           requireAdminDatabaseAdapter(input.env, 'saml-mapped-identifier-store'),

@@ -64,7 +64,12 @@ describe('customer profile update through the account databases', () => {
     vi.clearAllMocks();
     mocks.introspectTokenFromContext.mockResolvedValue({
       valid: true,
-      claims: { sub: 'user-1', client_id: 'rp-1' },
+      claims: {
+        sub: 'user-1',
+        aud: 'svc://op-userinfo/customer-profile',
+        client_id: 'rp-1',
+        scope: 'openid customer_profile:write',
+      },
     });
     mocks.consumeStepUpReceipt.mockResolvedValue({});
     mocks.findById.mockImplementation(async (id: string) =>
@@ -96,6 +101,9 @@ describe('customer profile update through the account databases', () => {
   });
 
   it('syncs an explicit null as a cleared value', async () => {
+    mocks.consumeStepUpReceipt.mockResolvedValueOnce({
+      verified_targets: { phone_number: '+8190' },
+    });
     await update('user-1', { input: { nickname: null, phone_number: '+8190' } });
     const call = syncedWith();
     expect(call.piiFields).toEqual({ nickname: true, phone_number: true });
@@ -191,15 +199,51 @@ describe('customer profile update through the account databases', () => {
   });
 
   describe('contact verification', () => {
-    it('resets email_verified when the email changes', async () => {
-      await update('user-1', { input: { email: 'other@example.com' } });
-      expect(syncedWith()).toMatchObject({ emailVerified: false, phoneNumberVerified: true });
+    it('refuses changing email without ownership verification and marks emailVerified when verified', async () => {
+      const refused = await update('user-1', { input: { email: 'other@example.com' } });
+      expect(refused.response.status).toBe(400);
+      expect(refused.json).toMatchObject({
+        error: 'invalid_request',
+        code: 'contact_verification_required',
+        field: 'input.email',
+      });
+      expect(mocks.syncUser).not.toHaveBeenCalled();
+
+      mocks.consumeStepUpReceipt.mockResolvedValueOnce({
+        verified_targets: { email: 'other@example.com' },
+      });
+      const verified = await update('user-1', { input: { email: 'other@example.com' } });
+      expect(verified.response.status).toBe(200);
+      expect(syncedWith()).toMatchObject({ emailVerified: true, phoneNumberVerified: true });
     });
 
-    it('resets phone_number_verified when the phone number changes or is removed', async () => {
+    it('refuses changing phone_number without ownership verification, marks verified when proven, and resets when removed', async () => {
+      const refused = await update('user-1', { input: { phone_number: '+819099999999' } });
+      expect(refused.response.status).toBe(400);
+      expect(refused.json).toMatchObject({
+        error: 'invalid_request',
+        code: 'contact_verification_required',
+        field: 'input.phone_number',
+      });
+      expect(mocks.syncUser).not.toHaveBeenCalled();
+
+      mocks.consumeStepUpReceipt.mockResolvedValueOnce({
+        verified_targets: { phone_number: '+819099999999' },
+      });
       await update('user-1', { input: { phone_number: '+819099999999' } });
-      expect(syncedWith()).toMatchObject({ emailVerified: true, phoneNumberVerified: false });
+      expect(syncedWith()).toMatchObject({ emailVerified: true, phoneNumberVerified: true });
+
       vi.clearAllMocks();
+      mocks.introspectTokenFromContext.mockResolvedValue({
+        valid: true,
+        claims: {
+          sub: 'user-1',
+          aud: 'svc://op-userinfo/customer-profile',
+          client_id: 'rp-1',
+          scope: 'openid customer_profile:write',
+        },
+      });
+      mocks.consumeStepUpReceipt.mockResolvedValue({});
       mocks.findById.mockImplementation(async (id: string) => projection(id));
       await update('user-1', { input: { phone_number: null } });
       expect(syncedWith()).toMatchObject({ emailVerified: true, phoneNumberVerified: false });
@@ -227,7 +271,12 @@ describe('customer profile update through the account databases', () => {
   it('answers not_found for a subject that has no account', async () => {
     mocks.introspectTokenFromContext.mockResolvedValue({
       valid: true,
-      claims: { sub: 'user-404', client_id: 'rp-1' },
+      claims: {
+        sub: 'user-404',
+        aud: 'svc://op-userinfo/customer-profile',
+        client_id: 'rp-1',
+        scope: 'openid customer_profile:write',
+      },
     });
     const { response, json } = await update('user-404', { input: { name: 'x' } });
     expect(response.status).toBe(404);

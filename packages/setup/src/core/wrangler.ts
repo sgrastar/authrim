@@ -1326,13 +1326,13 @@ export function generateWranglerConfig(
     });
   }
 
-  if (component === 'ar-plugin-runner') {
+  if (component === 'ar-plugin-runner' || component === 'ar-saml') {
     wranglerConfig.services ??= [];
     wranglerConfig.services.push({
       binding: 'CONTROL',
       service: `${env}-ar-control`,
       props: {
-        caller: 'ar-plugin-runner',
+        caller: component,
         environmentId: env,
         audience: 'authrim-control-v1',
       },

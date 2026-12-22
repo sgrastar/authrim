@@ -50,7 +50,12 @@ const SELF = 'user-self';
 function signInAs(sub: string) {
   mocks.introspectTokenFromContext.mockResolvedValue({
     valid: true,
-    claims: { sub, aud: 'https://tenant.example.com', client_id: 'rp-1', scope: 'openid' },
+    claims: {
+      sub,
+      aud: 'svc://op-userinfo/customer-profile',
+      client_id: 'rp-1',
+      scope: 'openid customer_profile:write',
+    },
   });
 }
 
@@ -380,4 +385,134 @@ describe('customer profile delegated write: retry after step-up', () => {
       expect(mocks.syncUser).toHaveBeenCalledTimes(1);
     }
   );
+
+  it('allows reauth when resending unchanged contacts or clearing phone_number', async () => {
+    const { env } = createEnv();
+    const db = createIdempotencyD1();
+    const app = createApp(db);
+    const current = projection(SELF);
+    const request = {
+      userId: SELF,
+      idempotencyKey: 'unchanged-contacts-reauth',
+      body: {
+        input: {
+          name: 'Updated Name',
+          email: current.email,
+          phone_number: null,
+        },
+      },
+    };
+
+    const challengeRes = await patch(app, env, request);
+    expect(challengeRes.status).toBe(403);
+    const challengePayload = await challengeRes.json<{
+      step_up?: { step_up_token?: string; acceptable_methods?: { methods?: string[] } };
+    }>();
+    expect(challengePayload.step_up?.acceptable_methods).toEqual({
+      methods: ['reauth', 'email_otp'],
+    });
+
+    const receipt = await completeStepUp(env, challengePayload.step_up?.step_up_token ?? '');
+    const written = await patch(app, env, { ...request, receipt });
+    expect(written.status).toBe(200);
+    expect(mocks.syncUser).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps contact_verification_required retryable on the same Idempotency-Key and completes phone_number changes via sms_otp', async () => {
+    const { env } = createEnv();
+    const db = createIdempotencyD1();
+    const app = createApp(db);
+
+    // 1. Email change: under-scoped reauth receipt returns 400 contact_verification_required
+    //    WITHOUT poisoning the Idempotency-Key reservation, so a subsequent email_otp receipt succeeds.
+    const emailRequest = {
+      userId: SELF,
+      idempotencyKey: 'email-change-retryable',
+      body: { input: { email: 'new-address@example.com' } },
+    };
+    const emailChallenge = await patch(app, env, emailRequest);
+    expect(emailChallenge.status).toBe(403);
+    const emailChallengeBody = await emailChallenge.json<{
+      step_up?: { step_up_token?: string; acceptable_methods?: { methods?: string[] } };
+    }>();
+    expect(emailChallengeBody.step_up?.acceptable_methods).toEqual({
+      methods: ['email_otp'],
+    });
+
+    const reauthOnlyReceipt = await mintReceipt({
+      env,
+      actorId: SELF,
+      subjectUserId: SELF,
+      idempotencyKey: emailRequest.idempotencyKey,
+      bodyInput: emailRequest.body.input,
+      method: 'reauth',
+    });
+    const unverifiedAttempt = await patch(app, env, {
+      ...emailRequest,
+      receipt: reauthOnlyReceipt,
+    });
+    expect(unverifiedAttempt.status).toBe(400);
+    await expect(unverifiedAttempt.json()).resolves.toMatchObject({
+      code: 'contact_verification_required',
+      field: 'input.email',
+    });
+    // Key remains retryable (status 0), not cached as 400!
+    expect(storedStatuses(db)).toEqual([0]);
+    expect(mocks.syncUser).not.toHaveBeenCalled();
+
+    const verifiedEmailReceipt = await completeStepUp(
+      env,
+      emailChallengeBody.step_up?.step_up_token ?? ''
+    );
+    const emailWritten = await patch(app, env, {
+      ...emailRequest,
+      receipt: verifiedEmailReceipt,
+    });
+    expect(emailWritten.status).toBe(200);
+    expect(mocks.syncUser).toHaveBeenCalledTimes(1);
+
+    // 2. Phone number change: advertises sms_otp and completes with an sms_otp receipt.
+    const phoneRequest = {
+      userId: SELF,
+      idempotencyKey: 'phone-change-sms-otp',
+      body: { input: { phone_number: '+819088887777' } },
+    };
+    const phoneChallenge = await patch(app, env, phoneRequest);
+    expect(phoneChallenge.status).toBe(403);
+    const phoneChallengeBody = await phoneChallenge.json<{
+      step_up?: { step_up_token?: string; acceptable_methods?: { methods?: string[] } };
+    }>();
+    expect(phoneChallengeBody.step_up?.acceptable_methods).toEqual({
+      methods: ['sms_otp'],
+    });
+
+    const verifiedPhoneReceipt = await completeStepUp(
+      env,
+      phoneChallengeBody.step_up?.step_up_token ?? ''
+    );
+    const phoneWritten = await patch(app, env, {
+      ...phoneRequest,
+      receipt: verifiedPhoneReceipt,
+    });
+    expect(phoneWritten.status).toBe(200);
+    expect(mocks.syncUser).toHaveBeenCalledTimes(2);
+
+    // 3. Simultaneous change of both email and phone_number is rejected upfront (retryable)
+    //    rather than issuing an uncompletable single-method step-up challenge.
+    const dualRequest = {
+      userId: SELF,
+      idempotencyKey: 'dual-contact-change',
+      body: {
+        input: {
+          email: 'another@example.com',
+          phone_number: '+819066665555',
+        },
+      },
+    };
+    const dualRejected = await patch(app, env, dualRequest);
+    expect(dualRejected.status).toBe(400);
+    await expect(dualRejected.json()).resolves.toMatchObject({
+      code: 'multiple_contact_changes_not_supported',
+    });
+  });
 });

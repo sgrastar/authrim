@@ -3,6 +3,10 @@
 	import { t, tIn, type MessageKey } from '#lib/i18n/i18n.svelte.js';
 	import { localeDir } from '#lib/i18n/locales.js';
 	import { loginUIImageFilterCss } from '@authrim/ar-lib-core/utils/login-ui-image-filters';
+	import {
+		isSafeLegacyLoginUIColor,
+		isValidLoginUIThemeColor
+	} from '@authrim/ar-lib-core/utils/login-ui-theme-colors';
 	import { contrastRatio, normalizeHex, splitAlpha } from '#lib/ui/primitives/color.js';
 	import Icon from '#lib/ui/icons/Icon.svelte';
 	import Select from '#lib/ui/primitives/Select.svelte';
@@ -70,7 +74,17 @@
 	// The colours set for the mode shown: the light ones, or the dark ones ('' = the palette's).
 	const own = $derived(
 		Object.fromEntries(
-			THEME_COLOURS.map((colour) => [colour.field, draftColour(draft, colour, scheme)])
+			THEME_COLOURS.map((colour) => {
+				const raw = draftColour(draft, colour, scheme);
+				const safe =
+					!raw ||
+					(colour.strict
+						? isValidLoginUIThemeColor(colour.name, raw)
+						: isSafeLegacyLoginUIColor(raw))
+						? raw
+						: '';
+				return [colour.field, safe];
+			})
 		) as Record<ThemeColourField, string>
 	);
 	const shape = $derived(paletteOf(draft.palette).shape);
@@ -125,11 +139,17 @@
 	// real screen, and the form side is still painted.
 	const brandOnly = $derived(draft.template === 'split' && draft.splitBackground === 'brand');
 	// The form side's own fill with "brand side only": a gradient, a colour, or none set.
+	const safeLoginPanelColor = $derived(
+		isSafeLegacyLoginUIColor(draft.loginPanelColor) ? draft.loginPanelColor : ''
+	);
+	const safeLoginPanelGradientColor = $derived(
+		isSafeLegacyLoginUIColor(draft.loginPanelGradientColor) ? draft.loginPanelGradientColor : ''
+	);
 	const loginPanelFill = $derived(
-		draft.loginPanelColor
-			? draft.loginPanelGradientColor
-				? `linear-gradient(135deg, ${draft.loginPanelColor}, ${draft.loginPanelGradientColor})`
-				: draft.loginPanelColor
+		safeLoginPanelColor
+			? safeLoginPanelGradientColor
+				? `linear-gradient(135deg, ${safeLoginPanelColor}, ${safeLoginPanelGradientColor})`
+				: safeLoginPanelColor
 			: undefined
 	);
 	// A fixed mode is not to be changed: the light/dark toggle is not offered.

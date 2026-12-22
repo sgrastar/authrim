@@ -148,14 +148,17 @@ paths:
         - Customer Profiles
       operationId: patchApiProtectedCustomerProfilesUsersByUserId
       summary: Update a protected customer profile through delegated write access.
-      description: Applies a customer-profile update for the authenticated actor. No delegated-write
-        authority is defined for this route, so the path userId must equal the access token
-        subject, and that subject must be the local account id itself (tokens with a mapped
-        pairwise or persistent sub, an externally asserted subject, an act claim, or a client or
-        admin principal subject are refused). Any other request returns 403 access_denied before a
-        step-up token is issued, whether or not that user exists. The request requires an Idempotency-Key header and an
-        Authrim step-up receipt for the operation hash before the profile is mutated. The step-up
-        confirmation is an additional requirement and never grants access to another user.
+      description: Applies a customer-profile update for the authenticated actor. Requires an access
+        token explicitly issued for the protected customer-profile resource audience
+        (`svc://op-userinfo/customer-profile` by default) and carrying the privileged
+        `customer_profile:write` scope, where the path userId equals the access token subject and
+        that subject is the local account id itself (tokens with a mapped pairwise or persistent
+        sub, an externally asserted subject, an act claim, or a client or admin principal subject
+        are refused). Any other request returns 403 access_denied before a step-up token is issued,
+        whether or not that user exists. The request requires an Idempotency-Key header and a
+        verified Authrim step-up receipt (never self-asserted `portal_confirm`) bound to the
+        operation hash before the profile is mutated. Changing `email` or `phone_number` to a new
+        value additionally requires OTP ownership verification of that new contact address.
       responses:
         '200':
           $ref: '#/components/responses/CustomerProfileWrite'

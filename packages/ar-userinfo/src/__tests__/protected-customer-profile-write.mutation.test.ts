@@ -54,7 +54,13 @@ import {
 function signInAs(sub: string, extra: Record<string, unknown> = {}) {
   mocks.introspectTokenFromContext.mockResolvedValue({
     valid: true,
-    claims: { sub, client_id: 'rp-1', ...extra },
+    claims: {
+      sub,
+      aud: 'svc://op-userinfo/customer-profile',
+      client_id: 'rp-1',
+      scope: 'openid customer_profile:write',
+      ...extra,
+    },
   });
 }
 
@@ -340,6 +346,7 @@ describe('customer profile delegated write (exact behaviour)', () => {
         subjectId: 'user-1',
         operationHash: anyString,
         idempotencyKey: 'idem-k-issue-key',
+        acceptableMethods: { methods: ['reauth', 'email_otp'] },
       });
     });
 

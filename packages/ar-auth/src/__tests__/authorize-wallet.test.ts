@@ -121,6 +121,7 @@ describe('authorize: wallet dispatch', () => {
     expect(input).toEqual({
       tenantId: 'default',
       clientId: WALLET_ID,
+      clientName: 'Keyring',
       requestUri: REQUEST_URI,
       redirectUri: WALLET_REDIRECT,
       state: 'wallet-state',
@@ -133,6 +134,34 @@ describe('authorize: wallet dispatch', () => {
       scope: ADMIN_SCOPE,
       resource: ISSUER,
       pushedSignedRequest: false,
+    });
+  });
+
+  it('forwards POST confirmation fields (decision, csrfToken) to the administrator handler', async () => {
+    usePar(pushedWallet());
+    const response = await app.request(
+      '/authorize',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          client_id: WALLET_ID,
+          request_uri: REQUEST_URI,
+          decision: 'approve',
+          csrf_token: 'csrf-123',
+        }).toString(),
+      },
+      env
+    );
+    expect(response.status).toBe(200);
+    expect(mocks.adminHandler).toHaveBeenCalledTimes(1);
+    const [, input] = mocks.adminHandler.mock.calls[0] as [unknown, Record<string, unknown>];
+    expect(input).toMatchObject({
+      clientId: WALLET_ID,
+      clientName: 'Keyring',
+      requestUri: REQUEST_URI,
+      decision: 'approve',
+      csrfToken: 'csrf-123',
     });
   });
 

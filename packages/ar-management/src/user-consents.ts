@@ -30,15 +30,18 @@ import {
 import { requireAccountSession } from './account-page';
 import { withdrawOAuthClientConsent } from './oauth-client-consent-withdrawal';
 
+type ConsentAccess =
+  | { authMode: 'session'; userId: string }
+  | { authMode: 'bearer'; userId: string; clientId: string };
+
 /**
- * Get user ID from request context
- * Supports both access token (Bearer) and session-based (Cookie) auth
- *
- * Authentication priority:
- * 1. Bearer token (access token) - introspected via KeyManager
- * 2. Session cookie (sid) - verified via SessionStore DO
+ * Resolve authenticated user and caller scope from request context.
+ * Supports both access token (Bearer, scoped to the token's own client_id) and session-based
+ * (Cookie, full user self-service) authentication.
  */
-async function getUserIdFromContext(c: Context<{ Bindings: Env }>): Promise<string | null> {
+async function resolveConsentAccess(
+  c: Context<{ Bindings: Env }>
+): Promise<ConsentAccess | Response> {
   // 1. Try Bearer token authentication first
   const authHeader = c.req.header('Authorization');
   if (authHeader && authHeader.startsWith('Bearer ')) {
@@ -48,9 +51,30 @@ async function getUserIdFromContext(c: Context<{ Bindings: Env }>): Promise<stri
       introspection,
       await introspectedTokenClient(c, introspection)
     );
-    if (userId) return userId;
-    // Token present but invalid - don't fall through to session
-    return null;
+    if (!userId) {
+      return c.json(
+        {
+          error: 'unauthorized',
+          error_description: 'Authentication required',
+        },
+        401
+      );
+    }
+    const tokenClientId =
+      typeof introspection.claims?.client_id === 'string'
+        ? introspection.claims.client_id.trim()
+        : '';
+    if (!tokenClientId) {
+      c.header('WWW-Authenticate', 'Bearer error="insufficient_scope"');
+      return c.json(
+        {
+          error: 'insufficient_scope',
+          error_description: 'Bearer token must be bound to a client_id',
+        },
+        403
+      );
+    }
+    return { authMode: 'bearer', userId, clientId: tokenClientId };
   }
 
   // 2. Session cookie. The same validation as the other self-service APIs (/api/account/*): the
@@ -62,9 +86,15 @@ async function getUserIdFromContext(c: Context<{ Bindings: Env }>): Promise<stri
     if (accountSession.status >= 500) {
       throw new Error('account_session_validation_failed');
     }
-    return null;
+    return c.json(
+      {
+        error: 'unauthorized',
+        error_description: 'Authentication required',
+      },
+      401
+    );
   }
-  return accountSession.userId;
+  return { authMode: 'session', userId: accountSession.userId };
 }
 
 /**
@@ -92,16 +122,11 @@ async function resolveConsentOwnerAccount(
  */
 export async function userConsentsListHandler(c: Context<{ Bindings: Env }>) {
   try {
-    const userId = await getUserIdFromContext(c);
-    if (!userId) {
-      return c.json(
-        {
-          error: 'unauthorized',
-          error_description: 'Authentication required',
-        },
-        401
-      );
+    const access = await resolveConsentAccess(c);
+    if (access instanceof Response) {
+      return access;
     }
+    const { userId } = access;
 
     const tenantId = getTenantIdFromContext(c);
     if (!(await resolveConsentOwnerAccount(c, userId))) {
@@ -110,12 +135,16 @@ export async function userConsentsListHandler(c: Context<{ Bindings: Env }>) {
 
     // Consents are stored with the user in its account database; client records are tenant
     // metadata.
-    const consentsResult = await listOAuthClientConsentsWithClients({
+    const allConsentsResult = await listOAuthClientConsentsWithClients({
       accountCore: createAccountAuthContextFromHono(c, tenantId).coreAdapter,
       tenantMetadata: createAuthContextFromHono(c, tenantId).coreAdapter,
       tenantId,
       userId,
     });
+    const consentsResult =
+      access.authMode === 'bearer'
+        ? allConsentsResult.filter((row) => row.client_id === access.clientId)
+        : allConsentsResult;
 
     const consents: UserConsentRecord[] = consentsResult.map((row) => ({
       id: row.id,
@@ -163,16 +192,11 @@ export async function userConsentsListHandler(c: Context<{ Bindings: Env }>) {
  */
 export async function userConsentRevokeHandler(c: Context<{ Bindings: Env }>) {
   try {
-    const userId = await getUserIdFromContext(c);
-    if (!userId) {
-      return c.json(
-        {
-          error: 'unauthorized',
-          error_description: 'Authentication required',
-        },
-        401
-      );
+    const access = await resolveConsentAccess(c);
+    if (access instanceof Response) {
+      return access;
     }
+    const { userId } = access;
 
     const clientId = c.req.param('clientId')!;
     if (!clientId) {
@@ -182,6 +206,17 @@ export async function userConsentRevokeHandler(c: Context<{ Bindings: Env }>) {
           error_description: 'Client ID is required',
         },
         400
+      );
+    }
+
+    if (access.authMode === 'bearer' && clientId !== access.clientId) {
+      c.header('WWW-Authenticate', 'Bearer error="insufficient_scope"');
+      return c.json(
+        {
+          error: 'insufficient_scope',
+          error_description: 'Bearer token cannot revoke consent for another client',
+        },
+        403
       );
     }
 

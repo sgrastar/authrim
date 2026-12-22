@@ -93,7 +93,7 @@ import {
   getTextContent,
 } from '../common/xml-utils';
 import { SAML_NAMESPACES, BINDING_URIS, NAMEID_FORMATS } from '../common/constants';
-import { resolveSAMLTenantIdFromContext } from '../common/tenant';
+import { requireSAMLTenantId, resolveSAMLTenantIdFromContext } from '../common/tenant';
 import {
   SAML_BUILTIN_ATTRIBUTE_PRESETS,
   applySAMLAttributePresetToSPConfig,
@@ -1576,7 +1576,17 @@ export async function handleExportSAMLLocalSigningDRBundle(c: AdminSAMLContext):
     const bundle = await buildEncryptedSAMLLocalSigningSecretDRBundle(
       c.env,
       tenantId,
-      body.passphrase
+      body.passphrase,
+      async () => {
+        const refused = await requireSAMLTrustStepUp(c, {
+          tenantId,
+          targetIds: [tenantId],
+          params: {
+            action: 'local_signing.dr_bundle.export',
+          },
+        });
+        if (refused) throw new StepUpRefusal(refused);
+      }
     );
 
     failureStage = 'audit';
@@ -1597,6 +1607,7 @@ export async function handleExportSAMLLocalSigningDRBundle(c: AdminSAMLContext):
     c.header('Pragma', 'no-cache');
     return c.json(bundle);
   } catch (error) {
+    if (error instanceof StepUpRefusal) return error.response;
     if (isSAMLDRBundleValidationError(error)) {
       return createSAMLDRBundleAdminErrorResponse(c, {
         operation: 'export',
@@ -3894,7 +3905,7 @@ export async function handleListAggregatePreviewEntities(c: AdminSAMLContext): P
     if (forbidden) return forbidden;
     if (!previewId) return createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND);
     const tenantId = resolveSAMLTenantIdFromContext(c);
-    const preview = await getAggregatePreview(c.env, previewId);
+    const preview = await getAggregatePreviewSummary(c.env, tenantId, previewId);
     if (!preview || preview.tenantId !== tenantId) {
       return createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND);
     }
@@ -3908,6 +3919,7 @@ export async function handleListAggregatePreviewEntities(c: AdminSAMLContext): P
     params.set('limit', c.req.query('limit') || '50');
     const response = await aggregateStoreFetch(
       c.env,
+      tenantId,
       `/preview/${encodeURIComponent(previewId)}/entities?${params.toString()}`,
       { method: 'GET' }
     );
@@ -3938,7 +3950,7 @@ export async function handleStartAggregateBatchCreate(c: AdminSAMLContext): Prom
     }
 
     const tenantId = resolveSAMLTenantIdFromContext(c);
-    const preview = await getAggregatePreview(c.env, previewId);
+    const preview = await getAggregatePreview(c.env, tenantId, previewId);
     if (!preview || preview.tenantId !== tenantId) {
       return createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND);
     }
@@ -3977,6 +3989,9 @@ export async function handleStartAggregateBatchCreate(c: AdminSAMLContext): Prom
 
     const batchId = crypto.randomUUID();
     const status = await startAggregateBatch(c.env, batchId, tenantId, entityIds.length);
+    if (!status) {
+      return createErrorResponse(c, AR_ERROR_CODES.RATE_LIMIT_EXCEEDED);
+    }
     c.executionCtx.waitUntil(
       processAggregateBatchCreate(c.env, {
         tenantId,
@@ -4073,12 +4088,17 @@ export async function handleGetAggregateBatchStatus(c: AdminSAMLContext): Promis
     const forbidden = await requireSAMLAdminPermission(c, ADMIN_PERMISSIONS.SAML_PROVIDERS_LIST);
     if (forbidden) return forbidden;
     if (!batchId) return createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND);
-    const response = await aggregateStoreFetch(c.env, `/batch/${encodeURIComponent(batchId)}`, {
-      method: 'GET',
-    });
+    const tenantId = resolveSAMLTenantIdFromContext(c);
+    const response = await aggregateStoreFetch(
+      c.env,
+      tenantId,
+      `/batch/${encodeURIComponent(batchId)}`,
+      {
+        method: 'GET',
+      }
+    );
     if (!response.ok) return createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND);
     const status = await response.json<SAMLMetadataBatchStatusResponse>();
-    const tenantId = resolveSAMLTenantIdFromContext(c);
     if (status.tenantId !== tenantId) {
       return createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND);
     }
@@ -4968,7 +4988,7 @@ function parseNormalizedSamlFederationPayload(
     certificates: Array.isArray(parsed.certificates)
       ? parsed.certificates.filter(isSamlFederationTrustCertificate)
       : [],
-    policy: normalizeFederationTrustPolicy(parsed.policy) ?? 'warn',
+    policy: normalizeFederationTrustPolicy(parsed.policy) ?? 'strict',
     ...(polling ? { polling } : {}),
     ...(runtimeResolution ? { runtimeResolution } : {}),
   };
@@ -5026,7 +5046,7 @@ async function storeAggregatePreview(
     verification: SAMLMetadataVerificationSummary;
   }
 ): Promise<{ expiresAt: number }> {
-  const response = await aggregateStoreFetch(env, '/preview', {
+  const response = await aggregateStoreFetch(env, input.tenantId, '/preview', {
     method: 'POST',
     body: JSON.stringify(input),
   });
@@ -5036,8 +5056,35 @@ async function storeAggregatePreview(
   return await response.json<{ expiresAt: number }>();
 }
 
+async function getAggregatePreviewSummary(
+  env: Env,
+  tenantId: string,
+  previewId: string
+): Promise<{
+  tenantId: string;
+  metadataUrl?: string;
+  verification: SAMLMetadataVerificationSummary;
+} | null> {
+  const response = await aggregateStoreFetch(
+    env,
+    tenantId,
+    `/preview/${encodeURIComponent(previewId)}?summary=1`,
+    {
+      method: 'GET',
+    }
+  );
+  return response.ok
+    ? await response.json<{
+        tenantId: string;
+        metadataUrl?: string;
+        verification: SAMLMetadataVerificationSummary;
+      }>()
+    : null;
+}
+
 async function getAggregatePreview(
   env: Env,
+  tenantId: string,
   previewId: string
 ): Promise<{
   tenantId: string;
@@ -5046,9 +5093,14 @@ async function getAggregatePreview(
   entities: SAMLMetadataEntitySummary[];
   verification: SAMLMetadataVerificationSummary;
 } | null> {
-  const response = await aggregateStoreFetch(env, `/preview/${encodeURIComponent(previewId)}`, {
-    method: 'GET',
-  });
+  const response = await aggregateStoreFetch(
+    env,
+    tenantId,
+    `/preview/${encodeURIComponent(previewId)}`,
+    {
+      method: 'GET',
+    }
+  );
   return response.ok
     ? await response.json<{
         tenantId: string;
@@ -5065,11 +5117,14 @@ async function startAggregateBatch(
   batchId: string,
   tenantId: string,
   total: number
-): Promise<SAMLMetadataBatchStatusResponse> {
-  const response = await aggregateStoreFetch(env, '/batch', {
+): Promise<SAMLMetadataBatchStatusResponse | null> {
+  const response = await aggregateStoreFetch(env, tenantId, '/batch', {
     method: 'POST',
     body: JSON.stringify({ batchId, tenantId, total }),
   });
+  if (response.status === 429) {
+    return null;
+  }
   if (!response.ok) {
     throw new Error('Failed to start aggregate batch');
   }
@@ -5078,23 +5133,29 @@ async function startAggregateBatch(
 
 async function recordAggregateBatchResult(
   env: Env,
+  tenantId: string,
   batchId: string,
   result: SAMLMetadataBatchCreateResult
 ): Promise<void> {
-  await aggregateStoreFetch(env, `/batch/${encodeURIComponent(batchId)}/result`, {
+  await aggregateStoreFetch(env, tenantId, `/batch/${encodeURIComponent(batchId)}/result`, {
     method: 'POST',
     body: JSON.stringify(result),
   });
 }
 
-async function completeAggregateBatch(env: Env, batchId: string): Promise<void> {
-  await aggregateStoreFetch(env, `/batch/${encodeURIComponent(batchId)}/complete`, {
+async function completeAggregateBatch(env: Env, tenantId: string, batchId: string): Promise<void> {
+  await aggregateStoreFetch(env, tenantId, `/batch/${encodeURIComponent(batchId)}/complete`, {
     method: 'POST',
   });
 }
 
-async function failAggregateBatch(env: Env, batchId: string, error: string): Promise<void> {
-  await aggregateStoreFetch(env, `/batch/${encodeURIComponent(batchId)}/fail`, {
+async function failAggregateBatch(
+  env: Env,
+  tenantId: string,
+  batchId: string,
+  error: string
+): Promise<void> {
+  await aggregateStoreFetch(env, tenantId, `/batch/${encodeURIComponent(batchId)}/fail`, {
     method: 'POST',
     body: JSON.stringify({ error }),
   });
@@ -5115,7 +5176,7 @@ async function processAggregateBatchCreate(
   }
 ): Promise<void> {
   try {
-    const preview = await getAggregatePreview(env, input.previewId);
+    const preview = await getAggregatePreview(env, input.tenantId, input.previewId);
     if (!preview || preview.tenantId !== input.tenantId) {
       throw new Error('Aggregate preview not found');
     }
@@ -5254,7 +5315,7 @@ async function processAggregateBatchCreate(
             normalizedConfig.entityId || entityId || null,
           ]
         );
-        await recordAggregateBatchResult(env, input.batchId, {
+        await recordAggregateBatchResult(env, input.tenantId, input.batchId, {
           entityId,
           success: true,
           providerId,
@@ -5272,7 +5333,7 @@ async function processAggregateBatchCreate(
         existingEntityKeys.add(entityKey);
         successfulImports += 1;
       } catch (error) {
-        await recordAggregateBatchResult(env, input.batchId, {
+        await recordAggregateBatchResult(env, input.tenantId, input.batchId, {
           entityId,
           success: false,
           error: error instanceof Error ? error.message : 'Import failed',
@@ -5294,10 +5355,11 @@ async function processAggregateBatchCreate(
         'saml.provider.aggregate_batch_created'
       );
     }
-    await completeAggregateBatch(env, input.batchId);
+    await completeAggregateBatch(env, input.tenantId, input.batchId);
   } catch (error) {
     await failAggregateBatch(
       env,
+      input.tenantId,
       input.batchId,
       error instanceof Error ? error.message : 'Batch failed'
     );
@@ -5348,11 +5410,17 @@ async function recordFederationSelectedEntityImportEvent(
   }
 }
 
-async function aggregateStoreFetch(env: Env, path: string, init: RequestInit): Promise<Response> {
+async function aggregateStoreFetch(
+  env: Env,
+  tenantId: string,
+  path: string,
+  init: RequestInit
+): Promise<Response> {
   if (!env.SAML_AGGREGATE_METADATA_STORE) {
     throw new Error('SAML_AGGREGATE_METADATA_STORE binding is not configured');
   }
-  const id = env.SAML_AGGREGATE_METADATA_STORE.idFromName('global');
+  const resolvedTenantId = requireSAMLTenantId(tenantId, 'SAML aggregate metadata store tenant');
+  const id = env.SAML_AGGREGATE_METADATA_STORE.idFromName(`tenant:${resolvedTenantId}`);
   const stub = env.SAML_AGGREGATE_METADATA_STORE.get(id);
   return await stub.fetch(`https://saml-aggregate-metadata.local${path}`, {
     ...init,

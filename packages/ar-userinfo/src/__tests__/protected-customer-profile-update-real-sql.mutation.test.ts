@@ -30,7 +30,12 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
     ...actual,
     introspectTokenFromContext: vi.fn(async () => ({
       valid: true,
-      claims: { sub: USER, aud: 'https://tenant.example.com', client_id: 'rp-1', scope: 'openid' },
+      claims: {
+        sub: USER,
+        aud: 'svc://op-userinfo/customer-profile',
+        client_id: 'rp-1',
+        scope: 'openid customer_profile:write',
+      },
     })),
     resolveAccountDataContextFromHono: vi.fn(
       async (c: { set(key: string, value: unknown): void }, accountId: string) => {
@@ -187,13 +192,35 @@ describe('customer profile update, as persisted (real SQL)', () => {
     expect((await store().findByEmail(EMAIL))?.id).toBe(USER);
   });
 
-  it('stores a changed email normalized, unverified, and finds the account by it', async () => {
+  it('stores an ownership-verified changed email normalized and finds the account by it', async () => {
     const response = await update({ email: 'New.Address@Example.com' });
     expect(response.status).toBe(200);
     const stored = await store().findById(USER);
     expect(stored?.email).toBe('new.address@example.com');
-    expect(Boolean(stored?.email_verified)).toBe(false);
+    expect(Boolean(stored?.email_verified)).toBe(true);
     expect((await store().findByEmail('new.address@example.com'))?.id).toBe(USER);
     expect(await store().findByEmail(EMAIL)).toBeNull();
+  });
+
+  it('refuses a changed email when the receipt did not verify ownership of the new address', async () => {
+    const { env: baseEnv } = createEnv();
+    const env = { ...baseEnv, PII_ENCRYPTION_KEY } as Env;
+    const input = { email: 'Unverified.New@Example.com' };
+    const receipt = await mintReceipt({
+      env,
+      actorId: USER,
+      subjectUserId: USER,
+      idempotencyKey: 'unverified-real-sql-email',
+      bodyInput: input,
+      method: 'reauth',
+    });
+    const response = await patch(app(), env, {
+      userId: USER,
+      idempotencyKey: 'unverified-real-sql-email',
+      body: { input },
+      receipt,
+    });
+    expect(response.status).toBe(400);
+    expect((await store().findById(USER))?.email).toBe(EMAIL);
   });
 });

@@ -1121,7 +1121,7 @@ import {
   adminIdentityMappingTemplateCreateHandler,
   adminIdentityMappingTemplatesListHandler,
 } from './identity-mapping-control-plane';
-import { adminBodyLimitMiddleware } from './admin-body-limit';
+import { adminBodyLimitMiddleware, publicBodyLimitMiddleware } from './admin-body-limit';
 import { adminIdentityMappingEffectiveHandler } from './identity-mapping-effective';
 import {
   adminIdentityMappingSetCreateHandler,
@@ -1404,6 +1404,8 @@ app.use('/oauth/admin-agent/register', async (c, next) => {
   return rateLimitMiddleware({
     ...profile,
     endpoints: ['/oauth/admin-agent/register'],
+    endpointClass: 'admin_agent_register',
+    requireAtomic: true,
   })(c, next);
 });
 
@@ -1541,11 +1543,14 @@ app.post('/api/auth/discovery/grant', postDiscoveryGrantHandler);
 app.post('/api/auth/discovery/grant/verify', postDiscoveryGrantVerifyHandler);
 
 // Dynamic Client Registration endpoint - RFC 7591
+app.use('/register', publicBodyLimitMiddleware());
+app.use('/oauth/admin-agent/register', publicBodyLimitMiddleware());
 app.post('/register', registerHandler);
 app.post('/oauth/admin-agent/register', adminAgentRegisterHandler);
 
 // Client Configuration Endpoint - RFC 7592
 // Rate limit: moderate (sensitive but not auth-critical)
+app.use('/clients/*', publicBodyLimitMiddleware());
 app.get(
   '/clients/:client_id',
   rateLimitMiddleware(RateLimitProfiles.moderate),
@@ -1572,20 +1577,33 @@ app.get(
 );
 
 // Token Introspection endpoint - RFC 7662
-app.post('/introspect', introspectHandler);
+app.post('/introspect', publicBodyLimitMiddleware(), introspectHandler);
 
 // Token Revocation endpoint - RFC 7009
-app.post('/revoke', revokeHandler);
+app.post('/revoke', publicBodyLimitMiddleware(), revokeHandler);
 
 // Batch Token Revocation endpoint (RFC 7009 extension)
-app.post('/revoke/batch', batchRevokeHandler);
+// Aligned with AWS token-management entry limit (1MB) so full 100+ JWT batches fit while bounding DoS payloads.
+app.post('/revoke/batch', publicBodyLimitMiddleware(1024 * 1024, '1MB'), batchRevokeHandler);
 
 // Self-service device inventory
+for (const devicePath of ['/me/devices', '/me/devices/*']) {
+  app.use(devicePath, async (c: Context<{ Bindings: Env }>, next: Next) => {
+    const profile = await getRateLimitProfileAsync(c.env, 'moderate');
+    return rateLimitMiddleware({
+      ...profile,
+      endpoints: [devicePath],
+      endpointClass: 'mgmt_me_devices',
+    })(c, next);
+  });
+}
+app.use('/me/devices/*', publicBodyLimitMiddleware());
 app.get('/me/devices', listMyDevicesHandler);
 app.patch('/me/devices/:id', updateMyDeviceHandler);
 app.delete('/me/devices/:id', deleteMyDeviceHandler);
 
 // Account Page API
+app.use('/api/account/*', publicBodyLimitMiddleware());
 app.use('/api/account/*', csrfProtectionMiddleware({ skipForBearerToken: false }));
 app.use('/api/account/*', async (c, next) => {
   const profile = await getRateLimitProfileAsync(c.env, 'moderate');
@@ -2331,6 +2349,40 @@ app.route(
 app.route('/api/admin/platform/session-profiles', createPlatformProfilesRouter('session'));
 app.route('/api/admin/platform/launchers', createPlatformLaunchersRouter());
 app.route('/api/admin', adminManagementRouter);
+app.use('/api/approval-artifacts/*', publicBodyLimitMiddleware());
+app.use('/api/approval-artifacts/*', async (c: Context<{ Bindings: Env }>, next: Next) => {
+  const tier =
+    c.req.method === 'GET' || c.req.method === 'HEAD' || c.req.method === 'OPTIONS'
+      ? 'moderate'
+      : 'strict';
+  const profile = await getRateLimitProfileAsync(c.env, tier);
+  return rateLimitMiddleware({
+    ...profile,
+    endpoints: ['/api/approval-artifacts/*'],
+    endpointClass: 'mgmt_approval_artifacts',
+  })(c, next);
+});
+app.use('/api/approval-receipts/*', async (c: Context<{ Bindings: Env }>, next: Next) => {
+  const profile = await getRateLimitProfileAsync(c.env, 'moderate');
+  return rateLimitMiddleware({
+    ...profile,
+    endpoints: ['/api/approval-receipts/*'],
+    endpointClass: 'mgmt_approval_receipts',
+  })(c, next);
+});
+app.use('/auth/step-up/*', publicBodyLimitMiddleware());
+app.use('/auth/step-up/*', async (c: Context<{ Bindings: Env }>, next: Next) => {
+  const tier =
+    c.req.method === 'GET' || c.req.method === 'HEAD' || c.req.method === 'OPTIONS'
+      ? 'moderate'
+      : 'strict';
+  const profile = await getRateLimitProfileAsync(c.env, tier);
+  return rateLimitMiddleware({
+    ...profile,
+    endpoints: ['/auth/step-up/*'],
+    endpointClass: 'mgmt_step_up',
+  })(c, next);
+});
 app.route('/api/approval-artifacts', approvalArtifactsRouter);
 app.route('/api/approval-receipts', approvalReceiptsRouter);
 app.route('/api/replication-backups', replicationBackupMachineRouter);

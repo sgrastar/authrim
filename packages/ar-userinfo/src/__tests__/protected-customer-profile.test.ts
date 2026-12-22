@@ -434,7 +434,7 @@ async function issueDelegatedWriteReceipt(input: {
     subjectId: input.subjectUserId,
     operationHash,
     idempotencyKey: input.idempotencyKey,
-    acceptableMethods: { methods: ['portal_confirm'] },
+    acceptableMethods: { methods: ['reauth'] },
   });
   const action = await startStepUpAction(input.env, {
     stepUpToken: requirement.step_up_token,
@@ -443,8 +443,14 @@ async function issueDelegatedWriteReceipt(input: {
   const completed = await completeStepUpAction(input.env, {
     actionId: action.action_id,
     tenantId: 'tenant-a',
-    method: 'portal_confirm',
-    input: { confirmed: true },
+    method: 'reauth',
+    input: {},
+    verifiedSession: {
+      actorId: input.actorId ?? 'user-1',
+      tenantId: 'tenant-a',
+      sessionId: 'sess-verified',
+      authenticatedAt: Date.now(),
+    },
   });
   if (!completed.step_up_receipt) {
     throw new Error('expected receipt');

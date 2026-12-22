@@ -94,49 +94,133 @@ function isBlockedIPv4(hostname: string): boolean {
   );
 }
 
-function ipv4FromMappedIPv6(ipv6: string): string | null {
-  const dottedMatch = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/u.exec(ipv6);
-  if (dottedMatch) {
-    return dottedMatch[1];
-  }
-  const hexMatch = /^::ffff:([0-9a-f]+):([0-9a-f]+)$/u.exec(ipv6);
-  if (!hexMatch) {
-    return null;
-  }
-  const highWord = Number.parseInt(hexMatch[1], 16);
-  const lowWord = Number.parseInt(hexMatch[2], 16);
-  if (
-    !Number.isFinite(highWord) ||
-    !Number.isFinite(lowWord) ||
-    highWord < 0 ||
-    highWord > 0xffff ||
-    lowWord < 0 ||
-    lowWord > 0xffff
-  ) {
-    return null;
-  }
+function wordsToIPv4(highWord: number, lowWord: number): string {
   return `${(highWord >> 8) & 0xff}.${highWord & 0xff}.${(lowWord >> 8) & 0xff}.${lowWord & 0xff}`;
 }
 
-function isBlockedIPv6(hostname: string): boolean {
-  const normalized = hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  const mappedIPv4 = ipv4FromMappedIPv6(normalized);
-  if (mappedIPv4) {
-    return isBlockedIPv4(mappedIPv4);
+function parseIPv6Half(groups: string[], allowTrailingIPv4: boolean): number[] | null {
+  if (groups.length === 0) {
+    return [];
   }
-  return (
-    normalized === '::' ||
-    normalized === '::1' ||
-    normalized === '0:0:0:0:0:0:0:0' ||
-    normalized === '0:0:0:0:0:0:0:1' ||
-    normalized.startsWith('fc') ||
-    normalized.startsWith('fd') ||
-    normalized.startsWith('fe8') ||
-    normalized.startsWith('fe9') ||
-    normalized.startsWith('fea') ||
-    normalized.startsWith('feb') ||
-    normalized.startsWith('ff')
-  );
+  const words: number[] = [];
+  for (let i = 0; i < groups.length; i++) {
+    const group = groups[i];
+    if (group === undefined) {
+      return null;
+    }
+    if (allowTrailingIPv4 && i === groups.length - 1 && group.includes('.')) {
+      const octets = parseIPv4(group);
+      if (!octets) {
+        return null;
+      }
+      const [o0 = 0, o1 = 0, o2 = 0, o3 = 0] = octets;
+      words.push(((o0 << 8) | o1) & 0xffff);
+      words.push(((o2 << 8) | o3) & 0xffff);
+      continue;
+    }
+    if (!/^[0-9a-f]{1,4}$/u.test(group)) {
+      return null;
+    }
+    words.push(Number.parseInt(group, 16));
+  }
+  return words;
+}
+
+function parseIPv6Words(hostname: string): number[] | null {
+  const normalized = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (!normalized || normalized.includes('%')) {
+    return null;
+  }
+  const halves = normalized.split('::');
+  if (halves.length > 2) {
+    return null;
+  }
+  if (halves.length === 1) {
+    const onlyHalf = halves[0] ?? '';
+    const words = parseIPv6Half(onlyHalf.split(':'), true);
+    return words && words.length === 8 ? words : null;
+  }
+  const leftGroups = halves[0] ? halves[0].split(':') : [];
+  const rightGroups = halves[1] ? halves[1].split(':') : [];
+  const leftWords = parseIPv6Half(leftGroups, rightGroups.length === 0);
+  const rightWords = parseIPv6Half(rightGroups, true);
+  if (!leftWords || !rightWords) {
+    return null;
+  }
+  const totalWords = leftWords.length + rightWords.length;
+  if (totalWords > 7) {
+    return null;
+  }
+  const zeroFill = Array.from({ length: 8 - totalWords }, () => 0);
+  return [...leftWords, ...zeroFill, ...rightWords];
+}
+
+function isBlockedIPv6(hostname: string): boolean {
+  const w = parseIPv6Words(hostname);
+  if (!w) {
+    // Malformed or zone-scoped IPv6 literals fail closed.
+    return true;
+  }
+  const [w0, w1, w2, w3, w4, w5, w6, w7] = w as [
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+  ];
+
+  // 0000::/8 (unspecified ::, loopback ::1, IPv4-compatible ::a.b.c.d, SIIT ::ffff:0:a.b.c.d, IPv4-mapped ::ffff:a.b.c.d)
+  if ((w0 & 0xff00) === 0x0000) {
+    if (w0 === 0 && w1 === 0 && w2 === 0 && w3 === 0 && w4 === 0 && w5 === 0xffff) {
+      return isBlockedIPv4(wordsToIPv4(w6, w7));
+    }
+    return true;
+  }
+  // Discard-only 0100::/64 (RFC 6666)
+  if (w0 === 0x0100 && w1 === 0 && w2 === 0 && w3 === 0) {
+    return true;
+  }
+  // NAT64 Well-Known 64:ff9b::/96 (RFC 6052) and Local-Use 64:ff9b:1::/48 (RFC 8215)
+  if (
+    w0 === 0x0064 &&
+    w1 === 0xff9b &&
+    ((w2 === 0 && w3 === 0 && w4 === 0 && w5 === 0) || w2 === 0x0001)
+  ) {
+    return true;
+  }
+  // Teredo 2001:0000::/32, Benchmarking 2001:0002::/48, ORCHIDv2 2001:0020::/28, Documentation 2001:0db8::/32
+  if (w0 === 0x2001) {
+    if (
+      w1 === 0x0000 ||
+      (w1 === 0x0002 && w2 === 0x0000) ||
+      (w1 & 0xfff0) === 0x0020 ||
+      w1 === 0x0db8
+    ) {
+      return true;
+    }
+  }
+  // 6to4 2002::/16 (RFC 3056 / RFC 7526)
+  if (w0 === 0x2002) {
+    return true;
+  }
+  // Documentation 3fff::/20 (RFC 9637)
+  if ((w0 & 0xfff0) === 0x3fff) {
+    return true;
+  }
+  // Unique Local fc00::/7, Link-Local fe80::/10, Site-Local fec0::/10, Multicast ff00::/8
+  if (
+    (w0 & 0xfe00) === 0xfc00 ||
+    (w0 & 0xffc0) === 0xfe80 ||
+    (w0 & 0xffc0) === 0xfec0 ||
+    (w0 & 0xff00) === 0xff00
+  ) {
+    return true;
+  }
+
+  return false;
 }
 
 /**
@@ -301,6 +385,123 @@ export interface SafeFetchOptions extends RequestInit {
  * }
  * ```
  */
+function wrapResponseBodyWithTimeout(
+  response: Response,
+  controller: AbortController,
+  timeoutId: ReturnType<typeof setTimeout>,
+  timeoutMs: number,
+  didTimeout: () => boolean
+): Response {
+  const sourceBody = response.body;
+  if (
+    !sourceBody ||
+    (response.status >= 300 && response.status < 400) ||
+    response.status === 204 ||
+    response.status === 304
+  ) {
+    clearTimeout(timeoutId);
+    return response;
+  }
+
+  let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+  let cleaned = false;
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    clearTimeout(timeoutId);
+  };
+
+  const timedStream = new ReadableStream<Uint8Array>({
+    async pull(streamController) {
+      if (!reader) {
+        reader = sourceBody.getReader();
+      }
+      if (controller.signal.aborted) {
+        cleanup();
+        void reader.cancel?.()?.catch?.(() => {});
+        throw didTimeout()
+          ? new Error(`Request timeout after ${timeoutMs}ms`)
+          : (controller.signal.reason ?? new Error('Aborted'));
+      }
+
+      let onAbort: (() => void) | undefined;
+      const abortPromise = new Promise<never>((_, reject) => {
+        onAbort = () => {
+          const reason: unknown = controller.signal.reason;
+          reject(
+            didTimeout()
+              ? new Error(`Request timeout after ${timeoutMs}ms`)
+              : reason instanceof Error
+                ? reason
+                : new Error('Aborted')
+          );
+        };
+        controller.signal.addEventListener('abort', onAbort, { once: true });
+      });
+
+      try {
+        const { done, value } = await Promise.race([reader.read(), abortPromise]);
+        if (done) {
+          cleanup();
+          reader.releaseLock?.();
+          reader = null;
+          streamController.close();
+          return;
+        }
+        if (value) {
+          streamController.enqueue(value);
+        }
+      } catch (err) {
+        cleanup();
+        if (reader) {
+          void reader.cancel?.()?.catch?.(() => {});
+          try {
+            reader.releaseLock?.();
+          } catch {
+            // Ignore lock release failure after cancel
+          }
+          reader = null;
+        }
+        if (didTimeout() || (err instanceof Error && err.name === 'AbortError' && didTimeout())) {
+          throw new Error(`Request timeout after ${timeoutMs}ms`);
+        }
+        throw err;
+      } finally {
+        if (onAbort) {
+          controller.signal.removeEventListener('abort', onAbort);
+        }
+      }
+    },
+    async cancel(reason) {
+      cleanup();
+      if (reader) {
+        try {
+          await reader.cancel?.(reason);
+        } finally {
+          try {
+            reader.releaseLock?.();
+          } catch {
+            // Ignore
+          }
+          reader = null;
+        }
+      } else {
+        await sourceBody.cancel?.(reason);
+      }
+    },
+  });
+
+  const wrapped = new Response(timedStream, {
+    status: response.status ?? (response.ok ? 200 : 500),
+    statusText: response.statusText ?? '',
+    headers: response.headers,
+  });
+  if (typeof response.url === 'string' && response.url.length > 0) {
+    Object.defineProperty(wrapped, 'url', { value: response.url, configurable: true });
+  }
+  return wrapped;
+}
+
 export async function safeFetch(url: string, options: SafeFetchOptions = {}): Promise<Response> {
   const {
     requireHttps,
@@ -322,9 +523,24 @@ export async function safeFetch(url: string, options: SafeFetchOptions = {}): Pr
     throw new Error(`SSRF protection: ${validationError.error_description}`);
   }
 
-  // Setup timeout with AbortController
+  // Setup timeout with AbortController (kept active across body streaming)
   const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+  const callerSignal = fetchOptions.signal;
+  let timedOut = false;
+  if (callerSignal) {
+    if (callerSignal.aborted) {
+      controller.abort(callerSignal.reason);
+    } else {
+      callerSignal.addEventListener('abort', () => controller.abort(callerSignal.reason), {
+        once: true,
+      });
+    }
+  }
+  const timeoutId = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+  (timeoutId as unknown as { unref?: () => void }).unref?.();
   const rejectRedirects = fetchOptions.redirect === 'error';
 
   try {
@@ -338,6 +554,7 @@ export async function safeFetch(url: string, options: SafeFetchOptions = {}): Pr
     });
 
     if (rejectRedirects && response.status >= 300 && response.status < 400) {
+      clearTimeout(timeoutId);
       throw new Error(`Redirect response blocked: HTTP ${response.status}`);
     }
 
@@ -345,20 +562,23 @@ export async function safeFetch(url: string, options: SafeFetchOptions = {}): Pr
     if (maxResponseSize > 0) {
       const contentLength = response.headers?.get?.('Content-Length');
       if (contentLength && parseInt(contentLength, 10) > maxResponseSize) {
+        clearTimeout(timeoutId);
         throw new Error(
           `Response size exceeds limit: ${contentLength} bytes > ${maxResponseSize} bytes`
         );
       }
     }
 
-    return response;
+    return wrapResponseBodyWithTimeout(response, controller, timeoutId, timeoutMs, () => timedOut);
   } catch (error) {
-    if (error instanceof Error && error.name === 'AbortError') {
+    clearTimeout(timeoutId);
+    if (
+      timedOut ||
+      (error instanceof Error && error.name === 'AbortError' && !callerSignal?.aborted)
+    ) {
       throw new Error(`Request timeout after ${timeoutMs}ms`);
     }
     throw error;
-  } finally {
-    clearTimeout(timeoutId);
   }
 }
 

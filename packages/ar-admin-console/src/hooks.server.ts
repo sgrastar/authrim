@@ -58,6 +58,8 @@ interface AdminUiBffMachineCredentialConfig {
 
 interface BffTokenRequestOptions {
 	tenantId?: string | null;
+	clientIp?: string | null;
+	forwardCfConnectingIp?: boolean;
 	sendRequest?: (request: Request) => Promise<Response>;
 }
 
@@ -67,6 +69,8 @@ interface BffAdminAccessToken {
 }
 
 const BFF_TOKEN_CACHE_SKEW_SECONDS = 30;
+export const BFF_TOKEN_CACHE_MAX_ENTRIES = 128;
+const TENANT_ID_HEADER_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$/;
 const bffAdminAccessTokenCache = new Map<string, BffAdminAccessToken>();
 
 function isLoopbackHost(hostname: string): boolean {
@@ -350,6 +354,13 @@ async function requestBffAdminAccessToken(
 	if (tenantId) {
 		requestHeaders.set('X-Tenant-Id', tenantId);
 	}
+	const clientIp = options.clientIp?.trim();
+	if (clientIp) {
+		requestHeaders.set('X-Forwarded-For', clientIp);
+		if (options.forwardCfConnectingIp) {
+			requestHeaders.set('CF-Connecting-IP', clientIp);
+		}
+	}
 	const tokenRequest = new Request(tokenEndpoint, {
 		method: 'POST',
 		headers: requestHeaders,
@@ -421,10 +432,27 @@ async function getBffAdminAccessToken(
 	const now = Date.now();
 	const cached = bffAdminAccessTokenCache.get(cacheKey);
 	if (cached && cached.expiresAtMs > now) {
+		// Refresh insertion order for LRU eviction.
+		bffAdminAccessTokenCache.delete(cacheKey);
+		bffAdminAccessTokenCache.set(cacheKey, cached);
 		return cached.accessToken;
+	}
+	if (cached) {
+		bffAdminAccessTokenCache.delete(cacheKey);
 	}
 
 	const token = await requestBffAdminAccessToken(apiBackendUrl, config, options);
+	const writeNow = Date.now();
+	for (const [key, entry] of bffAdminAccessTokenCache) {
+		if (entry.expiresAtMs <= writeNow) {
+			bffAdminAccessTokenCache.delete(key);
+		}
+	}
+	while (bffAdminAccessTokenCache.size >= BFF_TOKEN_CACHE_MAX_ENTRIES) {
+		const oldestKey = bffAdminAccessTokenCache.keys().next().value;
+		if (oldestKey === undefined) break;
+		bffAdminAccessTokenCache.delete(oldestKey);
+	}
 	bffAdminAccessTokenCache.set(cacheKey, token);
 	return token.accessToken;
 }
@@ -545,6 +573,50 @@ function passesCsrfCheck(event: RequestEvent): boolean {
 		return new URL(referer).origin === event.url.origin;
 	} catch {
 		return false;
+	}
+}
+
+function hasForwardedAdminSessionCookie(cookieHeader: string | null): boolean {
+	if (!cookieHeader) {
+		return false;
+	}
+
+	return cookieHeader
+		.split(';')
+		.map((part) => part.trim())
+		.some((part) => {
+			if (!part.startsWith('authrim_admin_session=')) return false;
+			return part.slice('authrim_admin_session='.length).trim().length > 0;
+		});
+}
+
+function validateRequestedTenantId(rawTenantId: string | null): {
+	valid: boolean;
+	tenantId?: string;
+} {
+	if (rawTenantId === null) {
+		return { valid: true, tenantId: undefined };
+	}
+	const trimmed = rawTenantId.trim();
+	if (!trimmed) {
+		return { valid: true, tenantId: undefined };
+	}
+	if (!TENANT_ID_HEADER_PATTERN.test(trimmed)) {
+		return { valid: false };
+	}
+	return { valid: true, tenantId: trimmed };
+}
+
+function resolveProxyClientIp(event: RequestEvent): string | undefined {
+	const cfIp = event.request.headers.get('cf-connecting-ip')?.trim();
+	if (cfIp) {
+		return cfIp;
+	}
+	try {
+		const clientAddress = event.getClientAddress()?.trim();
+		return clientAddress || undefined;
+	} catch {
+		return undefined;
 	}
 }
 
@@ -895,6 +967,25 @@ export const apiProxy: Handle = async ({ event, resolve }) => {
 		return resolve(event);
 	}
 
+	const tenantHeaderValidation = includeBffMode
+		? validateRequestedTenantId(event.request.headers.get('x-tenant-id'))
+		: { valid: true, tenantId: undefined };
+	if (!tenantHeaderValidation.valid) {
+		logProxySecurityEvent(event, proxyRequestId, 'invalid_tenant_id_rejected', 'rejected', {
+			status: 400
+		});
+		return new Response(
+			JSON.stringify({
+				error: 'invalid_request',
+				error_description: 'Invalid X-Tenant-Id header'
+			}),
+			{
+				status: 400,
+				headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }
+			}
+		);
+	}
+
 	// Security: Limit request body size (10MB max)
 	const body = await readBoundedProxyBody(event.request);
 	if (body === '__TOO_LARGE__') {
@@ -955,13 +1046,33 @@ export const apiProxy: Handle = async ({ event, resolve }) => {
 				}
 			);
 		}
+		if (
+			attachBffAccessToken &&
+			!hasForwardedAdminSessionCookie(event.request.headers.get('cookie'))
+		) {
+			logProxySecurityEvent(event, proxyRequestId, 'missing_session_cookie_rejected', 'rejected', {
+				status: 401
+			});
+			return new Response(
+				JSON.stringify({
+					error: 'unauthorized',
+					error_description: 'Admin session cookie is required.'
+				}),
+				{
+					status: 401,
+					headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }
+				}
+			);
+		}
 		const controller = new AbortController();
 		let timeoutId: ReturnType<typeof setTimeout> | undefined;
 
 		try {
 			if (attachBffAccessToken && bffMachineCredentialConfig) {
 				const accessToken = await getBffAdminAccessToken(apiPublicUrl, bffMachineCredentialConfig, {
-					tenantId: event.request.headers.get('x-tenant-id'),
+					tenantId: tenantHeaderValidation.tenantId,
+					clientIp: resolveProxyClientIp(event),
+					forwardCfConnectingIp: true,
 					sendRequest: (request) => arRouter.fetch(request)
 				});
 				headers.set('Authorization', `Bearer ${accessToken}`);
@@ -1000,6 +1111,25 @@ export const apiProxy: Handle = async ({ event, resolve }) => {
 			includeBffMode: includeTransportBffMode
 		});
 		const bffMachineCredentialConfig = getBffMachineCredentialConfig(platformEnv);
+		if (
+			fixedHttpsBffProxyEnabled &&
+			attachBffAccessToken &&
+			!hasForwardedAdminSessionCookie(event.request.headers.get('cookie'))
+		) {
+			logProxySecurityEvent(event, proxyRequestId, 'missing_session_cookie_rejected', 'rejected', {
+				status: 401
+			});
+			return new Response(
+				JSON.stringify({
+					error: 'unauthorized',
+					error_description: 'Admin session cookie is required.'
+				}),
+				{
+					status: 401,
+					headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }
+				}
+			);
+		}
 
 		// Make the proxied request with timeout
 		const controller = new AbortController();
@@ -1010,7 +1140,10 @@ export const apiProxy: Handle = async ({ event, resolve }) => {
 				const accessToken = await getBffAdminAccessToken(
 					apiBackendUrl,
 					bffMachineCredentialConfig,
-					{ tenantId: event.request.headers.get('x-tenant-id') }
+					{
+						tenantId: tenantHeaderValidation.tenantId,
+						clientIp: resolveProxyClientIp(event)
+					}
 				);
 				headers.set('Authorization', `Bearer ${accessToken}`);
 			}

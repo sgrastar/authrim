@@ -358,7 +358,8 @@ describe('SAML signing disaster-recovery bundle administration', () => {
     expect(mocks.exportDR).toHaveBeenCalledWith(
       expect.anything(),
       'tenant-a',
-      'correct horse battery staple'
+      'correct horse battery staple',
+      expect.any(Function)
     );
     expect(mocks.audit).toHaveBeenCalled();
   });
@@ -585,6 +586,61 @@ describe('SAML trust settings need a step-up', () => {
       const response = await handleImportSAMLLocalSigningDRBundle(
         context({ bundle: {}, passphrase: 'a-long-passphrase' })
       );
+      expect(response.status).toBe(400);
+      expect(mocks.stepUp).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('POST local-signing/dr-bundle (export)', () => {
+    function exportThroughHook(hookRuns: { count: number }) {
+      mocks.exportDR.mockImplementation(async (...args: unknown[]) => {
+        const hook = args[3];
+        if (typeof hook === 'function') await (hook as () => Promise<void>)();
+        hookRuns.count += 1;
+        return {
+          version: 1,
+          kdf: { name: 'PBKDF2', iterations: 210000 },
+          ciphertext: 'encrypted',
+        };
+      });
+    }
+
+    it('exports nothing while the L2 step-up gate refuses', async () => {
+      const exportsRun = { count: 0 };
+      exportThroughHook(exportsRun);
+      mocks.stepUp.mockResolvedValueOnce(refusal());
+      const response = await handleExportSAMLLocalSigningDRBundle(
+        context({ passphrase: 'a-long-passphrase' })
+      );
+      expect(response.status).toBe(403);
+      expect(await response.json()).toEqual({ error: 'step_up_required' });
+      expect(exportsRun.count).toBe(0);
+      expect(mocks.audit).not.toHaveBeenCalled();
+    });
+
+    it('exports when the L2 step-up gate allows, without leaking the passphrase', async () => {
+      const exportsRun = { count: 0 };
+      exportThroughHook(exportsRun);
+      const response = await handleExportSAMLLocalSigningDRBundle(
+        context({ passphrase: 'a-long-secret-passphrase' })
+      );
+      expect(response.status).toBe(200);
+      expect(exportsRun.count).toBe(1);
+      const descriptor = mocks.stepUp.mock.calls[0]?.[1] as { params: Record<string, unknown> };
+      expect(descriptor).toMatchObject({
+        operation: 'federation.trust.activate',
+        targetTenantId: 'tenant-a',
+        targetIds: ['tenant-a'],
+        params: { action: 'local_signing.dr_bundle.export' },
+      });
+      expect(JSON.stringify(descriptor)).not.toContain('a-long-secret-passphrase');
+    });
+
+    it('does not invoke the step-up gate when passphrase validation fails', async () => {
+      mocks.exportDR.mockRejectedValueOnce(
+        new SAMLDRBundleOperationError('validate_passphrase', 'A passphrase is required')
+      );
+      const response = await handleExportSAMLLocalSigningDRBundle(context({ passphrase: '' }));
       expect(response.status).toBe(400);
       expect(mocks.stepUp).not.toHaveBeenCalled();
     });

@@ -868,6 +868,19 @@ export const ADMIN_ROUTE_ACCESS_RULES: AdminRouteAccessRule[] = [
     ADMIN_PERMISSIONS.CLIENTS_DELETE,
     'OAuth clients'
   ),
+  rule({
+    pattern: '/api/admin/clients/:id/service-flow',
+    methods: ['GET'],
+    permissions: [ADMIN_PERMISSIONS.CLIENTS_READ, ADMIN_PERMISSIONS.SETTINGS_READ],
+    description: 'Read RP service-flow definition',
+  }),
+  rule({
+    pattern: '/api/admin/clients/:id/service-flow',
+    methods: ['PUT'],
+    permissions: [ADMIN_PERMISSIONS.CLIENTS_WRITE, ADMIN_PERMISSIONS.SETTINGS_WRITE],
+    roles: TENANT_ADMIN_ROLES,
+    description: 'Save RP service-flow definition',
+  }),
   ...byMethod(
     '/api/admin/clients/*',
     ADMIN_PERMISSIONS.CLIENTS_READ,
@@ -1686,19 +1699,6 @@ export const ADMIN_ROUTE_ACCESS_RULES: AdminRouteAccessRule[] = [
     'screens',
     TENANT_ADMIN_ROLES
   ),
-  rule({
-    pattern: '/api/admin/clients/:id/service-flow',
-    methods: ['GET'],
-    permissions: [ADMIN_PERMISSIONS.CLIENTS_READ, ADMIN_PERMISSIONS.SETTINGS_READ],
-    description: 'Read RP service-flow definition',
-  }),
-  rule({
-    pattern: '/api/admin/clients/:id/service-flow',
-    methods: ['PUT'],
-    permissions: [ADMIN_PERMISSIONS.CLIENTS_WRITE, ADMIN_PERMISSIONS.SETTINGS_WRITE],
-    roles: TENANT_ADMIN_ROLES,
-    description: 'Save RP service-flow definition',
-  }),
   ...byMethod(
     '/api/admin/flow-assignments',
     ADMIN_PERMISSIONS.SETTINGS_READ,
@@ -2101,6 +2101,48 @@ export const ADMIN_ROUTE_ACCESS_RULES: AdminRouteAccessRule[] = [
     ADMIN_PERMISSIONS.ADMIN_ROLES_READ,
     'admin access control hub'
   ),
+  rule({
+    pattern: '/api/admin/approvals/:requestId/evidence',
+    methods: READ_METHODS,
+    anyPermissions: [ADMIN_PERMISSIONS.APPROVALS_DETAIL_READ, ADMIN_PERMISSIONS.APPROVALS_READ],
+    description: 'admin approval transport detail read',
+  }),
+  rule({
+    pattern: '/api/admin/approvals/:requestId/receipts',
+    methods: READ_METHODS,
+    anyPermissions: [ADMIN_PERMISSIONS.APPROVALS_DETAIL_READ, ADMIN_PERMISSIONS.APPROVALS_READ],
+    description: 'admin approval decision receipts read',
+  }),
+  rule({
+    pattern: '/api/admin/approvals/:requestId/grants/:grantId/subject-token',
+    methods: ['POST'],
+    permissions: [ADMIN_PERMISSIONS.APPROVALS_GRANT_ISSUE],
+    description: 'admin approval grant subject token issue',
+  }),
+  rule({
+    pattern: '/api/admin/approvals/:requestId/grants/:grantId/revoke',
+    methods: ['POST'],
+    permissions: [ADMIN_PERMISSIONS.APPROVALS_GRANT_ISSUE],
+    description: 'admin approval grant revoke',
+  }),
+  rule({
+    pattern: '/api/admin/approvals/:requestId/steps/:approvalId/approve',
+    methods: ['POST'],
+    permissions: [ADMIN_PERMISSIONS.APPROVALS_APPROVE],
+    description: 'admin approval step approve',
+  }),
+  rule({
+    pattern: '/api/admin/approvals/:requestId/steps/:approvalId/deny',
+    methods: ['POST'],
+    permissions: [ADMIN_PERMISSIONS.APPROVALS_APPROVE],
+    description: 'admin approval step deny',
+  }),
+  rule({
+    pattern: '/api/admin/approvals/:requestId/steps/:approvalId/artifacts',
+    methods: ['POST'],
+    permissions: [ADMIN_PERMISSIONS.APPROVALS_APPROVE],
+    description: 'admin approval step completion artifact issue',
+  }),
   ...byMethod(
     '/api/admin/approvals',
     ADMIN_PERMISSIONS.APPROVALS_READ,

@@ -188,6 +188,9 @@ async function fetchClientIdMetadataDocument(
   };
 }
 
+const MAX_CIMD_CLIENTS_PER_TENANT = 20;
+const APPROVED_SELF_SERVICE_AGENT_CLIENT_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+
 async function resolveAdminAgentClient(
   c: Context<{ Bindings: Env }>,
   clientId: string,
@@ -234,8 +237,26 @@ async function resolveAdminAgentClient(
       const result = await createAuthContextFromHono(c, tenantId).coreAdapter.execute(
         `UPDATE oauth_clients SET agent_access_expires_at = ?, client_metadata_fetched_at = ?
           WHERE tenant_id = ? AND client_id = ?
-          AND agent_access_registration_mode = 'cimd' AND client_metadata_hash = ?`,
-        [expiresAt, now, tenantId, clientId, document.hash]
+          AND agent_access_registration_mode = 'cimd' AND client_metadata_hash = ?
+          AND (agent_access_expires_at IS NULL OR agent_access_expires_at <= ?)
+          AND (
+            SELECT COUNT(*) FROM oauth_clients
+            WHERE tenant_id = ? AND agent_access_registration_mode = 'cimd'
+              AND client_id <> ?
+              AND (agent_access_expires_at IS NULL OR agent_access_expires_at > ?)
+          ) < ?`,
+        [
+          expiresAt,
+          now,
+          tenantId,
+          clientId,
+          document.hash,
+          now,
+          tenantId,
+          clientId,
+          now,
+          MAX_CIMD_CLIENTS_PER_TENANT,
+        ]
       );
       if (result.rowsAffected !== 1) return null;
       return {
@@ -247,11 +268,23 @@ async function resolveAdminAgentClient(
     return existing;
   }
   if (existing) return existing.enabled === false ? null : existing;
-  const document = await fetchClientIdMetadataDocument(clientId);
-  if (!document) return null;
+  if (!isSelfServiceClientMetadataDocumentId(clientId)) return null;
   const tenantId = getTenantIdFromContext(c);
   const now = Date.now();
   const coreAdapter = createAuthContextFromHono(c, tenantId).coreAdapter;
+  if (typeof coreAdapter.queryOne === 'function') {
+    const activeCimd = await coreAdapter.queryOne<{ total: number }>(
+      `SELECT COUNT(*) AS total FROM oauth_clients
+        WHERE tenant_id = ? AND agent_access_registration_mode = 'cimd'
+          AND (agent_access_expires_at IS NULL OR agent_access_expires_at > ?)`,
+      [tenantId, now]
+    );
+    if (Number(activeCimd?.total ?? 0) >= MAX_CIMD_CLIENTS_PER_TENANT) {
+      return null;
+    }
+  }
+  const document = await fetchClientIdMetadataDocument(clientId);
+  if (!document) return null;
   const repository = new ClientRepository(coreAdapter, tenantId);
   let configuredVersion = now;
   try {
@@ -277,7 +310,13 @@ async function resolveAdminAgentClient(
     const configured = await coreAdapter.execute(
       `UPDATE oauth_clients SET agent_access_registration_mode = 'cimd',
         agent_access_expires_at = ?, client_metadata_url = ?, client_metadata_hash = ?,
-        client_metadata_fetched_at = ?, updated_at = ? WHERE tenant_id = ? AND client_id = ? AND updated_at = ?`,
+        client_metadata_fetched_at = ?, updated_at = ?
+        WHERE tenant_id = ? AND client_id = ? AND updated_at = ?
+        AND (
+          SELECT COUNT(*) FROM oauth_clients
+          WHERE tenant_id = ? AND agent_access_registration_mode = 'cimd'
+            AND (agent_access_expires_at IS NULL OR agent_access_expires_at > ?)
+        ) < ?`,
       [
         now + 30 * 24 * 60 * 60 * 1000,
         clientId,
@@ -287,9 +326,21 @@ async function resolveAdminAgentClient(
         tenantId,
         clientId,
         created.updated_at,
+        tenantId,
+        now,
+        MAX_CIMD_CLIENTS_PER_TENANT,
       ]
     );
-    if (configured.rowsAffected !== 1) return null;
+    if (configured.rowsAffected !== 1) {
+      await coreAdapter
+        .execute(
+          `DELETE FROM oauth_clients
+            WHERE tenant_id = ? AND client_id = ? AND agent_access_registration_mode IS NULL`,
+          [tenantId, clientId]
+        )
+        .catch(() => {});
+      return null;
+    }
   } catch {
     return null;
   }
@@ -1761,6 +1812,16 @@ export async function adminAgentAuthorizeHandler(c: Context<{ Bindings: Env }>):
         },
       });
     }
+  }
+
+  // Extend a provisional restricted_dcr registration to its full 30-day lifetime now that an
+  // administrator has explicitly approved consent for it.
+  if (resolved.client.agent_access_registration_mode === 'restricted_dcr') {
+    await createAuthContextFromHono(c, resolved.tenantId).coreAdapter.execute(
+      `UPDATE oauth_clients SET agent_access_expires_at = ?, updated_at = ?
+        WHERE tenant_id = ? AND client_id = ? AND agent_access_registration_mode = 'restricted_dcr'`,
+      [now + APPROVED_SELF_SERVICE_AGENT_CLIENT_TTL_MS, now, resolved.tenantId, clientId]
+    );
   }
 
   const code = `${ADMIN_AGENT_CODE_PREFIX}${generateSecureRandomString(48)}`;

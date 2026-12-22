@@ -21,6 +21,7 @@ import {
 } from '@authrim/ar-lib-core/utils/login-ui-image-filters';
 import {
 	formatLoginUIDarkColors,
+	isSafeLegacyLoginUIColor,
 	isValidLoginUIThemeColor,
 	parseLoginUIDarkColors,
 	type LoginUIThemeColors
@@ -406,8 +407,10 @@ export function valuesToDraft(values: ThemeValues): ThemeDraft {
 	draft.brandAlign = oneOf(v('brand_align'), SPLIT_CHOICES.brandAlign, draft.brandAlign);
 	for (const colour of THEME_COLOURS) {
 		const value = textOf(v(`${colour.name}_color`), '');
-		draft[colour.field] =
-			!colour.strict || isValidLoginUIThemeColor(colour.name, value) ? value : '';
+		const valid = colour.strict
+			? isValidLoginUIThemeColor(colour.name, value)
+			: isSafeLegacyLoginUIColor(value);
+		draft[colour.field] = valid ? value : '';
 	}
 	draft.darkColours = parseLoginUIDarkColors(v('dark_colors'));
 	// A theme fixed to dark mode saved before the colours had a dark set showed its colours in dark

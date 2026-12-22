@@ -1700,3 +1700,25 @@
 		<Page><ThemeEditor /></Page>
 	{/snippet}
 </Story>
+
+<!-- Unsafe CSS payloads stored on legacy colour fields are dropped before reaching the preview. -->
+<Story
+	name="Unsafe stored CSS payloads on colour fields fall back to palette defaults"
+	play={async ({ canvasElement }) => {
+		const outline = canvasElement.querySelector('.outline') as HTMLElement;
+		await expect(outline.style.getPropertyValue('--ol-card')).not.toContain('url(');
+		await expect(outline.style.getPropertyValue('--ol-bg')).not.toContain('position');
+	}}
+>
+	{#snippet template()}
+		<Page>
+			<ThemeEditor
+				draft={{
+					...newThemeDraft(),
+					cardColor: 'url("https://attacker.example/beacon.png")',
+					background: 'red; position: fixed; inset: 0'
+				}}
+			/>
+		</Page>
+	{/snippet}
+</Story>

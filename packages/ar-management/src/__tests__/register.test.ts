@@ -5,8 +5,11 @@
 
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { Hono } from 'hono';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { CanonicalRuntimeUserStore } from '@authrim/ar-lib-core';
 import type { Env } from '@authrim/ar-lib-core/types/env';
+import { DatabaseSync, type SQLInputValue } from './test-sqlite';
 
 vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@authrim/ar-lib-core')>();
@@ -229,6 +232,15 @@ describe('Dynamic Client Registration Handler', () => {
       });
       expect(res.status).toBe(201);
     });
+
+    it('rejects privileged customer_profile:write scope in open dynamic client registration', async () => {
+      const res = await register({
+        redirect_uris: ['https://a.example/cb'],
+        scope: 'openid profile customer_profile:write',
+      });
+      expect(res.status).toBe(400);
+      expect(await res.json()).toMatchObject({ error: 'invalid_client_metadata' });
+    });
   });
 
   describe('Successful Registration', () => {
@@ -393,9 +405,140 @@ describe('Dynamic Client Registration Handler', () => {
       expect(stored[55]).toBeNull();
       expect(stored[65]).toBe('restricted_dcr');
       expect(stored[66]).toEqual(expect.any(Number));
+      // Provisional unauthenticated TTL is 15 minutes (<= 16 minutes from now), not 30 days.
+      expect(Number(stored[66]) - Date.now()).toBeLessThanOrEqual(16 * 60 * 1000);
+      expect(Number(stored[66]) - Date.now()).toBeGreaterThan(10 * 60 * 1000);
       expect(stored[67]).toBeNull();
       expect(stored[68]).toBe(0);
       expect(stored[69]).toBe('default');
+    });
+
+    it('expires old restricted_dcr slots using enabled = 0 and registers against the real oauth_clients SQLite DDL', async () => {
+      const migrationSql = readFileSync(
+        resolve(__dirname, '../../../../migrations/core/d1/008_consolidate_core_schema.sql'),
+        'utf8'
+      );
+      const createTableSql = /CREATE TABLE oauth_clients \([\s\S]*?\n\);/u.exec(migrationSql)?.[0];
+      const slotIndexSql =
+        /CREATE UNIQUE INDEX idx_oauth_clients_agent_access_registration_slot[\s\S]*?;/u.exec(
+          migrationSql
+        )?.[0];
+      if (!createTableSql || !slotIndexSql) {
+        throw new Error('Missing oauth_clients DDL in consolidated core schema');
+      }
+
+      const sqlite = new DatabaseSync(':memory:');
+      sqlite.exec('PRAGMA foreign_keys = ON;');
+      sqlite.exec(createTableSql);
+      sqlite.exec(slotIndexSql);
+
+      // Seed an expired restricted_dcr client occupying slot 0 so the expiry UPDATE actually mutates a row.
+      const now = Date.now();
+      sqlite
+        .prepare(
+          `INSERT INTO oauth_clients (
+            client_id, client_name, redirect_uris, grant_types, response_types,
+            token_endpoint_auth_method, created_at, updated_at, tenant_id,
+            agent_access_registration_mode, agent_access_expires_at, agent_access_registration_slot, enabled
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'restricted_dcr', ?, 0, 1)`
+        )
+        .run(
+          'expired-agent-client',
+          'Expired Agent',
+          JSON.stringify(['http://127.0.0.1:41111/callback']),
+          JSON.stringify(['authorization_code', 'refresh_token']),
+          JSON.stringify(['code']),
+          'none',
+          now - 3_600_000,
+          now - 3_600_000,
+          'default',
+          now - 1_000
+        );
+
+      const normalizeParam = (value: unknown): SQLInputValue => {
+        if (
+          value === null ||
+          typeof value === 'number' ||
+          typeof value === 'bigint' ||
+          typeof value === 'string' ||
+          value instanceof Uint8Array
+        ) {
+          return value;
+        }
+        if (value === undefined) return null;
+        if (typeof value === 'boolean') return value ? 1 : 0;
+        return JSON.stringify(value);
+      };
+
+      const realD1 = {
+        prepare: (sql: string) => {
+          let bound: SQLInputValue[] = [];
+          const stmt = {
+            bind: (...args: unknown[]) => {
+              bound = args.map(normalizeParam);
+              return stmt;
+            },
+            first: async <T>() => (sqlite.prepare(sql).get(...bound) as T | undefined) ?? null,
+            all: async <T>() => ({ results: sqlite.prepare(sql).all(...bound) as T[] }),
+            run: async () => {
+              const res = sqlite.prepare(sql).run(...bound);
+              return {
+                success: true,
+                meta: {
+                  changes: Number(res.changes),
+                  last_row_id: Number(res.lastInsertRowid ?? 0),
+                },
+              };
+            },
+          };
+          return stmt;
+        },
+      } as unknown as D1Database;
+
+      try {
+        const res = await app.request(
+          '/oauth/admin-agent/register',
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              client_name: 'Real Schema Agent',
+              redirect_uris: ['http://127.0.0.1:57939/callback'],
+              token_endpoint_auth_method: 'none',
+            }),
+          },
+          { ...createMockEnv({ db: realD1 }), ENABLE_AGENT_MCP: 'true' }
+        );
+
+        expect(res.status).toBe(201);
+        const body = await res.json<{ client_id: string }>();
+        const expiredRow = sqlite
+          .prepare(
+            'SELECT enabled, agent_access_registration_slot FROM oauth_clients WHERE client_id = ?'
+          )
+          .get('expired-agent-client') as {
+          enabled: number;
+          agent_access_registration_slot: number | null;
+        };
+        expect(expiredRow).toEqual({ enabled: 0, agent_access_registration_slot: null });
+
+        const createdRow = sqlite
+          .prepare(
+            'SELECT enabled, agent_access_registration_mode, agent_access_registration_slot FROM oauth_clients WHERE client_id = ?'
+          )
+          .get(body.client_id) as {
+          enabled: number;
+          agent_access_registration_mode: string;
+          agent_access_registration_slot: number;
+        };
+        expect(createdRow).toEqual({
+          enabled: 1,
+          agent_access_registration_mode: 'restricted_dcr',
+          agent_access_registration_slot: 0,
+        });
+      } finally {
+        sqlite.close();
+      }
     });
 
     it('does not expand an explicitly requested restricted Agent scope subset', async () => {

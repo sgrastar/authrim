@@ -161,7 +161,20 @@ function validateRegistrationRequest(
     data.redirect_uris = [];
   }
 
-  // Public runtime registration does not accept internal trust_group fields.
+  // Public runtime registration does not accept internal trust_group fields or privileged scopes.
+  if (
+    typeof data.scope === 'string' &&
+    data.scope.split(/\s+/u).filter(Boolean).includes('customer_profile:write')
+  ) {
+    return {
+      valid: false,
+      error: {
+        error: 'invalid_client_metadata',
+        error_description:
+          'customer_profile:write cannot be requested in public runtime client registration',
+      },
+    };
+  }
   // Managed application_group assignment is performed by Admin/setup surfaces.
   for (const unsupportedField of [
     'app_suite',
@@ -1565,10 +1578,11 @@ async function handleRegistration(
         );
       }
       await authCtx.coreAdapter.execute(
-        `UPDATE oauth_clients SET agent_access_registration_slot = NULL
-         WHERE tenant_id = ? AND agent_access_registration_mode = 'restricted_dcr'
-           AND agent_access_expires_at IS NOT NULL AND agent_access_expires_at <= ?
-           AND agent_access_registration_slot IS NOT NULL`,
+        `UPDATE oauth_clients
+            SET agent_access_registration_slot = NULL, enabled = 0
+          WHERE tenant_id = ? AND agent_access_registration_mode = 'restricted_dcr'
+            AND agent_access_expires_at IS NOT NULL AND agent_access_expires_at <= ?
+            AND agent_access_registration_slot IS NOT NULL`,
         [tenantId, Date.now()]
       );
       const occupiedSlots = await authCtx.coreAdapter.query<{
@@ -2061,7 +2075,9 @@ async function handleRegistration(
     metadata.tenant_id = tenantId;
 
     if (restrictedAgentRegistration) {
-      const expiresAt = Date.now() + 30 * 24 * 60 * 60 * 1000;
+      // Unauthenticated provisional registrations hold a slot only long enough to complete
+      // interactive Admin authorization (15 minutes). Admin consent approval extends it to 30 days.
+      const expiresAt = Date.now() + 15 * 60 * 1000;
       metadata.agent_access_registration_mode = 'restricted_dcr';
       metadata.agent_access_expires_at = expiresAt;
       (metadata as StoredClientMetadata).agent_access_registration_slot =

@@ -266,7 +266,7 @@ describe('issueStepUpToken', () => {
       step_up_token: req.step_up_token,
       expires_at: iso(NOW + 300_000),
       expires_at_unix: unix(NOW + 300_000),
-      acceptable_methods: { methods: ['portal_confirm'] },
+      acceptable_methods: { methods: ['reauth', 'email_otp'] },
     });
     expect(h.storeCalls[0]).toEqual([env, req.step_up_token, TENANT]);
     expect(store().stored[0]).toEqual({
@@ -279,7 +279,7 @@ describe('issueStepUpToken', () => {
       metadata: {
         version: 1,
         ...BINDING,
-        acceptable_methods: { methods: ['portal_confirm'] },
+        acceptable_methods: { methods: ['reauth', 'email_otp'] },
         issued_at: NOW,
         expires_at: NOW + 300_000,
       },
@@ -308,13 +308,13 @@ describe('issueStepUpToken', () => {
     expect('idempotencyKey' in store().stored[1].metadata).toBe(false);
   });
 
-  it('normalizes acceptable methods', async () => {
+  it('normalizes acceptable methods to verified defaults when omitted or empty', async () => {
     const accepted = async (acceptableMethods: unknown) =>
       (await issue({ acceptableMethods })).acceptable_methods;
-    expect(await accepted(undefined)).toEqual({ methods: ['portal_confirm'] });
-    expect(await accepted({})).toEqual({ methods: ['portal_confirm'] });
+    expect(await accepted(undefined)).toEqual({ methods: ['reauth', 'email_otp'] });
+    expect(await accepted({})).toEqual({ methods: ['reauth', 'email_otp'] });
     expect(await accepted({ methods: [], categories: [' ', 3] })).toEqual({
-      methods: ['portal_confirm'],
+      methods: ['reauth', 'email_otp'],
     });
     expect(await accepted({ methods: [' email_otp ', 'email_otp', 'sms_otp', 7] })).toEqual({
       methods: ['email_otp', 'sms_otp'],
@@ -324,7 +324,9 @@ describe('issueStepUpToken', () => {
       categories: ['otp'],
       methods: ['passkey'],
     });
-    expect(await accepted({ methods: 'email_otp' })).toEqual({ methods: ['portal_confirm'] });
+    expect(await accepted({ methods: 'email_otp' })).toEqual({
+      methods: ['reauth', 'email_otp'],
+    });
   });
 });
 
@@ -516,8 +518,8 @@ describe('startStepUpAction', () => {
     expect((await begin({ categories: ['mfa'], methods: ['reauth'] })).res.status.method).toBe(
       'reauth'
     );
-    expect((await begin({ methods: ['unknown_method'] })).res.status.method).toBe('portal_confirm');
-    expect((await begin({ categories: ['nothing'] })).res.status.method).toBe('portal_confirm');
+    expect((await begin({ methods: ['unknown_method'] })).res.status.method).toBe('reauth');
+    expect((await begin({ categories: ['nothing'] })).res.status.method).toBe('reauth');
   });
 
   it('keeps the pending action pointer in KV and reuses a pending action', async () => {
@@ -877,7 +879,10 @@ describe('completeStepUpAction', () => {
 
   it('uses the supplied clock and the receipt policy, and keeps the idempotency key', async () => {
     h.settings = { step_up_receipt_ttl_seconds: 77 };
-    const req = await issue({ idempotencyKey: 'idem' });
+    const req = await issue({
+      idempotencyKey: 'idem',
+      acceptableMethods: { methods: ['portal_confirm'] },
+    });
     const { action_id } = await start(req.step_up_token);
     const res = await complete(
       action_id,
@@ -888,6 +893,34 @@ describe('completeStepUpAction', () => {
     expect(res.step_up_receipt_expires_at_unix).toBe(unix(NOW + 2000 + 77_000));
     expect(store().challenges.get(res.step_up_receipt!).metadata.idempotencyKey).toBe('idem');
     expect(store().challenges.get(res.step_up_receipt!).ttl).toBe(77);
+  });
+
+  it('completes reauth only when a server-verified actor session is supplied', async () => {
+    const req = await issue({ idempotencyKey: 'idem-reauth' });
+    const { action_id } = await start(req.step_up_token);
+    await expect(
+      completeStepUpAction(env, {
+        actionId: action_id,
+        tenantId: TENANT,
+        method: 'reauth',
+        input: { confirmed: true },
+      })
+    ).rejects.toMatchObject({ httpStatus: 400 });
+
+    const res = await completeStepUpAction(env, {
+      actionId: action_id,
+      tenantId: TENANT,
+      method: 'reauth',
+      input: {},
+      verifiedSession: {
+        actorId: 'actor-1',
+        tenantId: TENANT,
+        sessionId: 'sess-1',
+        authenticatedAt: NOW,
+      },
+    });
+    expect(res.status.status).toBe('completed');
+    expect(res.step_up_receipt).toMatch(/^sur_/);
   });
 
   it('completes an OTP action only with the exact code', async () => {
@@ -1135,7 +1168,7 @@ describe('cancelStepUpAction', () => {
 
 describe('consumeStepUpReceipt', () => {
   async function receipt(over: Record<string, unknown> = {}) {
-    const req = await issue(over);
+    const req = await issue({ acceptableMethods: { methods: ['portal_confirm'] }, ...over });
     const { action_id } = await start(req.step_up_token);
     const done = await completeStepUpAction(env, {
       actionId: action_id,

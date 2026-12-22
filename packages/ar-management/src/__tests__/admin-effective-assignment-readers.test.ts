@@ -128,7 +128,7 @@ const DIRECT_TABLE_READERS: Record<string, { why: string; globalOnly?: true; lin
   'packages/ar-management/src/routes/admin-management/last-platform-admin.ts': {
     why: 'the platform role, held through a global assignment only (groups cannot give it)',
     globalOnly: true,
-    lines: ['FROM admin_role_assignments ra', 'FROM admin_role_assignments ra'],
+    lines: ['FROM admin_role_assignments ra'],
   },
   'packages/ar-management/src/routes/admin-management/admins.ts': {
     why: 'global assignments only, which groups never give',

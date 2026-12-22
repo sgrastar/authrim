@@ -398,6 +398,18 @@ describe('login UI theme routes', () => {
       values: { 'login-ui.custom_css': '@import url(https://evil.example/x.css);' },
     });
     expect(css.status).toBe(400);
+
+    const injectedColors = await call('POST', '/', {
+      name: 'x',
+      values: {
+        'login-ui.form_area_color': 'url("https://evil.example/beacon.png")',
+        'login-ui.background_color': 'red; position: fixed; inset: 0',
+      },
+    });
+    expect(injectedColors.status).toBe(400);
+    expect((await injectedColors.json<{ rejected_keys: string[] }>()).rejected_keys.sort()).toEqual(
+      ['login-ui.background_color', 'login-ui.form_area_color']
+    );
     expect(await css.json()).toMatchObject({ rejected_keys: ['login-ui.custom_css'] });
 
     expect((await call('POST', '/', { name: 'x', values: [] })).status).toBe(400);

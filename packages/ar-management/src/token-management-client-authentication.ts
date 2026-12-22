@@ -60,12 +60,29 @@ export function portStoreUnavailable(c: Context<{ Bindings: Env }>, description:
 }
 
 /** The token endpoint's `invalid_client` answer: 401 with a `WWW-Authenticate` challenge. */
-function portInvalidClient(c: Context<{ Bindings: Env }>, description: string): Response {
+export function portInvalidClient(c: Context<{ Bindings: Env }>, description: string): Response {
   c.header('Cache-Control', 'no-store');
   c.header('Pragma', 'no-cache');
   const escaped = description.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
   c.header('WWW-Authenticate', `Bearer error="invalid_client", error_description="${escaped}"`);
   return c.json({ error: 'invalid_client', error_description: description }, 401);
+}
+
+/**
+ * Pre-body-parse header check for JSON endpoints on a runtime with ports: refuses missing,
+ * non-Basic (such as Bearer) or malformed Basic headers with 401 before buffering the JSON body
+ * and without touching the client database.
+ */
+export function verifyPortJsonBasicHeaderSyntax(c: Context<{ Bindings: Env }>): Response | null {
+  const parsed = parseOAuthClientAuthenticationParams({
+    authorizationHeader: c.req.header('Authorization'),
+  });
+  if (!parsed.ok) return portInvalidClient(c, parsed.errorDescription);
+  const { clientId, presentation } = parsed.credentials;
+  if (!presentation.basic || !clientId || !validateClientId(clientId).valid) {
+    return portInvalidClient(c, 'Client authentication failed');
+  }
+  return null;
 }
 
 /**

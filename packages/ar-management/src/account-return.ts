@@ -74,6 +74,15 @@ function isAllowedAccountReturnPath(pathWithSearch: string, accountPagePath: str
 export async function createAccountReturnHandler(c: Context<{ Bindings: Env }>): Promise<Response> {
   setNoStore(c);
 
+  const tenantId = getTenantIdFromContext(c);
+  const accountPage = await resolveAccountPageSettings(c.env, tenantId);
+  if (!accountPage.enabled) {
+    return c.json(
+      { error: 'account_page_disabled', error_description: 'Account Page is not enabled' },
+      404
+    );
+  }
+
   let body: { path?: unknown };
   try {
     body = await c.req.json();
@@ -85,14 +94,6 @@ export async function createAccountReturnHandler(c: Context<{ Bindings: Env }>):
   }
 
   const path = normalizePath(body.path);
-  const tenantId = getTenantIdFromContext(c);
-  const accountPage = await resolveAccountPageSettings(c.env, tenantId);
-  if (!accountPage.enabled) {
-    return c.json(
-      { error: 'account_page_disabled', error_description: 'Account Page is not enabled' },
-      404
-    );
-  }
   if (!path || !isAllowedAccountReturnPath(path, accountPage.path)) {
     return c.json(
       { error: 'invalid_request', error_description: 'path must be under Account Page path' },

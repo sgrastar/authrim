@@ -13,6 +13,7 @@ import {
 
 const APPROVAL_COMPLETION_CHALLENGE_TYPE = 'approval_completion';
 const DEFAULT_ARTIFACT_TTL_SECONDS = 10 * 60;
+const APPROVAL_ARTIFACT_ID_PATTERN = /^apc_[A-Za-z0-9_-]{1,64}$/;
 
 type AppContext = Context<any, any, any>;
 
@@ -157,6 +158,9 @@ export async function getApprovalCompletionArtifact(
   artifactId: string,
   tenantId: string
 ): Promise<ApprovalCompletionArtifact | null> {
+  if (!APPROVAL_ARTIFACT_ID_PATTERN.test(artifactId)) {
+    return null;
+  }
   const challengeStore = await getChallengeStoreByChallengeId(env, artifactId, tenantId);
   const challenge = await challengeStore.getChallengeRpc(artifactId);
   return challenge ? toApprovalCompletionArtifact(challenge) : null;
@@ -250,6 +254,9 @@ export async function findApprovalCompletionProof(
   artifactId: string,
   tenantId: string
 ): Promise<ApprovalCompletionProof | null> {
+  if (!APPROVAL_ARTIFACT_ID_PATTERN.test(artifactId)) {
+    return null;
+  }
   const proofId = approvalCompletionProofId(artifactId);
   const challengeStore = await getApprovalCompletionProofStore(env, proofId, tenantId);
   const stored = await challengeStore.getChallengeRpc(proofId);
@@ -291,6 +298,9 @@ export async function discardApprovalCompletionProof(
   artifactId: string,
   tenantId: string
 ): Promise<void> {
+  if (!APPROVAL_ARTIFACT_ID_PATTERN.test(artifactId)) {
+    return;
+  }
   const proofId = approvalCompletionProofId(artifactId);
   const challengeStore = await getApprovalCompletionProofStore(env, proofId, tenantId);
   await challengeStore.deleteChallengeRpc(proofId);
@@ -301,6 +311,9 @@ export async function consumeApprovalCompletionArtifact(
   artifactId: string,
   tenantId: string
 ): Promise<ApprovalCompletionArtifact> {
+  if (!APPROVAL_ARTIFACT_ID_PATTERN.test(artifactId)) {
+    throw new Error('Invalid approval completion artifact ID');
+  }
   const challengeStore = await getChallengeStoreByChallengeId(env, artifactId, tenantId);
   await challengeStore.consumeChallengeRpc({
     id: artifactId,

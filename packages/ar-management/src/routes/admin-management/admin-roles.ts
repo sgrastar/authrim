@@ -26,6 +26,7 @@ import {
   ADMIN_PERMISSIONS,
   hasAdminPermission,
   hasGlobalAdminPermission,
+  isExactMatchOnlyAdminPermission,
   requireDedicatedAdminDatabaseAdapter,
   ADMIN_ROLES,
   allOfGuards,
@@ -52,9 +53,9 @@ import {
   tenantKeepsAdminGuard,
 } from './last-tenant-admin';
 import {
-  countActiveRoleHolders,
   lastPlatformAdminResponse,
   roleKeepsHolderGuard,
+  wouldLeaveNoPlatformAdmin,
 } from './last-platform-admin';
 
 // Create router
@@ -93,6 +94,14 @@ function canAccessRole(role: AdminRole, tenantId: string): boolean {
 
 function isPlatformAdminRole(roleName: string | undefined): boolean {
   return roleName === ADMIN_ROLES.SUPER_ADMIN;
+}
+
+const PERMISSION_TOKEN_PATTERN = /^(?:\*|[a-z][a-z0-9_.-]*(?::(?:\*|[a-z][a-z0-9_.-]*))+)$/;
+function isValidPermissionList(value: unknown): value is string[] {
+  return (
+    Array.isArray(value) &&
+    value.every((perm) => typeof perm === 'string' && PERMISSION_TOKEN_PATTERN.test(perm))
+  );
 }
 
 function mergeAvailableRoles(tenantRoles: AdminRole[], systemRoles: AdminRole[]): AdminRole[] {
@@ -140,14 +149,6 @@ function normalizeAssignmentScope(
   }
 
   return null;
-}
-
-function countActiveRoleAssignees(
-  adapter: ReturnType<typeof getAdminAdapter>,
-  tenantId: string,
-  roleId: string
-): Promise<number> {
-  return countActiveRoleHolders(adapter, tenantId, roleId, false);
 }
 
 /**
@@ -498,6 +499,30 @@ adminRolesRouter.patch('/:id/assignments/:assignmentId', async (c) => {
 
     // An expiry ends the assignment (now, or later by itself), so it is held to the rule for
     // removing one.
+    const expiringPlatform =
+      isPlatformAdminRole(role.name) && typeof body.expires_at === 'number'
+        ? {
+            assignmentId,
+            stillCurrent: body.expires_at > Date.now(),
+            newExpiresAt: body.expires_at,
+          }
+        : null;
+    if (expiringPlatform) {
+      const assignmentPermanent =
+        assignment.expires_at === null || assignment.expires_at === undefined;
+      if (
+        await wouldLeaveNoPlatformAdmin(
+          adapter,
+          tenantId,
+          id,
+          true,
+          expiringPlatform,
+          assignmentPermanent
+        )
+      ) {
+        return lastPlatformAdminResponse(c, 'role');
+      }
+    }
     const expiring =
       role.name === ADMIN_ROLES.TENANT_ADMIN && typeof body.expires_at === 'number'
         ? {
@@ -541,7 +566,7 @@ adminRolesRouter.patch('/:id/assignments/:assignmentId', async (c) => {
     if (stepUpRefused) return stepUpRefused;
 
     const outcome = await runAuditedAdminMutation<
-      | { refusal: 'last_tenant_admin' | 'not_found' }
+      | { refusal: 'last_platform_admin' | 'last_tenant_admin' | 'not_found' }
       | {
           refusal?: undefined;
           updated: NonNullable<
@@ -557,14 +582,27 @@ adminRolesRouter.patch('/:id/assignments/:assignmentId', async (c) => {
           scope_id: normalizedScope.scopeId,
           expires_at: body.expires_at,
         },
-        expiring ? tenantKeepsAdminGuard(db, tenantId, expiring) : undefined
+        allOfGuards(
+          expiringPlatform
+            ? roleKeepsHolderGuard(db, tenantId, id, true, expiringPlatform)
+            : undefined,
+          expiring ? tenantKeepsAdminGuard(db, tenantId, expiring) : undefined
+        )
       );
 
       if (!changed) {
         // Gone, or the last administrator by the time the write ran: another request got there first.
-        const lastAdmin = expiring && (await txAssignments.getAssignment(assignmentId));
+        const guarded = Boolean(expiring || expiringPlatform);
+        const stillExists = guarded && Boolean(await txAssignments.getAssignment(assignmentId));
+        if (!stillExists) {
+          return { value: { refusal: 'not_found' as const }, audit: null };
+        }
         return {
-          value: { refusal: lastAdmin ? ('last_tenant_admin' as const) : ('not_found' as const) },
+          value: {
+            refusal: expiringPlatform
+              ? ('last_platform_admin' as const)
+              : ('last_tenant_admin' as const),
+          },
           audit: null,
         };
       }
@@ -583,6 +621,9 @@ adminRolesRouter.patch('/:id/assignments/:assignmentId', async (c) => {
     });
 
     if (outcome.refusal) {
+      if (outcome.refusal === 'last_platform_admin') {
+        return lastPlatformAdminResponse(c, 'role');
+      }
       return outcome.refusal === 'last_tenant_admin'
         ? lastTenantAdminResponse(c)
         : createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND);
@@ -628,8 +669,18 @@ adminRolesRouter.delete('/:id/assignments/:assignmentId', async (c) => {
     }
 
     if (isPlatformAdminRole(role.name)) {
-      const activeAssignees = await countActiveRoleAssignees(adapter, tenantId, id);
-      if (activeAssignees <= 1) {
+      const assignmentPermanent =
+        assignment.expires_at === null || assignment.expires_at === undefined;
+      if (
+        await wouldLeaveNoPlatformAdmin(
+          adapter,
+          tenantId,
+          id,
+          true,
+          { assignmentId },
+          assignmentPermanent
+        )
+      ) {
         return lastPlatformAdminResponse(c, 'role');
       }
 
@@ -665,7 +716,7 @@ adminRolesRouter.delete('/:id/assignments/:assignmentId', async (c) => {
         assignmentId,
         allOfGuards(
           isPlatformAdminRole(role.name)
-            ? roleKeepsHolderGuard(db, tenantId, id, false)
+            ? roleKeepsHolderGuard(db, tenantId, id, true, { assignmentId })
             : undefined,
           role.name === ADMIN_ROLES.TENANT_ADMIN
             ? tenantKeepsAdminGuard(db, tenantId, { assignmentId })
@@ -680,7 +731,14 @@ adminRolesRouter.delete('/:id/assignments/:assignmentId', async (c) => {
         } else {
           refusal =
             isPlatformAdminRole(role.name) &&
-            (await countActiveRoleAssignees(db, tenantId, id)) <= 1
+            (await wouldLeaveNoPlatformAdmin(
+              db,
+              tenantId,
+              id,
+              true,
+              { assignmentId },
+              assignment.expires_at === null || assignment.expires_at === undefined
+            ))
               ? 'last_platform_admin'
               : 'last_tenant_admin';
         }
@@ -744,7 +802,7 @@ adminRolesRouter.post('/', async (c) => {
     if (!body.name || typeof body.name !== 'string') {
       return createErrorResponse(c, AR_ERROR_CODES.ADMIN_INVALID_REQUEST);
     }
-    if (!body.permissions || !Array.isArray(body.permissions)) {
+    if (!isValidPermissionList(body.permissions)) {
       return createErrorResponse(c, AR_ERROR_CODES.ADMIN_INVALID_REQUEST);
     }
 
@@ -771,13 +829,13 @@ adminRolesRouter.post('/', async (c) => {
       return createErrorResponse(c, AR_ERROR_CODES.ADMIN_INSUFFICIENT_PERMISSIONS);
     }
 
-    // Validate permissions - can only grant permissions you have
+    // Validate permissions - can only grant permissions you have. Every permission is checked via
+    // hasAdminPermission so exact-match-only permissions (break-glass, step-up exemptions,
+    // last-resort recovery, invitation code handoff) are never granted merely by holding `*`.
     const myPermissions = authContext.permissions || [];
-    if (!hasAdminPermission(myPermissions, '*')) {
-      for (const perm of body.permissions) {
-        if (!hasAdminPermission(myPermissions, perm)) {
-          return createErrorResponse(c, AR_ERROR_CODES.ADMIN_INSUFFICIENT_PERMISSIONS);
-        }
+    for (const perm of body.permissions) {
+      if (!hasAdminPermission(myPermissions, perm)) {
+        return createErrorResponse(c, AR_ERROR_CODES.ADMIN_INSUFFICIENT_PERMISSIONS);
       }
     }
 
@@ -795,6 +853,27 @@ adminRolesRouter.post('/', async (c) => {
           ? AR_ERROR_CODES.ADMIN_INSUFFICIENT_PERMISSIONS
           : AR_ERROR_CODES.ADMIN_INVALID_REQUEST
       );
+    }
+
+    // Creating a role that embeds exact-match-only permissions requires L2 step-up, matching
+    // machine principal grants and role permission expansions.
+    const effectiveRequestedPermissions = [
+      ...body.permissions,
+      ...inheritance.inheritedPermissions,
+    ];
+    if (effectiveRequestedPermissions.some((perm) => isExactMatchOnlyAdminPermission(perm))) {
+      const stepUpRefused = await requireAdminStepUp(c as never, {
+        operation: 'admin.role.grant',
+        targetTenantId: tenantId,
+        targetIds: [body.name],
+        params: {
+          role_name: body.name,
+          permissions: [...new Set(body.permissions)].sort(),
+          inherits_from: body.inherits_from || null,
+          hierarchy_level: hierarchyLevel,
+        },
+      });
+      if (stepUpRefused) return stepUpRefused;
     }
 
     const role = await runAuditedAdminMutation(c, adapter, async (db) => {
@@ -865,11 +944,7 @@ adminRolesRouter.patch('/:id', async (c) => {
       inherits_from?: string | null;
     }>();
 
-    if (
-      body.permissions !== undefined &&
-      (!Array.isArray(body.permissions) ||
-        body.permissions.some((permission) => typeof permission !== 'string'))
-    ) {
+    if (body.permissions !== undefined && !isValidPermissionList(body.permissions)) {
       return createErrorResponse(c, AR_ERROR_CODES.ADMIN_INVALID_REQUEST);
     }
 

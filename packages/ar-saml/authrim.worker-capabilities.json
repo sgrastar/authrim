@@ -51,6 +51,12 @@
       "capability": "plugin_hooks.invoke"
     },
     {
+      "name": "CONTROL",
+      "kind": "service",
+      "required": true,
+      "capability": "control_plane.release_rollout_status"
+    },
+    {
       "name": "TENANT_RUNTIME_REGISTRY",
       "kind": "kv_namespace",
       "required": true

@@ -7,6 +7,9 @@ import { checkLiteLogoDataUri } from '@authrim/ar-lib-core/utils/lite-logo';
 import type { CategoryName, Env, SettingsPatchRequest, DatabaseSource } from '@authrim/ar-lib-core';
 import {
   dcrReservedTargetProblem,
+  isLoginUIColorSettingKey,
+  isValidLoginUIDarkColorsJson,
+  isValidLoginUISettingColor,
   parseTrustedRedirectOrigins,
   resolveAuthCorePersistenceAdapterFromEnv,
   resolveClientTrustPolicy,
@@ -174,6 +177,110 @@ export function validateLoginUIPatch(body: SettingsPatchRequest): {
       };
     }
     body.set!['login-ui.custom_css'] = validation.sanitizedCss ?? '';
+  }
+
+  for (const [key, value] of Object.entries(body.set ?? {})) {
+    if (isLoginUIColorSettingKey(key) && !isValidLoginUISettingColor(key, value)) {
+      return {
+        ok: false,
+        message: `${key} must be an empty string or a valid CSS color value`,
+        details: { key },
+      };
+    }
+  }
+
+  const darkColors = body.set?.['login-ui.dark_colors'];
+  if (darkColors !== undefined && !isValidLoginUIDarkColorsJson(darkColors)) {
+    return {
+      ok: false,
+      message:
+        'login-ui.dark_colors must be an empty string or a JSON object of valid theme colors',
+    };
+  }
+
+  const customThemes = body.set?.['login-ui.custom_themes'];
+  if (customThemes !== undefined) {
+    if (typeof customThemes !== 'string' || customThemes.length > 512_000) {
+      return {
+        ok: false,
+        message: 'login-ui.custom_themes must be a JSON string under 512 KB',
+      };
+    }
+    if (customThemes.trim() !== '') {
+      let parsedThemesDoc: unknown;
+      try {
+        parsedThemesDoc = JSON.parse(customThemes);
+      } catch {
+        return {
+          ok: false,
+          message: 'login-ui.custom_themes must be valid JSON',
+        };
+      }
+      if (
+        !parsedThemesDoc ||
+        typeof parsedThemesDoc !== 'object' ||
+        Array.isArray(parsedThemesDoc)
+      ) {
+        return {
+          ok: false,
+          message: 'login-ui.custom_themes must be a JSON object',
+        };
+      }
+      const themesList = (parsedThemesDoc as { themes?: unknown }).themes;
+      if (themesList !== undefined) {
+        if (!Array.isArray(themesList)) {
+          return {
+            ok: false,
+            message: 'login-ui.custom_themes.themes must be an array',
+          };
+        }
+        for (const entry of themesList) {
+          if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+            return {
+              ok: false,
+              message: 'login-ui.custom_themes entries must be objects',
+            };
+          }
+          const rawValues = (entry as { values?: unknown }).values;
+          if (rawValues !== undefined) {
+            if (!rawValues || typeof rawValues !== 'object' || Array.isArray(rawValues)) {
+              return {
+                ok: false,
+                message: 'login-ui.custom_themes theme values must be an object',
+              };
+            }
+            const themeValues = rawValues as Record<string, unknown>;
+            for (const [k, v] of Object.entries(themeValues)) {
+              if (isLoginUIColorSettingKey(k) && !isValidLoginUISettingColor(k, v)) {
+                return {
+                  ok: false,
+                  message: `login-ui.custom_themes contains an invalid color value for ${k}`,
+                  details: { key: k },
+                };
+              }
+              if (k === 'login-ui.dark_colors' && !isValidLoginUIDarkColorsJson(v)) {
+                return {
+                  ok: false,
+                  message: 'login-ui.custom_themes contains invalid login-ui.dark_colors',
+                };
+              }
+              if (k === 'login-ui.custom_css') {
+                const cssValidation = validateLoginUICustomCss(v);
+                if (!cssValidation.valid) {
+                  return {
+                    ok: false,
+                    message: cssValidation.errors.join(' '),
+                    details: { errors: cssValidation.errors },
+                  };
+                }
+                themeValues[k] = cssValidation.sanitizedCss ?? '';
+              }
+            }
+          }
+        }
+        body.set!['login-ui.custom_themes'] = JSON.stringify(parsedThemesDoc);
+      }
+    }
   }
 
   const accountPages = body.set?.['login-ui.account_pages'];

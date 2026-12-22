@@ -15,6 +15,7 @@ import {
 
 const APPROVAL_DECISION_RECEIPT_CHALLENGE_TYPE = 'approval_decision_receipt';
 const DEFAULT_RECEIPT_TTL_SECONDS = 24 * 60 * 60;
+const APPROVAL_RECEIPT_ID_PATTERN = /^adr_[A-Za-z0-9_-]{1,64}$/;
 
 function toApprovalDecisionReceipt(challenge: Challenge): ApprovalDecisionReceipt | null {
   if (challenge.type !== APPROVAL_DECISION_RECEIPT_CHALLENGE_TYPE) {
@@ -161,6 +162,9 @@ export async function getApprovalDecisionReceipt(
   receiptId: string,
   tenantId: string
 ): Promise<ApprovalDecisionReceipt | null> {
+  if (!APPROVAL_RECEIPT_ID_PATTERN.test(receiptId)) {
+    return null;
+  }
   const challengeStore = await getChallengeStoreByChallengeId(env, receiptId, tenantId);
   const challenge = await challengeStore.getChallengeRpc(receiptId);
   return challenge ? toApprovalDecisionReceipt(challenge) : null;

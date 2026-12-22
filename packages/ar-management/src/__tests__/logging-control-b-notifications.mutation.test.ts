@@ -460,7 +460,12 @@ describe('notification delivery routes', () => {
 
   it('binds the route destination into step-up, then inserts the route', async () => {
     mockAdapter.queryOne.mockResolvedValue({
+      scope_type: 'tenant',
+      scope_id: 'tenant-a',
+      lifecycle_status: 'active',
+      provider: 'http',
       provider_config: JSON.stringify({ url: 'https://hooks.example.com/a' }),
+      allowed_tenant_ids: null,
     });
     const res = await call(createApp([PLATFORM_UPDATE]), 'POST', routesPath, {
       name: ' Ops ',
@@ -482,10 +487,8 @@ describe('notification delivery routes', () => {
       version: 1,
       created_at: NOW,
     });
-    expect(mockAdapter.queryOne.mock.calls[0]).toEqual([
-      'SELECT provider_config FROM admin_destinations WHERE id = ? AND deleted_at IS NULL',
-      ['dest_1'],
-    ]);
+    expect(mockAdapter.queryOne.mock.calls[0]?.[0]).toContain('FROM admin_destinations');
+    expect(mockAdapter.queryOne.mock.calls[0]?.[1]).toEqual(['dest_1']);
     const stepUp = stepUpFakes.requireAdminStepUp.mock.calls[0][1];
     expect(stepUp).toMatchObject({
       operation: 'webhook.destination.update',
@@ -580,7 +583,14 @@ describe('notification delivery routes', () => {
   });
 
   it('hashes no url when the destination config has none and answers 500 on insert failure', async () => {
-    mockAdapter.queryOne.mockResolvedValue({ provider_config: '{}' });
+    mockAdapter.queryOne.mockResolvedValue({
+      scope_type: 'platform',
+      scope_id: 'global',
+      lifecycle_status: 'active',
+      provider: 'http',
+      provider_config: '{}',
+      allowed_tenant_ids: null,
+    });
     await call(createPlatformApp([PLATFORM_UPDATE]), 'POST', routesPath, {
       name: 'n',
       provider: 'webhook',
@@ -598,5 +608,76 @@ describe('notification delivery routes', () => {
         })
       ).status
     ).toBe(500);
+  });
+
+  it('rejects missing, inactive, non-http, foreign-tenant, or allowlist-excluded destinations before step-up', async () => {
+    // Missing destination -> 404
+    mockAdapter.queryOne.mockResolvedValueOnce(null);
+    const missing = await call(createApp([PLATFORM_UPDATE]), 'POST', routesPath, {
+      name: 'n',
+      scope_type: 'tenant',
+      provider: 'webhook',
+      destination_id: 'dest_missing',
+    });
+    expect(missing.status).toBe(404);
+
+    // Foreign tenant destination -> 400 tenant_not_allowed
+    mockAdapter.queryOne.mockResolvedValueOnce({
+      scope_type: 'tenant',
+      scope_id: 'tenant-b',
+      lifecycle_status: 'active',
+      provider: 'http',
+      provider_config: JSON.stringify({ url: 'https://hooks.example.com/b' }),
+      allowed_tenant_ids: null,
+    });
+    const foreign = await call(createApp([PLATFORM_UPDATE]), 'POST', routesPath, {
+      name: 'n',
+      scope_type: 'tenant',
+      provider: 'webhook',
+      destination_id: 'dest_b',
+    });
+    expect(foreign.status).toBe(400);
+    expect(foreign.body.details.fields[0].code).toBe('tenant_not_allowed');
+
+    // Shared destination whose allowed_tenant_ids excludes tenant-a -> 400 tenant_not_allowed
+    mockAdapter.queryOne.mockResolvedValueOnce({
+      scope_type: 'shared',
+      scope_id: 'global',
+      lifecycle_status: 'active',
+      provider: 'http',
+      provider_config: JSON.stringify({ url: 'https://hooks.example.com/shared' }),
+      allowed_tenant_ids: JSON.stringify(['tenant-b']),
+    });
+    const excluded = await call(createApp([PLATFORM_UPDATE]), 'POST', routesPath, {
+      name: 'n',
+      scope_type: 'tenant',
+      provider: 'webhook',
+      destination_id: 'dest_shared_b',
+    });
+    expect(excluded.status).toBe(400);
+    expect(excluded.body.details.fields[0].code).toBe('tenant_not_allowed');
+
+    // Tenant-owned destination on a platform route -> 400 tenant_destination_for_platform_policy
+    mockAdapter.queryOne.mockResolvedValueOnce({
+      scope_type: 'tenant',
+      scope_id: 'tenant-a',
+      lifecycle_status: 'active',
+      provider: 'http',
+      provider_config: JSON.stringify({ url: 'https://hooks.example.com/a' }),
+      allowed_tenant_ids: null,
+    });
+    const platformToTenant = await call(createPlatformApp([PLATFORM_UPDATE]), 'POST', routesPath, {
+      name: 'n',
+      scope_type: 'platform',
+      provider: 'webhook',
+      destination_id: 'dest_a',
+    });
+    expect(platformToTenant.status).toBe(400);
+    expect(platformToTenant.body.details.fields[0].code).toBe(
+      'tenant_destination_for_platform_policy'
+    );
+
+    expect(stepUpFakes.requireAdminStepUp).not.toHaveBeenCalled();
+    expect(mockAdapter.execute).not.toHaveBeenCalled();
   });
 });

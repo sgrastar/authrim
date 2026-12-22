@@ -275,6 +275,9 @@ export async function getAccountGuestUpgradeHandler(c: C): Promise<Response> {
 export async function startAccountGuestUpgradeHandler(c: C): Promise<Response> {
   let auditUserId: string | undefined;
   try {
+    const ctx = await context(c);
+    if (ctx instanceof Response) return ctx;
+    auditUserId = ctx.session.userId;
     const body = await c.req.json<Record<string, unknown>>().catch(() => null);
     if (
       !body ||
@@ -283,9 +286,6 @@ export async function startAccountGuestUpgradeHandler(c: C): Promise<Response> {
     )
       return fail(c, 'invalid_request');
     const method = body.method;
-    const ctx = await context(c);
-    if (ctx instanceof Response) return ctx;
-    auditUserId = ctx.session.userId;
     if (ctx.row.phase !== 'active')
       return auditedFailure(c, {
         userId: ctx.session.userId,
@@ -649,6 +649,9 @@ async function writeRegistration(
 export async function completeAccountGuestUpgradeHandler(c: C): Promise<Response> {
   let auditUserId: string | undefined;
   try {
+    const ctx = await context(c);
+    if (ctx instanceof Response) return ctx;
+    auditUserId = ctx.session.userId;
     const body = await c.req.json<Record<string, unknown>>().catch(() => null);
     if (
       !body ||
@@ -659,9 +662,6 @@ export async function completeAccountGuestUpgradeHandler(c: C): Promise<Response
       (body.preserve_sub !== undefined && body.preserve_sub !== true)
     )
       return fail(c, 'invalid_request');
-    const ctx = await context(c);
-    if (ctx instanceof Response) return ctx;
-    auditUserId = ctx.session.userId;
     let operation = await ctx.operations.get(body.operation_id);
     const tokenHash = await sha256(body.upgrade_token);
     if (

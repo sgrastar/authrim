@@ -765,6 +765,98 @@ describe('the last platform administrator under the same race', () => {
       )
     ).toBe(false);
   });
+
+  it('refuses replacing the last permanent platform administrator with an expiring one', async () => {
+    const context = setup();
+    const permanent = signIn(context.db, GLOBAL_SUPER_ADMIN);
+    const temporary = signIn(context.db, GLOBAL_SUPER_ADMIN);
+    context.db
+      .prepare('UPDATE admin_role_assignments SET expires_at = ? WHERE admin_user_id = ?')
+      .run(Date.now() + 3_600_000, temporary.userId);
+
+    // Suspending, deleting, removing the assignment of, or giving an expiry to the sole permanent
+    // Super Admin must all be refused even though `temporary` is currently active.
+    const suspendedPermanent = await context.call(
+      temporary.cookie,
+      'POST',
+      `/api/admin/admins/${permanent.userId}/suspend`
+    );
+    expect(suspendedPermanent.status).toBe(409);
+    expect(suspendedPermanent.json.error).toBe('last_platform_admin');
+
+    const deletedPermanent = await context.call(
+      temporary.cookie,
+      'DELETE',
+      `/api/admin/admins/${permanent.userId}`
+    );
+    expect(deletedPermanent.status).toBe(409);
+    expect(deletedPermanent.json.error).toBe('last_platform_admin');
+
+    const removedPermanentRole = await context.call(
+      temporary.cookie,
+      'DELETE',
+      `/api/admin/admin-roles/role_ar_super_admin/assignments/${assignmentOf(permanent.userId)}`
+    );
+    expect(removedPermanentRole.status).toBe(409);
+    expect(removedPermanentRole.json.error).toBe('last_platform_admin');
+
+    const removedPermanentByUser = await context.call(
+      temporary.cookie,
+      'DELETE',
+      `/api/admin/admins/${permanent.userId}/roles/role_ar_super_admin`
+    );
+    expect(removedPermanentByUser.status).toBe(409);
+    expect(removedPermanentByUser.json.error).toBe('last_platform_admin');
+
+    const assignmentRepo = new AdminRoleAssignmentRepository(context.adapter, TENANT);
+    const permanentAssignmentId = assignmentOf(permanent.userId);
+    const futureExpiry = Date.now() + 7_200_000;
+    const shortenedPermanent = await assignmentRepo.updateAssignment(
+      permanentAssignmentId,
+      { expires_at: futureExpiry },
+      roleKeepsHolderGuard(context.adapter, TENANT, 'role_ar_super_admin', true, {
+        assignmentId: permanentAssignmentId,
+        stillCurrent: true,
+        newExpiresAt: futureExpiry,
+      })
+    );
+    expect(shortenedPermanent).toBeNull();
+
+    // Removing the expiring Super Admin is still allowed because the permanent one remains.
+    const removedTemporaryRole = await context.call(
+      permanent.cookie,
+      'DELETE',
+      `/api/admin/admin-roles/role_ar_super_admin/assignments/${assignmentOf(temporary.userId)}`
+    );
+    expect(removedTemporaryRole.status).toBe(200);
+  });
+
+  it('refuses creating a custom role with exact-match-only permissions on a wildcard grant alone', async () => {
+    const context = setup();
+    const superAdmin = signIn(context.db, GLOBAL_SUPER_ADMIN);
+
+    for (const exactOnly of [
+      'admin:last_resort_recovery',
+      'admin:support_ops:break_glass:read',
+      'admin:step_up_exempt:admin.role.grant',
+      'admin:admin_invitations:code_handoff',
+    ]) {
+      const res = await context.call(superAdmin.cookie, 'POST', '/api/admin/admin-roles', {
+        name: `escaped_${exactOnly.replace(/[^a-z0-9]/gi, '_')}`,
+        permissions: [exactOnly],
+        hierarchy_level: 10,
+      });
+      expect(res.status, exactOnly).toBe(403);
+    }
+
+    // Normal permissions covered by `*` continue to succeed.
+    const allowed = await context.call(superAdmin.cookie, 'POST', '/api/admin/admin-roles', {
+      name: 'normal_custom_reader',
+      permissions: ['admin:users:read', 'admin:clients:read'],
+      hierarchy_level: 10,
+    });
+    expect(allowed.status).toBe(201);
+  });
 });
 
 describe('where the standard roles are given', () => {

@@ -538,6 +538,50 @@ describe('declared admin route access', () => {
     ).resolves.toMatchObject({ status: 200 });
   });
 
+  it('reaches the specific RP service-flow rule before /api/admin/clients/* and keeps every declared rule reachable', async () => {
+    const clientsOnly = createHarness([ADMIN_PERMISSIONS.CLIENTS_READ]);
+    const clientsAndSettings = createHarness([
+      ADMIN_PERMISSIONS.CLIENTS_READ,
+      ADMIN_PERMISSIONS.SETTINGS_READ,
+    ]);
+
+    expect(
+      findAdminRouteAccessRule('GET', '/api/admin/clients/client-1/service-flow')?.permissions
+    ).toEqual([ADMIN_PERMISSIONS.CLIENTS_READ, ADMIN_PERMISSIONS.SETTINGS_READ]);
+
+    expect(
+      (await clientsOnly.request('/api/admin/clients/client-1/service-flow', { method: 'GET' }))
+        .status
+    ).toBe(403);
+    expect(
+      (
+        await clientsAndSettings.request('/api/admin/clients/client-1/service-flow', {
+          method: 'GET',
+        })
+      ).status
+    ).not.toBe(403);
+
+    for (const rule of ADMIN_ROUTE_ACCESS_RULES) {
+      const samplePath = rule.pattern
+        .replace(/:\w+/g, 'sample_id')
+        .replace(/\/\*/g, '/wildcard_tail/subpath');
+      let reached = false;
+      for (const method of rule.methods) {
+        const matched = findAdminRouteAccessRule(method, samplePath);
+        if (matched === rule) {
+          reached = true;
+        } else if (!rule.pattern.endsWith('/*')) {
+          // A specific route rule must never be swallowed by an earlier wildcard catch-all.
+          expect(
+            matched?.pattern.endsWith('/*') && matched.pattern !== rule.pattern,
+            `${method} ${rule.pattern} shadowed by ${matched?.pattern}`
+          ).toBe(false);
+        }
+      }
+      expect(reached, `${rule.pattern} (${rule.description}) is completely unreachable`).toBe(true);
+    }
+  });
+
   it('keeps role assignment removal on roles write permission for existing admins', async () => {
     const app = createHarness([ADMIN_PERMISSIONS.ROLES_WRITE]);
     const response = await app.request('/api/admin/users/user-1/roles/assignment-1', {

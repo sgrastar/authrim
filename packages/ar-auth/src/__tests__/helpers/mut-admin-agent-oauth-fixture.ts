@@ -41,6 +41,7 @@ export function createAgentOAuthFixture() {
     safeFetchJson: vi.fn<(url: string, options: Loose) => Promise<unknown>>(),
     clientCreate: vi.fn<(input: Loose) => Promise<unknown>>(),
     coreExecute: vi.fn<(sql: string, params: unknown[]) => Promise<unknown>>(),
+    coreQueryOne: vi.fn<(sql: string, params: unknown[]) => Promise<unknown>>(),
     storeCodeRpc: vi.fn<(input: Loose) => Promise<void>>(),
     authenticateConfidentialOAuthClient:
       vi.fn<
@@ -134,6 +135,7 @@ export function resetAgentOAuthFixture(m: AgentOAuthMocks) {
   });
   m.clientCreate.mockResolvedValue({ client_id: 'created', updated_at: 1000 });
   m.coreExecute.mockResolvedValue({ rowsAffected: 1 });
+  m.coreQueryOne.mockResolvedValue({ total: 0 });
   m.getPARRequestStoreForNewRequest.mockResolvedValue({
     stub: { storeRequestRpc: m.storeRequestRpc },
     requestUri: REQUEST_URI,

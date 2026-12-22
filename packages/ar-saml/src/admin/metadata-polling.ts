@@ -1489,29 +1489,40 @@ export async function refreshFederationMetadataSource(
       now,
       jobId
     );
-    // Revalidate and extend the source fence immediately before touching the Core provider store.
-    // Combined with the bounded provider page, this prevents an expired operation from publishing
-    // stale provider configuration after a newer refresh or trust-source update has won.
-    await renewFederationRefreshLease(admin, source, jobId, Math.max(now, Date.now()));
-    const providers = await reconcileFederationProviders(
-      env,
-      source,
-      metadataUrl,
-      aggregate.metadataXml,
-      verification,
-      fetched,
-      now,
-      trigger === 'manual',
-      document.changed ? undefined : providerCursor,
-      providerLimit,
-      () => renewFederationRefreshLease(admin, source, jobId, Math.max(now, Date.now()))
-    );
-    polling = withHttpValidators(
-      markSAMLMetadataRefreshSuccess(polling, metadataUrl, now),
-      fetched,
-      metadataUrl,
-      aggregate.validUntil
-    );
+    const isVerified = verification.status === 'verified';
+    let providers: {
+      updated: number;
+      missing: number;
+      failed: number;
+      nextCursor?: string;
+    } = {
+      updated: 0,
+      missing: 0,
+      failed: 0,
+    };
+    if (isVerified) {
+      // Revalidate and extend the source fence immediately before touching the Core provider store.
+      // Combined with the bounded provider page, this prevents an expired operation from publishing
+      // stale provider configuration after a newer refresh or trust-source update has won.
+      await renewFederationRefreshLease(admin, source, jobId, Math.max(now, Date.now()));
+      providers = await reconcileFederationProviders(
+        env,
+        source,
+        metadataUrl,
+        aggregate.metadataXml,
+        verification,
+        fetched,
+        now,
+        trigger === 'manual',
+        document.changed ? undefined : providerCursor,
+        providerLimit,
+        () => renewFederationRefreshLease(admin, source, jobId, Math.max(now, Date.now()))
+      );
+    }
+    const refreshedPolling = markSAMLMetadataRefreshSuccess(polling, metadataUrl, now);
+    polling = isVerified
+      ? withHttpValidators(refreshedPolling, fetched, metadataUrl, aggregate.validUntil)
+      : refreshedPolling;
     await updateFederationSourcePollingState(
       admin,
       source,
@@ -1519,7 +1530,7 @@ export async function refreshFederationMetadataSource(
       polling,
       now,
       jobId,
-      document.documentId
+      isVerified ? document.documentId : undefined
     );
     leaseClaimed = false;
     await finishFederationRefreshJob(
@@ -1927,6 +1938,9 @@ async function pollIndividualProvidersForTenant(
             verificationProfiles,
             pinnedProfile?.policy ?? 'strict'
           );
+          if (verified.verification.status !== 'verified') {
+            throw new Error('aggregate_signature_unverified');
+          }
           metadataXml =
             extractEntityDescriptorXmls(verified.aggregate.metadataXml, [
               aggregateImport.aggregateEntityId,

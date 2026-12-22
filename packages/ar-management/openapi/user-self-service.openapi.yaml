@@ -1333,7 +1333,9 @@ paths:
       summary: List the current user's OAuth consents.
       description:
         Returns consent records granted by the authenticated end user, including client display
-        metadata, scopes, grant time, expiry, and policy versions when available.
+        metadata, scopes, grant time, expiry, and policy versions when available. Session cookie
+        authentication returns all consents for the user; Bearer access token authentication returns
+        only the consent belonging to the calling token's client_id.
       responses:
         '200':
           $ref: '#/components/responses/UserConsents'
@@ -1355,7 +1357,8 @@ paths:
       description:
         Records the withdrawal, revokes the authenticated user's refresh tokens for the requested
         client, then deletes the consent, records consent history, and publishes a consent
-        revoked event. From the withdrawal on, the token endpoint refuses refresh tokens and
+        revoked event. When authenticated with a Bearer access token, clientId must match the
+        token's client_id. From the withdrawal on, the token endpoint refuses refresh tokens and
         grants (authorization codes, device and CIBA requests) issued before it. If any step
         fails the request fails and the consent is kept, so a retry completes it.
       responses:

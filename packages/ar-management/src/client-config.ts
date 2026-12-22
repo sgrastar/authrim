@@ -185,6 +185,15 @@ function isCharArrayLike(value: unknown): boolean {
 function validateUpdateRequest(
   body: Partial<ClientMetadata>
 ): { error: string; error_description: string } | null {
+  if (
+    typeof body.scope === 'string' &&
+    body.scope.split(/\s+/u).filter(Boolean).includes('customer_profile:write')
+  ) {
+    return {
+      error: 'invalid_client_metadata',
+      error_description: 'customer_profile:write can only be granted by an administrator',
+    };
+  }
   if (body.jwks !== undefined && body.jwks_uri !== undefined) {
     return {
       error: 'invalid_client_metadata',
@@ -654,13 +663,19 @@ export async function clientConfigGetHandler(c: Context<{ Bindings: Env }>): Pro
  * The request body contains the complete updated client metadata.
  * Requires valid registration_access_token in Authorization header.
  */
-async function clientConfigUpdateUnguarded(c: Context<{ Bindings: Env }>): Promise<Response> {
+async function clientConfigUpdateUnguarded(
+  c: Context<{ Bindings: Env }>,
+  prevalidated?: {
+    clientId: string;
+    body: Partial<ClientMetadata> | null;
+  }
+): Promise<Response> {
   try {
     const tenantId = getTenantIdFromContext(c);
     const issuerUrl = getRequestAwareIssuerUrl(c, tenantId);
 
     // Validate registration_access_token
-    const clientId = await validateRegistrationAccessToken(c);
+    const clientId = prevalidated?.clientId ?? (await validateRegistrationAccessToken(c));
     if (!clientId) {
       return c.json(
         {
@@ -672,7 +687,9 @@ async function clientConfigUpdateUnguarded(c: Context<{ Bindings: Env }>): Promi
     }
 
     // Parse request body
-    const body = (await c.req.json().catch(() => null)) as Partial<ClientMetadata> | null;
+    const body = prevalidated
+      ? prevalidated.body
+      : ((await c.req.json().catch(() => null)) as Partial<ClientMetadata> | null);
     if (!body) {
       return c.json(
         {
@@ -1155,15 +1172,23 @@ export async function clientConfigUpdateHandler(c: Context<{ Bindings: Env }>): 
   // The platform can turn dynamic client registration off for tenants.
   const capabilityRefusal = await dynamicClientRegistrationRefusal(c.env);
   if (capabilityRefusal) return c.json(capabilityRefusal, 403);
-  const body = (await c.req.json().catch(() => null)) as { login_ui_url?: unknown } | null;
-  const loginUiUrl = body?.login_ui_url;
-  if (typeof loginUiUrl !== 'string' || loginUiUrl.trim() === '') {
-    return clientConfigUpdateUnguarded(c);
+  const clientId = await validateRegistrationAccessToken(c);
+  if (!clientId) {
+    return c.json(
+      {
+        error: 'invalid_token',
+        error_description: 'Invalid or missing registration_access_token',
+      },
+      401
+    );
   }
-  const clientId = await validateRegistrationAccessToken(c).catch(() => null);
-  if (!clientId) return clientConfigUpdateUnguarded(c);
+  const body = (await c.req.json().catch(() => null)) as Partial<ClientMetadata> | null;
+  const loginUiUrl = (body as { login_ui_url?: unknown } | null)?.login_ui_url;
+  if (typeof loginUiUrl !== 'string' || loginUiUrl.trim() === '') {
+    return clientConfigUpdateUnguarded(c, { clientId, body });
+  }
   return runLiteGuardedWrite(c, getTenantIdFromContext(c), {
     check: async () => [{ code: 'client_login_ui_url', subject: clientId }],
-    write: () => clientConfigUpdateUnguarded(c),
+    write: () => clientConfigUpdateUnguarded(c, { clientId, body }),
   });
 }

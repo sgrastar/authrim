@@ -15,6 +15,9 @@ const STEP_UP_ACTION_TYPE = 'step_up_action';
 const STEP_UP_RECEIPT_TYPE = 'step_up_receipt';
 const STEP_UP_SETTINGS_CATEGORY = 'step-up';
 
+export const CUSTOMER_PROFILE_WRITE_SCOPE = 'customer_profile:write';
+export const DEFAULT_STEP_UP_METHODS = ['reauth', 'email_otp'] as const;
+
 export const DEFAULT_STEP_UP_POLICY = {
   stepUpTokenTtlSeconds: 300,
   stepUpActionTtlSeconds: 600,
@@ -93,8 +96,33 @@ export interface StepUpRequirement {
   acceptable_methods: StepUpAcceptableMethods;
 }
 
+export interface StepUpVerificationTargets {
+  email?: string;
+  phone_number?: string;
+}
+
+export interface VerifiedStepUpActorSession {
+  actorId: string;
+  tenantId: string;
+  sessionId: string;
+  authenticatedAt: number;
+}
+
+export type StepUpOtpDeliverer = (input: {
+  tenantId: string;
+  actorId: string;
+  subjectId: string;
+  actionId: string;
+  method: 'email_otp' | 'sms_otp';
+  code: string;
+  attempt: number;
+  expiresAt: number;
+  verificationTargets?: StepUpVerificationTargets;
+}) => Promise<void>;
+
 export interface IssueStepUpTokenInput extends StepUpOperationBinding {
   acceptableMethods?: StepUpAcceptableMethods;
+  verificationTargets?: StepUpVerificationTargets;
   ttlSeconds?: number;
 }
 
@@ -103,6 +131,7 @@ export interface StartStepUpActionInput {
   tenantId: string;
   preferredMethod?: StepUpPreferredMethod;
   now?: number;
+  deliverOtp?: StepUpOtpDeliverer;
 }
 
 export interface CompleteStepUpActionInput {
@@ -111,12 +140,14 @@ export interface CompleteStepUpActionInput {
   method: string;
   input: unknown;
   now?: number;
+  verifiedSession?: VerifiedStepUpActorSession | null;
 }
 
 export interface ResendStepUpActionInput {
   actionId: string;
   tenantId: string;
   now?: number;
+  deliverOtp?: StepUpOtpDeliverer;
 }
 
 export interface ConsumeStepUpReceiptInput extends StepUpOperationBinding {
@@ -145,6 +176,7 @@ export interface StepUpActionResponse {
 type StepUpTokenMetadata = StepUpOperationBinding & {
   version: 1;
   acceptable_methods: StepUpAcceptableMethods;
+  verification_targets?: StepUpVerificationTargets;
   issued_at: number;
   expires_at: number;
 };
@@ -163,17 +195,19 @@ type StepUpActionMetadata = StepUpOperationBinding & {
   resend_cooldown_seconds: number;
   last_resend_at?: number;
   receipt_id?: string;
+  verification_targets?: StepUpVerificationTargets;
   created_at: number;
   updated_at: number;
   expires_at: number;
   terminal_at?: number;
 };
 
-type StepUpReceiptMetadata = StepUpOperationBinding & {
+export type StepUpReceiptMetadata = StepUpOperationBinding & {
   version: 1;
   receipt_id: string;
   action_id: string;
   method: string;
+  verified_targets?: StepUpVerificationTargets;
   issued_at: number;
   expires_at: number;
 };
@@ -337,11 +371,34 @@ function normalizeStringList(values: unknown): string[] | undefined {
   return normalized.length > 0 ? Array.from(new Set(normalized)) : undefined;
 }
 
+function normalizeVerificationTargets(
+  input?: StepUpVerificationTargets
+): StepUpVerificationTargets | undefined {
+  if (!input || typeof input !== 'object') {
+    return undefined;
+  }
+  const email =
+    typeof input.email === 'string' && input.email.trim().length > 0
+      ? input.email.trim().toLowerCase()
+      : undefined;
+  const phoneNumber =
+    typeof input.phone_number === 'string' && input.phone_number.trim().length > 0
+      ? input.phone_number.trim()
+      : undefined;
+  if (!email && !phoneNumber) {
+    return undefined;
+  }
+  return {
+    ...(email ? { email } : {}),
+    ...(phoneNumber ? { phone_number: phoneNumber } : {}),
+  };
+}
+
 function normalizeAcceptableMethods(input?: StepUpAcceptableMethods): StepUpAcceptableMethods {
   const categories = normalizeStringList(input?.categories);
   const methods = normalizeStringList(input?.methods);
   if (!categories && !methods) {
-    return { methods: ['portal_confirm'] };
+    return { methods: [...DEFAULT_STEP_UP_METHODS] };
   }
   return {
     ...(categories ? { categories } : {}),
@@ -383,7 +440,9 @@ function allAllowedMethods(acceptable: StepUpAcceptableMethods): string[] {
     }
   }
   if (methods.size === 0) {
-    methods.add('portal_confirm');
+    for (const fallback of DEFAULT_STEP_UP_METHODS) {
+      methods.add(fallback);
+    }
   }
   return Array.from(methods);
 }
@@ -470,6 +529,7 @@ function tokenMetadataFromChallenge(challenge: Challenge | null): StepUpTokenMet
   ) {
     return null;
   }
+  const verificationTargets = normalizeVerificationTargets(metadata.verification_targets);
   return {
     version: 1,
     tenantId: metadata.tenantId,
@@ -480,6 +540,7 @@ function tokenMetadataFromChallenge(challenge: Challenge | null): StepUpTokenMet
       ? { idempotencyKey: metadata.idempotencyKey }
       : {}),
     acceptable_methods: normalizeAcceptableMethods(metadata.acceptable_methods),
+    ...(verificationTargets ? { verification_targets: verificationTargets } : {}),
     issued_at: typeof metadata.issued_at === 'number' ? metadata.issued_at : challenge.createdAt,
     expires_at: metadata.expires_at,
   };
@@ -509,6 +570,7 @@ function actionMetadataFromChallenge(challenge: Challenge | null): StepUpActionM
   ) {
     return null;
   }
+  const verificationTargets = normalizeVerificationTargets(metadata.verification_targets);
   return {
     version: 1,
     tenantId: metadata.tenantId,
@@ -532,6 +594,7 @@ function actionMetadataFromChallenge(challenge: Challenge | null): StepUpActionM
       ? { last_resend_at: metadata.last_resend_at }
       : {}),
     ...(typeof metadata.receipt_id === 'string' ? { receipt_id: metadata.receipt_id } : {}),
+    ...(verificationTargets ? { verification_targets: verificationTargets } : {}),
     created_at: typeof metadata.created_at === 'number' ? metadata.created_at : challenge.createdAt,
     updated_at: typeof metadata.updated_at === 'number' ? metadata.updated_at : challenge.createdAt,
     expires_at: metadata.expires_at,
@@ -558,11 +621,13 @@ function receiptMetadataFromChallenge(challenge: Challenge | null): StepUpReceip
   ) {
     return null;
   }
+  const verifiedTargets = normalizeVerificationTargets(metadata.verified_targets);
   return {
     version: 1,
     receipt_id: metadata.receipt_id,
     action_id: metadata.action_id,
     method: metadata.method,
+    ...(verifiedTargets ? { verified_targets: verifiedTargets } : {}),
     tenantId: metadata.tenantId,
     actorId: metadata.actorId,
     subjectId: metadata.subjectId,
@@ -805,6 +870,7 @@ export async function issueStepUpToken(
   }
   const token = generateStepUpTokenId();
   const now = Date.now();
+  const verificationTargets = normalizeVerificationTargets(input.verificationTargets);
   const metadata: StepUpTokenMetadata = {
     version: 1,
     tenantId,
@@ -813,6 +879,7 @@ export async function issueStepUpToken(
     operationHash: input.operationHash,
     ...(input.idempotencyKey ? { idempotencyKey: input.idempotencyKey } : {}),
     acceptable_methods: normalizeAcceptableMethods(input.acceptableMethods),
+    ...(verificationTargets ? { verification_targets: verificationTargets } : {}),
     issued_at: now,
     expires_at: now + ttlSeconds * 1000,
   };
@@ -898,7 +965,24 @@ export async function startStepUpAction(
       created_at: now,
       updated_at: now,
       expires_at: expiresAt,
+      ...(tokenMetadata.verification_targets
+        ? { verification_targets: tokenMetadata.verification_targets }
+        : {}),
     };
+
+    if ((resolved.method === 'email_otp' || resolved.method === 'sms_otp') && input.deliverOtp) {
+      await input.deliverOtp({
+        tenantId: metadata.tenantId,
+        actorId: metadata.actorId,
+        subjectId: metadata.subjectId,
+        actionId: metadata.action_id,
+        method: resolved.method,
+        code: challengeValue,
+        attempt: 0,
+        expiresAt: metadata.expires_at,
+        verificationTargets: metadata.verification_targets,
+      });
+    }
 
     await storeAction(env, metadata, challengeValue);
     await setPendingActionId(
@@ -941,18 +1025,44 @@ export async function getStepUpActionStatus(
   return toActionResponse(action.metadata, now);
 }
 
-function isValidCompletionInput(method: string, input: unknown, challenge: string): boolean {
+function constantTimeStringEqual(a: string, b: string): boolean {
+  if (a.length !== b.length) {
+    return false;
+  }
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+function isValidCompletionInput(
+  metadata: StepUpActionMetadata,
+  input: unknown,
+  challenge: string,
+  verifiedSession?: VerifiedStepUpActorSession | null
+): boolean {
+  if (metadata.method === 'reauth') {
+    // A client's JSON claim `{ confirmed: true }` is never proof of re-authentication;
+    // completion requires a server-verified fresh browser account session for this actor and tenant.
+    return Boolean(
+      verifiedSession &&
+      verifiedSession.actorId === metadata.actorId &&
+      verifiedSession.tenantId === metadata.tenantId &&
+      typeof verifiedSession.sessionId === 'string' &&
+      verifiedSession.sessionId.length > 0 &&
+      Number.isFinite(verifiedSession.authenticatedAt)
+    );
+  }
   if (typeof input !== 'object' || input === null) {
     return false;
   }
   const record = input as Record<string, unknown>;
-  if (method === 'portal_confirm') {
+  if (metadata.method === 'portal_confirm') {
     return record.confirmed === true;
   }
-  // `reauth` and `passkey` need a verified authentication, which this generic flow does not
-  // perform: a client's word that it re-authenticated is no evidence, so neither completes here.
-  if (method === 'email_otp' || method === 'sms_otp') {
-    return typeof record.code === 'string' && record.code === challenge;
+  if (metadata.method === 'email_otp' || metadata.method === 'sms_otp') {
+    return typeof record.code === 'string' && constantTimeStringEqual(record.code, challenge);
   }
   return false;
 }
@@ -992,7 +1102,7 @@ export async function completeStepUpAction(
     });
   }
 
-  if (!isValidCompletionInput(metadata.method, input.input, challenge)) {
+  if (!isValidCompletionInput(metadata, input.input, challenge, input.verifiedSession)) {
     const attemptsUsed = metadata.attempts_used + 1;
     const failedTerminal = attemptsUsed >= metadata.attempt_limit;
     const updated: StepUpActionMetadata = {
@@ -1006,24 +1116,39 @@ export async function completeStepUpAction(
     if (failedTerminal) {
       await clearPendingActionId(env, updated);
     }
+    const failedField =
+      metadata.method === 'portal_confirm'
+        ? 'confirmed'
+        : metadata.method === 'reauth'
+          ? 'session'
+          : 'code';
     throw new StepUpFlowError({
       error: failedTerminal ? 'step_up_attempts_exhausted' : 'invalid_step_up_input',
       message: failedTerminal ? 'Step-up attempts have been exhausted' : 'Step-up input is invalid',
       httpStatus: failedTerminal ? 409 : 400,
       detailCode: failedTerminal ? 'step_up_attempts_exhausted' : 'invalid_step_up_input',
       statusObject: toStatus(updated, now),
-      inputState: inputState(updated, metadata.method === 'portal_confirm' ? 'confirmed' : 'code'),
+      inputState: inputState(updated, failedField),
     });
   }
 
   const policy = await resolveStepUpPolicy(env, metadata.tenantId);
   const receiptId = generateStepUpReceiptId();
   const receiptExpiresAt = now + policy.stepUpReceiptTtlSeconds * 1000;
+  const verifiedTargets = normalizeVerificationTargets({
+    ...(metadata.method === 'email_otp' && metadata.verification_targets?.email
+      ? { email: metadata.verification_targets.email }
+      : {}),
+    ...(metadata.method === 'sms_otp' && metadata.verification_targets?.phone_number
+      ? { phone_number: metadata.verification_targets.phone_number }
+      : {}),
+  });
   const receiptMetadata: StepUpReceiptMetadata = {
     version: 1,
     receipt_id: receiptId,
     action_id: metadata.action_id,
     method: metadata.method,
+    ...(verifiedTargets ? { verified_targets: verifiedTargets } : {}),
     tenantId: metadata.tenantId,
     actorId: metadata.actorId,
     subjectId: metadata.subjectId,
@@ -1124,9 +1249,23 @@ export async function resendStepUpAction(
   }
 
   const challengeValue = generateUnbiasedNumericCode(6);
+  const nextResendCount = metadata.resend_count + 1;
+  if ((metadata.method === 'email_otp' || metadata.method === 'sms_otp') && input.deliverOtp) {
+    await input.deliverOtp({
+      tenantId: metadata.tenantId,
+      actorId: metadata.actorId,
+      subjectId: metadata.subjectId,
+      actionId: metadata.action_id,
+      method: metadata.method,
+      code: challengeValue,
+      attempt: nextResendCount,
+      expiresAt: metadata.expires_at,
+      verificationTargets: metadata.verification_targets,
+    });
+  }
   const updated: StepUpActionMetadata = {
     ...metadata,
-    resend_count: metadata.resend_count + 1,
+    resend_count: nextResendCount,
     last_resend_at: now,
     updated_at: now,
   };

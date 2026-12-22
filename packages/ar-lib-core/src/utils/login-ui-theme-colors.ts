@@ -58,7 +58,7 @@ export function isLoginUIThemeColorName(name: unknown): name is LoginUIThemeColo
  * `#rrggbbaa`: its label colour is chosen against it, so it must be solid.
  */
 export function isValidLoginUIThemeColor(name: LoginUIThemeColorName, value: unknown): boolean {
-  if (typeof value !== 'string') return false;
+  if (typeof value !== 'string' || value.length > MAX_STORED_LENGTH) return false;
   const colour = value.trim();
   if ((name === 'accent' ? SOLID_HEX : HEX).test(colour)) return true;
   const rgb = RGB.exec(colour);
@@ -94,4 +94,89 @@ export function formatLoginUIDarkColors(colors: LoginUIThemeColors): string {
     if (isValidLoginUIThemeColor(name, value)) kept[name] = (value as string).trim();
   }
   return Object.keys(kept).length ? JSON.stringify(kept) : '';
+}
+
+/**
+ * Strict colour settings validated with `isValidLoginUIThemeColor` (hex or 0–255 rgb/rgba;
+ * `accent` requires opaque hex/rgb).
+ */
+export const STRICT_LOGIN_UI_COLOR_SETTING_NAMES: ReadonlySet<LoginUIThemeColorName> = new Set([
+  'accent',
+  'theme_toggle_background',
+  'language_select_background',
+  'header_background',
+  'header_text',
+  'footer_background',
+  'footer_text',
+  'brand_panel_background',
+  'link',
+]);
+
+/**
+ * Legacy colour settings that accept CSS colour keywords (`red`, `white`, `transparent`),
+ * hex (`#rgb`, `#rrggbb`, `#rrggbbaa`), and simple `rgb(...)` / `rgba(...)` literals, while
+ * rejecting semicolons, `url(...)`, `var(...)`, quotes, and arbitrary CSS declarations.
+ */
+export const LEGACY_LOGIN_UI_COLOR_SETTING_KEYS: ReadonlySet<string> = new Set([
+  'login-ui.background_color',
+  'login-ui.title_color',
+  'login-ui.text_color',
+  'login-ui.copy_color',
+  'login-ui.form_area_color',
+  'login-ui.field_color',
+  'login-ui.secondary_button_color',
+  'login-ui.login_panel_background_color',
+  'login-ui.login_panel_background_gradient_color',
+]);
+
+const SAFE_LEGACY_RGB = /^rgba?\([0-9.,%\s/]{1,64}\)$/iu;
+const SAFE_COLOR_KEYWORD = /^[a-z]{3,20}$/iu;
+
+export function isSafeLegacyLoginUIColor(value: unknown): boolean {
+  if (typeof value !== 'string' || value.length > MAX_STORED_LENGTH) return false;
+  const colour = value.trim();
+  if (colour === '') return true;
+  return HEX.test(colour) || SAFE_LEGACY_RGB.test(colour) || SAFE_COLOR_KEYWORD.test(colour);
+}
+
+export function isLoginUIColorSettingKey(key: string): boolean {
+  if (LEGACY_LOGIN_UI_COLOR_SETTING_KEYS.has(key)) return true;
+  if (!key.startsWith('login-ui.') || !key.endsWith('_color')) return false;
+  const name = key.slice('login-ui.'.length, -'_color'.length);
+  return isLoginUIThemeColorName(name);
+}
+
+export function isValidLoginUISettingColor(key: string, value: unknown): boolean {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  if (trimmed === '') return true;
+  if (key.startsWith('login-ui.') && key.endsWith('_color')) {
+    const name = key.slice('login-ui.'.length, -'_color'.length);
+    if (isLoginUIThemeColorName(name) && STRICT_LOGIN_UI_COLOR_SETTING_NAMES.has(name)) {
+      return isValidLoginUIThemeColor(name, trimmed);
+    }
+  }
+  if (LEGACY_LOGIN_UI_COLOR_SETTING_KEYS.has(key)) {
+    return isSafeLegacyLoginUIColor(trimmed);
+  }
+  return false;
+}
+
+export function isValidLoginUIDarkColorsJson(value: unknown): boolean {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  if (trimmed === '') return true;
+  if (value.length > MAX_STORED_LENGTH) return false;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(value);
+  } catch {
+    return false;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+  for (const [name, entry] of Object.entries(parsed as Record<string, unknown>)) {
+    if (!isLoginUIThemeColorName(name)) return false;
+    if (entry !== '' && !isValidLoginUIThemeColor(name, entry)) return false;
+  }
+  return true;
 }

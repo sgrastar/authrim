@@ -61,10 +61,32 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
   };
 });
 
-function createEnv() {
+function createEnv(
+  rolloutStatus?:
+    | {
+        adminMutationMode: 'read_write' | 'read_only';
+        operationId?: string;
+        targetVersion?: string;
+        phase?: string;
+      }
+    | 'missing'
+    | 'error'
+) {
   const counters = new Map<string, number>();
   const env = {
     ISSUER_URL: 'https://op.example.com',
+    ...(rolloutStatus === 'missing'
+      ? {}
+      : {
+          CONTROL: {
+            getReleaseMigrationRolloutStatus: async () => {
+              if (rolloutStatus === 'error') {
+                throw new Error('control unavailable');
+              }
+              return rolloutStatus ?? { adminMutationMode: 'read_write' as const };
+            },
+          },
+        }),
     RATE_LIMITER: {
       idFromName: (name: string) => name,
       get: (id: string) => ({
@@ -172,5 +194,52 @@ describe('Admin API write limit on the SAML admin routes', () => {
 
     expect(counters.get(await keyOf('admin-1'))).toBe(2);
     expect(counters.get(await keyOf('admin-1', 'tenant-b'))).toBe(1);
+  });
+
+  it('pauses SAML Admin mutations during a read_only release rollout without burning write quota', async () => {
+    const { env, counters } = createEnv({
+      adminMutationMode: 'read_only',
+      operationId: 'op-rollout-1',
+      targetVersion: '0.5.3',
+      phase: 'migrating_databases',
+    });
+
+    const writeResponse = await call(env, 'POST', admin);
+    expect(writeResponse.status).toBe(409);
+    expect(await writeResponse.json()).toMatchObject({
+      error: 'ADMIN_MUTATION_PAUSED_FOR_RELEASE',
+      operationId: 'op-rollout-1',
+    });
+    expect([...counters.keys()]).toEqual([]);
+
+    // Safe reads and read-only certificate inspection bypass the rollout fence.
+    const readResponse = await call(env, 'GET', admin);
+    expect(readResponse.status).not.toBe(409);
+    expect(readResponse.status).not.toBe(503);
+
+    const certPreviewResponse = await app.request(
+      '/api/admin/saml-metadata/certificate-preview',
+      {
+        method: 'POST',
+        headers: { ...admin, 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      },
+      env,
+      executionCtx
+    );
+    expect(certPreviewResponse.status).toBe(400);
+  });
+
+  it('fails closed with 503 when release rollout status cannot be verified on SAML Admin mutations', async () => {
+    const missing = createEnv('missing');
+    const broken = createEnv('error');
+
+    const missingResponse = await call(missing.env, 'POST', admin);
+    const brokenResponse = await call(broken.env, 'DELETE', admin, '/api/admin/saml-providers/p1');
+
+    expect([missingResponse.status, brokenResponse.status]).toEqual([503, 503]);
+    expect(await missingResponse.json()).toMatchObject({
+      error: 'CONTROL_PLANE_RELEASE_ROLLOUT_UNAVAILABLE',
+    });
   });
 });

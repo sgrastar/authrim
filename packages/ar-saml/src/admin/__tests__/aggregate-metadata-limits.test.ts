@@ -441,17 +441,24 @@ describe('resolveAggregateSignaturePolicy', () => {
     [{ AUTHRIM_DEPLOYMENT_TARGET: 'production' }],
     [{ ENVIRONMENT: 'prod' }],
     [{ ENVIRONMENT: 'production' }],
+    [{ AUTHRIM_ENVIRONMENT_NAME: 'prod' }],
+    [{ AUTHRIM_ENVIRONMENT_NAME: 'acme-prod' }],
+    [{ AUTHRIM_ENVIRONMENT_NAME: 'authrim' }],
     [{ SAML_AGGREGATE_METADATA_SIGNATURE_POLICY: 'lenient', ENVIRONMENT: 'production' }],
   ])('should default to strict in production (%j)', (vars) => {
     expect(resolveAggregateSignaturePolicy(env(vars))).toBe('strict');
   });
 
-  it.each([[{}], [{ ENVIRONMENT: 'staging' }], [{ AUTHRIM_DEPLOYMENT_TARGET: 'dev' }]])(
-    'should default to warn elsewhere (%j)',
-    (vars) => {
-      expect(resolveAggregateSignaturePolicy(env(vars))).toBe('warn');
-    }
-  );
+  it.each([
+    [{}],
+    [{ ENVIRONMENT: 'staging' }],
+    [{ AUTHRIM_DEPLOYMENT_TARGET: 'dev' }],
+    [{ AUTHRIM_ENVIRONMENT_NAME: 'test' }],
+    [{ AUTHRIM_ENVIRONMENT_NAME: 'acme-staging' }],
+    [{ AUTHRIM_ENVIRONMENT_NAME: 'dev-local' }],
+  ])('should default to warn elsewhere (%j)', (vars) => {
+    expect(resolveAggregateSignaturePolicy(env(vars))).toBe('warn');
+  });
 });
 
 describe('verifyAggregateMetadata trust profile matching', () => {
