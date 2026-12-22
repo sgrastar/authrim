@@ -606,19 +606,22 @@ describe('aggregate preview entity listing', () => {
 
   it('encodes the preview id in the store path', async () => {
     const env = createStore((path) =>
-      path === '/preview/p-1' ? jsonResponse(preview) : jsonResponse({ entities: [] })
+      path === '/preview/p%201?summary=1' ? jsonResponse(preview) : jsonResponse({ entities: [] })
     );
     await handleListAggregatePreviewEntities(context({ env, params: { previewId: 'p 1' } }));
     const fetchMock = (env.SAML_AGGREGATE_METADATA_STORE as { fetch: ReturnType<typeof vi.fn> })
       .fetch;
     expect(fetchMock.mock.calls[0]?.[0]).toBe(
-      'https://saml-aggregate-metadata.local/preview/p%201'
+      'https://saml-aggregate-metadata.local/preview/p%201?summary=1'
+    );
+    expect(fetchMock.mock.calls[1]?.[0]).toBe(
+      'https://saml-aggregate-metadata.local/preview/p%201/entities?offset=0&limit=50'
     );
   });
 
   it('uses 0 and 50 when no paging is supplied', async () => {
     const env = createStore((path) =>
-      path === '/preview/p-1' ? jsonResponse(preview) : jsonResponse({ entities: [] })
+      path === '/preview/p-1?summary=1' ? jsonResponse(preview) : jsonResponse({ entities: [] })
     );
     await handleListAggregatePreviewEntities(context({ env, params: { previewId: 'p-1' } }));
     const fetchMock = (env.SAML_AGGREGATE_METADATA_STORE as { fetch: ReturnType<typeof vi.fn> })
@@ -630,7 +633,7 @@ describe('aggregate preview entity listing', () => {
 
   it('answers 404 when the entity listing is unavailable', async () => {
     const env = createStore((path) =>
-      path === '/preview/p-1' ? jsonResponse(preview) : jsonResponse({}, 500)
+      path === '/preview/p-1?summary=1' ? jsonResponse(preview) : jsonResponse({}, 500)
     );
     const response = await handleListAggregatePreviewEntities(
       context({ env, params: { previewId: 'p-1' } })

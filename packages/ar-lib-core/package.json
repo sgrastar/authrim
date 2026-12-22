@@ -163,7 +163,7 @@
     "@authrim/ar-lib-logging": "workspace:*",
     "hono": "4.13.18",
     "jose": "^6.2.13",
-    "mysql2": "^3.23.1",
+    "mysql2": "^3.27.0",
     "pg": "^8.23.1"
   },
   "devDependencies": {
