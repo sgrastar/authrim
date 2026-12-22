@@ -25,6 +25,7 @@ import {
 } from '../admin/admin-api-config';
 import { PLATFORM_TENANT_ID } from '../admin/admin-setup-state';
 import { AWS_ADMIN_API_USERS_LOOKUP_KEY_ROTATION_UNSUPPORTED } from '../admin/admin-lookup-keys';
+import type { AwsLogArchiveConfig } from '../logging/aws-log-archive';
 import {
   loadActivatedAwsSamlTenant,
   type LoadActivatedAwsSamlTenantInput,
@@ -298,6 +299,10 @@ export async function loadAwsSamlDeployment(input: {
       config.tenantLookupEndUserPublicationDatabaseUrl !== undefined ||
       config.adminIdentityMappingReaderDatabaseUrl !== undefined ||
       config.adminIdentityMappingReviewWriterDatabaseUrl !== undefined ||
+      config.adminMaintenanceDatabaseUrl !== undefined ||
+      config.coreMaintenanceDatabaseUrl !== undefined ||
+      config.piiMaintenanceDatabaseUrl !== undefined ||
+      config.controlMaintenanceDatabaseUrl !== undefined ||
       (manifest.adminApi !== undefined && awsAdminApiComposesWrites(manifest.adminApi))
     )
       invalid();
@@ -393,6 +398,10 @@ function databaseTarget(url: string): string {
 export async function loadAwsFreshEnvironmentDeployment(input: {
   location: AwsFreshEnvironmentLocation;
   reader: AwsAssetReader;
+  /** Optional S3 Iceberg cold log archive configuration (`AUTHRIM_AWS_LOG_ARCHIVE_BUCKET`). */
+  logArchive?: AwsLogArchiveConfig;
+  /** Set on `AdminTaskFunction` so `<family>_maintenance` roles are used when stored in the secret. */
+  maintenanceTaskMode?: boolean;
   /** Test seam; production always uses the fresh-environment loader. */
   loadEnvironment?: typeof loadAwsFreshEnvironment;
 }): Promise<LoadedAwsFreshEnvironment> {
@@ -611,6 +620,42 @@ export async function loadAwsFreshEnvironmentDeployment(input: {
     }
     if (new Set(tenantReaders.map(({ url }) => databaseUser(url))).size !== tenantReaders.length)
       invalid();
+    const maintenanceUrls = [
+      { url: config.adminMaintenanceDatabaseUrl, database: adminDatabaseUrl },
+      { url: config.coreMaintenanceDatabaseUrl, database: adminCoreDatabaseUrl },
+      { url: config.piiMaintenanceDatabaseUrl, database: adminPiiDatabaseUrl },
+      { url: config.controlMaintenanceDatabaseUrl, database: controlDatabaseUrl },
+    ].filter(
+      (entry): entry is { url: string; database: string } =>
+        entry.url !== undefined && entry.database !== undefined
+    );
+    if (
+      maintenanceUrls.length !==
+      [
+        config.adminMaintenanceDatabaseUrl,
+        config.coreMaintenanceDatabaseUrl,
+        config.piiMaintenanceDatabaseUrl,
+        config.controlMaintenanceDatabaseUrl,
+      ].filter((url) => url !== undefined).length
+    )
+      invalid();
+    const preMaintenanceUsers = [
+      ...storedUsers,
+      ...tenantReaders.map(({ url }) => databaseUser(url)),
+    ];
+    for (const { url, database } of maintenanceUrls) {
+      const user = databaseUser(url);
+      if (
+        !user ||
+        preMaintenanceUsers.includes(user) ||
+        databaseTarget(url) !== databaseTarget(database)
+      )
+        invalid();
+    }
+    if (
+      new Set(maintenanceUrls.map(({ url }) => databaseUser(url))).size !== maintenanceUrls.length
+    )
+      invalid();
     const targets = [
       adminDatabaseUrl,
       adminCoreDatabaseUrl,
@@ -620,6 +665,19 @@ export async function loadAwsFreshEnvironmentDeployment(input: {
       ...(adminLookupWriterDatabaseUrl ? [adminLookupWriterDatabaseUrl] : []),
     ].map(databaseTarget);
     if (new Set(targets).size !== targets.length) invalid();
+    const maintenanceDatabases =
+      input.maintenanceTaskMode === true &&
+      config.adminMaintenanceDatabaseUrl !== undefined &&
+      config.coreMaintenanceDatabaseUrl !== undefined &&
+      config.piiMaintenanceDatabaseUrl !== undefined &&
+      config.controlMaintenanceDatabaseUrl !== undefined
+        ? {
+            adminDatabaseUrl: config.adminMaintenanceDatabaseUrl,
+            coreDatabaseUrl: config.coreMaintenanceDatabaseUrl,
+            piiDatabaseUrl: config.piiMaintenanceDatabaseUrl,
+            controlDatabaseUrl: config.controlMaintenanceDatabaseUrl,
+          }
+        : undefined;
     signal.throwIfAborted();
     return await (input.loadEnvironment ?? loadAwsFreshEnvironment)({
       environmentName: manifest.environmentName,
@@ -648,6 +706,8 @@ export async function loadAwsFreshEnvironmentDeployment(input: {
       ...(config.adminAuditLogStore ? { adminAuditLogStore: config.adminAuditLogStore } : {}),
       ...(config.otpHmacSecret !== undefined ? { otpHmacSecret: config.otpHmacSecret } : {}),
       ...(manifest.email !== undefined ? { email: manifest.email } : {}),
+      ...(input.logArchive ? { logArchive: input.logArchive } : {}),
+      ...(maintenanceDatabases ? { maintenanceDatabases } : {}),
       ...(manifest.oidc !== undefined
         ? {
             tenant: {

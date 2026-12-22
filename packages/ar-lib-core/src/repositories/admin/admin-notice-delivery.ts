@@ -124,9 +124,13 @@ export class AdminNoticeDeliveryRepository {
   }
 
   /** The preferences of these admins; admins without a row are left out (they have defaults). */
-  async preferencesOf(adminUserIds: string[]): Promise<Map<string, AdminNoticePreferences>> {
+  async preferencesOf(
+    adminUserIds: string[],
+    checkDeadline?: () => void
+  ): Promise<Map<string, AdminNoticePreferences>> {
     const result = new Map<string, AdminNoticePreferences>();
     for (let offset = 0; offset < adminUserIds.length; offset += 50) {
+      checkDeadline?.();
       const batch = adminUserIds.slice(offset, offset + 50);
       const rows = await this.adapter.query<Record<string, unknown>>(
         `SELECT * FROM admin_notice_channels
@@ -292,22 +296,24 @@ export class AdminNoticeDeliveryRepository {
   }
 
   /**
-   * Write a notice's delivery rows, then mark it planned. Nothing is written once another run
-   * marked it.
+   * Insert a batch of planned delivery rows while the notice remains unplanned. Duplicate targets
+   * from a resumed run are ignored.
    *
-   * @returns Whether this call planned it
+   * @returns Number of newly inserted delivery rows
    */
-  async plan(
+  async insertPlannedTargets(
     noticeId: string,
     targets: Array<{ channel: AdminNoticeDeliveryChannel; target_id: string }>,
-    now: number = getCurrentTimestamp()
-  ): Promise<boolean> {
+    now: number = getCurrentTimestamp(),
+    checkDeadline?: () => void
+  ): Promise<number> {
+    if (targets.length === 0) return 0;
     const unplanned = `EXISTS (SELECT 1 FROM admin_notices
         WHERE id = ? AND delivery_planned_at IS NULL)`;
-    // Rows go in a batch at a time while the notice is unplanned (a rerun adds only what is
-    // missing), and the notice is marked last: it is never marked without its rows.
+    let inserted = 0;
     for (let offset = 0; offset < targets.length; offset += PLAN_BATCH) {
-      await this.adapter.batch(
+      checkDeadline?.();
+      const results = await this.adapter.batch(
         targets.slice(offset, offset + PLAN_BATCH).map((target) => ({
           sql: `INSERT INTO admin_notice_deliveries (id, notice_id, channel, target_id, status,
                   attempts, next_attempt_at, created_at, updated_at)
@@ -325,13 +331,111 @@ export class AdminNoticeDeliveryRepository {
           ],
         }))
       );
+      for (const result of results) {
+        inserted += result.rowsAffected ?? 0;
+      }
     }
+    return inserted;
+  }
+
+  /** Mark a notice's deliveries planned once all target slices have been written. */
+  async markPlanned(
+    noticeId: string,
+    now: number = getCurrentTimestamp(),
+    checkDeadline?: () => void
+  ): Promise<boolean> {
+    checkDeadline?.();
     const marked = await this.adapter.execute(
       `UPDATE admin_notices SET delivery_planned_at = ?
         WHERE id = ? AND delivery_planned_at IS NULL`,
       [now, noticeId]
     );
     return (marked.rowsAffected ?? 0) > 0;
+  }
+
+  /** Read a saved candidate-scan checkpoint for an interrupted large-audience notice plan. */
+  async readPlanCursor(
+    noticeId: string
+  ): Promise<{ stage: 'email' | 'slack' | 'done'; afterId: string } | null> {
+    const row = await this.adapter.queryOne<{ value_json?: string | null }>(
+      `SELECT value_json
+         FROM admin_coordination_state
+        WHERE scope_id = '__platform__'
+          AND namespace = 'scheduled_task_lease'
+          AND state_key = ?`,
+      [`notice_plan_cursor:${noticeId}`]
+    );
+    if (!row?.value_json) return null;
+    try {
+      const parsed = JSON.parse(row.value_json) as Record<string, unknown>;
+      if (
+        (parsed.stage === 'email' || parsed.stage === 'slack' || parsed.stage === 'done') &&
+        typeof parsed.afterId === 'string'
+      ) {
+        return { stage: parsed.stage, afterId: parsed.afterId };
+      }
+    } catch {
+      // Ignore malformed cursor and rescan safely (inserts are ON CONFLICT DO NOTHING).
+    }
+    return null;
+  }
+
+  /** Save a candidate-scan checkpoint so the next run resumes past already-planned slices. */
+  async savePlanCursor(
+    noticeId: string,
+    cursor: { stage: 'email' | 'slack' | 'done'; afterId: string },
+    now: number = getCurrentTimestamp()
+  ): Promise<void> {
+    await this.adapter.execute(
+      `INSERT INTO admin_coordination_state (
+         scope_id, namespace, state_key, status, epoch_or_version, value_json, updated_at
+       ) VALUES ('__platform__', 'scheduled_task_lease', ?, 'active', 0, ?, ?)
+       ON CONFLICT (scope_id, namespace, state_key)
+       DO UPDATE SET
+         status = 'active',
+         value_json = excluded.value_json,
+         updated_at = excluded.updated_at`,
+      [`notice_plan_cursor:${noticeId}`, JSON.stringify(cursor), now]
+    );
+  }
+
+  /** Delete a notice's candidate-scan checkpoint once planning finishes. */
+  async clearPlanCursor(noticeId: string): Promise<void> {
+    await this.adapter.execute(
+      `DELETE FROM admin_coordination_state
+        WHERE scope_id = '__platform__'
+          AND namespace = 'scheduled_task_lease'
+          AND state_key = ?`,
+      [`notice_plan_cursor:${noticeId}`]
+    );
+  }
+
+  /** Reclaim abandoned notice planning checkpoints older than `olderThanMs`. */
+  async pruneStalePlanCursors(olderThanMs: number): Promise<void> {
+    await this.adapter.execute(
+      `DELETE FROM admin_coordination_state
+        WHERE scope_id = '__platform__'
+          AND namespace = 'scheduled_task_lease'
+          AND state_key LIKE 'notice_plan_cursor:%'
+          AND updated_at < ?`,
+      [olderThanMs]
+    );
+  }
+
+  /**
+   * Write a notice's delivery rows, then mark it planned. Nothing is written once another run
+   * marked it.
+   *
+   * @returns Whether this call planned it
+   */
+  async plan(
+    noticeId: string,
+    targets: Array<{ channel: AdminNoticeDeliveryChannel; target_id: string }>,
+    now: number = getCurrentTimestamp(),
+    checkDeadline?: () => void
+  ): Promise<boolean> {
+    await this.insertPlannedTargets(noticeId, targets, now, checkDeadline);
+    return this.markPlanned(noticeId, now, checkDeadline);
   }
 
   // -------------------------------------------------------------------------------------------
@@ -373,6 +477,35 @@ export class AdminNoticeDeliveryRepository {
       [now + leaseMs, id, leaseToken, now]
     );
     return (result.rowsAffected ?? 0) > 0;
+  }
+
+  /**
+   * Release claimed deliveries that were never attempted because the caller's deadline expired,
+   * restoring `attempts` and clearing the lease so the next run picks them up without penalty.
+   */
+  async releaseUnattempted(
+    ids: string[],
+    leaseToken: string,
+    now: number = getCurrentTimestamp()
+  ): Promise<number> {
+    if (ids.length === 0) return 0;
+    let released = 0;
+    for (let offset = 0; offset < ids.length; offset += 50) {
+      const batch = ids.slice(offset, offset + 50);
+      const result = await this.adapter.execute(
+        `UPDATE admin_notice_deliveries
+            SET attempts = CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END,
+                lease_token = NULL,
+                lease_until = NULL,
+                updated_at = ?
+          WHERE channel IN ('email', 'slack')
+            AND lease_token = ?
+            AND id IN (${batch.map(() => '?').join(', ')})`,
+        [now, leaseToken, ...batch]
+      );
+      released += result.rowsAffected ?? 0;
+    }
+    return released;
   }
 
   /** Record how a leased delivery went; ignored when the lease was lost. */

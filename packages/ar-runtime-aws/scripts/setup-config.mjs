@@ -71,6 +71,7 @@ export function createSetupConfiguration(input, outputPath) {
         'controlDatabase',
         'adminAudit',
         'signingKeyStore',
+        'logArchive',
       ],
       [...required, 'freshEnvironment', 'adminDatabase', 'adminApi']
     );
@@ -179,5 +180,6 @@ export function createSetupConfiguration(input, outputPath) {
     ...(fresh && input.signingKeyStore !== undefined
       ? { signingKeyStore: input.signingKeyStore }
       : {}),
+    ...(fresh && input.logArchive !== undefined ? { logArchive: input.logArchive } : {}),
   });
 }

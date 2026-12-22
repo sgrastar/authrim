@@ -843,6 +843,25 @@ test('the write combination reaches the stack and job and deploys m1_settings re
   assert.equal(db.AdminDatabaseProfile, 'settings');
   assert.equal(db.ControlDatabase, 'enabled');
   assert.equal(db.AdminAuditStore, 'enabled');
+  // Hot-only configurations that provision platform maintenance roles also enable the scheduled
+  // admin task (and require the adminTaskRoles stack in config validation) even without OIDC/logArchive.
+  const workload = parameters('fresh-test-workload');
+  assert.equal(workload.AdminTaskEnabled, 'true');
+  assert.match(
+    workload.AdminTaskScheduleRoleArn,
+    /:role\/authrim-dr\/workload\/fresh-test-workload-admin-schedule$/u
+  );
+  const settingsConfig = configure({
+    ...base(),
+    adminDatabase: { profile: 'settings' },
+    controlDatabase: {},
+    adminAudit: {},
+    adminApi: { enabled: true, writes: 'settings' },
+  });
+  const { adminTaskRoles: _omittedTaskRoles, ...stacksWithoutTask } = settingsConfig.stacks;
+  assert.throws(() => normalizeExecutionConfig({ ...settingsConfig, stacks: stacksWithoutTask }), {
+    code: 'aws_setup_config_invalid',
+  });
   // The job ran with the template's environment, which the executor compares before invoking.
   assert.equal(calls.filter((call) => call.action === 'invoke').length, 1);
   const manifest = JSON.parse(await readFile(`${statePath}.assets/runtime-manifest.json`, 'utf8'));

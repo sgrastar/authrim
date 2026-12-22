@@ -4,27 +4,52 @@ import {
   assertLogArchivePhysicalFingerprint,
   assertLogArchiveTableLocations,
   inspectLogArchiveTable,
+  type IcebergCatalogPort,
   type IcebergLoadedTable,
 } from '@authrim/ar-lib-logging/iceberg';
-import { assertLogIcebergRemoteConfig, type LogIcebergConfig } from './log-iceberg-config';
+import {
+  assertLogIcebergRemoteConfig,
+  type LogIcebergConfig,
+  type LogIcebergRemoteConfig,
+} from './log-iceberg-config';
 import type { LogIcebergRuntimeEnv } from './log-iceberg-runtime';
 
+export {
+  createSqlObjectStoreIcebergCatalog,
+  type SqlObjectStoreIcebergCatalogInput,
+} from './log-iceberg-object-catalog';
+export {
+  createEmptyScheduledLogArchiveTableMetadata,
+  inspectLogArchiveTable,
+  logArchivePhysicalFingerprint,
+} from '@authrim/ar-lib-logging/iceberg';
 export interface LogIcebergCatalogEnv extends LogIcebergRuntimeEnv {
   LOG_ARCHIVE_CATALOG_READ_TOKEN?: string;
   LOG_ARCHIVE_CATALOG_WRITE_TOKEN?: string;
   LOG_ARCHIVE_R2_SQL_READ_TOKEN?: string;
   LOG_ARCHIVE_COLD_R2_SQL_READ_TOKEN?: string;
+  /**
+   * Optional injected catalog port factory (for object-store + SQL CAS catalogs without an
+   * external Iceberg REST endpoint, such as S3 + PostgreSQL on AWS).
+   */
+  LOG_ARCHIVE_CATALOG_PORT?: (
+    config: LogIcebergRemoteConfig,
+    access: 'read' | 'write'
+  ) => IcebergCatalogPort;
 }
 
 export const LOG_ICEBERG_CATALOG_MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
 
-/** Secrets stay in the server; a fresh REST load is required for each source-delete boundary. */
+/** Secrets stay in the server; a fresh load is required for each source-delete boundary. */
 export function createLogIcebergCatalog(
   env: LogIcebergCatalogEnv,
   config: LogIcebergConfig,
   access: 'read' | 'write' = 'read'
-): IcebergRestCatalog {
+): IcebergCatalogPort {
   assertLogIcebergRemoteConfig(config);
+  if (env.LOG_ARCHIVE_CATALOG_PORT) {
+    return env.LOG_ARCHIVE_CATALOG_PORT(config, access);
+  }
   const token =
     access === 'write' ? env.LOG_ARCHIVE_CATALOG_WRITE_TOKEN : env.LOG_ARCHIVE_CATALOG_READ_TOKEN;
   if (!token) throw new Error('log_iceberg_catalog_credentials_unavailable');

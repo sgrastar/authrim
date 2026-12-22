@@ -77,6 +77,36 @@ export function createAwsSingleStoreAccountResolver(
 }
 
 /**
+ * Maintenance-only single-store resolver for `m0`..`m3_directory` environments that have no Lookup
+ * writer connection yet, allowing Core/PII retention sweeps (`userTombstoneRetention`, etc.) to
+ * resolve `coreMaint` and `piiMaint`.
+ */
+export function createAwsMaintenanceAccountStoreResolver(databases: {
+  core: DatabaseAdapter;
+  pii: DatabaseAdapter;
+}): AccountStoreResolver {
+  const { core, pii } = databases;
+  if (!core || !pii || core === pii) throw new Error('aws_account_stores_invalid');
+  const byRef: Readonly<Record<string, DatabaseAdapter>> = Object.freeze({
+    [AWS_ACCOUNT_CORE_STORE.bindingRef]: core,
+    [AWS_ACCOUNT_PII_STORE.bindingRef]: pii,
+  });
+  return {
+    byBindingRef(bindingRef) {
+      return Object.hasOwn(byRef, bindingRef) ? byRef[bindingRef] : null;
+    },
+    async activeSources(_tenantId, dataRole): Promise<AccountRouteSource[]> {
+      if (dataRole === 'tenant_core/users') return [{ ...AWS_ACCOUNT_CORE_STORE, store: core }];
+      if (dataRole === 'tenant_pii') return [{ ...AWS_ACCOUNT_PII_STORE, store: pii }];
+      throw new Error('aws_account_stores_role_invalid');
+    },
+    async lookupForBucket() {
+      throw new Error('aws_account_stores_lookup_unavailable');
+    },
+  };
+}
+
+/**
  * No account lifecycle event is delivered to a plugin: AWS runs no external plugin code (the same
  * decision a tenant's `denied` plugin setting stores on Cloudflare).
  */

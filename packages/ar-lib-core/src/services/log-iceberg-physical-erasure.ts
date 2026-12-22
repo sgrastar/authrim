@@ -32,7 +32,7 @@ import {
   validateLogIcebergTable,
   type LogIcebergCatalogEnv,
 } from './log-iceberg-catalog';
-import { LOG_ICEBERG_DB_NOW } from './log-iceberg-lease';
+import { LOG_ICEBERG_DB_NOW, logIcebergDbNow } from './log-iceberg-lease';
 import {
   LOG_ICEBERG_PURGE_CUTOFF,
   parseLogIcebergRetentionJobConfig,
@@ -150,10 +150,17 @@ interface GcState {
   catalogSignature?: string;
   reason?: string;
 }
-function fence(input: Input): { sql: string; params: string[] } {
+function adapterDbNow(admin: DatabaseAdapter): string {
+  return typeof (admin as Partial<DatabaseAdapter>).getType === 'function'
+    ? logIcebergDbNow(admin)
+    : LOG_ICEBERG_DB_NOW;
+}
+
+function fence(input: Input, admin: DatabaseAdapter): { sql: string; params: string[] } {
   if (!/^[a-f0-9-]{36}$/.test(input.leaseToken)) throw new Error('log_iceberg_gc_fence_invalid');
+  const dbNow = adapterDbNow(admin);
   return {
-    sql: `EXISTS(SELECT 1 FROM admin_coordination_state WHERE scope_id='__platform__' AND namespace='scheduled_task_lease' AND state_key=? AND lease_owner=? AND lease_expires_at>${LOG_ICEBERG_DB_NOW})`,
+    sql: `EXISTS(SELECT 1 FROM admin_coordination_state WHERE scope_id='__platform__' AND namespace='scheduled_task_lease' AND state_key=? AND lease_owner=? AND lease_expires_at>${dbNow})`,
     params: [`log_iceberg:${input.config.tableUuid}`, input.leaseToken],
   };
 }
@@ -385,7 +392,8 @@ async function recordArtifact(
   }
 ): Promise<void> {
   located(input.config, table, value.path);
-  const guard = fence(input);
+  const dbNow = adapterDbNow(ports.admin);
+  const guard = fence(input, ports.admin);
   const digest = await logIcebergDigest(value.path);
   const kind = artifactKind(input);
   const rowId = logIcebergArtifactGovernanceId(
@@ -396,7 +404,7 @@ async function recordArtifact(
   );
   await ports.admin.execute(
     `INSERT INTO log_iceberg_governance(id,governance_kind,parent_id,table_uuid,path_digest,object_path,origin,owner_identity,operation_id,witness_snapshot_id,state,created_at,updated_at)
-    SELECT ?,?,?,?,?,?,?,?,?,?,'found',${LOG_ICEBERG_DB_NOW},${LOG_ICEBERG_DB_NOW} WHERE ${guard.sql}
+    SELECT ?,?,?,?,?,?,?,?,?,?,'found',${dbNow},${dbNow} WHERE ${guard.sql}
     ON CONFLICT(id) DO UPDATE SET object_path=CASE WHEN log_iceberg_governance.object_path=excluded.object_path THEN excluded.object_path ELSE NULL END,
       origin=CASE WHEN excluded.origin='committed' THEN 'committed' ELSE log_iceberg_governance.origin END,
       witness_snapshot_id=COALESCE(log_iceberg_governance.witness_snapshot_id,excluded.witness_snapshot_id),
@@ -496,9 +504,10 @@ async function updateRemoved(
   input: Input,
   pathDigest: string
 ): Promise<void> {
-  const guard = fence(input);
+  const dbNow = adapterDbNow(ports.admin);
+  const guard = fence(input, ports.admin);
   await ports.admin.execute(
-    `UPDATE log_iceberg_governance SET state='removed',removed_at=${LOG_ICEBERG_DB_NOW},updated_at=${LOG_ICEBERG_DB_NOW} WHERE governance_kind=? AND parent_id=? AND table_uuid=? AND path_digest=? AND ${guard.sql}`,
+    `UPDATE log_iceberg_governance SET state='removed',removed_at=${dbNow},updated_at=${dbNow} WHERE governance_kind=? AND parent_id=? AND table_uuid=? AND path_digest=? AND ${guard.sql}`,
     [artifactKind(input), input.erasureId, input.config.tableUuid, pathDigest, ...guard.params]
   );
 }
@@ -553,9 +562,10 @@ async function markLiveOutput(
   row: Artifact,
   snapshotId: string
 ): Promise<void> {
-  const guard = fence(input);
+  const dbNow = adapterDbNow(ports.admin);
+  const guard = fence(input, ports.admin);
   await ports.admin.execute(
-    `UPDATE log_iceberg_governance SET state='live_output',origin='committed',witness_snapshot_id=?,updated_at=${LOG_ICEBERG_DB_NOW} WHERE governance_kind=? AND parent_id=? AND table_uuid=? AND path_digest=? AND ${guard.sql}`,
+    `UPDATE log_iceberg_governance SET state='live_output',origin='committed',witness_snapshot_id=?,updated_at=${dbNow} WHERE governance_kind=? AND parent_id=? AND table_uuid=? AND path_digest=? AND ${guard.sql}`,
     [
       snapshotId,
       artifactKind(input),
@@ -706,11 +716,12 @@ async function advanceAnchor(
     (s) => String(s['snapshot-id']) === String(table.metadata['current-snapshot-id'])
   );
   if (!snapshot) return [];
-  const guard = fence(input);
+  const dbNow = adapterDbNow(ports.admin);
+  const guard = fence(input, ports.admin);
   const id = String(snapshot['snapshot-id']);
   const sequence = snapshot['sequence-number'] ?? 0;
   await ports.admin.execute(
-    `INSERT INTO admin_coordination_state(scope_id,namespace,state_key,epoch_or_version,correlation_id,updated_at) SELECT ?,'iceberg_watermark',?,?,?,${LOG_ICEBERG_DB_NOW} WHERE ${guard.sql}
+    `INSERT INTO admin_coordination_state(scope_id,namespace,state_key,epoch_or_version,correlation_id,updated_at) SELECT ?,'iceberg_watermark',?,?,?,${dbNow} WHERE ${guard.sql}
     ON CONFLICT(scope_id,namespace,state_key) DO UPDATE SET epoch_or_version=excluded.epoch_or_version,correlation_id=excluded.correlation_id,updated_at=excluded.updated_at WHERE admin_coordination_state.epoch_or_version<=excluded.epoch_or_version`,
     [input.config.tableUuid, input.config.tableUuid, sequence, id, ...guard.params]
   );
@@ -819,14 +830,15 @@ async function runPhysicalArchiveRemovalStep(
         throw new Error('log_iceberg_gc_discovery_snapshot_expired');
       if (input.retention?.metadata) {
         if (state.inventorySince === undefined) {
-          const clock = await ports.admin.queryOne<{ now: number }>(
-            `SELECT ${LOG_ICEBERG_DB_NOW} AS now`,
+          const clock = await ports.admin.queryOne<{ now: number | string }>(
+            `SELECT ${adapterDbNow(ports.admin)} AS now`,
             [],
             { consistencyClass: 'primary_required' }
           );
-          if (!clock || !Number.isSafeInteger(clock.now) || clock.now < 0)
+          const now = Number(clock?.now);
+          if (!clock || !Number.isSafeInteger(now) || now < 0)
             throw new Error('log_iceberg_gc_snapshot_inventory_invalid');
-          state.inventorySince = clock.now;
+          state.inventorySince = now;
         }
         const since = state.inventorySince;
         const page = await inventorySnapshotArtifactsPage({

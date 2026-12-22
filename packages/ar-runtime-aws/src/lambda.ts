@@ -15,6 +15,7 @@ import {
   createAwsAdminTaskStateDb,
   createAwsLambdaEntry,
 } from './admin/admin-task';
+import { parseAwsLogArchiveConfigFromEnv } from './logging/aws-log-archive';
 import {
   createReplicatedAwsSamlLambdaHandler,
   hasReplicationDiscoveryConfiguration,
@@ -34,9 +35,15 @@ function apiHandler() {
           async loadTenants() {
             if (hasReplicationDiscoveryConfiguration(process.env))
               throw new Error('aws_deployment_config_invalid');
+            const location = parseAwsFreshEnvironmentLocation(process.env);
+            const logArchive = parseAwsLogArchiveConfigFromEnv(process.env, {
+              accountId: location.bucketOwner,
+              region: location.region,
+            });
             const loaded = await loadAwsFreshEnvironmentDeployment({
-              location: parseAwsFreshEnvironmentLocation(process.env),
+              location,
               reader,
+              ...(logArchive ? { logArchive } : {}),
             });
             return {
               tenants: loaded.tenant ? [loaded.tenant] : [],
@@ -71,9 +78,16 @@ function adminTaskHandler() {
     async load() {
       if (hasReplicationDiscoveryConfiguration(process.env))
         throw new Error('aws_deployment_config_invalid');
+      const location = parseAwsFreshEnvironmentLocation(process.env);
+      const logArchive = parseAwsLogArchiveConfigFromEnv(process.env, {
+        accountId: location.bucketOwner,
+        region: location.region,
+      });
       const loaded = await loadAwsFreshEnvironmentDeployment({
-        location: parseAwsFreshEnvironmentLocation(process.env),
+        location,
         reader,
+        ...(logArchive ? { logArchive } : {}),
+        maintenanceTaskMode: true,
         loadEnvironment: (input) =>
           loadAwsFreshEnvironment(input, {
             createDatabase: createAwsAdminTaskDatabase,
@@ -91,6 +105,7 @@ function adminTaskHandler() {
         admin: loaded.platformAdmin.admin,
         state: loaded.transientState,
         ...(loaded.stateSweep ? { stateSweep: loaded.stateSweep } : {}),
+        ...(loaded.platformMaintenance ? { platformMaintenance: loaded.platformMaintenance } : {}),
         close: () => loaded.close(),
       };
     },

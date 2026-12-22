@@ -45,6 +45,7 @@ export interface ProduceNotificationDeliveryInput {
   requiredInstallationId?: string;
   accountId?: string;
   now?: number;
+  abortSignal?: AbortSignal;
 }
 
 export interface ProduceNotificationDeliveryResult {
@@ -125,6 +126,7 @@ export async function produceNotificationDelivery(
       idempotencyKey: input.idempotencyKey,
       expiresAt: input.expiresAt,
       accountId: input.accountId,
+      ...(input.abortSignal ? { abortSignal: input.abortSignal } : {}),
       payload: input.payload,
     });
     const delivery: ImmediateNotificationDeliveryResult =

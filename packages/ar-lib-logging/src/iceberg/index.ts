@@ -2,6 +2,7 @@ export * from './capabilities.js';
 export * from './schema.js';
 export * from './types.js';
 export * from './catalog.js';
+export * from './object-catalog.js';
 export * from './object-store.js';
 export * from './writer.js';
 export * from './reader.js';

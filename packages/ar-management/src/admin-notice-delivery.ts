@@ -14,6 +14,7 @@
 import type {
   AdminNotice,
   AdminNoticeDelivery,
+  AdminNoticePreferences,
   AdminNoticeSeverity,
   DatabaseAdapter,
   Env,
@@ -47,6 +48,26 @@ const ERROR_CODE = /^[a-z0-9_]{1,80}$/;
 interface DeliveryLog {
   info(message: string, meta?: Record<string, unknown>): void;
   warn(message: string, meta?: Record<string, unknown>): void;
+}
+
+interface NoticeDeliveryBudgetOptions {
+  deadlineMs?: number;
+  clock?: () => number;
+}
+
+class NoticeDeliveryDeadlineReached extends Error {
+  constructor() {
+    super('notice_delivery_deadline_reached');
+    this.name = 'NoticeDeliveryDeadlineReached';
+  }
+}
+
+function assertNoticeDeadline(options?: NoticeDeliveryBudgetOptions): void {
+  if (options?.deadlineMs === undefined) return;
+  const now = (options.clock ?? (() => Date.now()))();
+  if (now >= options.deadlineMs) {
+    throw new NoticeDeliveryDeadlineReached();
+  }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -114,10 +135,12 @@ const chunks = <T>(items: T[], size = ID_CHUNK): T[][] =>
 export async function adminViews(
   adapter: DatabaseAdapter,
   adminIds: string[],
-  now: number
+  now: number,
+  options?: NoticeDeliveryBudgetOptions
 ): Promise<Map<string, AdminView>> {
   const views = new Map<string, AdminView>();
   for (const ids of chunks([...new Set(adminIds)])) {
+    assertNoticeDeadline(options);
     const rows = await adapter.query<{
       admin_user_id: string;
       home: string;
@@ -141,6 +164,7 @@ export async function adminViews(
     const homes = [...new Set(rows.map((row) => row.home))];
     const roles = new Map<string, RoleRow>();
     for (const tenants of chunks(homes)) {
+      assertNoticeDeadline(options);
       for (const role of await adapter.query<RoleRow>(
         `SELECT id, permissions_json, inherits_from FROM admin_roles
           WHERE tenant_id IN (${tenants.map(() => '?').join(', ')})
@@ -236,8 +260,10 @@ export function viewSees(view: AdminView | undefined, notice: AdminNotice): bool
 async function globalAdminIds(
   adapter: DatabaseAdapter,
   now: number,
-  superAdminsOnly: boolean
+  superAdminsOnly: boolean,
+  options?: NoticeDeliveryBudgetOptions
 ): Promise<string[]> {
+  assertNoticeDeadline(options);
   const rows = await adapter.query<{ id: string }>(
     `SELECT DISTINCT au.id FROM admin_effective_role_assignments ra
        JOIN admin_roles r ON r.id = ra.admin_role_id
@@ -254,18 +280,20 @@ async function globalAdminIds(
   return rows.map((row) => row.id);
 }
 
-/** The admins who may be emailed a notice, before their preferences. */
-export async function emailAudience(
+/** Sorted candidate admin IDs for a notice before role/permission view filtering. */
+async function emailCandidateIds(
   adapter: DatabaseAdapter,
   notice: AdminNotice,
-  now: number
+  now: number,
+  options?: NoticeDeliveryBudgetOptions
 ): Promise<string[]> {
+  assertNoticeDeadline(options);
   let candidates: string[];
   if (notice.scope_type === 'admin_user') {
     candidates = notice.admin_user_id ? [notice.admin_user_id] : [];
   } else if (notice.scope_type === 'platform') {
     // Every global admin is a candidate; the view decides who holds platform authority.
-    candidates = await globalAdminIds(adapter, now, false);
+    candidates = await globalAdminIds(adapter, now, false, options);
   } else {
     const members = await adapter.query<{ id: string }>(
       `SELECT id FROM admin_users
@@ -274,10 +302,24 @@ export async function emailAudience(
       [notice.tenant_id, MAX_EMAIL_CANDIDATES]
     );
     candidates = [
-      ...new Set([...members.map((row) => row.id), ...(await globalAdminIds(adapter, now, false))]),
+      ...new Set([
+        ...members.map((row) => row.id),
+        ...(await globalAdminIds(adapter, now, false, options)),
+      ]),
     ];
   }
-  const views = await adminViews(adapter, candidates, now);
+  return [...new Set(candidates)].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+}
+
+/** The admins who may be emailed a notice, before their preferences. */
+export async function emailAudience(
+  adapter: DatabaseAdapter,
+  notice: AdminNotice,
+  now: number,
+  options?: NoticeDeliveryBudgetOptions
+): Promise<string[]> {
+  const candidates = await emailCandidateIds(adapter, notice, now, options);
+  const views = await adminViews(adapter, candidates, now, options);
   return candidates.filter((id) => viewSees(views.get(id), notice));
 }
 
@@ -321,8 +363,21 @@ export async function planNoticeDeliveries(
   adapter: DatabaseAdapter,
   now: number = Date.now(),
   log?: DeliveryLog,
-  callBudget: number = PLAN_CALL_BUDGET
+  callBudget: number = PLAN_CALL_BUDGET,
+  options?: NoticeDeliveryBudgetOptions
 ): Promise<{ planned: number; deliveries: number; failed: number }> {
+  const clock = options?.clock ?? (() => Date.now());
+  const deadlineMs = options?.deadlineMs;
+  if (deadlineMs !== undefined && clock() >= deadlineMs) {
+    return { planned: 0, deliveries: 0, failed: 0 };
+  }
+  const budgetOptions: NoticeDeliveryBudgetOptions = {
+    ...(deadlineMs !== undefined ? { deadlineMs } : {}),
+    clock,
+  };
+  const deadlineReached = () => deadlineMs !== undefined && clock() >= deadlineMs;
+  const checkDeadline = () => assertNoticeDeadline(budgetOptions);
+  const cursorRepository = new AdminNoticeDeliveryRepository(adapter);
   const metered = counting(adapter);
   adapter = metered.adapter;
   const deliveries = new AdminNoticeDeliveryRepository(adapter);
@@ -333,62 +388,170 @@ export async function planNoticeDeliveries(
   for (const { id } of await deliveries.listUnplanned(NOTICE_PLAN_PER_RUN)) {
     // What is left is planned next minute: a large audience must not use up this run's calls.
     if (metered.calls() >= callBudget) break;
+    if (deadlineReached()) break;
     // One notice that cannot be planned is left for the next run; the others go on.
     try {
+      checkDeadline();
       const notice = await notices.findById(id);
       if (!notice) continue;
+      const cursor = await cursorRepository.readPlanCursor(notice.id);
+      let hasSavedCursor = cursor !== null;
       const closed =
         notice.resolved_at !== null ||
         (notice.expires_at !== null && notice.expires_at <= now) ||
         notice.created_at < now - STALE_MS;
-      const targets: Array<{ channel: 'email' | 'slack'; target_id: string }> = [];
       if (!closed) {
-        const audience = await emailAudience(adapter, notice, now);
-        const preferences = await deliveries.preferencesOf(audience);
-        for (const adminId of audience) {
-          if (wantsEmail(preferences.get(adminId), notice.severity)) {
-            targets.push({ channel: 'email', target_id: adminId });
+        const nextAfterEmail =
+          notice.scope_type !== 'admin_user'
+            ? ({ stage: 'slack', afterId: '' } as const)
+            : ({ stage: 'done', afterId: '' } as const);
+        if (!cursor || cursor.stage === 'email') {
+          const allCandidates = await emailCandidateIds(adapter, notice, now, budgetOptions);
+          const pendingCandidates = cursor?.afterId
+            ? allCandidates.filter((adminId) => adminId > cursor.afterId)
+            : allCandidates;
+          const candidateSlices = chunks(pendingCandidates, ID_CHUNK);
+          if (candidateSlices.length === 0 && (hasSavedCursor || deadlineReached())) {
+            await cursorRepository.savePlanCursor(notice.id, nextAfterEmail, now);
+            hasSavedCursor = true;
+          }
+          for (let sliceIndex = 0; sliceIndex < candidateSlices.length; sliceIndex += 1) {
+            if (sliceIndex > 0 && metered.calls() >= callBudget) {
+              throw new NoticeDeliveryDeadlineReached();
+            }
+            checkDeadline();
+            const slice = candidateSlices[sliceIndex];
+            const sliceViews = await adminViews(adapter, slice, now, budgetOptions);
+            const eligible = slice.filter((adminId) => viewSees(sliceViews.get(adminId), notice));
+            const preferences =
+              eligible.length > 0
+                ? await deliveries.preferencesOf(eligible, checkDeadline)
+                : new Map<string, AdminNoticePreferences>();
+            const sliceTargets: Array<{ channel: 'email'; target_id: string }> = [];
+            for (const adminId of eligible) {
+              if (wantsEmail(preferences.get(adminId), notice.severity)) {
+                sliceTargets.push({ channel: 'email', target_id: adminId });
+              }
+            }
+            if (sliceTargets.length > 0) {
+              rows += await deliveries.insertPlannedTargets(
+                notice.id,
+                sliceTargets,
+                now,
+                checkDeadline
+              );
+            }
+            const moreEmailSlices = sliceIndex + 1 < candidateSlices.length;
+            const needsCheckpoint =
+              moreEmailSlices ||
+              hasSavedCursor ||
+              deadlineReached() ||
+              (candidateSlices.length > 1 && notice.scope_type !== 'admin_user');
+            if (needsCheckpoint) {
+              const lastAdminId = slice[slice.length - 1] ?? '';
+              await cursorRepository.savePlanCursor(
+                notice.id,
+                moreEmailSlices ? { stage: 'email', afterId: lastAdminId } : nextAfterEmail,
+                now
+              );
+              hasSavedCursor = true;
+            }
           }
         }
         // Slack channels are shared: a notice to one admin is not posted there.
-        if (notice.scope_type !== 'admin_user') {
-          const channels = await deliveries.channelsFor(
-            notice.scope_type === 'platform'
-              ? { scope: 'platform' }
-              : { scope: 'tenant', tenantId: notice.tenant_id ?? '' },
-            notice.severity
-          );
+        if (notice.scope_type !== 'admin_user' && cursor?.stage !== 'done') {
+          checkDeadline();
+          const channels = (
+            await deliveries.channelsFor(
+              notice.scope_type === 'platform'
+                ? { scope: 'platform' }
+                : { scope: 'tenant', tenantId: notice.tenant_id ?? '' },
+              notice.severity
+            )
+          ).sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+          const pendingChannels =
+            cursor?.stage === 'slack' && cursor.afterId
+              ? channels.filter((channel) => channel.id > cursor.afterId)
+              : channels;
           // A notice behind a permission (or about a client) goes only to channels whose
           // registering admin sees it: a channel is not a way around what the notice needs.
           const gated = notice.scope_type === 'client' || notice.required_permission !== null;
-          const owners = gated
-            ? await adminViews(
-                adapter,
-                channels.flatMap((channel) => (channel.created_by ? [channel.created_by] : [])),
-                now
-              )
-            : null;
-          for (const channel of channels) {
-            if (
-              owners &&
-              !(channel.created_by && viewSees(owners.get(channel.created_by), notice))
-            ) {
-              continue;
+          const channelSlices = chunks(pendingChannels, ID_CHUNK);
+          if (channelSlices.length === 0 && (hasSavedCursor || deadlineReached())) {
+            await cursorRepository.savePlanCursor(notice.id, { stage: 'done', afterId: '' }, now);
+            hasSavedCursor = true;
+          }
+          for (let sliceIndex = 0; sliceIndex < channelSlices.length; sliceIndex += 1) {
+            if (sliceIndex > 0 && metered.calls() >= callBudget) {
+              throw new NoticeDeliveryDeadlineReached();
             }
-            targets.push({ channel: 'slack', target_id: channel.id });
+            checkDeadline();
+            const channelSlice = channelSlices[sliceIndex];
+            const owners = gated
+              ? await adminViews(
+                  adapter,
+                  channelSlice.flatMap((channel) =>
+                    channel.created_by ? [channel.created_by] : []
+                  ),
+                  now,
+                  budgetOptions
+                )
+              : null;
+            const slackTargets: Array<{ channel: 'slack'; target_id: string }> = [];
+            for (const channel of channelSlice) {
+              if (
+                owners &&
+                !(channel.created_by && viewSees(owners.get(channel.created_by), notice))
+              ) {
+                continue;
+              }
+              slackTargets.push({ channel: 'slack', target_id: channel.id });
+            }
+            if (slackTargets.length > 0) {
+              rows += await deliveries.insertPlannedTargets(
+                notice.id,
+                slackTargets,
+                now,
+                checkDeadline
+              );
+            }
+            const moreChannelSlices = sliceIndex + 1 < channelSlices.length;
+            if (moreChannelSlices || hasSavedCursor || deadlineReached()) {
+              const lastChannelId = channelSlice[channelSlice.length - 1]?.id ?? '';
+              await cursorRepository.savePlanCursor(
+                notice.id,
+                moreChannelSlices
+                  ? { stage: 'slack', afterId: lastChannelId }
+                  : { stage: 'done', afterId: '' },
+                now
+              );
+              hasSavedCursor = true;
+            }
           }
         }
       }
-      if (await deliveries.plan(notice.id, targets, now)) {
+      if (await deliveries.markPlanned(notice.id, now, checkDeadline)) {
         planned += 1;
-        rows += targets.length;
+      }
+      if (hasSavedCursor) {
+        await cursorRepository.clearPlanCursor(notice.id);
       }
     } catch (error) {
+      if (error instanceof NoticeDeliveryDeadlineReached) {
+        break;
+      }
       failed += 1;
       log?.warn('Admin notice delivery planning failed', {
         noticeId: id,
         error: error instanceof Error ? error.message : String(error),
       });
+    }
+  }
+  if (deadlineMs === undefined || clock() < deadlineMs) {
+    try {
+      await cursorRepository.pruneStalePlanCursors(now - STALE_MS);
+    } catch {
+      // Best-effort stale cursor cleanup; must not fail notice planning.
     }
   }
   return { planned, deliveries: rows, failed };
@@ -452,17 +615,26 @@ async function sendEmail(
   adapter: DatabaseAdapter,
   notice: AdminNotice,
   delivery: AdminNoticeDelivery,
-  now: number
+  now: number,
+  options?: NoticeDeliveryBudgetOptions
 ): Promise<SendResult> {
+  const checkDeadline = () => assertNoticeDeadline(options);
+  checkDeadline();
   // Still in the audience, still wanting it: roles and choices may have changed since planning.
-  const view = (await adminViews(adapter, [delivery.target_id], now)).get(delivery.target_id);
+  const view = (await adminViews(adapter, [delivery.target_id], now, options)).get(
+    delivery.target_id
+  );
   if (!viewSees(view, notice)) return { status: 'skipped', error: 'recipient_not_eligible' };
   const choice = (
-    await new AdminNoticeDeliveryRepository(adapter).preferencesOf([delivery.target_id])
+    await new AdminNoticeDeliveryRepository(adapter).preferencesOf(
+      [delivery.target_id],
+      checkDeadline
+    )
   ).get(delivery.target_id);
   if (!wantsEmail(choice, notice.severity)) {
     return { status: 'skipped', error: 'recipient_opted_out' };
   }
+  checkDeadline();
   const admin = await adapter.queryOne<{ email: string }>(
     `SELECT email FROM admin_users WHERE id = ? AND is_active = 1 AND status = 'active'`,
     [delivery.target_id]
@@ -478,27 +650,48 @@ async function sendEmail(
     ...(link ? [`Open it in the admin console: ${link}`] : []),
   ];
   const key = `admin-notice:${delivery.id}`;
-  const result = await produceNotificationDelivery(env, {
-    owner:
-      notice.scope_type === 'platform'
-        ? { owner: 'platform' }
-        : { owner: 'tenant', tenantId: notice.tenant_id ?? '' },
-    intentId: key,
-    outboxId: `notification:${key}`,
-    notificationKind: 'admin.notice',
-    idempotencyKey: key,
-    expiresAt,
-    payload: {
-      channel: 'email',
-      to: admin.email,
-      from: env.EMAIL_FROM || 'noreply@authrim.dev',
-      subject: `[Authrim] ${SEVERITY_LABEL[notice.severity]}: ${notice.title}`.slice(0, 200),
-      body: `<!doctype html><html><body style="font-family:sans-serif;max-width:600px;margin:0 auto;padding:24px">${lines
-        .map((line) => `<p>${escapeHtml(line)}</p>`)
-        .join('')}</body></html>`,
-      metadata: { textBody: lines.join('\n\n') },
-    },
-  });
+  const clock = options?.clock ?? (() => Date.now());
+  const remainingEmailMs =
+    options?.deadlineMs !== undefined ? options.deadlineMs - clock() : undefined;
+  if (remainingEmailMs !== undefined && remainingEmailMs <= 0) {
+    throw new NoticeDeliveryDeadlineReached();
+  }
+  let result;
+  try {
+    result = await produceNotificationDelivery(env, {
+      owner:
+        notice.scope_type === 'platform'
+          ? { owner: 'platform' }
+          : { owner: 'tenant', tenantId: notice.tenant_id ?? '' },
+      intentId: key,
+      outboxId: `notification:${key}`,
+      notificationKind: 'admin.notice',
+      idempotencyKey: key,
+      expiresAt,
+      ...(remainingEmailMs !== undefined
+        ? { abortSignal: AbortSignal.timeout(Math.min(SLACK_TIMEOUT_MS, remainingEmailMs)) }
+        : {}),
+      payload: {
+        channel: 'email',
+        to: admin.email,
+        from: env.EMAIL_FROM || 'noreply@authrim.dev',
+        subject: `[Authrim] ${SEVERITY_LABEL[notice.severity]}: ${notice.title}`.slice(0, 200),
+        body: `<!doctype html><html><body style="font-family:sans-serif;max-width:600px;margin:0 auto;padding:24px">${lines
+          .map((line) => `<p>${escapeHtml(line)}</p>`)
+          .join('')}</body></html>`,
+        metadata: { textBody: lines.join('\n\n') },
+      },
+    });
+  } catch (error) {
+    if (
+      options?.deadlineMs !== undefined &&
+      error instanceof Error &&
+      (error.name === 'TimeoutError' || error.name === 'AbortError')
+    ) {
+      return { status: 'failed', error: 'email_delivery_timeout' };
+    }
+    throw error;
+  }
   // Handed to the outbox, which retries on its own; only a refusal is final here.
   return result.delivery === 'permanent_failure'
     ? { status: 'dead_letter', error: 'email_permanent_failure' }
@@ -511,8 +704,12 @@ async function sendSlack(
   notice: AdminNotice,
   delivery: AdminNoticeDelivery,
   fetcher: typeof fetch,
-  now: number
+  now: number,
+  options?: NoticeDeliveryBudgetOptions
 ): Promise<SendResult> {
+  const clock = options?.clock ?? (() => Date.now());
+  const checkDeadline = () => assertNoticeDeadline(options);
+  checkDeadline();
   const channel = await new AdminNoticeDeliveryRepository(adapter).findChannel(delivery.target_id);
   if (!channel || !channel.enabled) return { status: 'skipped', error: 'channel_unavailable' };
   // Its minimum may have been raised since the notice was planned.
@@ -522,10 +719,11 @@ async function sendSlack(
   // Behind a permission: the registering admin must still see it (planned before, or since lost).
   if (notice.scope_type === 'client' || notice.required_permission !== null) {
     const owner = channel.created_by
-      ? (await adminViews(adapter, [channel.created_by], now)).get(channel.created_by)
+      ? (await adminViews(adapter, [channel.created_by], now, options)).get(channel.created_by)
       : undefined;
     if (!viewSees(owner, notice)) return { status: 'skipped', error: 'channel_owner_not_eligible' };
   }
+  checkDeadline();
   if (!env.PII_ENCRYPTION_KEY) return { status: 'failed', error: 'encryption_key_unavailable' };
   const decrypted = await decryptValue(channel.webhook_url_encrypted, env.PII_ENCRYPTION_KEY);
   const url = decrypted.decrypted;
@@ -537,6 +735,13 @@ async function sendSlack(
     ...(notice.body ? [escapeSlack(notice.body)] : []),
     ...(link ? [`<${link}|Open in the admin console>`] : []),
   ].join('\n');
+  const timeoutMs =
+    options?.deadlineMs !== undefined
+      ? Math.min(SLACK_TIMEOUT_MS, options.deadlineMs - clock())
+      : SLACK_TIMEOUT_MS;
+  if (timeoutMs <= 0) {
+    throw new NoticeDeliveryDeadlineReached();
+  }
   let response: Response;
   try {
     response = await fetcher(url, {
@@ -544,10 +749,18 @@ async function sendSlack(
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ text }),
       redirect: 'manual',
-      signal: AbortSignal.timeout(SLACK_TIMEOUT_MS),
+      signal: AbortSignal.timeout(timeoutMs),
     });
   } catch (error) {
-    return { status: 'failed', error: error instanceof Error ? error.name : 'network_error' };
+    const errorName = error instanceof Error ? error.name : 'network_error';
+    if (
+      options?.deadlineMs !== undefined &&
+      timeoutMs < SLACK_TIMEOUT_MS &&
+      (errorName === 'TimeoutError' || errorName === 'AbortError')
+    ) {
+      return { status: 'failed', error: 'slack_delivery_timeout' };
+    }
+    return { status: 'failed', error: errorName };
   }
   if (response.ok) return { status: 'sent' };
   const error = `slack_http_${response.status}`;
@@ -563,24 +776,45 @@ export async function sendDueNoticeDeliveries(
   now: number = Date.now(),
   fetcher: typeof fetch = fetch,
   clock: () => number = () => now,
-  log?: DeliveryLog
+  log?: DeliveryLog,
+  deadlineMs?: number
 ): Promise<Record<string, number>> {
   const repository = new AdminNoticeDeliveryRepository(adapter);
   const notices = new AdminNoticeRepository(adapter);
   const token = crypto.randomUUID();
   const counts: Record<string, number> = {};
   let handled = 0;
+  const releaseFrom = async (claimed: AdminNoticeDelivery[], startIndex: number): Promise<void> => {
+    const remainingIds = claimed.slice(startIndex).map((item) => item.id);
+    if (remainingIds.length === 0) return;
+    await repository.releaseUnattempted(remainingIds, token, clock());
+  };
   // A few at a time, so a lease always outlasts the sends made under it.
   while (handled < NOTICE_SENDS_PER_RUN) {
-    const claimed = await repository.claimDue(clock(), CLAIM_SIZE, LEASE_MS, token);
+    if (deadlineMs !== undefined && clock() >= deadlineMs) break;
+    const batchLimit = Math.min(CLAIM_SIZE, NOTICE_SENDS_PER_RUN - handled);
+    const claimed = await repository.claimDue(clock(), batchLimit, LEASE_MS, token);
     if (claimed.length === 0) break;
-    for (const delivery of claimed) {
-      handled += 1;
+    for (let index = 0; index < claimed.length; index += 1) {
+      const delivery = claimed[index];
+      if (deadlineMs !== undefined && clock() >= deadlineMs) {
+        await releaseFrom(claimed, index);
+        return counts;
+      }
       // Lost to another run meanwhile (its lease ran out): that run sends it.
       if (!(await repository.renewLease(delivery.id, token, clock(), LEASE_MS))) continue;
+      if (deadlineMs !== undefined && clock() >= deadlineMs) {
+        await releaseFrom(claimed, index);
+        return counts;
+      }
       const at = clock();
       let result: SendResult;
       const notice = await notices.findById(delivery.notice_id);
+      if (deadlineMs !== undefined && clock() >= deadlineMs) {
+        await releaseFrom(claimed, index);
+        return counts;
+      }
+      handled += 1;
       if (
         !notice ||
         notice.resolved_at !== null ||
@@ -589,11 +823,20 @@ export async function sendDueNoticeDeliveries(
         result = { status: 'skipped', error: 'notice_closed' };
       } else {
         try {
+          const sendOptions: NoticeDeliveryBudgetOptions = {
+            ...(deadlineMs !== undefined ? { deadlineMs } : {}),
+            clock,
+          };
           result =
             delivery.channel === 'email'
-              ? await sendEmail(env, adapter, notice, delivery, at)
-              : await sendSlack(env, adapter, notice, delivery, fetcher, at);
+              ? await sendEmail(env, adapter, notice, delivery, at, sendOptions)
+              : await sendSlack(env, adapter, notice, delivery, fetcher, at, sendOptions);
         } catch (error) {
+          if (error instanceof NoticeDeliveryDeadlineReached) {
+            handled -= 1;
+            await releaseFrom(claimed, index);
+            return counts;
+          }
           const message = error instanceof Error ? error.message : 'send_failed';
           // An intent with this key exists but does not match: it is not sent again from here,
           // and the row says so instead of claiming it was sent.
@@ -602,12 +845,14 @@ export async function sendDueNoticeDeliveries(
             : { status: 'failed', error: message };
         }
       }
-      // An hourly e-mail quota that is used up is not the notice's fault: keep retrying (hourly)
-      // until the notice expires instead of dead-lettering an operator notice.
+      // An hourly e-mail quota that is used up or a caller deadline timeout is not the notice's
+      // fault: keep retrying until the notice expires instead of dead-lettering an operator notice.
       if (
         result.status === 'failed' &&
         delivery.attempts >= MAX_ATTEMPTS &&
-        result.error !== 'notification_quota_exceeded'
+        result.error !== 'notification_quota_exceeded' &&
+        result.error !== 'email_delivery_timeout' &&
+        result.error !== 'slack_delivery_timeout'
       ) {
         result = { status: 'dead_letter', error: result.error };
       }
@@ -637,20 +882,37 @@ export async function sendDueNoticeDeliveries(
 export async function processScheduledAdminNoticeDelivery(
   env: Env,
   log: DeliveryLog,
-  now: number = Date.now()
+  now: number = Date.now(),
+  options?: { deadlineMs?: number; clock?: () => number }
 ): Promise<void> {
+  const clock = options?.clock ?? Date.now;
+  const deadlineMs = options?.deadlineMs;
+  if (deadlineMs !== undefined && clock() >= deadlineMs) return;
   try {
     const adapter = requireDedicatedAdminDatabaseAdapter(env, 'admin-notice-delivery');
     let plan: Record<string, number> = {};
     try {
-      plan = await planNoticeDeliveries(adapter, now, log);
+      // Reserve half of an explicit caller time budget for `sendDueNoticeDeliveries` below so a
+      // large or slow planning pass can never starve already-queued due notice deliveries.
+      const planDeadlineMs =
+        deadlineMs !== undefined
+          ? clock() + Math.max(1, Math.floor((deadlineMs - clock()) / 2))
+          : undefined;
+      plan = await planNoticeDeliveries(adapter, now, log, PLAN_CALL_BUDGET, {
+        ...(planDeadlineMs !== undefined ? { deadlineMs: planDeadlineMs } : {}),
+        clock,
+      });
     } catch (error) {
       // Planning failing must not hold back what is already due.
       log.warn('Admin notice delivery planning failed', {
         error: error instanceof Error ? error.message : String(error),
       });
     }
-    const sent = await sendDueNoticeDeliveries(env, adapter, now, fetch, () => Date.now(), log);
+    if (deadlineMs !== undefined && clock() >= deadlineMs) {
+      if ((plan.planned ?? 0) > 0) log.info('Admin notice deliveries', { ...plan });
+      return;
+    }
+    const sent = await sendDueNoticeDeliveries(env, adapter, now, fetch, clock, log, deadlineMs);
     if ((plan.planned ?? 0) > 0 || Object.keys(sent).length > 0) {
       log.info('Admin notice deliveries', { ...plan, ...sent });
     }

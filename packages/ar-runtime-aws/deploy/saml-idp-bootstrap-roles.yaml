@@ -251,6 +251,17 @@ Resources:
               # prettier-ignore
               Resource: [!Sub 'arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:identity/*', !Sub 'arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:configuration-set/*']
             - !Ref 'AWS::NoValue'
+          - Sid: BoundLogArchiveReadOnly
+            Effect: Allow
+            Action: [s3:GetObject, s3:ListBucket]
+            # prettier-ignore
+            Resource: [!Sub 'arn:${AWS::Partition}:s3:::${FoundationStackName}-${AWS::AccountId}-${AWS::Region}-logs', !Sub 'arn:${AWS::Partition}:s3:::${FoundationStackName}-${AWS::AccountId}-${AWS::Region}-logs/*']
+          - Sid: BoundLogArchiveTaskWrite
+            Effect: Allow
+            Action: [s3:PutObject, s3:DeleteObject, s3:AbortMultipartUpload]
+            Resource: !Sub 'arn:${AWS::Partition}:s3:::${FoundationStackName}-${AWS::AccountId}-${AWS::Region}-logs/*'
+            # prettier-ignore
+            Condition: { ArnEquals: { lambda:SourceFunctionArn: !Sub 'arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${WorkloadStackName}-admin-task' } }
           - Sid: DenyFunctionCodeVpcManagement
             Effect: Deny
             # prettier-ignore
@@ -453,7 +464,7 @@ Resources:
               - Sid: ManageOnlyStackLogs
                 Effect: Allow
                 # prettier-ignore
-                Action: [logs:CreateLogGroup, logs:DeleteLogGroup, logs:PutRetentionPolicy, logs:DescribeLogStreams, logs:TagResource, logs:UntagResource, logs:ListTagsForResource]
+                Action: [logs:CreateLogGroup, logs:DeleteLogGroup, logs:PutRetentionPolicy, logs:PutMetricFilter, logs:DeleteMetricFilter, logs:DescribeMetricFilters, logs:DescribeLogStreams, logs:TagResource, logs:UntagResource, logs:ListTagsForResource]
                 Resource: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/authrim/aws-saml/${WorkloadStackName}/*'
               - Sid: DescribeAndDeliverLogs
                 Effect: Allow

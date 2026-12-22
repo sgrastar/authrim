@@ -19,10 +19,7 @@ Parameters:
     Type: String
     Default: restored_tenant
     AllowedValues: [restored_tenant, fresh_environment]
-    Description: >-
-      restored_tenant serves the restored issuer at IssuerHost. fresh_environment (nothing restored)
-      serves the environment's issuer host and, when it differs, the admin console host
-      (AdminHost); the function gets no issuer origin and takes its hosts from the manifest.
+    Description: restored_tenant serves IssuerHost; fresh_environment takes its hosts from the runtime manifest.
   DynamoDbGatewayPrefixListId:
     Type: String
     Default: ''
@@ -43,17 +40,12 @@ Parameters:
     Type: String
     Default: ''
     AllowedPattern: '^$|^([a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z][a-z0-9-]*[a-z0-9]$'
-    Description: >-
-      Fresh environment only: the admin console host when it differs from IssuerHost (it then gets
-      its own regional custom domain on this API for /api/admin/* and /health/ready); empty when the
-      console shares the issuer host.
+    Description: 'Fresh environment only: separate admin console host on this API; empty when shared with IssuerHost.'
   LoginHost:
     Type: String
     Default: ''
     AllowedPattern: '^$|^([a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z][a-z0-9-]*[a-z0-9]$'
-    Description: >-
-      Fresh environment only: a login host of its own (neither IssuerHost nor AdminHost). It then
-      gets its own regional custom domain on this API for the login UI's API paths; empty otherwise.
+    Description: 'Fresh environment only: separate login UI API host on this API; empty otherwise.'
   HttpApiId:
     Type: String
     MinLength: 1
@@ -193,12 +185,12 @@ Parameters:
     Type: String
     Default: ''
     AllowedPattern: '^$|^arn:(aws|aws-cn|aws-us-gov):kms:[a-z0-9-]+:[0-9]{12}:key/[A-Za-z0-9-]+$'
-    Description: Opt-in (empty = off) KMS key that wraps the data keys of the sealed signing-key state in the core database; the serving function may only decrypt under it. fresh_environment only, with KmsEndpointSecurityGroupId.
+    Description: Opt-in KMS key wrapping sealed signing-key state in Core (fresh_environment only, with KmsEndpointSecurityGroupId).
   KmsEndpointSecurityGroupId:
     Type: String
     Default: ''
     AllowedPattern: '^$|^sg-[0-9a-f]+$'
-    Description: KmsEndpointSecurityGroupId output of the foundation stack (its private KMS interface endpoint); required exactly when SigningKeyKmsKeyArn is set.
+    Description: Foundation private KMS interface endpoint security group; required when SigningKeyKmsKeyArn is set.
   AdminTaskEnabled:
     Type: String
     Default: 'false'
@@ -224,6 +216,11 @@ Parameters:
     Default: ''
     AllowedPattern: '^$|^sg-[0-9a-f]+$'
     Description: SesEndpointSecurityGroupId output of the foundation stack; required exactly when SesDeliveryEnabled is true.
+  LogArchiveBucketName:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$'
+    Description: Optional Foundation S3 Iceberg cold log archive bucket name (read-only on RuntimeRole, read/write on AdminTaskRole).
 
 Rules:
   SeparateAdminHostNeedsCertificate:
@@ -292,6 +289,11 @@ Rules:
     Assertions:
       - Assert: !Equals [!Ref SesEndpointSecurityGroupId, '']
         AssertDescription: The SES endpoint security group is used only when SesDeliveryEnabled is true.
+  LogArchiveOnlyForFreshEnvironment:
+    RuleCondition: !Not [!Equals [!Ref LogArchiveBucketName, '']]
+    Assertions:
+      - Assert: !Equals [!Ref DeploymentKind, fresh_environment]
+        AssertDescription: The S3 Iceberg cold log archive bucket runs in a new environment only.
   RequireAuthStateEndpoint:
     RuleCondition: !Not [!Equals [!Ref AuthStateTableArn, '']]
     Assertions:
@@ -324,6 +326,9 @@ Conditions:
   HasAdminTask: !Equals [!Ref AdminTaskEnabled, 'true']
   HasTenantWildcardDomain: !Equals [!Ref TenantWildcardEnabled, 'true']
   HasSesDelivery: !Equals [!Ref SesDeliveryEnabled, 'true']
+  HasLogArchiveBucket: !Not [!Equals [!Ref LogArchiveBucketName, '']]
+  HasAdminTaskRole: !And [!Condition HasAdminTask, !Condition HasLogArchiveBucket]
+  HasAdminTaskAlarm: !And [!Condition HasAdminTask, !Condition HasAlarmTopic]
 
 Resources:
   AuthStateRuntimeEgress:
@@ -561,6 +566,106 @@ Resources:
                   - ec2:UnassignPrivateIpAddresses
                 Resource: '*'
 
+  AdminTaskRole:
+    Type: AWS::IAM::Role
+    Condition: HasAdminTaskRole
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Dedicated scheduled background task role separating S3 Iceberg log archive write/delete rights from the serving RuntimeRole.
+        must:
+          - Keep the bootstrap-managed permissions boundary and the dedicated authrim-dr path.
+    Properties:
+      Path: /authrim-dr/workload/
+      RoleName: !Sub '${AWS::StackName}-admin-task'
+      PermissionsBoundary: !Ref RuntimePermissionsBoundaryArn
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: admin-task-baseline
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: WriteOnlyOwnFunctionLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${RuntimeLogGroup}:*'
+              - Sid: ReadOnlyPinnedRuntimeSecret
+                Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref RuntimeSecretArn
+              - Sid: ReadOnlyVersionedRestoreObjects
+                Effect: Allow
+                Action: s3:GetObjectVersion
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:s3:::${ManifestBucket}/${ManifestKey}'
+                  - !Sub 'arn:${AWS::Partition}:s3:::${ManifestBucket}/${BackupObjectPrefix}*'
+              - Sid: ManageLambdaVpcInterfaces
+                Effect: Allow
+                Action:
+                  - ec2:CreateNetworkInterface
+                  - ec2:DescribeNetworkInterfaces
+                  - ec2:DescribeSubnets
+                  - ec2:DeleteNetworkInterface
+                  - ec2:AssignPrivateIpAddresses
+                  - ec2:UnassignPrivateIpAddresses
+                Resource: '*'
+
+  RuntimeLogArchivePolicy:
+    Type: AWS::IAM::Policy
+    Condition: HasLogArchiveBucket
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Grants the serving function strictly read-only access to cold Iceberg Parquet/Avro/metadata objects in S3.
+        must:
+          - Never grant PutObject or DeleteObject on the serving role.
+    Properties:
+      PolicyName: runtime-log-archive-read-only
+      Roles:
+        - !Ref RuntimeRole
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action:
+              - s3:GetObject
+              - s3:ListBucket
+            Resource:
+              - !Sub 'arn:${AWS::Partition}:s3:::${LogArchiveBucketName}'
+              - !Sub 'arn:${AWS::Partition}:s3:::${LogArchiveBucketName}/*'
+
+  AdminTaskLogArchivePolicy:
+    Type: AWS::IAM::Policy
+    Condition: HasAdminTaskRole
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Grants only AdminTaskFunction S3 read/write/delete access to export Iceberg Parquet batches, commit snapshots and enforce TTL/erasure.
+        must:
+          - Scoped strictly to LogArchiveBucketName; boundary enforces lambda:SourceFunctionArn on writes.
+    Properties:
+      PolicyName: admin-task-log-archive-rw
+      Roles:
+        - !Ref AdminTaskRole
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action:
+              - s3:GetObject
+              - s3:PutObject
+              - s3:DeleteObject
+              - s3:AbortMultipartUpload
+              - s3:ListBucket
+            Resource:
+              - !Sub 'arn:${AWS::Partition}:s3:::${LogArchiveBucketName}'
+              - !Sub 'arn:${AWS::Partition}:s3:::${LogArchiveBucketName}/*'
+
   RuntimeSecretKmsPolicy:
     Type: AWS::IAM::Policy
     Condition: HasRuntimeSecretKmsKey
@@ -573,6 +678,7 @@ Resources:
       PolicyName: runtime-secret-decrypt
       Roles:
         - !Ref RuntimeRole
+        - !If [HasAdminTaskRole, !Ref AdminTaskRole, !Ref 'AWS::NoValue']
       PolicyDocument:
         Version: '2012-10-17'
         Statement:
@@ -596,6 +702,7 @@ Resources:
       PolicyName: runtime-snapshot-decrypt
       Roles:
         - !Ref RuntimeRole
+        - !If [HasAdminTaskRole, !Ref AdminTaskRole, !Ref 'AWS::NoValue']
       PolicyDocument:
         Version: '2012-10-17'
         Statement:
@@ -618,6 +725,7 @@ Resources:
       PolicyName: runtime-signing-key-decrypt
       Roles:
         - !Ref RuntimeRole
+        - !If [HasAdminTaskRole, !Ref AdminTaskRole, !Ref 'AWS::NoValue']
       PolicyDocument:
         Version: '2012-10-17'
         Statement:
@@ -642,6 +750,7 @@ Resources:
       PolicyName: runtime-ses-send-email
       Roles:
         - !Ref RuntimeRole
+        - !If [HasAdminTaskRole, !Ref AdminTaskRole, !Ref 'AWS::NoValue']
       PolicyDocument:
         Version: '2012-10-17'
         Statement:
@@ -691,6 +800,8 @@ Resources:
             !If [IsFreshEnvironment, !Ref 'AWS::NoValue', !Sub 'https://${IssuerHost}']
           AUTHRIM_AWS_DEPLOYMENT_KIND:
             !If [IsFreshEnvironment, fresh_environment, !Ref 'AWS::NoValue']
+          AUTHRIM_AWS_LOG_ARCHIVE_BUCKET:
+            !If [HasLogArchiveBucket, !Ref LogArchiveBucketName, !Ref 'AWS::NoValue']
           NODE_EXTRA_CA_CERTS: /var/task/certs/rds-ca.pem
       LoggingConfig:
         LogFormat: JSON
@@ -709,6 +820,7 @@ Resources:
       PolicyName: deny-function-code-vpc-apis
       Roles:
         - !Ref RuntimeRole
+        - !If [HasAdminTaskRole, !Ref AdminTaskRole, !Ref 'AWS::NoValue']
       PolicyDocument:
         Version: '2012-10-17'
         Statement:
@@ -741,7 +853,7 @@ Resources:
       Description: Authrim Admin API scheduled task
       Runtime: nodejs24.x
       Handler: lambda.handler
-      Role: !GetAtt RuntimeRole.Arn
+      Role: !If [HasAdminTaskRole, !GetAtt AdminTaskRole.Arn, !GetAtt RuntimeRole.Arn]
       Code:
         S3Bucket: !Ref ArtifactBucket
         S3Key: !Ref ArtifactKey
@@ -764,6 +876,8 @@ Resources:
           AUTHRIM_AWS_MANIFEST_SHA256: !Ref ManifestSha256
           AUTHRIM_AWS_BUCKET_OWNER: !Ref BucketOwnerAccountId
           AUTHRIM_AWS_DEPLOYMENT_KIND: fresh_environment
+          AUTHRIM_AWS_LOG_ARCHIVE_BUCKET:
+            !If [HasLogArchiveBucket, !Ref LogArchiveBucketName, !Ref 'AWS::NoValue']
           NODE_EXTRA_CA_CERTS: /var/task/certs/rds-ca.pem
       LoggingConfig:
         LogFormat: JSON
@@ -996,6 +1110,53 @@ Resources:
       ComparisonOperator: GreaterThanThreshold
       TreatMissingData: notBreaching
       AlarmActions: !If [HasAlarmTopic, [!Ref AlarmTopicArn], !Ref 'AWS::NoValue']
+
+  AdminTaskFailureMetricFilter:
+    Type: AWS::Logs::MetricFilter
+    Condition: HasAdminTaskAlarm
+    Properties:
+      LogGroupName: !Ref RuntimeLogGroup
+      FilterPattern: '{ $.event = "authrim.aws_admin_task" && $.level = "ERROR" }'
+      MetricTransformations:
+        - MetricNamespace: Authrim/AdminTask
+          MetricName: !Sub '${AWS::StackName}-StageErrors'
+          MetricValue: '1'
+
+  AdminTaskErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: HasAdminTaskAlarm
+    Properties:
+      AlarmDescription: Authrim Admin API scheduled background task invocation or stage errors in 15 minutes.
+      Metrics:
+        - Id: total
+          Expression: SUM([m1, m2])
+          Label: AdminTaskErrors
+          ReturnData: true
+        - Id: m1
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/Lambda
+              MetricName: Errors
+              Dimensions:
+                - Name: FunctionName
+                  Value: !Ref AdminTaskFunction
+            Period: 900
+            Stat: Sum
+        - Id: m2
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: Authrim/AdminTask
+              MetricName: !Sub '${AWS::StackName}-StageErrors'
+            Period: 900
+            Stat: Sum
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlarmTopicArn
 
   LambdaThrottleAlarm:
     Type: AWS::CloudWatch::Alarm

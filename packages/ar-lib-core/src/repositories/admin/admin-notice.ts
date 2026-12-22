@@ -404,10 +404,17 @@ export class AdminNoticeRepository {
    */
   async purgeHandledBefore(
     cutoff: number,
-    options: { batchSize?: number; maxBatches?: number } = {}
+    options: {
+      batchSize?: number;
+      maxBatches?: number;
+      deadlineMs?: number;
+      clock?: () => number;
+    } = {}
   ): Promise<number> {
     const batchSize = options.batchSize ?? 500;
     const maxBatches = options.maxBatches ?? 10;
+    const deadlineMs = options.deadlineMs;
+    const clock = options.clock ?? Date.now;
     // Each search walks its own partial index (migration 007) in a fixed order, so the two
     // statements of a batch select the same rows and open notices are never read.
     const searches = [
@@ -422,6 +429,7 @@ export class AdminNoticeRepository {
     // Each search has its own budget: a backlog of one kind never starves the other.
     for (const handled of searches) {
       for (let round = 0; round < maxBatches; round += 1) {
+        if (deadlineMs !== undefined && clock() >= deadlineMs) return deleted;
         // One batch, so deliveries and in-app dismissals never outlive or lose their notice halfway.
         const [, notices] = await this.adapter.batch([
           {
@@ -441,12 +449,33 @@ export class AdminNoticeRepository {
     return deleted;
   }
 
-  /** The deduplication keys of all open notices of one tenant and category (read in key order pages). */
-  async listOpenDeduplicationKeys(tenantId: string, category: string): Promise<string[]> {
+  /** The deduplication keys of open notices of one tenant and category (read in key order pages). */
+  async listOpenDeduplicationKeys(
+    tenantId: string,
+    category: string,
+    options?: { after?: string; maxPages?: number; deadlineMs?: number; clock?: () => number }
+  ): Promise<string[]> {
+    const res = await this.listOpenDeduplicationKeysCursor(tenantId, category, options);
+    return res.keys;
+  }
+
+  /** Keyset-paginated open deduplication keys with completion status and resume cursor. */
+  async listOpenDeduplicationKeysCursor(
+    tenantId: string,
+    category: string,
+    options?: { after?: string; maxPages?: number; deadlineMs?: number; clock?: () => number }
+  ): Promise<{ keys: string[]; complete: boolean; nextAfter: string }> {
     const pageSize = 500;
+    const maxPages =
+      options?.maxPages !== undefined ? Math.max(1, Math.floor(options.maxPages)) : Infinity;
+    const deadlineMs = options?.deadlineMs;
+    const clock = options?.clock ?? Date.now;
     const keys: string[] = [];
-    let after = '';
-    for (;;) {
+    let after = options?.after ?? '';
+    for (let page = 0; page < maxPages; page += 1) {
+      if (deadlineMs !== undefined && clock() >= deadlineMs) {
+        return { keys, complete: false, nextAfter: after };
+      }
       const rows = await this.adapter.query<{ deduplication_key: string }>(
         `SELECT deduplication_key FROM admin_notices
           WHERE tenant_id = ? AND category = ? AND resolved_at IS NULL
@@ -456,9 +485,10 @@ export class AdminNoticeRepository {
         [tenantId, category, after]
       );
       for (const row of rows) keys.push(row.deduplication_key);
-      if (rows.length < pageSize) return keys;
+      if (rows.length < pageSize) return { keys, complete: true, nextAfter: '' };
       after = rows[rows.length - 1].deduplication_key;
     }
+    return { keys, complete: false, nextAfter: after };
   }
 
   /** Resolve the open notice of a deduplication key, if any. */

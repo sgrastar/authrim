@@ -57,15 +57,32 @@
  */
 import {
   accountLifecycleAuditStore,
+  createLogger,
+  DeviceSecretRepository,
   ensureDatabaseAdapter,
+  EXPIRED_IDEMPOTENCY_KEYS_CONDITION,
+  expireFlowInteractions,
+  IDEMPOTENCY_RESERVATION_RETENTION_SECONDS,
+  isNativeSSOEnabled,
+  isTenantBackupMutationDeferred,
   isValidTenantIdentifier,
   pruneExpiredAccountWebhookSnapshots,
   accountWebhookSnapshotPruneCursorKey,
+  requireDedicatedAdminDatabaseAdapter,
+  runTenantBackupCoveredEffect,
   sweepAccountLifecycleIntents,
+  withTenantBackupBackgroundMutation,
+  withTenantBackupMutationCoverage,
   type AccountLifecycleAuditStore,
   type DatabaseAdapter,
   type Env,
+  type TenantBackupMutationCoverage,
 } from '@authrim/ar-lib-core';
+import { resolveLogIcebergConfig } from '@authrim/ar-lib-core/services/log-iceberg-config';
+import { runLogIcebergExport } from '@authrim/ar-lib-core/services/log-iceberg-export';
+import { processScheduledAdminNoticeDelivery } from './admin-notice-delivery';
+import { processScheduledAdminNoticeRetention } from './admin-notice-retention';
+import { processScheduledSamlCertificateNotices } from './admin-notice-saml-certificates';
 import { processNextTenantProvisioning } from './admin-tenants';
 import {
   ACCOUNT_DELETION_RECOVERY_CURSOR_KEY,
@@ -73,15 +90,20 @@ import {
 } from './account-deletion-recovery';
 import { accountStoreResolverFromEnv } from './account-store-resolver';
 import { createRoutingOutboxProcessor } from './directory-scheduled';
+import { sweepExpiredMappingSetSaveRecords } from './identity-mapping-set-facade';
+import { runLogIcebergScheduledMaintenance } from './log-iceberg-maintenance';
 import {
   DEFERRED_ACCOUNT_DIRECTORY,
   recoverPreparedPasskeyRoutes,
 } from './passkey-route-publication';
+import { runTrackedMaintenanceTask } from './r2-storage-maintenance';
 import { accountStoreHolding } from './rbac-account-stores';
 import {
   processRegistrationPendingCleanup,
   type RegistrationCleanupTarget,
 } from './registration-pending-cleanup';
+import { runRetentionMaintenance, type RetentionMaintenanceTarget } from './retention-maintenance';
+import { sweepExpiredBulkApplyRecords } from './routes/settings-v2/bulk-apply-idempotency';
 
 /** The one event the task function accepts (the schedule's input). */
 export const AWS_ADMIN_TASK_EVENT = Object.freeze({
@@ -162,6 +184,17 @@ export const AWS_ADMIN_TASK_BOUNDS_MS = Object.freeze({
    */
   stateSweepStart: 677_000,
   stateSweepPages: 691_000,
+  /**
+   * Platform maintenance: audit log drain, S3 Iceberg export + hot DB delete, cold TTL retention,
+   * snapshot GC, subject erasure, admin notice delivery/retention, and expired Admin/Core/PII/Control
+   * row sweeps. Runs after state-sweep in leftover time before the 840 s tick end, and rotates to a
+   * bounded 25 s first-chance slice at the start of the next tick whenever earlier backlogs prevent
+   * it from starting before `platformMaintenanceStart` — leaving `prune`'s 60 s first chance intact
+   * even when every PostgreSQL statement hits its 6.875 s statement timeout cap.
+   */
+  platformMaintenanceFirstChance: 25_000,
+  platformMaintenanceStart: 790_000,
+  platformMaintenanceItems: 825_000,
 } as const);
 
 /** The routing stage's rows per call (the Cloudflare routing job's row limit). */
@@ -185,8 +218,21 @@ export const AWS_ADMIN_TASK_PRUNE_TENANT_CURSOR_KEY =
 /** Multi-tenant abandoned registration clean-up tenant resume cursor. */
 export const AWS_ADMIN_TASK_REGISTRATION_CLEANUP_TENANT_CURSOR_KEY =
   'registration-cleanup:tenant-cursor';
+/** Multi-tenant platform maintenance active-tenant resume cursor. */
+export const AWS_ADMIN_TASK_PLATFORM_MAINTENANCE_TENANT_CURSOR_KEY =
+  'platform-maintenance:tenant-cursor';
+/** Sub-stage rotation cursor within platform-maintenance so 60 s priority windows reach every sub-stage. */
+export const AWS_ADMIN_TASK_PLATFORM_MAINTENANCE_SUBSTAGE_KEY =
+  'platform-maintenance:substage-rotation';
+/** Persisted flag promoting platform-maintenance to a bounded 60 s first-chance slice after starvation. */
+export const AWS_ADMIN_TASK_PLATFORM_MAINTENANCE_PRIORITY_KEY = 'platform-maintenance:priority-due';
 const PRUNE_TENANT_PAGE_LIMIT = 25;
 const PROVISIONING_FIRST_CHANCE_BUDGET_MS = 30_000;
+const ADMIN_SWEEP_BATCH_LIMIT = 200;
+const AWS_LOG_ICEBERG_EXTRA_EXPORT_MAX_BATCHES = 63;
+const AWS_LOG_ICEBERG_EXTRA_EXPORT_BUDGET_MS = 25_000;
+const CORE_SWEEP_BATCH_LIMIT = 500;
+const DAY_MS = 24 * 60 * 60 * 1000;
 
 export type AwsAdminTaskStage =
   | 'prune'
@@ -194,7 +240,28 @@ export type AwsAdminTaskStage =
   | 'credential-publication'
   | 'routing'
   | 'settlement'
-  | 'state-sweep';
+  | 'state-sweep'
+  | 'platform-maintenance';
+
+/** Optional runtime-supplied hooks for the AWS platform-maintenance stage. */
+export interface AwsAdminTaskPlatformMaintenanceHooks {
+  /** Dedicated `<family>_maintenance` environment for scheduled sweeps, isolated from writer roles. */
+  env?: Env;
+  /** Drains staged PostgreSQL runtime audit rows (`authrim_aws_audit_events`) into `log_iceberg_records`. */
+  drainAuditEvents?: (input: {
+    env: Env;
+    deadlineMs: number;
+    clock: () => number;
+  }) => Promise<{ drained: number; more: boolean }>;
+  /** Registers missing `log_iceberg_retention` scope rows in `admin_jobs` for deferred serving log writes. */
+  registerRetentionScopes?: (input: {
+    env: Env;
+    deadlineMs: number;
+    clock: () => number;
+  }) => Promise<{ registered: number; more: boolean }>;
+  /** Prunes completed or expired backup mutation permits from `control_backup_boundaries`. */
+  pruneControlPermits?: (nowMs: number) => Promise<number>;
+}
 
 /**
  * The expired sign-in state of the runtime's state database, one bounded page per call (AWS: the
@@ -281,6 +348,11 @@ export interface AwsAdminTaskStages {
   settlement?(input: { deadlineMs: number; clock: () => number }): Promise<AwsAdminTaskStageRun>;
   /** Absent where the tick has no state sweep: the stage is then not run. */
   'state-sweep'?(input: { deadlineMs: number; clock: () => number }): Promise<AwsAdminTaskStageRun>;
+  /** Absent unless platform maintenance hooks are configured: runs shared scheduled maintenance. */
+  'platform-maintenance'?(input: {
+    deadlineMs: number;
+    clock: () => number;
+  }): Promise<AwsAdminTaskStageRun>;
   /** The opaque position a stage starts from (its cursor), for the unit record. */
   position(stage: AwsAdminTaskStage): Promise<string>;
 }
@@ -306,6 +378,8 @@ export interface AwsAdminTaskTickInput {
   nowMs?: () => number;
   /** The state database's sweep (the runtime's stores); without it the state-sweep stage is skipped. */
   stateSweep?: AwsAdminTaskStateSweep;
+  /** Optional runtime hooks enabling shared platform maintenance and S3 Iceberg log offload. */
+  platformMaintenance?: AwsAdminTaskPlatformMaintenanceHooks;
   /** Test seam; the shared functions otherwise. */
   stages?: AwsAdminTaskStages;
 }
@@ -326,6 +400,7 @@ export interface AwsAdminTaskTickResult {
   routing: AwsAdminTaskStageResult;
   settlement: AwsAdminTaskStageResult;
   'state-sweep': AwsAdminTaskStageResult;
+  'platform-maintenance': AwsAdminTaskStageResult;
   /** Units found again where the previous tick had left them unfinished. */
   unfinished_repeats: number;
 }
@@ -458,6 +533,572 @@ export async function sweepExpiredStateUntil(input: {
   return finish(false);
 }
 
+/**
+ * Runs one bounded pass of the shared scheduled platform maintenance jobs on AWS:
+ *
+ * 1. Drains staged PostgreSQL runtime audit rows (`authrim_aws_audit_events`) into `log_iceberg_records`;
+ * 2. Registers deferred retention scopes and runs `runLogIcebergScheduledMaintenance` under
+ *    `runTrackedMaintenanceTask('audit_retention')` (S3 Iceberg export + hot PostgreSQL deletion
+ *    past `dbRetentionDays`, cold TTL retention, snapshot GC, subject erasure, or hot-only expiry);
+ * 3. Runs Admin database maintenance: replay idempotency sweeps, admin notice delivery (SES/Slack)
+ *    and retention, and bounded cleanup of expired `admin_sessions`, `admin_idempotency_records`,
+ *    `admin_setup_tokens`, and terminal `admin_invitations`;
+ * 4. Runs tenant-scoped Core & PII maintenance over one page of active tenants: expired flow
+ *    interactions, password reset tokens, idempotency keys, Native SSO device secrets, SAML
+ *    certificate expiry notices, deleted-user PII tombstones, and compliance report expiry;
+ * 5. Prunes completed or expired backup mutation permits from `control_backup_boundaries`.
+ *
+ * Every substep is isolated: a failure in one records its error code and lets the remaining
+ * substeps proceed.
+ */
+export async function runAwsScheduledPlatformMaintenance(input: {
+  env: Env;
+  tenantId: string;
+  state: AwsAdminTaskStateStore;
+  log: AwsAdminTaskLogger;
+  deadlineMs: number;
+  clock: () => number;
+  hooks?: AwsAdminTaskPlatformMaintenanceHooks;
+}): Promise<AwsAdminTaskStageRun> {
+  const { env, tenantId, state, log, deadlineMs, clock, hooks } = input;
+  let units = 0;
+  let failed = 0;
+  let more = false;
+  let firstError: string | undefined;
+  const coveredEnv = withTenantBackupBackgroundMutation(env);
+  const recordFailure = (fallbackCode: string, error?: unknown) => {
+    if (isTenantBackupMutationDeferred(error)) {
+      more = true;
+      return;
+    }
+    failed += 1;
+    const code =
+      error instanceof Error && SAFE_ERROR.test(error.message) ? error.message : fallbackCode;
+    firstError ??= code;
+  };
+  const runCovered = async <T>(
+    scope: TenantBackupMutationCoverage,
+    fallbackCode: string,
+    fn: (scopedEnv: Env) => Promise<T>
+  ): Promise<{ ok: true; value: T } | { ok: false; deferred: boolean }> => {
+    try {
+      const value = await runTenantBackupCoveredEffect(coveredEnv, scope, () =>
+        fn(withTenantBackupMutationCoverage(coveredEnv, scope))
+      );
+      return { ok: true, value };
+    } catch (error) {
+      if (isTenantBackupMutationDeferred(error)) {
+        more = true;
+        return { ok: false, deferred: true };
+      }
+      recordFailure(fallbackCode, error);
+      return { ok: false, deferred: false };
+    }
+  };
+  const finish = (): AwsAdminTaskStageRun => ({
+    units,
+    failed,
+    more,
+    ...(firstError !== undefined ? { error: firstError } : {}),
+  });
+
+  const entryClockMs = clock();
+  if (entryClockMs >= deadlineMs) {
+    more = true;
+    return finish();
+  }
+  // Reserve one PostgreSQL statement-timeout margin (7 s > 6.875 s cap) on production slices (>= 20 s)
+  // so no statement initiated near the end of a priority slice can overrun `deadlineMs`.
+  const statementHeadroomMs = deadlineMs - entryClockMs >= 20_000 ? 7_000 : 0;
+  const effectiveDeadlineMs = deadlineMs - statementHeadroomMs;
+
+  // 1. Drain staged runtime audit rows into the shared log store (`core.event_log`).
+  const runAuditDrainSubstage = async (): Promise<void> => {
+    const drainHook = hooks?.drainAuditEvents;
+    if (!drainHook || clock() >= effectiveDeadlineMs) return;
+    const drained = await runCovered(
+      { environment: true },
+      'audit_staging_drain_failed',
+      (scoped) =>
+        drainHook({
+          env: scoped,
+          deadlineMs: Math.min(effectiveDeadlineMs, clock() + 30_000),
+          clock,
+        })
+    );
+    if (drained.ok) {
+      units += drained.value.drained;
+      more ||= drained.value.more;
+    }
+  };
+
+  // 2. Log Iceberg S3 export, hot DB retention deletion, cold TTL retention, snapshot GC & erasure.
+  const runLogIcebergSubstage = async (): Promise<void> => {
+    const registerScopesHook = hooks?.registerRetentionScopes;
+    if (registerScopesHook && clock() < effectiveDeadlineMs) {
+      const registered = await runCovered(
+        { environment: true },
+        'log_iceberg_scope_registration_failed',
+        (scoped) =>
+          registerScopesHook({
+            env: scoped,
+            deadlineMs: Math.min(effectiveDeadlineMs, clock() + 5_000),
+            clock,
+          })
+      );
+      if (registered.ok) {
+        units += registered.value.registered;
+        more ||= registered.value.more;
+      }
+    }
+    if (
+      coveredEnv.DB_ADMIN &&
+      coveredEnv.AUTHRIM_CONFIG &&
+      coveredEnv.LOG_ARCHIVE_WRITER &&
+      clock() < effectiveDeadlineMs
+    ) {
+      try {
+        const auditRetentionOutcome = await runTrackedMaintenanceTask(
+          coveredEnv,
+          'audit_retention',
+          async () => {
+            const reserveMs = effectiveDeadlineMs - clock() > 10_000 ? 5_000 : 0;
+            const logMaintenanceBudgetCapMs = effectiveDeadlineMs - reserveMs;
+            const logMaintenanceDeadlineMs = Math.min(logMaintenanceBudgetCapMs, clock() + 35_000);
+            const maintenance = await runLogIcebergScheduledMaintenance(
+              { cron: '* * * * *', scheduledTime: Math.floor(clock() / 60_000) * 60_000 },
+              coveredEnv,
+              { deadlineMs: logMaintenanceDeadlineMs, clock }
+            );
+            if (maintenance.ran) units += 1;
+            if (clock() >= logMaintenanceDeadlineMs) {
+              more = true;
+            }
+            let extraExportBatches = 0;
+            let extraExportMoved = 0;
+            const icebergConfig = resolveLogIcebergConfig(coveredEnv);
+            if (
+              maintenance.ran &&
+              maintenance.mode === 'scheduled' &&
+              !icebergConfig.hotOnly &&
+              !icebergConfig.localStagingOnly
+            ) {
+              // EventBridge Scheduler ticks every 15 minutes (`rate(15 minutes)`), whereas Cloudflare
+              // cron runs every minute. Drain additional ready 100-row batches within a bounded time
+              // budget (up to 64 total batches = 6,400 rows per tick) while leaving headroom for the
+              // remaining Admin/Core/PII/Control sweeps.
+              const burstDeadlineMs = Math.min(
+                logMaintenanceBudgetCapMs,
+                clock() + AWS_LOG_ICEBERG_EXTRA_EXPORT_BUDGET_MS
+              );
+              while (
+                extraExportBatches < AWS_LOG_ICEBERG_EXTRA_EXPORT_MAX_BATCHES &&
+                clock() < burstDeadlineMs
+              ) {
+                try {
+                  const batch = await runLogIcebergExport(coveredEnv, {
+                    deadlineMs: burstDeadlineMs,
+                    clock,
+                  });
+                  if (!batch.leased || batch.moved <= 0) break;
+                  extraExportBatches += 1;
+                  extraExportMoved += batch.moved;
+                  units += 1;
+                } catch (exportError) {
+                  if (isTenantBackupMutationDeferred(exportError)) {
+                    more = true;
+                    break;
+                  }
+                  throw exportError;
+                }
+              }
+              if (
+                extraExportBatches >= AWS_LOG_ICEBERG_EXTRA_EXPORT_MAX_BATCHES ||
+                (extraExportMoved > 0 && clock() >= burstDeadlineMs)
+              ) {
+                more = true;
+              }
+            }
+            return {
+              ...maintenance,
+              ...(extraExportBatches > 0 ? { extraExportBatches, extraExportMoved } : {}),
+            };
+          },
+          log
+        );
+        if (auditRetentionOutcome.status === 'failed') {
+          recordFailure(auditRetentionOutcome.errorCode ?? 'log_iceberg_maintenance_failed');
+        }
+      } catch (error) {
+        recordFailure('log_iceberg_maintenance_failed', error);
+      }
+    }
+  };
+
+  // 3. Admin database maintenance sweeps and notice delivery/retention.
+  const runAdminSweepsSubstage = async (): Promise<void> => {
+    if (!coveredEnv.DB_ADMIN || clock() >= effectiveDeadlineMs) return;
+    await runCovered({ environment: true }, 'admin_table_sweep_failed', async (scoped) => {
+      if (clock() < effectiveDeadlineMs) {
+        try {
+          units += await sweepExpiredBulkApplyRecords(scoped, { now: clock() });
+        } catch (error) {
+          recordFailure('bulk_apply_replay_sweep_failed', error);
+        }
+      }
+      if (clock() < effectiveDeadlineMs) {
+        try {
+          units += await sweepExpiredMappingSetSaveRecords(scoped, { now: clock() });
+        } catch (error) {
+          recordFailure('mapping_set_replay_sweep_failed', error);
+        }
+      }
+      if (clock() < effectiveDeadlineMs) {
+        try {
+          await processScheduledAdminNoticeDelivery(scoped, log, clock(), {
+            deadlineMs: Math.min(effectiveDeadlineMs, clock() + 15_000),
+            clock,
+          });
+        } catch (error) {
+          recordFailure('admin_notice_delivery_failed', error);
+        }
+      }
+      if (clock() < effectiveDeadlineMs) {
+        try {
+          const purged = await processScheduledAdminNoticeRetention(scoped, log, clock(), {
+            deadlineMs: effectiveDeadlineMs,
+            clock,
+          });
+          units += purged?.deleted ?? 0;
+        } catch (error) {
+          recordFailure('admin_notice_retention_failed', error);
+        }
+      }
+      if (clock() >= effectiveDeadlineMs) {
+        more = true;
+        return;
+      }
+      const adminDb = requireDedicatedAdminDatabaseAdapter(scoped, 'aws-admin-maintenance');
+      const sessions = await adminDb.execute(
+        `DELETE FROM admin_sessions
+          WHERE id IN (
+            SELECT id FROM admin_sessions WHERE expires_at <= ? LIMIT ?
+          )`,
+        [clock(), ADMIN_SWEEP_BATCH_LIMIT]
+      );
+      units += sessions.rowsAffected ?? 0;
+      if ((sessions.rowsAffected ?? 0) >= ADMIN_SWEEP_BATCH_LIMIT) more = true;
+
+      if (clock() >= effectiveDeadlineMs) {
+        more = true;
+        return;
+      }
+      const replays = await adminDb.execute(
+        `DELETE FROM admin_idempotency_records
+          WHERE id IN (
+            SELECT id FROM admin_idempotency_records WHERE expires_at <= ? LIMIT ?
+          )`,
+        [clock(), ADMIN_SWEEP_BATCH_LIMIT]
+      );
+      units += replays.rowsAffected ?? 0;
+      if ((replays.rowsAffected ?? 0) >= ADMIN_SWEEP_BATCH_LIMIT) more = true;
+
+      if (clock() >= effectiveDeadlineMs) {
+        more = true;
+        return;
+      }
+      const setupTokens = await adminDb.execute(
+        `DELETE FROM admin_setup_tokens
+          WHERE id IN (
+            SELECT id FROM admin_setup_tokens
+             WHERE status <> 'used' AND expires_at < ?
+             LIMIT ?
+          )`,
+        [clock() - 7 * DAY_MS, ADMIN_SWEEP_BATCH_LIMIT]
+      );
+      units += setupTokens.rowsAffected ?? 0;
+
+      if (clock() >= effectiveDeadlineMs) {
+        more = true;
+        return;
+      }
+      // Keep expired `pending` invitations untouched for 30 days so `POST /api/admin/admin-invitations/:id/resend`
+      // (`WHERE status = 'pending'`) can revive them identically to Cloudflare; purge abandoned
+      // unaccepted (`pending` / `expired` / `revoked`) rows only after 30 days past `expires_at`.
+      const purgedInvites = await adminDb.execute(
+        `DELETE FROM admin_invitations
+          WHERE id IN (
+            SELECT id FROM admin_invitations
+             WHERE status IN ('pending', 'expired', 'revoked') AND expires_at < ?
+             LIMIT ?
+          )`,
+        [clock() - 30 * DAY_MS, ADMIN_SWEEP_BATCH_LIMIT]
+      );
+      units += purgedInvites.rowsAffected ?? 0;
+    });
+  };
+
+  // 4. Tenant-scoped Core & PII maintenance over one bounded page of active tenants.
+  const runTenantCorePiiSubstage = async (): Promise<void> => {
+    if (!coveredEnv.DB || clock() >= effectiveDeadlineMs) return;
+    try {
+      const multiTenant = Boolean(coveredEnv.BASE_DOMAIN?.trim());
+      const coreRoot = ensureDatabaseAdapter(coveredEnv.DB, 'aws-platform-maintenance-core');
+      const resumeFrom = multiTenant
+        ? ((await state.get(AWS_ADMIN_TASK_PLATFORM_MAINTENANCE_TENANT_CURSOR_KEY)) ?? '')
+        : '';
+      let tenantIds: string[];
+      if (!multiTenant) {
+        tenantIds = [tenantId];
+      } else {
+        const exclusive = resumeFrom.startsWith('>');
+        const bound = exclusive ? resumeFrom.slice(1) : resumeFrom;
+        const rows = await coreRoot.query<{ id: string }>(
+          `SELECT id FROM tenants
+            WHERE lifecycle_state = 'active' AND ${exclusive ? 'id > ?' : 'id >= ?'}
+            ORDER BY id ASC
+            LIMIT ${PRUNE_TENANT_PAGE_LIMIT}`,
+          [bound]
+        );
+        tenantIds = rows.map((row) => row.id).filter((id) => isValidTenantIdentifier(id));
+      }
+
+      if (multiTenant && tenantIds.length === 0 && resumeFrom !== '') {
+        await state.put(AWS_ADMIN_TASK_PLATFORM_MAINTENANCE_TENANT_CURSOR_KEY, '');
+        more = true;
+      } else if (tenantIds.length > 0) {
+        const resolver = accountStoreResolverFromEnv(coveredEnv);
+        const coreLogger = createLogger().module('AWS-PLATFORM-MAINTENANCE');
+        let visitedTenants = 0;
+        const nativeSso =
+          clock() < effectiveDeadlineMs
+            ? await isNativeSSOEnabled(coveredEnv).catch(() => false)
+            : false;
+        for (const activeTenantId of tenantIds) {
+          if (clock() >= effectiveDeadlineMs) break;
+          let adapters: Array<{ adapter: DatabaseAdapter; bindingRef: string }> = [
+            { adapter: coreRoot, bindingRef: 'DB' },
+          ];
+          if (coveredEnv.ACCOUNT_STORES) {
+            const resolved = await resolver
+              .activeSources(activeTenantId, 'tenant_core/users')
+              .catch(() => []);
+            if (resolved.length > 0) {
+              adapters = resolved.map((source) => ({
+                adapter: ensureDatabaseAdapter(
+                  source.store,
+                  `aws-platform-maintenance:${source.bindingRef}`
+                ),
+                bindingRef: source.bindingRef,
+              }));
+            }
+          }
+          if (clock() >= effectiveDeadlineMs) break;
+          const target: RetentionMaintenanceTarget = { tenantId: activeTenantId, adapters };
+          const tenantRun = await runCovered(
+            { tenantId: activeTenantId },
+            'tenant_core_sweep_failed',
+            async (scoped) => {
+              for (const { adapter } of adapters) {
+                if (clock() >= effectiveDeadlineMs) {
+                  return { completedTenant: false };
+                }
+                try {
+                  units += await expireFlowInteractions(
+                    adapter,
+                    activeTenantId,
+                    Math.floor(clock() / 1000)
+                  );
+                } catch (error) {
+                  recordFailure('flow_interaction_cleanup_failed', error);
+                }
+                if (clock() >= effectiveDeadlineMs) {
+                  return { completedTenant: false };
+                }
+                try {
+                  const resetTokens = await adapter.execute(
+                    `DELETE FROM password_reset_tokens
+                      WHERE id IN (
+                        SELECT id FROM password_reset_tokens
+                         WHERE tenant_id = ? AND (expires_at < ? OR used = 1)
+                         LIMIT ?
+                      )`,
+                    [activeTenantId, Math.floor(clock() / 1000), CORE_SWEEP_BATCH_LIMIT]
+                  );
+                  units += resetTokens.rowsAffected ?? 0;
+                  if ((resetTokens.rowsAffected ?? 0) >= CORE_SWEEP_BATCH_LIMIT) more = true;
+                } catch (error) {
+                  recordFailure('password_reset_token_cleanup_failed', error);
+                }
+                if (clock() >= effectiveDeadlineMs) {
+                  return { completedTenant: false };
+                }
+                try {
+                  const nowSec = Math.floor(clock() / 1000);
+                  const idempotency = await adapter.execute(
+                    `DELETE FROM idempotency_records
+                      WHERE id IN (
+                        SELECT id FROM idempotency_records
+                         WHERE tenant_id = ? AND ${EXPIRED_IDEMPOTENCY_KEYS_CONDITION}
+                         LIMIT ?
+                      )`,
+                    [
+                      activeTenantId,
+                      nowSec,
+                      nowSec - IDEMPOTENCY_RESERVATION_RETENTION_SECONDS,
+                      CORE_SWEEP_BATCH_LIMIT,
+                    ]
+                  );
+                  units += idempotency.rowsAffected ?? 0;
+                  if ((idempotency.rowsAffected ?? 0) >= CORE_SWEEP_BATCH_LIMIT) more = true;
+                } catch (error) {
+                  recordFailure('core_idempotency_cleanup_failed', error);
+                }
+                if (nativeSso) {
+                  if (clock() >= effectiveDeadlineMs) {
+                    return { completedTenant: false };
+                  }
+                  try {
+                    units += await new DeviceSecretRepository(
+                      adapter,
+                      activeTenantId
+                    ).cleanupExpired();
+                  } catch (error) {
+                    recordFailure('device_secret_cleanup_failed', error);
+                  }
+                }
+              }
+
+              // Do not advance visitedTenants past activeTenantId until retention & SAML
+              // certificate checks for activeTenantId have also run under this tenant permit.
+              if (clock() >= effectiveDeadlineMs) {
+                return { completedTenant: false };
+              }
+              if (scoped.DB_ADMIN && scoped.AUTHRIM_CONFIG) {
+                try {
+                  const retentionOutcome = await runRetentionMaintenance(
+                    scoped,
+                    [target],
+                    coreLogger,
+                    { deadlineMs: effectiveDeadlineMs, clock }
+                  );
+                  if (retentionOutcome.failed > 0) {
+                    recordFailure(
+                      retentionOutcome.firstErrorCode ?? 'retention_maintenance_failed'
+                    );
+                  }
+                } catch (error) {
+                  recordFailure('retention_maintenance_failed', error);
+                }
+              }
+              if (clock() >= effectiveDeadlineMs) {
+                return { completedTenant: false };
+              }
+              if (scoped.DB_ADMIN) {
+                try {
+                  await processScheduledSamlCertificateNotices(
+                    scoped,
+                    [target],
+                    coreLogger,
+                    clock(),
+                    { deadlineMs: effectiveDeadlineMs, clock }
+                  );
+                } catch (error) {
+                  recordFailure('saml_certificate_notice_failed', error);
+                }
+              }
+              return { completedTenant: clock() < effectiveDeadlineMs };
+            }
+          );
+
+          if (tenantRun.ok && !tenantRun.value.completedTenant) {
+            break;
+          }
+          visitedTenants += 1;
+        }
+
+        if (multiTenant) {
+          if (visitedTenants < tenantIds.length) {
+            const nextTenant = tenantIds[visitedTenants];
+            if (nextTenant) {
+              await state.put(AWS_ADMIN_TASK_PLATFORM_MAINTENANCE_TENANT_CURSOR_KEY, nextTenant);
+            }
+            more = true;
+          } else if (tenantIds.length >= PRUNE_TENANT_PAGE_LIMIT) {
+            const last = tenantIds[tenantIds.length - 1];
+            await state.put(AWS_ADMIN_TASK_PLATFORM_MAINTENANCE_TENANT_CURSOR_KEY, `>${last}`);
+            more = true;
+          } else if (resumeFrom !== '') {
+            await state.put(AWS_ADMIN_TASK_PLATFORM_MAINTENANCE_TENANT_CURSOR_KEY, '');
+          }
+        } else if (visitedTenants < tenantIds.length) {
+          more = true;
+        }
+      }
+    } catch (error) {
+      recordFailure('tenant_maintenance_failed', error);
+    }
+  };
+
+  // 5. Control backup mutation permit cleanup.
+  const runControlPermitsSubstage = async (): Promise<void> => {
+    if (!hooks?.pruneControlPermits || clock() >= effectiveDeadlineMs) return;
+    try {
+      units += await hooks.pruneControlPermits(clock());
+    } catch (error) {
+      recordFailure('control_permit_cleanup_failed', error);
+    }
+  };
+
+  const substages: ReadonlyArray<() => Promise<void>> = [
+    runAuditDrainSubstage,
+    runLogIcebergSubstage,
+    runAdminSweepsSubstage,
+    runTenantCorePiiSubstage,
+    runControlPermitsSubstage,
+  ];
+  const rawSubstage =
+    (await state.get(AWS_ADMIN_TASK_PLATFORM_MAINTENANCE_SUBSTAGE_KEY).catch(() => null)) ?? '';
+  const parsedSubstage = Number.parseInt(rawSubstage, 10);
+  const startSubstage =
+    Number.isInteger(parsedSubstage) && parsedSubstage >= 0 ? parsedSubstage % substages.length : 0;
+  let completedBeforeDeadline = 0;
+  let cutByDeadline = false;
+
+  try {
+    for (let offset = 0; offset < substages.length; offset += 1) {
+      if (clock() >= effectiveDeadlineMs) {
+        more = true;
+        cutByDeadline = true;
+        break;
+      }
+      const runSubstage = substages[(startSubstage + offset) % substages.length];
+      if (runSubstage) {
+        await runSubstage();
+      }
+      if (clock() >= effectiveDeadlineMs) {
+        more = true;
+        cutByDeadline = true;
+        break;
+      }
+      completedBeforeDeadline += 1;
+    }
+  } finally {
+    const nextSubstageValue = cutByDeadline
+      ? String((startSubstage + Math.max(1, completedBeforeDeadline)) % substages.length)
+      : '';
+    if (nextSubstageValue !== rawSubstage) {
+      await state
+        .put(AWS_ADMIN_TASK_PLATFORM_MAINTENANCE_SUBSTAGE_KEY, nextSubstageValue)
+        .catch(() => {
+          log.warn('admin_task_platform_substage_cursor_not_saved', {});
+        });
+    }
+  }
+
+  return finish();
+}
+
 /** The production stages over the admin Env (spec 7.3). */
 export function createAwsAdminTaskStages(input: {
   env: Env;
@@ -465,8 +1106,9 @@ export function createAwsAdminTaskStages(input: {
   state: AwsAdminTaskStateStore;
   log: AwsAdminTaskLogger;
   stateSweep?: AwsAdminTaskStateSweep;
+  platformMaintenance?: AwsAdminTaskPlatformMaintenanceHooks;
 }): AwsAdminTaskUserStages {
-  const { env, tenantId, state, log, stateSweep } = input;
+  const { env, tenantId, state, log, stateSweep, platformMaintenance } = input;
   // No in-process directory: removals are left to the routing stage (it runs after recovery).
   const taskEnv = { ...env, ACCOUNT_DIRECTORY: undefined } as Env;
   const multiTenant = Boolean(taskEnv.BASE_DOMAIN?.trim());
@@ -725,7 +1367,34 @@ export function createAwsAdminTaskStages(input: {
           },
         }
       : {}),
+    ...(platformMaintenance
+      ? {
+          async 'platform-maintenance'({
+            deadlineMs,
+            clock,
+          }: {
+            deadlineMs: number;
+            clock: () => number;
+          }) {
+            return runAwsScheduledPlatformMaintenance({
+              env: platformMaintenance.env ?? taskEnv,
+              tenantId,
+              state,
+              log,
+              deadlineMs,
+              clock,
+              hooks: platformMaintenance,
+            });
+          },
+        }
+      : {}),
     async position(stage) {
+      if (stage === 'platform-maintenance') {
+        const substage = (await state.get(AWS_ADMIN_TASK_PLATFORM_MAINTENANCE_SUBSTAGE_KEY)) ?? '';
+        const tenant =
+          (await state.get(AWS_ADMIN_TASK_PLATFORM_MAINTENANCE_TENANT_CURSOR_KEY)) ?? '';
+        return substage ? `${substage}\u0000${tenant}` : tenant;
+      }
       if (stage === 'recovery') {
         const deletionCursor = (await state.get(ACCOUNT_DELETION_RECOVERY_CURSOR_KEY)) ?? '';
         const cleanupTenantCursor =
@@ -802,6 +1471,7 @@ export async function runAwsAdminTaskTick(
         state: input.state,
         log: input.log,
         ...(input.stateSweep ? { stateSweep: input.stateSweep } : {}),
+        ...(input.platformMaintenance ? { platformMaintenance: input.platformMaintenance } : {}),
       })
   );
   if (canRunProvisioning) {
@@ -820,15 +1490,49 @@ export async function runAwsAdminTaskTick(
   return tickResult;
 }
 
-/** The stages of a tick that has the state sweep and no user writes: the sweep alone. */
+/** The stages of a tick that has the state sweep and no user writes: the sweep (and optional platform maintenance). */
 export function createAwsAdminTaskStateSweepStages(
-  stateSweep: AwsAdminTaskStateSweep
+  stateSweep: AwsAdminTaskStateSweep,
+  platform?: {
+    env: Env;
+    tenantId: string;
+    state: AwsAdminTaskStateStore;
+    log: AwsAdminTaskLogger;
+    hooks: AwsAdminTaskPlatformMaintenanceHooks;
+  }
 ): AwsAdminTaskStages {
   return {
     'state-sweep': ({ deadlineMs, clock }) =>
       sweepExpiredStateUntil({ sweep: stateSweep, deadlineMs, clock }),
+    ...(platform
+      ? {
+          'platform-maintenance': ({
+            deadlineMs,
+            clock,
+          }: {
+            deadlineMs: number;
+            clock: () => number;
+          }) =>
+            runAwsScheduledPlatformMaintenance({
+              env: platform.hooks.env ?? platform.env,
+              tenantId: platform.tenantId,
+              state: platform.state,
+              log: platform.log,
+              deadlineMs,
+              clock,
+              hooks: platform.hooks,
+            }),
+        }
+      : {}),
     // The expired state has no cursor of its own: the stage is the unit's position.
-    position: async () => '',
+    position: async (stage) => {
+      if (stage !== 'platform-maintenance' || !platform) return '';
+      const substage =
+        (await platform.state.get(AWS_ADMIN_TASK_PLATFORM_MAINTENANCE_SUBSTAGE_KEY)) ?? '';
+      const tenant =
+        (await platform.state.get(AWS_ADMIN_TASK_PLATFORM_MAINTENANCE_TENANT_CURSOR_KEY)) ?? '';
+      return substage ? `${substage}\u0000${tenant}` : tenant;
+    },
   };
 }
 
@@ -842,9 +1546,24 @@ export function createAwsAdminTaskStateSweepStages(
 export async function runAwsAdminTaskStateSweepTick(
   input: Omit<AwsAdminTaskTickInput, 'env' | 'stages' | 'stateSweep'> & {
     stateSweep: AwsAdminTaskStateSweep;
+    env?: Env;
   }
 ): Promise<AwsAdminTaskTickResult> {
-  return runTick(input, createAwsAdminTaskStateSweepStages(input.stateSweep));
+  return runTick(
+    input,
+    createAwsAdminTaskStateSweepStages(
+      input.stateSweep,
+      input.env && input.platformMaintenance
+        ? {
+            env: input.env,
+            tenantId: input.tenantId,
+            state: input.state,
+            log: input.log,
+            hooks: input.platformMaintenance,
+          }
+        : undefined
+    )
+  );
 }
 
 async function runTick(
@@ -861,6 +1580,7 @@ async function runTick(
     routing: { units: 0, failed: 0, skipped_for_time: false },
     settlement: { units: 0, failed: 0, skipped_for_time: false },
     'state-sweep': { units: 0, failed: 0, skipped_for_time: false },
+    'platform-maintenance': { units: 0, failed: 0, skipped_for_time: false },
     unfinished_repeats: 0,
   };
   // The unit the previous tick left unfinished, if it was killed inside one. Matched at most
@@ -928,6 +1648,24 @@ async function runTick(
   }
 
   const bounds = AWS_ADMIN_TASK_BOUNDS_MS;
+  const hasPlatformMaintenance = typeof stages['platform-maintenance'] === 'function';
+  const platformPriorityDue =
+    hasPlatformMaintenance &&
+    (await input.state.get(AWS_ADMIN_TASK_PLATFORM_MAINTENANCE_PRIORITY_KEY).catch(() => null)) ===
+      '1';
+  let platformRanEarly = false;
+  let earlyPlatformMore = false;
+  if (platformPriorityDue) {
+    const earlyPlatform = await run(
+      'platform-maintenance',
+      at(bounds.platformMaintenanceFirstChance)
+    );
+    platformRanEarly = true;
+    earlyPlatformMore = earlyPlatform?.more ?? false;
+    await input.state.put(AWS_ADMIN_TASK_PLATFORM_MAINTENANCE_PRIORITY_KEY, '').catch(() => {
+      input.log.warn('admin_task_platform_priority_not_cleared', {});
+    });
+  }
   // First chance of each stage, in order.
   const pruned = await run('prune', at(bounds.pruneRows));
   const recovered = await run('recovery', at(bounds.recoveryItems));
@@ -948,6 +1686,27 @@ async function runTick(
     await run('recovery', at(bounds.leftoverRecoveryItems));
   // The expired sign-in state, where the tick has the sweep.
   await run('state-sweep', at(bounds.stateSweepPages), at(bounds.stateSweepStart));
+  // Shared platform maintenance (audit drain, S3 Iceberg offload/retention, notice delivery, expired row sweeps).
+  if (hasPlatformMaintenance) {
+    if (!platformRanEarly) {
+      const ranPlatform = await run(
+        'platform-maintenance',
+        at(bounds.platformMaintenanceItems),
+        at(bounds.platformMaintenanceStart)
+      );
+      if (ranPlatform === null && result['platform-maintenance'].skipped_for_time) {
+        await input.state.put(AWS_ADMIN_TASK_PLATFORM_MAINTENANCE_PRIORITY_KEY, '1').catch(() => {
+          input.log.warn('admin_task_platform_priority_not_saved', {});
+        });
+      }
+    } else if (earlyPlatformMore && clock() < at(bounds.platformMaintenanceStart)) {
+      await run(
+        'platform-maintenance',
+        at(bounds.platformMaintenanceItems),
+        at(bounds.platformMaintenanceStart)
+      );
+    }
+  }
   let prunedMore = pruned?.more ?? false;
   while (prunedMore && clock() < at(bounds.leftoverPrunePage)) {
     const page = await run('prune', at(bounds.leftoverPruneRows), at(bounds.leftoverPrunePage));

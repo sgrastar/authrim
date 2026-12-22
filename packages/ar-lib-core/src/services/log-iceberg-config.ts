@@ -15,6 +15,12 @@ export interface LogIcebergSettingsEnv {
    * Catalog, export and DB-retention key is refused alongside it. Deployment composition (env), not KV.
    */
   AUTHRIM_LOG_ARCHIVE_HOT_ONLY?: string;
+  /**
+   * 'enabled': serving writers stage only `log_iceberg_records` rows and defer `admin_jobs`
+   * retention-scope registration to the scheduled maintenance task (used when the serving role has
+   * least-privilege grants without `admin_jobs` INSERT).
+   */
+  AUTHRIM_LOG_ARCHIVE_DEFER_RETENTION_SCOPE?: string;
   /** Pipeline read window margin in ms (60000..604800000) or 'off'; see log-iceberg-read.ts. */
   AUTHRIM_LOG_ARCHIVE_READ_WINDOW_MARGIN_MS?: string;
   /** 'off' reads every listing page by its whole window instead of newest first. */
@@ -202,12 +208,17 @@ export function resolveLogIcebergConfig(env: LogIcebergSettingsEnv): LogIcebergC
   }
   const accountId = env.AUTHRIM_LOG_ARCHIVE_ACCOUNT_ID;
   const bucket = env.AUTHRIM_LOG_ARCHIVE_BUCKET;
-  if (!accountId || !/^[a-f0-9]{32}$/.test(accountId)) invalid();
+  const isCloudflareAccount = Boolean(accountId && /^[a-f0-9]{32}$/.test(accountId));
+  const isAwsAccount = Boolean(accountId && /^\d{12}$/.test(accountId));
+  if (!accountId || (!isCloudflareAccount && !isAwsAccount)) invalid();
   if (!bucket || !/^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/.test(bucket)) invalid();
   const warehouse = env.AUTHRIM_LOG_ARCHIVE_WAREHOUSE;
   if (!warehouse || warehouse !== `${accountId}_${bucket}`) invalid();
   const catalogUri = env.AUTHRIM_LOG_ARCHIVE_CATALOG_URI;
-  if (catalogUri !== `https://catalog.cloudflarestorage.com/${accountId}/${bucket}`) invalid();
+  const expectedCatalogUri = isAwsAccount
+    ? `https://authrim-iceberg-catalog.aws.internal/${accountId}/${bucket}`
+    : `https://catalog.cloudflarestorage.com/${accountId}/${bucket}`;
+  if (catalogUri !== expectedCatalogUri) invalid();
   const namespace = env.AUTHRIM_LOG_ARCHIVE_NAMESPACE;
   const table = env.AUTHRIM_LOG_ARCHIVE_TABLE;
   if (!namespace || !table || ![namespace, table].every((v) => /^[a-z][a-z0-9_]{0,62}$/.test(v)))

@@ -74,6 +74,8 @@ import {
   withMaintenanceLock,
   ADMIN_DATABASE_PROFILES,
   ADMIN_READER_FAMILIES,
+  MAINTENANCE_TASK_FAMILIES,
+  MAINTENANCE_TASK_ROLE_SUFFIX,
   TENANT_MAPPING_READER_SUFFIX,
   TENANT_MAPPING_REVIEW_SUFFIX,
   type AdminDatabaseProfile,
@@ -82,6 +84,7 @@ import {
   type MaintenanceDatabases,
   type MaintenanceMigrations,
   type MaintenanceReaderRole,
+  type MaintenanceTaskRoles,
   type MaintenanceTenantRuntimeReaders,
   type MaintenanceRuntimeRole,
 } from './database';
@@ -544,6 +547,12 @@ const TENANT_RUNTIME_SECRET_KEYS = [
   'adminIdentityMappingReaderDatabaseUrl',
   'adminIdentityMappingReviewWriterDatabaseUrl',
 ] as const;
+const MAINTENANCE_TASK_SECRET_KEYS = [
+  'adminMaintenanceDatabaseUrl',
+  'coreMaintenanceDatabaseUrl',
+  'piiMaintenanceDatabaseUrl',
+  'controlMaintenanceDatabaseUrl',
+] as const;
 function lookupFor(secret: AwsSamlDeploymentSecrets): boolean {
   return Object.hasOwn(secret, 'lookupDatabaseOwnerUrl');
 }
@@ -586,7 +595,15 @@ function databases(
       (key) => Object.hasOwn(secret, key) !== Object.hasOwn(secret, 'tenantCoreEndUserDatabaseUrl')
     ) ||
     (Object.hasOwn(secret, 'tenantCoreEndUserDatabaseUrl') &&
-      (!config.freshEnvironment || !config.adminDatabase || !lookupFor(secret)))
+      (!config.freshEnvironment || !config.adminDatabase || !lookupFor(secret))) ||
+    MAINTENANCE_TASK_SECRET_KEYS.some(
+      (key) => Object.hasOwn(secret, key) !== Object.hasOwn(secret, 'adminMaintenanceDatabaseUrl')
+    ) ||
+    (Object.hasOwn(secret, 'adminMaintenanceDatabaseUrl') &&
+      (!config.freshEnvironment ||
+        !config.adminDatabase ||
+        !config.controlDatabase ||
+        !config.adminAuditStore))
   )
     invalid();
   const urls: Partial<Record<MaintenanceDatabaseFamily, string>> = {
@@ -885,6 +902,46 @@ function tenantRuntimeReaderRoles(
     ),
   };
 }
+function maintenanceTaskRoles(
+  config: MaintenanceConfiguration,
+  secret: AwsSamlDeploymentSecrets
+): MaintenanceTaskRoles | undefined {
+  if (MAINTENANCE_TASK_SECRET_KEYS.every((key) => secret[key] === undefined)) return undefined;
+  if (
+    !config.freshEnvironment ||
+    !config.adminDatabase ||
+    !config.controlDatabase ||
+    !config.adminAuditStore
+  )
+    invalid();
+  const role = (
+    family: 'admin' | 'core' | 'pii' | 'control',
+    connectionString: string | undefined
+  ): MaintenanceReaderRole => {
+    const name = `${config.databasePrefix}_${family}`;
+    if (typeof connectionString !== 'string') invalid();
+    const url = new URL(connectionString);
+    if (
+      url.hostname !== config.host ||
+      Number(url.port) !== config.port ||
+      url.pathname !== `/${name}` ||
+      decodeURIComponent(url.username) !== `${name}${MAINTENANCE_TASK_ROLE_SUFFIX}` ||
+      !/^[A-Za-z0-9_-]{43}$/u.test(decodeURIComponent(url.password))
+    )
+      invalid();
+    return {
+      user: `${name}${MAINTENANCE_TASK_ROLE_SUFFIX}`,
+      password: decodeURIComponent(url.password),
+      connectionString,
+    };
+  };
+  return {
+    admin: role('admin', secret.adminMaintenanceDatabaseUrl),
+    core: role('core', secret.coreMaintenanceDatabaseUrl),
+    pii: role('pii', secret.piiMaintenanceDatabaseUrl),
+    control: role('control', secret.controlMaintenanceDatabaseUrl),
+  };
+}
 const sdkConfiguration = () => ({
   region: process.env.AWS_REGION,
   maxAttempts: 2,
@@ -1039,6 +1096,12 @@ export async function handler(event: unknown) {
                 `${config.databasePrefix}_lookup_end_user_route`,
                 `${config.databasePrefix}_admin${TENANT_MAPPING_READER_SUFFIX}`,
                 `${config.databasePrefix}_admin${TENANT_MAPPING_REVIEW_SUFFIX}`,
+                ...(config.controlDatabase
+                  ? MAINTENANCE_TASK_FAMILIES.map(
+                      (family) =>
+                        `${config.databasePrefix}_${family}${MAINTENANCE_TASK_ROLE_SUFFIX}`
+                    )
+                  : []),
               ]
             : []),
         ]);
@@ -1221,6 +1284,38 @@ export async function handler(event: unknown) {
                           keys: { '1': password() },
                         }),
                         otpHmacSecret: password(),
+                        ...(config.controlDatabase
+                          ? {
+                              adminMaintenanceDatabaseUrl: maintenanceDatabaseUrl({
+                                host: config.host,
+                                port: config.port,
+                                database: `${config.databasePrefix}_admin`,
+                                username: `${config.databasePrefix}_admin${MAINTENANCE_TASK_ROLE_SUFFIX}`,
+                                password: password(),
+                              }),
+                              coreMaintenanceDatabaseUrl: maintenanceDatabaseUrl({
+                                host: config.host,
+                                port: config.port,
+                                database: `${config.databasePrefix}_core`,
+                                username: `${config.databasePrefix}_core${MAINTENANCE_TASK_ROLE_SUFFIX}`,
+                                password: password(),
+                              }),
+                              piiMaintenanceDatabaseUrl: maintenanceDatabaseUrl({
+                                host: config.host,
+                                port: config.port,
+                                database: `${config.databasePrefix}_pii`,
+                                username: `${config.databasePrefix}_pii${MAINTENANCE_TASK_ROLE_SUFFIX}`,
+                                password: password(),
+                              }),
+                              controlMaintenanceDatabaseUrl: maintenanceDatabaseUrl({
+                                host: config.host,
+                                port: config.port,
+                                database: `${config.databasePrefix}_control`,
+                                username: `${config.databasePrefix}_control${MAINTENANCE_TASK_ROLE_SUFFIX}`,
+                                password: password(),
+                              }),
+                            }
+                          : {}),
                       }
                     : {}),
                 }
@@ -1262,6 +1357,7 @@ export async function handler(event: unknown) {
       const adminPiiWriter = adminPiiWriterRole(config, runtime);
       const controlRuntime = controlRuntimeRole(config, runtime);
       const tenantRuntimeReaders = tenantRuntimeReaderRoles(config, runtime);
+      const taskRoles = maintenanceTaskRoles(config, runtime);
       if (
         action.action === 'inspect-audit-session-ids' ||
         action.action === 'repair-audit-session-ids'
@@ -1403,6 +1499,7 @@ export async function handler(event: unknown) {
           ...(adminPiiWriter ? { adminPiiWriter } : {}),
           ...(controlRuntime ? { controlRuntime } : {}),
           ...(tenantRuntimeReaders ? { tenantRuntimeReaders } : {}),
+          ...(taskRoles ? { maintenanceTaskRoles: taskRoles } : {}),
         });
         // The profile actually granted (`read_only` instead of the configured `setup` once setup
         // is closed), as an extra result field: the setup executor's initialize receipt copies

@@ -47,31 +47,48 @@ export type SqliteSnapshotBoundaryBackend =
 const backendCache = new WeakMap<object, SqliteSnapshotBoundaryBackend>();
 
 /**
- * Detect whether a physical SQLite database uses a trigger-free v0.6.0 `<family>_snapshot_boundaries`
+ * Detect whether a physical database uses a trigger-free v0.6.0 `<family>_snapshot_boundaries`
  * table or the legacy `tenant_backup_snapshots` / `tenant_backup_restore_targets` tables.
  */
 export async function resolveSqliteSnapshotBoundaryBackend(
-  database: Pick<DatabaseAdapter, 'queryOne'>
+  database: Pick<DatabaseAdapter, 'queryOne'> & Partial<Pick<DatabaseAdapter, 'getType'>>
 ): Promise<SqliteSnapshotBoundaryBackend> {
   const cached = backendCache.get(database);
   if (cached) return cached;
   let resolved: SqliteSnapshotBoundaryBackend = { mode: 'legacy' };
+  const isPostgres =
+    typeof database.getType === 'function' && /postgres|hyperdrive/u.test(database.getType());
   try {
-    const row = await database.queryOne<{ name: string }>(
-      `SELECT name FROM sqlite_schema
-        WHERE type = 'table'
-          AND name IN (
-            'tenant_backup_snapshots',
-            'tenant_backup_restore_targets',
-            'pii_snapshot_boundaries',
-            'core_snapshot_boundaries',
-            'admin_snapshot_boundaries',
-            'control_backup_boundaries',
-            'plugin_snapshot_boundaries'
-          )
-        ORDER BY CASE WHEN name LIKE 'tenant_backup_%' THEN 1 ELSE 0 END, name
-        LIMIT 1`
-    );
+    const row = isPostgres
+      ? await database.queryOne<{ name: string }>(
+          `SELECT table_name AS name
+             FROM information_schema.tables
+            WHERE table_schema = 'public'
+              AND table_name IN (
+                'pii_snapshot_boundaries',
+                'core_snapshot_boundaries',
+                'admin_snapshot_boundaries',
+                'control_backup_boundaries',
+                'plugin_snapshot_boundaries'
+              )
+            ORDER BY table_name
+            LIMIT 1`
+        )
+      : await database.queryOne<{ name: string }>(
+          `SELECT name FROM sqlite_schema
+            WHERE type = 'table'
+              AND name IN (
+                'tenant_backup_snapshots',
+                'tenant_backup_restore_targets',
+                'pii_snapshot_boundaries',
+                'core_snapshot_boundaries',
+                'admin_snapshot_boundaries',
+                'control_backup_boundaries',
+                'plugin_snapshot_boundaries'
+              )
+            ORDER BY CASE WHEN name LIKE 'tenant_backup_%' THEN 1 ELSE 0 END, name
+            LIMIT 1`
+        );
     if (row?.name && isSnapshotBoundaryTableName(row.name)) {
       resolved = {
         mode: 'consolidated',

@@ -899,6 +899,41 @@ export class PostgresTransientStateStore {
     return result.rows.length === 1;
   }
 
+  async listKeys(input: {
+    tenantId: string;
+    prefix: string;
+    after?: string;
+    limit?: number;
+  }): Promise<string[]> {
+    assertTenantId(input.tenantId);
+    if (typeof input.prefix !== 'string' || input.prefix.length > 4096) {
+      throw new Error('Invalid transient key prefix');
+    }
+    if (
+      input.after !== undefined &&
+      (typeof input.after !== 'string' || input.after.length > 4096)
+    ) {
+      throw new Error('Invalid transient key cursor');
+    }
+    const limit = input.limit ?? 1000;
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 10_000) {
+      throw new Error('Invalid list limit');
+    }
+    const after = input.after && input.after.length > 0 ? input.after : null;
+    const result = await this.db.query<{ id: string }>(
+      `/* aws-transient:list-keys */
+       SELECT id FROM ${TABLE}
+       WHERE tenant_id = $1 AND kind = 'kv'
+         AND starts_with(id, $2)
+         AND ($3::text IS NULL OR id > $3)
+         AND consumed_at_ms IS NULL AND expires_at_ms > ${DB_NOW_MS}
+       ORDER BY id ASC
+       LIMIT $4`,
+      [input.tenantId, input.prefix, after, limit]
+    );
+    return result.rows.map((row) => row.id);
+  }
+
   /**
    * Removes up to `limit` expired records (a bounded maintenance job; normal reads still enforce
    * expiry). The outer expiry test is evaluated again on a row a concurrent write has just renewed
@@ -914,6 +949,15 @@ export class PostgresTransientStateStore {
        WHERE (tenant_id, kind, id) IN (
          SELECT tenant_id, kind, id FROM ${TABLE}
          WHERE expires_at_ms <= ${DB_NOW_MS}
+           AND NOT (
+             kind = 'kv'
+             AND id LIKE 'authrim-audit-drain-receipt:%'
+             AND EXISTS (
+               SELECT 1 FROM authrim_aws_audit_events a
+               WHERE a.tenant_id = ${TABLE}.tenant_id
+                 AND a.id = substring(${TABLE}.id FROM 29)
+             )
+           )
          ORDER BY expires_at_ms LIMIT $1
        ) AND expires_at_ms <= ${DB_NOW_MS}
        RETURNING id`,

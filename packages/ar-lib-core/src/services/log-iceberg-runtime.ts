@@ -7,8 +7,11 @@ import {
   isLogIcebergRestoreHoldVisible,
   isLogIcebergRestoreDenied,
 } from './log-iceberg-restore-hold';
-import { prepareLogIcebergRetentionScope } from './log-iceberg-retention-scope';
-import { LOG_ICEBERG_DB_NOW } from './log-iceberg-lease';
+import {
+  prepareLogIcebergRetentionScope,
+  shouldDeferLogIcebergRetentionScope,
+} from './log-iceberg-retention-scope';
+import { LOG_ICEBERG_DB_NOW, logIcebergDbNow } from './log-iceberg-lease';
 import type { Queue } from '@cloudflare/workers-types';
 import {
   assertLogArchiveRecord,
@@ -261,7 +264,7 @@ export function logIcebergOutboxStatement(
       : capturedRestoreGuard
   );
   const condition = {
-    sql: `${outer.sql} AND ((? IS NULL AND NOT EXISTS(SELECT 1 FROM log_object_catalog p WHERE p.object_kind='iceberg_publication' AND p.record_id=?)) OR EXISTS(SELECT 1 FROM log_object_catalog p WHERE p.object_kind='iceberg_publication' AND p.id=? AND p.record_id=? AND p.status='published'))`,
+    sql: `${outer.sql} AND ((CAST(? AS TEXT) IS NULL AND NOT EXISTS(SELECT 1 FROM log_object_catalog p WHERE p.object_kind='iceberg_publication' AND p.record_id=?)) OR EXISTS(SELECT 1 FROM log_object_catalog p WHERE p.object_kind='iceberg_publication' AND p.id=? AND p.record_id=? AND p.status='published'))`,
     params: [...outer.params, publicationId ?? null, ref.id, publicationId ?? null, ref.id],
   };
   return {
@@ -330,7 +333,7 @@ export function logIcebergOutboxIntentStatement(
       (id,tenant_id,storage_generation,source_dataset,subject_id,payload_hmac,payload_key,payload_digest,payload_bytes,expires_at,state,created_at,updated_at,publication_id)
       SELECT ?,?,?,?,?,?,?,NULL,NULL,?,'preparing',?,?,?
       WHERE NOT EXISTS(SELECT 1 FROM log_iceberg_governance WHERE governance_kind='subject_erasure' AND tenant_id=? AND source_dataset=? AND subject_id=?)
-        AND ((? IS NULL AND NOT EXISTS(SELECT 1 FROM log_object_catalog p WHERE p.object_kind='iceberg_publication' AND p.record_id=?)) OR EXISTS(SELECT 1 FROM log_object_catalog p WHERE p.object_kind='iceberg_publication' AND p.id=? AND p.record_id=? AND p.tenant_id=? AND p.payload_hmac=? AND p.status='prepared')) AND (${restoreGuard.where})
+        AND ((CAST(? AS TEXT) IS NULL AND NOT EXISTS(SELECT 1 FROM log_object_catalog p WHERE p.object_kind='iceberg_publication' AND p.record_id=?)) OR EXISTS(SELECT 1 FROM log_object_catalog p WHERE p.object_kind='iceberg_publication' AND p.id=? AND p.record_id=? AND p.tenant_id=? AND p.payload_hmac=? AND p.status='prepared')) AND (${restoreGuard.where})
       ON CONFLICT(id) DO UPDATE SET payload_hmac=CASE WHEN
         log_iceberg_outbox.tenant_id=excluded.tenant_id AND log_iceberg_outbox.storage_generation=excluded.storage_generation
         AND log_iceberg_outbox.source_dataset=excluded.source_dataset
@@ -767,14 +770,25 @@ function createWritePortImplementation(
     }),
     resolveTenantKey,
     async registerPiiPurgeScope(tenantId: string) {
+      if (shouldDeferLogIcebergRetentionScope(env, config)) return;
       logIcebergMutationScope(env, tenantId);
       const tenantKey = await resolveTenantKey(tenantId);
-      const statements = await prepareLogIcebergRetentionScope(config, {
-        tenantId,
-        tenantKey,
-        sourceDataset: 'pii.pii_log',
-      });
-      if (statements.length) await admin().batch(statements);
+      const a = admin();
+      const dbNow =
+        typeof (a as Partial<DatabaseAdapter>).getType === 'function'
+          ? logIcebergDbNow(a)
+          : LOG_ICEBERG_DB_NOW;
+      const statements = await prepareLogIcebergRetentionScope(
+        config,
+        {
+          tenantId,
+          tenantKey,
+          sourceDataset: 'pii.pii_log',
+        },
+        undefined,
+        dbNow
+      );
+      if (statements.length) await a.batch(statements);
     },
     readPolicyArtifact: (input) => readLogIcebergPolicyArtifact(env, input),
     preparePipelineReferences,
@@ -782,14 +796,16 @@ function createWritePortImplementation(
     async writeRecords(request) {
       request = captureLogIcebergRequest(request);
       await validate(request);
-      request.records = await filterUnErasedLogIcebergRecords(
-        admin(),
-        request.tenantId,
-        request.records
-      );
+      const a = admin();
+      const dbNow =
+        typeof (a as Partial<DatabaseAdapter>).getType === 'function'
+          ? logIcebergDbNow(a)
+          : LOG_ICEBERG_DB_NOW;
+      const deferRetentionScope = shouldDeferLogIcebergRetentionScope(env, config);
+      request.records = await filterUnErasedLogIcebergRecords(a, request.tenantId, request.records);
       if (!request.records.length) return { stored: 0, queued: 0 };
       if (config.mode === 'scheduled') {
-        const store = new SqlLogIcebergRecordStore(admin(), {
+        const store = new SqlLogIcebergRecordStore(a, {
           tenantPurgeFence: config.hotOnly === true,
         });
         for (const record of request.records)
@@ -797,22 +813,36 @@ function createWritePortImplementation(
             request.tenantId,
             record,
             undefined,
-            await prepareLogIcebergRetentionScope(config, {
-              tenantId: request.tenantId,
-              tenantKey: record.tenant_key,
-              sourceDataset: record.source_dataset,
-            })
+            deferRetentionScope
+              ? []
+              : await prepareLogIcebergRetentionScope(
+                  config,
+                  {
+                    tenantId: request.tenantId,
+                    tenantKey: record.tenant_key,
+                    sourceDataset: record.source_dataset,
+                  },
+                  undefined,
+                  dbNow
+                )
           );
         return { stored: request.records.length, queued: 0 };
       }
       const refs = await preparePipelineReferences(request);
       for (const ref of refs)
-        await admin().batch([
-          ...(await prepareLogIcebergRetentionScope(config, {
-            tenantId: request.tenantId,
-            tenantKey: await resolveTenantKey(request.tenantId),
-            sourceDataset: ref.source_dataset,
-          })),
+        await a.batch([
+          ...(deferRetentionScope
+            ? []
+            : await prepareLogIcebergRetentionScope(
+                config,
+                {
+                  tenantId: request.tenantId,
+                  tenantKey: await resolveTenantKey(request.tenantId),
+                  sourceDataset: ref.source_dataset,
+                },
+                undefined,
+                dbNow
+              )),
           logIcebergOutboxStatement(request.tenantId, ref, now()),
         ]);
       await dispatchPipelineReferences({ tenantId: request.tenantId, references: refs });

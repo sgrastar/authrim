@@ -476,6 +476,7 @@ export interface NotificationDeliveryPort {
     idempotencyKey: string;
     expiresAt: number;
     accountId?: string;
+    abortSignal?: AbortSignal;
     payload: {
       channel: 'email' | 'sms' | 'push';
       to: string;

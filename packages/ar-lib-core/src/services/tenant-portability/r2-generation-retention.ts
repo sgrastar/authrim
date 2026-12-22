@@ -295,10 +295,10 @@ export async function hasCapturingTenantBackupSnapshot(
 }
 
 export async function listCapturingTenantBackupTenantKeys(
-  adapter: Pick<DatabaseAdapter, 'query'> & Partial<Pick<DatabaseAdapter, 'queryOne'>>
+  adapter: Pick<DatabaseAdapter, 'query'> & Partial<Pick<DatabaseAdapter, 'queryOne' | 'getType'>>
 ): Promise<Set<string>> {
   const backend = adapter.queryOne
-    ? await resolveSqliteSnapshotBoundaryBackend({ queryOne: adapter.queryOne.bind(adapter) })
+    ? await resolveSqliteSnapshotBoundaryBackend(adapter as Pick<DatabaseAdapter, 'queryOne'>)
     : ({ mode: 'legacy' } as const);
   if (backend.mode === 'consolidated') {
     const rows = await adapter.query<{ tenant_key: string }>(

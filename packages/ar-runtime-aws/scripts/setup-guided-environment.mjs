@@ -310,6 +310,7 @@ export function guidedConfiguration(
       controlDatabase: {},
       adminAudit: {},
       signingKeyStore: {},
+      logArchive: {},
     },
     outputPath
   );

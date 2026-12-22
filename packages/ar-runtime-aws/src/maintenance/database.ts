@@ -10,6 +10,7 @@ import {
   LOOKUP_RUNTIME_PERMISSION_MANIFEST,
   PII_RUNTIME_PERMISSION_MANIFEST,
   buildPostgresAdminDirectoryWriterGrantStatements,
+  buildPostgresMaintenanceRoleGrantStatements,
   buildPostgresRuntimeGrantStatements,
   buildPostgresSelectOnlyGrantStatements,
   buildPostgresTenantRuntimeRoleGrantStatements,
@@ -375,6 +376,29 @@ export interface MaintenanceTenantRuntimeReaders {
  */
 export const TENANT_MAPPING_READER_SUFFIX = '_mapping_reader';
 export const TENANT_MAPPING_REVIEW_SUFFIX = '_mapping_review';
+export const MAINTENANCE_TASK_ROLE_SUFFIX = '_maintenance';
+export const MAINTENANCE_TASK_FAMILIES = ['admin', 'core', 'pii', 'control'] as const;
+export type MaintenanceTaskFamily = (typeof MAINTENANCE_TASK_FAMILIES)[number];
+export type MaintenanceTaskRoles = Record<MaintenanceTaskFamily, MaintenanceReaderRole>;
+const MAINTENANCE_TASK_MANIFESTS = {
+  admin: ADMIN_RUNTIME_PERMISSION_MANIFEST,
+  core: CORE_RUNTIME_PERMISSION_MANIFEST,
+  pii: PII_RUNTIME_PERMISSION_MANIFEST,
+  control: CONTROL_RUNTIME_PERMISSION_MANIFEST,
+} as const;
+/**
+ * The statements that set a scheduled background task (`AdminTaskFunction`) maintenance role's
+ * rights (`<database>_maintenance`): revoke everything, then grant the family manifest's
+ * maintenance privileges (never `migration_metadata`, never `DELETE`/`TRUNCATE` on `admin_audit_log`).
+ */
+export function maintenanceTaskRoleGrantStatements(
+  family: MaintenanceTaskFamily,
+  role: string
+): string[] {
+  identifier(role);
+  const manifest = MAINTENANCE_TASK_MANIFESTS[family] ?? invalid();
+  return buildPostgresMaintenanceRoleGrantStatements(manifest, role);
+}
 export interface MaintenanceSqlClient {
   connect(this: void): Promise<void>;
   query<T extends QueryResultRow = QueryResultRow>(
@@ -595,6 +619,11 @@ export async function initializeMaintenanceDatabases(input: {
    * family. Absent: none is created nor granted.
    */
   tenantRuntimeReaders?: MaintenanceTenantRuntimeReaders;
+  /**
+   * The scheduled background task (`AdminTaskFunction`) login roles (`<family>_maintenance` on
+   * `admin`, `core`, `pii`, `control`); only with `adminRuntime` and `controlRuntime`.
+   */
+  maintenanceTaskRoles?: MaintenanceTaskRoles;
   clientFactory?: MaintenanceSqlFactory;
   /** Told the Admin runtime role's profile actually applied (see `effectiveAdminRuntimeProfile`). */
   onAdminRuntimeProfile?: (profile: AdminDatabaseProfile) => void;
@@ -767,6 +796,27 @@ export async function initializeMaintenanceDatabases(input: {
     new Set(tenantReaderRoles.map(({ role }) => role?.user)).size !== tenantReaderRoles.length
   )
     invalid();
+  const taskRolesInput = input.maintenanceTaskRoles;
+  if (taskRolesInput !== undefined && (runtime === undefined || control === undefined)) invalid();
+  const taskRoles = taskRolesInput
+    ? MAINTENANCE_TASK_FAMILIES.map((family) => ({
+        family,
+        role: taskRolesInput[family] ?? invalid(),
+      }))
+    : [];
+  const preTaskRoleUsers = [...otherRoles, ...tenantReaderRoles.map(({ role }) => role.user)];
+  for (const { family, role } of taskRoles) {
+    if (
+      role.user !== `${target(family).name}${MAINTENANCE_TASK_ROLE_SUFFIX}` ||
+      names.includes(role.user) ||
+      preTaskRoleUsers.includes(role.user) ||
+      !/^[A-Za-z0-9_-]{43}$/u.test(role.password)
+    )
+      invalid();
+    identifier(role.user);
+  }
+  if (taskRolesInput && new Set(taskRoles.map(({ role }) => role.user)).size !== taskRoles.length)
+    invalid();
   const marker = `authrim-initialization:${input.initializationId}`;
   const before = await inspectMaintenanceTargets(input.master, [
     ...names,
@@ -777,6 +827,7 @@ export async function initializeMaintenanceDatabases(input: {
     ...(piiWriter ? [piiWriter.user] : []),
     ...(control ? [control.user] : []),
     ...tenantReaderRoles.map(({ role }) => role.user),
+    ...taskRoles.map(({ role }) => role.user),
   ]);
   // Preflight all destinations before changing any one of them.
   for (const family of families) {
@@ -810,6 +861,7 @@ export async function initializeMaintenanceDatabases(input: {
     ...(piiWriter ? [piiWriter] : []),
     ...(control ? [control] : []),
     ...tenantReaderRoles.map(({ role }) => role),
+    ...taskRoles.map(({ role }) => role),
   ]) {
     const role = before.roles.find((row) => row.name === reader.user);
     if (
@@ -981,6 +1033,16 @@ export async function initializeMaintenanceDatabases(input: {
       owner: target(family),
       runtime: role,
       statements: tenantRuntimeRoleGrantStatements(family, suffix, role.user),
+      marker,
+      exists: before.roles.some((row) => row.name === role.user),
+      factory,
+    });
+  for (const { family, role } of taskRoles)
+    await applyRuntimeRole({
+      master: input.master,
+      owner: target(family),
+      runtime: role,
+      statements: maintenanceTaskRoleGrantStatements(family, role.user),
       marker,
       exists: before.roles.some((row) => row.name === role.user),
       factory,

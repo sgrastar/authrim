@@ -18,6 +18,15 @@ export interface IcebergLoadedTable {
 export interface IcebergCatalogPort {
   loadTable(): Promise<IcebergLoadedTable>;
   commit(update: IcebergCommit): Promise<IcebergLoadedTable>;
+  /**
+   * Optional bounded garbage-collection hook for deferred catalog metadata objects (such as
+   * object-store + SQL CAS catalogs), invoked on write-capable scheduled maintenance passes even
+   * when no new catalog commit occurs. Read-only catalog instances must refuse writes.
+   */
+  sweepPendingMetadata?(options?: {
+    limit?: number;
+    deadlineMs?: number;
+  }): Promise<{ reclaimed: number; hasMore: boolean }>;
 }
 export class IcebergCatalogConflictError extends Error {}
 export class IcebergCommitUnknownError extends Error {}

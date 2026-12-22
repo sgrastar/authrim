@@ -151,7 +151,7 @@ function simulation(input: {
       done.settlement += units;
       return { units, failed: 0, more: now >= deadlineMs && backlog.settlementIntents > 0 };
     },
-    position: async (stage) => `${stage}:${String(done[stage])}`,
+    position: async (stage) => `${stage}:${String((done as Record<string, number>)[stage] ?? 0)}`,
   };
   return { stages, clock, done, calls, now: () => now - START };
 }
@@ -1413,5 +1413,335 @@ describe('provisioning saga deadline check after checkpoint write', () => {
         errorCode: null,
       },
     ]);
+  });
+});
+
+describe('platform-maintenance backup permit fencing, invitation constraint, cursor & state-sweep env', () => {
+  it('clears pending_email_key when expiring invitations, defers writes when backup permits are refused, and preserves mid-tenant cursor on deadline', async () => {
+    const {
+      AWS_ADMIN_TASK_PLATFORM_MAINTENANCE_TENANT_CURSOR_KEY,
+      runAwsAdminTaskStateSweepTick,
+      runAwsScheduledPlatformMaintenance,
+    } = await import('../aws-admin-task');
+    const executedSql: string[] = [];
+    let nowMs = 1_760_000_000_000;
+
+    const mkDb = (onExec?: () => void) => ({
+      getType: () => 'postgres' as const,
+      query: vi.fn(async (sql: string) => {
+        if (sql.includes('SELECT id FROM tenants')) {
+          return [{ id: 'acme' }, { id: 'beta' }];
+        }
+        return [];
+      }),
+      queryOne: vi.fn(async () => null),
+      execute: vi.fn(async (sql: string) => {
+        executedSql.push(sql);
+        onExec?.();
+        return { rowsAffected: 1, success: true };
+      }),
+      batch: vi.fn(async (stmts: readonly unknown[]) =>
+        stmts.map(() => ({ rowsAffected: 1, success: true }))
+      ),
+      transaction: async <T>(fn: (tx: never) => Promise<T>) => fn(undefined as never),
+      isHealthy: vi.fn(async () => ({ healthy: true, latencyMs: 1, type: 'postgres' as const })),
+      close: vi.fn(async () => {}),
+    });
+
+    const stateMap = new Map<string, string>();
+    const state = {
+      get: async (k: string) => stateMap.get(k) ?? null,
+      put: async (k: string, v: string) => {
+        stateMap.set(k, v);
+      },
+    };
+    const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+
+    // 1. When backup permit is refused in background, direct sweeps are deferred without failure.
+    const refusedEnv = {
+      DB: mkDb(),
+      DB_ADMIN: mkDb(),
+      TENANT_BACKUP_WRAPPING_KEY: 'required',
+      CONTROL: {
+        acquireEnvironmentBackupMutationPermit: vi.fn(async () => ({ admitted: false })),
+        completeEnvironmentBackupMutationPermit: vi.fn(async () => {}),
+        acquireTenantBackupMutationPermit: vi.fn(async () => ({ admitted: false })),
+        completeTenantBackupMutationPermit: vi.fn(async () => {}),
+      },
+    } as never;
+    const deferredRun = await runAwsScheduledPlatformMaintenance({
+      env: refusedEnv,
+      tenantId: 'default',
+      state,
+      log,
+      deadlineMs: nowMs + 60_000,
+      clock: () => nowMs,
+      hooks: {
+        drainAuditEvents: vi.fn(async () => ({ drained: 5, more: false })),
+      },
+    });
+    expect(deferredRun.failed).toBe(0);
+    expect(deferredRun.more).toBe(true);
+    expect(executedSql).toHaveLength(0);
+
+    // 2. When admitted, invitation expiry clears pending_email_key = NULL; if deadline hits during
+    //    acme's Core sweep before retention runs, cursor stays at 'acme' instead of skipping to 'beta'.
+    const coreDb = mkDb(() => {
+      nowMs = 1_760_000_070_000; // Cross deadline right after Core sweep!
+    });
+    const adminDb = mkDb();
+    const maintEnv = {
+      BASE_DOMAIN: 'id.example.test',
+      DB: coreDb,
+      DB_ADMIN: adminDb,
+      TENANT_BACKUP_WRAPPING_KEY: 'required',
+      CONTROL: {
+        acquireEnvironmentBackupMutationPermit: vi.fn(async () => ({ admitted: true })),
+        completeEnvironmentBackupMutationPermit: vi.fn(async () => {}),
+        acquireTenantBackupMutationPermit: vi.fn(async () => ({ admitted: true })),
+        completeTenantBackupMutationPermit: vi.fn(async () => {}),
+      },
+    } as never;
+    nowMs = 1_760_000_000_000;
+    const partialRun = await runAwsScheduledPlatformMaintenance({
+      env: maintEnv,
+      tenantId: 'default',
+      state,
+      log,
+      deadlineMs: 1_760_000_050_000,
+      clock: () => nowMs,
+    });
+    expect(partialRun.failed).toBe(0);
+    expect(partialRun.more).toBe(true);
+    expect(executedSql.some((s) => s.includes('UPDATE admin_invitations'))).toBe(false);
+    expect(
+      executedSql.some((s) =>
+        s.includes("WHERE status IN ('pending', 'expired', 'revoked') AND expires_at < ?")
+      )
+    ).toBe(true);
+    expect(stateMap.get(AWS_ADMIN_TASK_PLATFORM_MAINTENANCE_TENANT_CURSOR_KEY)).toBe('acme');
+
+    // 3. runAwsAdminTaskStateSweepTick uses platformMaintenance.env (dedicated maintenance role env).
+    const unprivilegedEnv = {} as never;
+    executedSql.splice(0);
+    nowMs = 1_760_000_000_000;
+    const sweepTick = await runAwsAdminTaskStateSweepTick({
+      env: unprivilegedEnv,
+      tenantId: 'default',
+      state,
+      log,
+      startedAtMs: nowMs,
+      nowMs: () => nowMs,
+      stateSweep: {
+        expiredCodes: async () => ({
+          attempted: 0,
+          pending: 0,
+          failed: 0,
+          deletedCodes: 0,
+          deletedAdmissions: 0,
+        }),
+        revokedTokens: async () => 0,
+        sessionClients: async () => 0,
+        refreshFamilies: async () => 0,
+        transientState: async () => 0,
+        rateLimitCounters: async () => 0,
+        replayRecords: async () => 0,
+      },
+      platformMaintenance: {
+        env: {
+          DB_ADMIN: mkDb(),
+        } as never,
+      },
+    });
+    expect(sweepTick['platform-maintenance'].error).toBeUndefined();
+    expect(executedSql.some((s) => s.includes('DELETE FROM admin_sessions'))).toBe(true);
+  });
+
+  it('promotes platform-maintenance to a bounded 60 s first-chance slice on the next tick when front stages starve it past 790 s', async () => {
+    const { AWS_ADMIN_TASK_PLATFORM_MAINTENANCE_PRIORITY_KEY } = await import('../aws-admin-task');
+    const state = memoryState();
+    const sim1 = simulation({
+      statementMs: 6_875,
+      pruneRows: 1_000,
+      recoveryItems: 50,
+      routingRows: 500,
+      settlementIntents: 200,
+    });
+    let platformCalls = 0;
+    const stages1: AwsAdminTaskStages = {
+      ...sim1.stages,
+      'platform-maintenance': async ({ deadlineMs }) => {
+        platformCalls += 1;
+        expect(deadlineMs - START).toBeGreaterThan(0);
+        return { units: 1, failed: 0, more: false };
+      },
+    };
+    const tick1 = await tick(stages1, sim1.clock, state);
+    // Tick 1: front stages finished at ~839 s (> 790 s), so platform-maintenance was skipped and flagged priority-due.
+    expect(platformCalls).toBe(0);
+    expect(tick1['platform-maintenance'].skipped_for_time).toBe(true);
+    expect(state.values.get(AWS_ADMIN_TASK_PLATFORM_MAINTENANCE_PRIORITY_KEY)).toBe('1');
+
+    // Tick 2: continuous backlog in every front stage again, yet platform-maintenance runs FIRST (0..60 s)
+    // and recovery/routing/settlement still complete at least 1 unit within the 840 s tick!
+    const sim2 = simulation({
+      statementMs: 6_875,
+      pruneRows: 1_000,
+      recoveryItems: 50,
+      routingRows: 500,
+      settlementIntents: 200,
+    });
+    let earlyDeadlineOffset = 0;
+    const stages2: AwsAdminTaskStages = {
+      ...sim2.stages,
+      'platform-maintenance': async ({ deadlineMs, clock }) => {
+        platformCalls += 1;
+        earlyDeadlineOffset = deadlineMs - START;
+        expect(clock() - START).toBeLessThan(
+          AWS_ADMIN_TASK_BOUNDS_MS.platformMaintenanceFirstChance
+        );
+        return { units: 3, failed: 0, more: false };
+      },
+    };
+    const tick2 = await tick(stages2, sim2.clock, state);
+    expect(platformCalls).toBe(1);
+    expect(earlyDeadlineOffset).toBe(AWS_ADMIN_TASK_BOUNDS_MS.platformMaintenanceFirstChance);
+    expect(tick2['platform-maintenance']).toMatchObject({ units: 3, failed: 0 });
+    expect(state.values.get(AWS_ADMIN_TASK_PLATFORM_MAINTENANCE_PRIORITY_KEY)).toBe('');
+    expect(tick2.prune.units).toBeGreaterThanOrEqual(1);
+    expect(sim2.done.prune).toBeGreaterThanOrEqual(1);
+    expect(sim2.done.recovery).toBeGreaterThanOrEqual(1);
+    expect(sim2.done.routing).toBeGreaterThanOrEqual(1);
+    expect(sim2.done.settlement).toBeGreaterThanOrEqual(1);
+  });
+
+  it('rotates platform-maintenance internal sub-stages across 25 s priority slices without overrunning deadlineMs or starving prune, Core/PII sweeps, or Control permit pruning', async () => {
+    const { AWS_ADMIN_TASK_PLATFORM_MAINTENANCE_SUBSTAGE_KEY, runAwsScheduledPlatformMaintenance } =
+      await import('../aws-admin-task');
+    const state = memoryState();
+    const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    const executedSql: string[] = [];
+    let nowMs = START;
+    const mkDb = () => ({
+      getType: () => 'postgres' as const,
+      query: vi.fn(async () => []),
+      queryOne: vi.fn(async () => null),
+      execute: vi.fn(async (sql: string) => {
+        executedSql.push(sql);
+        if (sql.includes('DELETE FROM admin_sessions')) {
+          nowMs += 2_000;
+        } else if (sql.includes('DELETE FROM admin_')) {
+          nowMs += 1_000;
+        } else if (sql.includes('DELETE FROM password_reset_tokens')) {
+          nowMs += 5_000;
+        } else if (sql.includes('DELETE FROM idempotency_records')) {
+          nowMs += 1_000;
+        }
+        return { rowsAffected: 1, success: true };
+      }),
+      batch: vi.fn(async (stmts: readonly unknown[]) =>
+        stmts.map(() => ({ rowsAffected: 1, success: true }))
+      ),
+      transaction: async <T>(fn: (tx: never) => Promise<T>) => fn(undefined as never),
+      isHealthy: vi.fn(async () => ({ healthy: true, latencyMs: 1, type: 'postgres' as const })),
+      close: vi.fn(async () => {}),
+    });
+
+    let prunedControlPermits = 0;
+    const env = {
+      DB: mkDb(),
+      DB_ADMIN: mkDb(),
+    } as never;
+    const hooks = {
+      // Sub-stage 0 consumes up to 12 s within its passed sub-deadline (+1 s last statement).
+      drainAuditEvents: vi.fn(async ({ deadlineMs: subDeadlineMs }: { deadlineMs: number }) => {
+        nowMs += Math.min(12_000, Math.max(1_000, subDeadlineMs - nowMs + 1_000));
+        return { drained: 50, more: true };
+      }),
+      // Sub-stage 1 consumes up to 10 s (crossing the 18 s effective statement-headroom boundary while staying < 25 s).
+      registerRetentionScopes: vi.fn(async () => {
+        nowMs += 10_000;
+        return { registered: 10, more: true };
+      }),
+      pruneControlPermits: vi.fn(async () => {
+        prunedControlPermits += 1;
+        nowMs += 1_000;
+        return 2;
+      }),
+    };
+
+    const sliceBudget = AWS_ADMIN_TASK_BOUNDS_MS.platformMaintenanceFirstChance;
+
+    // Slice 1 (25 s budget, 18 s effective statement boundary): sub-stage 0 (12 s) + sub-stage 1 (10 s = 22 s < 25 s).
+    nowMs = START;
+    const slice1 = await runAwsScheduledPlatformMaintenance({
+      env,
+      tenantId: 'default',
+      state,
+      log,
+      deadlineMs: START + sliceBudget,
+      clock: () => nowMs,
+      hooks,
+    });
+    expect(nowMs - START).toBeLessThan(sliceBudget);
+    expect(slice1.more).toBe(true);
+    expect(executedSql).toHaveLength(0);
+    expect(prunedControlPermits).toBe(0);
+    expect(state.values.get(AWS_ADMIN_TASK_PLATFORM_MAINTENANCE_SUBSTAGE_KEY)).toBe('1');
+
+    // Slice 2 (25 s budget): starts at sub-stage 1 (10 s), runs sub-stage 2 Admin sweeps (8 s -> 18 s effective cap < 25 s),
+    // stopping cleanly before sub-stage 3 so the 25 s priority slice is never overrun, and rotating next start to sub-stage 3!
+    const t2 = START + 900_000;
+    nowMs = t2;
+    const slice2 = await runAwsScheduledPlatformMaintenance({
+      env,
+      tenantId: 'default',
+      state,
+      log,
+      deadlineMs: t2 + sliceBudget,
+      clock: () => nowMs,
+      hooks,
+    });
+    expect(nowMs - t2).toBeLessThan(sliceBudget);
+    expect(slice2.more).toBe(true);
+    expect(executedSql.some((s) => s.includes('DELETE FROM admin_sessions'))).toBe(true);
+    expect(executedSql.some((s) => s.includes('DELETE FROM password_reset_tokens'))).toBe(false);
+    expect(state.values.get(AWS_ADMIN_TASK_PLATFORM_MAINTENANCE_SUBSTAGE_KEY)).toBe('2');
+
+    // Slice 3 (25 s budget): resumes at sub-stage 2 (8 s), runs sub-stage 3 Core sweeps (6 s -> 14 s),
+    // runs sub-stage 4 Control permit pruning (1 s -> 15 s), then sub-stage 0 (bounded to 19 s < 25 s).
+    const t3 = START + 1_800_000;
+    nowMs = t3;
+    const slice3 = await runAwsScheduledPlatformMaintenance({
+      env,
+      tenantId: 'default',
+      state,
+      log,
+      deadlineMs: t3 + sliceBudget,
+      clock: () => nowMs,
+      hooks,
+    });
+    expect(nowMs - t3).toBeLessThan(sliceBudget);
+    expect(slice3.more).toBe(true);
+    expect(executedSql.some((s) => s.includes('DELETE FROM password_reset_tokens'))).toBe(true);
+    expect(executedSql.some((s) => s.includes('DELETE FROM idempotency_records'))).toBe(true);
+    expect(prunedControlPermits).toBe(1);
+    expect(state.values.get(AWS_ADMIN_TASK_PLATFORM_MAINTENANCE_SUBSTAGE_KEY)).toBe('0');
+
+    // Unstarved full window (120 s budget): all 5 sub-stages complete in one pass and reset cursor to ''.
+    const t4 = START + 2_700_000;
+    nowMs = t4;
+    const fullWindow = await runAwsScheduledPlatformMaintenance({
+      env,
+      tenantId: 'default',
+      state,
+      log,
+      deadlineMs: t4 + 120_000,
+      clock: () => nowMs,
+      hooks,
+    });
+    expect(fullWindow.failed).toBe(0);
+    expect(prunedControlPermits).toBe(2);
+    expect(state.values.get(AWS_ADMIN_TASK_PLATFORM_MAINTENANCE_SUBSTAGE_KEY)).toBe('');
   });
 });

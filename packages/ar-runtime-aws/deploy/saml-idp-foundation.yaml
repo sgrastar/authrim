@@ -101,6 +101,11 @@ Parameters:
     Default: disabled
     AllowedValues: [disabled, enabled]
     Description: Opt-in private Amazon SES API endpoint for outbound email delivery (~0.48 USD/day when enabled; disabled by default).
+  LogArchiveBucket:
+    Type: String
+    Default: disabled
+    AllowedValues: [disabled, enabled]
+    Description: Opt-in private encrypted S3 Iceberg cold log archive bucket accessed via the free S3 Gateway VPC endpoint (0 USD fixed hourly cost).
 
 Rules:
   RequireDynamoDbGatewayPrefix:
@@ -120,6 +125,7 @@ Conditions:
   IsRdsInstance: !Not [!Condition IsAurora]
   HasKmsInterfaceEndpoint: !Equals [!Ref KmsInterfaceEndpoint, enabled]
   HasSesInterfaceEndpoint: !Equals [!Ref SesInterfaceEndpoint, enabled]
+  HasLogArchiveBucket: !Equals [!Ref LogArchiveBucket, enabled]
 
 Resources:
   AuthStateTable:
@@ -350,6 +356,64 @@ Resources:
             Resource:
               - !Sub 'arn:${AWS::Partition}:s3:::${AssetsBucket}'
               - !Sub 'arn:${AWS::Partition}:s3:::${AssetsBucket}/*'
+            Condition:
+              Bool:
+                aws:SecureTransport: 'false'
+
+  LogArchiveBucketResource:
+    Type: AWS::S3::Bucket
+    Condition: HasLogArchiveBucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Stores envelope-encrypted Apache Iceberg Parquet log files, Avro manifests and metadata JSON offloaded from PostgreSQL.
+        must:
+          - Keep encryption, public access block, bucket-owner enforcement and retention enabled.
+          - Accessed privately over S3GatewayEndpoint; serving Lambda is read-only, AdminTaskFunction writes/GCs.
+    Properties:
+      BucketName: !Sub '${AWS::StackName}-${AWS::AccountId}-${AWS::Region}-logs'
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        IgnorePublicAcls: true
+        BlockPublicPolicy: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      LifecycleConfiguration:
+        Rules:
+          - Id: AbortIncompleteMultipartUploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 1
+
+  LogArchiveBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Condition: HasLogArchiveBucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Refuses plaintext transport for both bucket metadata and all stored Iceberg objects.
+        must:
+          - Cover the bucket ARN and object ARN without granting public access.
+    Properties:
+      Bucket: !Ref LogArchiveBucketResource
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: s3:*
+            Resource:
+              - !Sub 'arn:${AWS::Partition}:s3:::${LogArchiveBucketResource}'
+              - !Sub 'arn:${AWS::Partition}:s3:::${LogArchiveBucketResource}/*'
             Condition:
               Bool:
                 aws:SecureTransport: 'false'
@@ -803,6 +867,10 @@ Outputs:
   AssetsBucketName:
     Description: Encrypted versioned private bucket for ZIP, backup, supplement and manifest.
     Value: !Ref AssetsBucket
+  LogArchiveBucketName:
+    Condition: HasLogArchiveBucket
+    Description: Encrypted private S3 Iceberg cold log archive bucket accessed via the S3 Gateway VPC endpoint.
+    Value: !Ref LogArchiveBucketResource
   DatabaseEndpointAddress:
     Description: Private RDS hostname (Aurora writer endpoint); do not publish as an internet endpoint.
     Value: !If

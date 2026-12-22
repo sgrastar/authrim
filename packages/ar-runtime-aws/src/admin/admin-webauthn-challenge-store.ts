@@ -26,7 +26,7 @@ const CHALLENGE_ID = /^[A-Za-z0-9_-]{1,128}$/u;
 
 export type AwsAdminChallengeKeyStore = Pick<
   TransientStateStore,
-  'putKey' | 'getKey' | 'deleteKey'
+  'putKey' | 'getKey' | 'deleteKey' | 'listKeys'
 >;
 
 function key(kind: AdminWebAuthnChallengeKind, id: string): string | null {

@@ -16,6 +16,7 @@
  */
 import { Pool } from 'pg';
 import { withReplicationSqlQueries } from '@authrim/ar-lib-core/services/deployment-replication/write-effects';
+import type { AwsAdminTaskPlatformMaintenanceHooks } from '@authrim/ar-management/aws-admin-api';
 import type { AwsAdminChallengeKeyStore } from './admin-webauthn-challenge-store';
 import type { AwsAdminRuntime } from './admin-env';
 import {
@@ -130,6 +131,8 @@ export interface AwsAdminTaskDeployment {
   state: AwsAdminChallengeKeyStore;
   /** The state database's sweep; without it the tick skips its state-sweep stage. */
   stateSweep?: AwsAdminTaskStateSweep;
+  /** Shared scheduled platform maintenance hooks (audit drain, S3 Iceberg offload, permit GC). */
+  platformMaintenance?: AwsAdminTaskPlatformMaintenanceHooks;
   close(): Promise<void>;
 }
 
@@ -140,6 +143,8 @@ export type AwsAdminTaskStateSweepTick = (input: {
   startedAtMs: number;
   log: AwsAdminTaskLog;
   stateSweep: AwsAdminTaskStateSweep;
+  env?: ReturnType<AwsAdminRuntime['env']>;
+  platformMaintenance?: AwsAdminTaskPlatformMaintenanceHooks;
 }) => Promise<Record<string, unknown>>;
 
 /** The tick itself (ar-management's runAwsAdminTaskTick, loaded lazily). */
@@ -150,6 +155,7 @@ export type AwsAdminTaskTick = (input: {
   startedAtMs: number;
   log: AwsAdminTaskLog;
   stateSweep?: AwsAdminTaskStateSweep;
+  platformMaintenance?: AwsAdminTaskPlatformMaintenanceHooks;
 }) => Promise<Record<string, unknown>>;
 
 export interface AwsAdminTaskLog {
@@ -239,6 +245,7 @@ const defaultTick: AwsAdminTaskTick = async (input) => {
     startedAtMs: input.startedAtMs,
     log: input.log,
     ...(input.stateSweep ? { stateSweep: input.stateSweep } : {}),
+    ...(input.platformMaintenance ? { platformMaintenance: input.platformMaintenance } : {}),
   })) as unknown as Record<string, unknown>;
 };
 
@@ -291,6 +298,12 @@ export function createAwsAdminTaskHandler(input: CreateAwsAdminTaskHandlerInput)
           startedAtMs,
           log,
           stateSweep: deployment.stateSweep,
+          ...(deployment.platformMaintenance
+            ? {
+                env: deployment.admin.env(),
+                platformMaintenance: deployment.platformMaintenance,
+              }
+            : {}),
         });
         return { status: 'completed', result };
       }
@@ -301,6 +314,9 @@ export function createAwsAdminTaskHandler(input: CreateAwsAdminTaskHandlerInput)
         startedAtMs,
         log,
         ...(deployment.stateSweep ? { stateSweep: deployment.stateSweep } : {}),
+        ...(deployment.platformMaintenance
+          ? { platformMaintenance: deployment.platformMaintenance }
+          : {}),
       });
       return { status: 'completed', result };
     } catch (error) {

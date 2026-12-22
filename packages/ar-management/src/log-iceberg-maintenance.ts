@@ -30,8 +30,8 @@ import {
   runLogIcebergHotOnlyTenantPurge,
   runLogIcebergHotOnlyTenantPurgeReverification,
 } from '@authrim/ar-lib-core/services/log-iceberg-hot-only-deletion';
-import { resolveTenantAssignedDatabaseSourcesFromRegistry } from '@authrim/ar-lib-core';
 import { createAuditService } from '@authrim/ar-lib-core/services/audit/index';
+import { accountStoreResolverFromEnv } from './account-store-resolver';
 
 const PAGE_SIZE = 8;
 /** Time one hot-only re-verification stage may start fence visits in (a few fences per run). */
@@ -48,6 +48,8 @@ const SNAPSHOT_SECONDS = { default: 30, min: 5, max: 40 } as const;
 const SNAPSHOT_RUN_LIMIT_MS = 40_000;
 /** What the clean-up had before the setting existed; kept however long the earlier stages took. */
 const SNAPSHOT_MINIMUM_MS = 10_000;
+/** Schedule rotation window for cursor-backed duties when an explicit caller deadline is set. */
+const DUTY_ROTATION_WINDOW_MS = 15 * 60_000;
 
 const MAX_LOGGED_FAILURES = 8;
 
@@ -101,10 +103,18 @@ function extractRetentionScopeDataset(row: {
  * scheduled mode may reread DB log bodies and export them to Iceberg. */
 export async function runLogIcebergScheduledMaintenance(
   event: { cron: string; scheduledTime: number },
-  env: Env
+  env: Env,
+  options?: { deadlineMs?: number; clock?: () => number }
 ): Promise<{ ran: boolean; mode?: 'pipeline' | 'scheduled' }> {
   if (event.cron !== '* * * * *') return { ran: false };
-  const started = Date.now();
+  const clock = options?.clock ?? (() => Date.now());
+  const outerDeadlineMs = options?.deadlineMs;
+  const hasTime = () => outerDeadlineMs === undefined || clock() < outerDeadlineMs;
+  const stageDeadline = (budgetMs: number) =>
+    outerDeadlineMs !== undefined
+      ? Math.min(outerDeadlineMs, clock() + budgetMs)
+      : clock() + budgetMs;
+  const started = clock();
   const config = resolveLogIcebergConfig(env);
   assertLogIcebergActivated(config);
   if (!Number.isSafeInteger(event.scheduledTime) || event.scheduledTime < 0)
@@ -127,7 +137,7 @@ export async function runLogIcebergScheduledMaintenance(
     if (failures.length < MAX_LOGGED_FAILURES) failures.push({ stage, code });
   };
   const attempt = async (stage: string, run: () => Promise<unknown>) => {
-    const from = Date.now();
+    const from = clock();
     try {
       const result = await run();
       if (
@@ -151,162 +161,383 @@ export async function runLogIcebergScheduledMaintenance(
       // is not a failure of the maintenance.
       if (!isTenantBackupMutationDeferred(error)) fail(stage, failureCode(error));
     } finally {
-      stageMs[stage] = (stageMs[stage] ?? 0) + (Date.now() - from);
+      stageMs[stage] = (stageMs[stage] ?? 0) + (clock() - from);
     }
   };
   const finish = () => {
-    const details = { totalMs: Date.now() - started, stageMs, failures, deferred };
+    const details = { totalMs: clock() - started, stageMs, failures, deferred };
     const log = createLogger().module('LOG-ARCHIVE-MAINTENANCE');
     if (!failed) return log.info('Log archive maintenance run completed', details);
     log.warn('Log archive maintenance run had failed stages', details);
     throw new Error('log_iceberg_maintenance_deferred');
   };
-  // Prepared publications must be reconciled even when this is not an export tick.
-  await attempt('reconcile', () => writer.reconcileCorePublications({ limit: 16 }));
+  const kv = env.AUTHRIM_CONFIG;
   if (config.hotOnly) {
     // Hot-only has no remote archive: no export, retention scan or snapshot GC. Its records are
     // Admin database rows, so every deletion duty is database-local and runs here: expiry by the
     // record's own expiry (never by hot age), requested tenant purges and subject erasures.
     // The PII purge resume is not run: it is driven by the remote retention jobs, which hot-only
     // does not keep; an erasure it started still completes through the erasure stage.
-    await attempt('expiry', () =>
-      runLogIcebergHotOnlyExpiry(env, { deadline: Date.now() + 10_000 })
-    );
-    await attempt('tenant_purge', () =>
-      runLogIcebergHotOnlyTenantPurge(env, { deadline: Date.now() + 10_000 })
-    );
-    // Completed purges and erasures are re-verified in rotation for good, each with its own
-    // deadline after the requested work, so neither starves the other: a writer that was
-    // mid-commit when a fence committed can leave a record that only appears after completion.
-    await attempt('tenant_purge_reverify', () =>
-      runLogIcebergHotOnlyTenantPurgeReverification(env, {
-        deadline: Date.now() + REVERIFY_BUDGET_MS,
-      })
-    );
-    await resumeSubjectErasures(env, admin, config.generation, attempt);
-    await attempt('erasure_reverify', () =>
-      runLogIcebergHotOnlySubjectErasureReverification(env, {
-        deadline: Date.now() + REVERIFY_BUDGET_MS,
-      })
-    );
+    const hotStages: Array<(remainingStagesAfterThis: number) => Promise<void>> = [
+      async (remainingAfter) => {
+        if (!hasTime()) return;
+        const budget =
+          outerDeadlineMs !== undefined
+            ? Math.min(
+                10_000,
+                Math.max(
+                  1_000,
+                  Math.floor(Math.max(0, outerDeadlineMs - clock()) / (remainingAfter + 1))
+                )
+              )
+            : 10_000;
+        await attempt('reconcile', () =>
+          writer.reconcileCorePublications({
+            limit: 16,
+            ...(outerDeadlineMs !== undefined ? { deadlineMs: stageDeadline(budget), clock } : {}),
+          })
+        );
+      },
+      async (remainingAfter) => {
+        if (!hasTime()) return;
+        const budget =
+          outerDeadlineMs !== undefined
+            ? Math.min(
+                10_000,
+                Math.max(
+                  1_000,
+                  Math.floor(Math.max(0, outerDeadlineMs - clock()) / (remainingAfter + 1))
+                )
+              )
+            : 10_000;
+        await attempt('expiry', () =>
+          runLogIcebergHotOnlyExpiry(env, { deadline: stageDeadline(budget) })
+        );
+      },
+      async (remainingAfter) => {
+        if (!hasTime()) return;
+        const budget =
+          outerDeadlineMs !== undefined
+            ? Math.min(
+                10_000,
+                Math.max(
+                  1_000,
+                  Math.floor(Math.max(0, outerDeadlineMs - clock()) / (remainingAfter + 1))
+                )
+              )
+            : 10_000;
+        await attempt('tenant_purge', () =>
+          runLogIcebergHotOnlyTenantPurge(env, { deadline: stageDeadline(budget) })
+        );
+      },
+      async () => {
+        if (!hasTime()) return;
+        await attempt('tenant_purge_reverify', () =>
+          runLogIcebergHotOnlyTenantPurgeReverification(env, {
+            deadline: stageDeadline(REVERIFY_BUDGET_MS),
+          })
+        );
+      },
+      async (remainingAfter) => {
+        if (!hasTime()) return;
+        const erasureBudget =
+          outerDeadlineMs !== undefined
+            ? Math.min(
+                10_000,
+                Math.max(
+                  1_000,
+                  Math.floor(Math.max(0, outerDeadlineMs - clock()) / (remainingAfter + 1))
+                )
+              )
+            : 10_000;
+        await resumeSubjectErasures(env, admin, config.generation, attempt, {
+          ...(outerDeadlineMs !== undefined ? { deadlineMs: stageDeadline(erasureBudget) } : {}),
+          clock,
+        });
+        if (hasTime()) {
+          await attempt('erasure_reverify', () =>
+            runLogIcebergHotOnlySubjectErasureReverification(env, {
+              deadline: stageDeadline(REVERIFY_BUDGET_MS),
+            })
+          );
+        }
+      },
+    ];
+    let hotRotation = 0;
+    const hotRotationKey = `jobs:log-iceberg:hot-stage-rotation:${config.generation}`;
+    if (outerDeadlineMs !== undefined) {
+      const saved = await kv.get(hotRotationKey);
+      hotRotation =
+        saved !== null && saved !== '' && /^[0-9]+$/.test(saved)
+          ? Number.parseInt(saved, 10) % hotStages.length
+          : Math.floor(event.scheduledTime / DUTY_ROTATION_WINDOW_MS) % hotStages.length;
+    }
+    const orderedHotStages = [...hotStages.slice(hotRotation), ...hotStages.slice(0, hotRotation)];
+    try {
+      for (let idx = 0; idx < orderedHotStages.length; idx += 1) {
+        await orderedHotStages[idx](orderedHotStages.length - 1 - idx);
+      }
+    } finally {
+      if (outerDeadlineMs !== undefined) {
+        await kv.put(hotRotationKey, String((hotRotation + 1) % hotStages.length));
+      }
+    }
     finish();
     return { ran: true, mode: config.mode };
   }
   if (config.localStagingOnly) {
     // Local dev deliberately has no remote Catalog or proof. Keep its encrypted
     // hot source; never report a successful cold export or delete on hot age.
+    if (hasTime()) {
+      await attempt('reconcile', () =>
+        writer.reconcileCorePublications({
+          limit: 16,
+          ...(outerDeadlineMs !== undefined ? { deadlineMs: outerDeadlineMs, clock } : {}),
+        })
+      );
+    }
     finish();
     return { ran: true, mode: config.mode };
   }
-  if (config.mode === 'pipeline') {
-    await attempt('delivery', () => runLogIcebergDelivery(env));
-    await attempt('retry_cleanup', () => runLogIcebergRetryCleanup(env));
-    // Intents a dead writer left `preparing` with no publication: resumed or abandoned.
-    await attempt('intent_reclaim', () => runLogIcebergIntentReclaim(env));
-  } else {
-    if (config.exportIntervalMinutes === null) throw new Error('log_iceberg_schedule_invalid');
-    if (Math.floor(event.scheduledTime / 60000) % config.exportIntervalMinutes === 0)
-      await attempt('export', () => runLogIcebergExport(env));
+  if (config.mode !== 'pipeline' && config.exportIntervalMinutes === null) {
+    throw new Error('log_iceberg_schedule_invalid');
   }
-  const key = `jobs:log-iceberg:retention-cursor:${config.generation}`;
-  const after = (await env.AUTHRIM_CONFIG.get(key)) ?? '';
-  if (after !== '' && !/^[a-f0-9]{64}$/.test(after))
-    throw new Error('log_iceberg_maintenance_cursor_invalid');
   const retentionRange = logIcebergRetentionScopeKeyRange(config.tableUuid, config.generation);
-  const rawScopes = await admin.query<{
-    id: string;
-    tenant_id: string;
-    scope_key?: string | null;
-    config?: string | null;
-    source_dataset?: string | null;
-  }>(
-    `SELECT id,tenant_id,scope_key,config FROM admin_jobs
-     WHERE job_type='log_iceberg_retention' AND scope_key>=? AND scope_key<? AND scope_key NOT LIKE ? ESCAPE '!' AND id>?
-     ORDER BY id LIMIT ?`,
-    [retentionRange.lower, retentionRange.upper, '%\tsystem.snapshot!_gc', after, PAGE_SIZE],
-    { consistencyClass: 'primary_required' }
-  );
-  const scopes: Scope[] = rawScopes.flatMap((row) => {
-    const sourceDataset = extractRetentionScopeDataset(row);
-    return sourceDataset
-      ? [{ id: row.id, tenant_id: row.tenant_id, source_dataset: sourceDataset }]
-      : [];
-  });
-  const deadline = Date.now() + 10000;
-  let visited = 0;
-  let nextCursor = after;
-  for (const scope of scopes) {
-    if (Date.now() >= deadline) break;
-    await attempt('retention', async () => {
-      for (let step = 0; step < STEPS && Date.now() < deadline; step++) {
-        const result = await runLogIcebergRetention(env, {
-          tenantId: scope.tenant_id,
-          sourceDataset: scope.source_dataset,
+  const dutyShareBudgetMs = (remainingStagesAfterThis: number): number => {
+    if (outerDeadlineMs === undefined) return 10_000;
+    const remainingOuterMs = Math.max(0, outerDeadlineMs - clock());
+    const divisor = Math.max(1, remainingStagesAfterThis + 1);
+    return Math.min(10_000, Math.max(1_000, Math.floor(remainingOuterMs / divisor)));
+  };
+
+  // Prepared publications must be reconciled even when this is not an export tick.
+  const runReconcileStage = async (remainingStagesAfterThis: number): Promise<void> => {
+    if (!hasTime()) return;
+    const reconcileDeadlineMs =
+      outerDeadlineMs !== undefined
+        ? stageDeadline(dutyShareBudgetMs(remainingStagesAfterThis))
+        : undefined;
+    await attempt('reconcile', () =>
+      writer.reconcileCorePublications({
+        limit: 16,
+        ...(reconcileDeadlineMs !== undefined ? { deadlineMs: reconcileDeadlineMs, clock } : {}),
+      })
+    );
+  };
+
+  const runIngestStage = async (remainingStagesAfterThis: number): Promise<void> => {
+    if (!hasTime()) return;
+    if (config.mode === 'pipeline') {
+      await attempt('delivery', () => runLogIcebergDelivery(env));
+      if (hasTime()) await attempt('retry_cleanup', () => runLogIcebergRetryCleanup(env));
+      // Intents a dead writer left `preparing` with no publication: resumed or abandoned.
+      if (hasTime()) await attempt('intent_reclaim', () => runLogIcebergIntentReclaim(env));
+    } else if (
+      config.exportIntervalMinutes !== null &&
+      Math.floor(event.scheduledTime / 60000) % config.exportIntervalMinutes === 0
+    ) {
+      const exportDeadlineMs =
+        outerDeadlineMs !== undefined
+          ? stageDeadline(dutyShareBudgetMs(remainingStagesAfterThis))
+          : undefined;
+      await attempt('export', () =>
+        exportDeadlineMs !== undefined
+          ? runLogIcebergExport(env, { deadlineMs: exportDeadlineMs, clock })
+          : runLogIcebergExport(env)
+      );
+    }
+  };
+
+  const runRetentionStage = async (remainingStagesAfterThis: number): Promise<void> => {
+    if (!hasTime()) return;
+    const key = `jobs:log-iceberg:retention-cursor:${config.generation}`;
+    const after = (await kv.get(key)) ?? '';
+    if (after !== '' && !/^[a-f0-9]{64}$/.test(after))
+      throw new Error('log_iceberg_maintenance_cursor_invalid');
+    const rawScopes = await admin.query<{
+      id: string;
+      tenant_id: string;
+      scope_key?: string | null;
+      config?: string | null;
+      source_dataset?: string | null;
+    }>(
+      `SELECT id,tenant_id,scope_key,config FROM admin_jobs
+       WHERE job_type='log_iceberg_retention' AND scope_key>=? AND scope_key<? AND scope_key NOT LIKE ? ESCAPE '!' AND id>?
+       ORDER BY id LIMIT ?`,
+      [retentionRange.lower, retentionRange.upper, '%\tsystem.snapshot!_gc', after, PAGE_SIZE],
+      { consistencyClass: 'primary_required' }
+    );
+    const scopes: Scope[] = rawScopes.flatMap((row) => {
+      const sourceDataset = extractRetentionScopeDataset(row);
+      return sourceDataset
+        ? [{ id: row.id, tenant_id: row.tenant_id, source_dataset: sourceDataset }]
+        : [];
+    });
+    const deadline = stageDeadline(dutyShareBudgetMs(remainingStagesAfterThis));
+    let visited = 0;
+    let nextCursor = after;
+    for (const scope of scopes) {
+      if (clock() >= deadline) break;
+      let stoppedByDeadline = false;
+      await attempt('retention', async () => {
+        for (let step = 0; step < STEPS; step++) {
+          if (clock() >= deadline) {
+            stoppedByDeadline = true;
+            break;
+          }
+          const result =
+            outerDeadlineMs !== undefined
+              ? await runLogIcebergRetention(
+                  env,
+                  {
+                    tenantId: scope.tenant_id,
+                    sourceDataset: scope.source_dataset,
+                  },
+                  { deadlineMs: deadline, clock }
+                )
+              : await runLogIcebergRetention(env, {
+                  tenantId: scope.tenant_id,
+                  sourceDataset: scope.source_dataset,
+                });
+          if (result.complete) break;
+          if (clock() >= deadline) {
+            stoppedByDeadline = true;
+            break;
+          }
+          if (!result.progressed) break;
+        }
+      });
+      if (stoppedByDeadline) break;
+      // A frozen or failing tenant must not starve all later scopes.
+      visited++;
+      nextCursor = scope.id;
+    }
+    if (visited === scopes.length && scopes.length < PAGE_SIZE) nextCursor = '';
+    // Workers KV allows one write per key per second; checkpoint this idempotent
+    // page once, rather than writing the cursor after every fast scope.
+    await kv.put(key, nextCursor);
+  };
+
+  const runErasureStage = async (remainingStagesAfterThis: number): Promise<void> => {
+    if (!hasTime()) return;
+    const erasureDeadlineMs =
+      outerDeadlineMs !== undefined
+        ? stageDeadline(dutyShareBudgetMs(remainingStagesAfterThis))
+        : undefined;
+    await resumeSubjectErasures(env, admin, config.generation, attempt, {
+      ...(erasureDeadlineMs !== undefined ? { deadlineMs: erasureDeadlineMs } : {}),
+      clock,
+    });
+  };
+
+  // Purge completion has an independent cursor and time budget, and participates in the full
+  // stage rotation when `outerDeadlineMs` is set so neither a slow export/reconcile pass nor a
+  // multi-step snapshot GC backlog can starve approved PII purge resumption.
+  const runPiiPurgeStage = async (remainingStagesAfterThis: number): Promise<void> => {
+    if (!hasTime()) return;
+    const purgeKey = `jobs:log-iceberg:pii-scope-cursor:${config.generation}`;
+    const purgeAfter = (await kv.get(purgeKey)) ?? '';
+    if (purgeAfter !== '' && !/^[a-f0-9]{64}$/.test(purgeAfter))
+      throw new Error('log_iceberg_maintenance_cursor_invalid');
+    const rawPurgeScopes = await admin.query<{
+      id: string;
+      tenant_id: string;
+      scope_key?: string | null;
+      config?: string | null;
+      source_dataset?: string | null;
+    }>(
+      `SELECT id,tenant_id,scope_key,config FROM admin_jobs
+       WHERE job_type='log_iceberg_retention' AND scope_key>=? AND scope_key<? AND scope_key LIKE ? ESCAPE '!' AND id>?
+       ORDER BY id LIMIT ?`,
+      [retentionRange.lower, retentionRange.upper, '%\tpii.pii!_log', purgeAfter, PAGE_SIZE],
+      { consistencyClass: 'primary_required' }
+    );
+    const purgeScopes: Scope[] = rawPurgeScopes.flatMap((row) => {
+      const sourceDataset = extractRetentionScopeDataset(row);
+      return sourceDataset
+        ? [{ id: row.id, tenant_id: row.tenant_id, source_dataset: sourceDataset }]
+        : [];
+    });
+    const purgeDeadline = stageDeadline(dutyShareBudgetMs(remainingStagesAfterThis));
+    let purgeVisited = 0,
+      nextPurge = purgeAfter;
+    for (const scope of purgeScopes) {
+      if (clock() >= purgeDeadline) break;
+      let stoppedByDeadline = false;
+      await attempt('pii_purge', async () => {
+        const outcome = await resumePendingPiiPurges(
+          env,
+          config.generation,
+          scope.tenant_id,
+          purgeDeadline,
+          clock
+        );
+        if (outcome.stoppedByDeadline) stoppedByDeadline = true;
+        return outcome;
+      });
+      if (stoppedByDeadline) break;
+      nextPurge = scope.id;
+      purgeVisited++;
+    }
+    if (purgeVisited === purgeScopes.length && purgeScopes.length < PAGE_SIZE) nextPurge = '';
+    await kv.put(purgeKey, nextPurge);
+  };
+
+  const runSnapshotStage = async (remainingStagesAfterThis: number): Promise<void> => {
+    if (!hasTime()) return;
+    await attempt('snapshot', async () => {
+      // Bounded by time, not by the per-scope step count: one snapshot of a large table takes many
+      // steps to inventory, so a backlog of snapshots needs every step the minute can spare.
+      const allowed = (await snapshotMaintenanceSeconds(env)) * 1000;
+      const now = clock();
+      const uncappedSnapshotDeadline = Math.max(
+        now + Math.min(allowed, SNAPSHOT_MINIMUM_MS),
+        Math.min(now + allowed, started + SNAPSHOT_RUN_LIMIT_MS)
+      );
+      const outerCap =
+        outerDeadlineMs !== undefined
+          ? remainingStagesAfterThis > 0
+            ? stageDeadline(dutyShareBudgetMs(remainingStagesAfterThis))
+            : outerDeadlineMs
+          : uncappedSnapshotDeadline;
+      const snapshotDeadline = Math.min(outerCap, uncappedSnapshotDeadline);
+      for (let step = 0; step < SNAPSHOT_STEPS && clock() < snapshotDeadline; step++) {
+        const result = await runLogIcebergSnapshotMaintenance(env, {
+          deadlineMs: snapshotDeadline,
+          ...(outerDeadlineMs !== undefined ? { clock } : {}),
         });
         if (result.complete || !result.progressed) break;
       }
     });
-    // A frozen or failing tenant must not starve all later scopes.
-    visited++;
-    nextCursor = scope.id;
+  };
+
+  const baseStages: Array<(remainingStagesAfterThis: number) => Promise<void>> = [
+    runReconcileStage,
+    runIngestStage,
+    runRetentionStage,
+    runErasureStage,
+    runPiiPurgeStage,
+    runSnapshotStage,
+  ];
+  let rotation = 0;
+  const rotationKey = `jobs:log-iceberg:stage-rotation:${config.generation}`;
+  if (outerDeadlineMs !== undefined) {
+    const saved = await kv.get(rotationKey);
+    rotation =
+      saved !== null && saved !== '' && /^[0-9]+$/.test(saved)
+        ? Number.parseInt(saved, 10) % baseStages.length
+        : Math.floor(event.scheduledTime / DUTY_ROTATION_WINDOW_MS) % baseStages.length;
   }
-  if (visited === scopes.length && scopes.length < PAGE_SIZE) nextCursor = '';
-  // Workers KV allows one write per key per second; checkpoint this idempotent
-  // page once, rather than writing the cursor after every fast scope.
-  await env.AUTHRIM_CONFIG.put(key, nextCursor);
-  await resumeSubjectErasures(env, admin, config.generation, attempt);
-  await attempt('snapshot', async () => {
-    // Bounded by time, not by the per-scope step count: one snapshot of a large table takes many
-    // steps to inventory, so a backlog of snapshots needs every step the minute can spare.
-    const allowed = (await snapshotMaintenanceSeconds(env)) * 1000;
-    const now = Date.now();
-    const snapshotDeadline = Math.max(
-      now + Math.min(allowed, SNAPSHOT_MINIMUM_MS),
-      Math.min(now + allowed, started + SNAPSHOT_RUN_LIMIT_MS)
-    );
-    for (let step = 0; step < SNAPSHOT_STEPS && Date.now() < snapshotDeadline; step++) {
-      const result = await runLogIcebergSnapshotMaintenance(env);
-      if (result.complete || !result.progressed) break;
+  const orderedStages = [...baseStages.slice(rotation), ...baseStages.slice(0, rotation)];
+  try {
+    for (let idx = 0; idx < orderedStages.length; idx += 1) {
+      await orderedStages[idx](orderedStages.length - 1 - idx);
     }
-  });
-  // Purge completion has an independent cursor and time budget: a long TTL
-  // rewrite must not prevent approved PII intents from ever being resumed.
-  const purgeKey = `jobs:log-iceberg:pii-scope-cursor:${config.generation}`;
-  const purgeAfter = (await env.AUTHRIM_CONFIG.get(purgeKey)) ?? '';
-  if (purgeAfter !== '' && !/^[a-f0-9]{64}$/.test(purgeAfter))
-    throw new Error('log_iceberg_maintenance_cursor_invalid');
-  const rawPurgeScopes = await admin.query<{
-    id: string;
-    tenant_id: string;
-    scope_key?: string | null;
-    config?: string | null;
-    source_dataset?: string | null;
-  }>(
-    `SELECT id,tenant_id,scope_key,config FROM admin_jobs
-     WHERE job_type='log_iceberg_retention' AND scope_key>=? AND scope_key<? AND scope_key LIKE ? ESCAPE '!' AND id>?
-     ORDER BY id LIMIT ?`,
-    [retentionRange.lower, retentionRange.upper, '%\tpii.pii!_log', purgeAfter, PAGE_SIZE],
-    { consistencyClass: 'primary_required' }
-  );
-  const purgeScopes: Scope[] = rawPurgeScopes.flatMap((row) => {
-    const sourceDataset = extractRetentionScopeDataset(row);
-    return sourceDataset
-      ? [{ id: row.id, tenant_id: row.tenant_id, source_dataset: sourceDataset }]
-      : [];
-  });
-  const purgeDeadline = Date.now() + 10000;
-  let purgeVisited = 0,
-    nextPurge = purgeAfter;
-  for (const scope of purgeScopes) {
-    if (Date.now() >= purgeDeadline) break;
-    await attempt('pii_purge', () =>
-      resumePendingPiiPurges(env, config.generation, scope.tenant_id, purgeDeadline)
-    );
-    nextPurge = scope.id;
-    purgeVisited++;
+  } finally {
+    if (outerDeadlineMs !== undefined) {
+      await kv.put(rotationKey, String((rotation + 1) % baseStages.length));
+    }
   }
-  if (purgeVisited === purgeScopes.length && purgeScopes.length < PAGE_SIZE) nextPurge = '';
-  await env.AUTHRIM_CONFIG.put(purgeKey, nextPurge);
   finish();
   return { ran: true, mode: config.mode };
 }
@@ -316,8 +547,11 @@ async function resumeSubjectErasures(
   env: Env,
   admin: ReturnType<typeof ensureDatabaseAdapter>,
   generation: string,
-  attempt: (stage: string, run: () => Promise<unknown>) => Promise<void>
+  attempt: (stage: string, run: () => Promise<unknown>) => Promise<void>,
+  options?: { deadlineMs?: number; clock?: () => number }
 ): Promise<void> {
+  const clock = options?.clock ?? (() => Date.now());
+  if (options?.deadlineMs !== undefined && clock() >= options.deadlineMs) return;
   const kv = env.AUTHRIM_CONFIG;
   if (!kv) throw new Error('log_iceberg_maintenance_metadata_unavailable');
   const erasureKey = `jobs:log-iceberg:erasure-cursor:${generation}`;
@@ -331,11 +565,14 @@ async function resumeSubjectErasures(
     [erasureAfter, PAGE_SIZE],
     { consistencyClass: 'primary_required' }
   );
-  const erasureDeadline = Date.now() + 10_000;
+  const erasureDeadline =
+    options?.deadlineMs !== undefined
+      ? Math.min(options.deadlineMs, clock() + 10_000)
+      : clock() + 10_000;
   let erasedVisited = 0;
   let nextErasureCursor = erasureAfter;
   for (const row of erasures) {
-    if (Date.now() >= erasureDeadline) break;
+    if (clock() >= erasureDeadline) break;
     await attempt('erasure', () =>
       eraseLogIcebergSubject(env, {
         tenantId: row.tenant_id,
@@ -356,19 +593,15 @@ export async function resumePendingPiiPurges(
   env: Env,
   generation: string,
   tenantId: string,
-  deadline: number
-): Promise<{ failed: number }> {
+  deadline: number,
+  clock: () => number = () => Date.now()
+): Promise<{ failed: number; stoppedByDeadline?: boolean }> {
+  if (clock() >= deadline) return { failed: 0, stoppedByDeadline: true };
   const kv = env.AUTHRIM_CONFIG;
   if (!kv) throw new Error('log_iceberg_maintenance_metadata_unavailable');
-  const stores = (
-    await resolveTenantAssignedDatabaseSourcesFromRegistry(env, {
-      tenantId,
-      role: 'tenant_pii',
-      dataRole: 'tenant_pii',
-      maxStores: 32,
-      concurrency: 4,
-    })
-  ).sort((a, b) => (a.bindingRef < b.bindingRef ? -1 : a.bindingRef > b.bindingRef ? 1 : 0));
+  const stores = (await accountStoreResolverFromEnv(env).activeSources(tenantId, 'tenant_pii'))
+    .map((source) => ({ bindingRef: source.bindingRef, source: source.store }))
+    .sort((a, b) => (a.bindingRef < b.bindingRef ? -1 : a.bindingRef > b.bindingRef ? 1 : 0));
   if (!stores.length) return { failed: 0 };
   const storeKey = `jobs:log-iceberg:pii-purge-store:${generation}:${tenantId}`;
   const afterStore = (await kv.get(storeKey)) ?? '';
@@ -408,9 +641,13 @@ export async function resumePendingPiiPurges(
   );
   const service = createAuditService({ env, piiSource: store.source });
   let visited = 0,
-    failed = 0;
+    failed = 0,
+    stoppedByDeadline = false;
   for (const row of rows) {
-    if (Date.now() >= deadline) break;
+    if (clock() >= deadline) {
+      stoppedByDeadline = true;
+      break;
+    }
     try {
       const result = await service.resumePendingPIIPurge(tenantId, row.user_id, row.id);
       if (!result.success && !result.pending) failed++;
@@ -425,7 +662,11 @@ export async function resumePendingPiiPurges(
     afterTime = 0;
     afterId = '';
   }
-  await kv.put(key, JSON.stringify({ at: afterTime, id: afterId }));
-  await kv.put(storeKey, store.bindingRef);
-  return { failed };
+  if (!stoppedByDeadline || visited > 0) {
+    await kv.put(key, JSON.stringify({ at: afterTime, id: afterId }));
+  }
+  if (!stoppedByDeadline) {
+    await kv.put(storeKey, store.bindingRef);
+  }
+  return stoppedByDeadline ? { failed, stoppedByDeadline: true } : { failed };
 }

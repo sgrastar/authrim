@@ -27,6 +27,7 @@ import {
   normalizeAuditStorageRoutingTargets,
   resolveAuditRoutingTargets,
   resolveAuditRetention,
+  calculateRetentionUntil,
   DEFAULT_PII_CONFIG,
   type AuditRetentionSource,
   type AuditStorageRoutingRule,
@@ -47,6 +48,7 @@ import {
   LOG_ICEBERG_POLICY_PREFIX,
 } from '../services/log-iceberg-policy-artifacts';
 import type { AuditProfile, AuditTarget } from '../types/runtime-profile';
+import { BUILTIN_RUNTIME_PROFILES, DEFAULT_AUDIT_PROFILE_ID } from '../types/runtime-profile';
 import {
   RuntimeLoggingPolicySnapshotMemoryCache,
   loadPublishedRuntimeLoggingPolicySnapshot,
@@ -882,17 +884,21 @@ async function readStoredAuditRoutingRulesJson(
 }
 
 async function getCachedAuditRoutingRules(
-  kv: KVNamespace,
+  legacyKv: KVNamespace | undefined,
   settingsKv?: KVNamespace
 ): Promise<AuditStorageRoutingRule[]> {
+  const cacheKey = settingsKv ?? legacyKv;
+  if (!cacheKey) {
+    return [];
+  }
   const now = Date.now();
-  const cached = auditRoutingRulesCache.get(kv);
+  const cached = auditRoutingRulesCache.get(cacheKey);
   if (cached && cached.expiresAt > now) {
     return cached.rules;
   }
-  const routingValue = await readStoredAuditRoutingRulesJson(kv, settingsKv);
+  const routingValue = await readStoredAuditRoutingRulesJson(legacyKv, settingsKv);
   const rules = parseStoredAuditRoutingRules(routingValue);
-  auditRoutingRulesCache.set(kv, {
+  auditRoutingRulesCache.set(cacheKey, {
     rules,
     expiresAt: now + RUNTIME_LOGGING_POLICY_CACHE_TTL_MS,
   });
@@ -914,7 +920,7 @@ async function resolveAuditDeliveryPlanFromEnv(
     return snapshotPlan;
   }
 
-  if (!env.AUTHRIM_CONFIG) {
+  if (!env.AUTHRIM_CONFIG && !env.SETTINGS) {
     return null;
   }
 
@@ -1096,6 +1102,73 @@ export async function resolveTenantAuditRetentionFromEnv(
   };
   const [event, pii] = await Promise.all([resolve('event'), resolve('pii')]);
   return { event, pii };
+}
+
+/**
+ * Resolves the `retention_until` epoch-millisecond timestamp for one audit event using the exact
+ * shared precedence as `AuditService.logEvent`: delivery plan (routing rules / logging policy),
+ * then tenant audit profile, then tenant PII config (`DEFAULT_PII_CONFIG.eventLogRetentionDays` =
+ * 90 days when unconfigured).
+ */
+export async function resolveAuditEventRetentionUntilFromEnv(
+  env: Env,
+  input: {
+    tenantId: string;
+    createdAt: number;
+    eventCategory?: EventCategory;
+    clientId?: string;
+  }
+): Promise<number> {
+  if (!Number.isSafeInteger(input.createdAt) || input.createdAt < 0) {
+    throw new Error('audit_event_created_at_invalid');
+  }
+  const createdAtDate = new Date(input.createdAt);
+  if (!Number.isFinite(createdAtDate.getTime())) {
+    throw new Error('audit_event_created_at_invalid');
+  }
+
+  let piiConfig: TenantPIIConfig = DEFAULT_PII_CONFIG;
+  if (env.AUTHRIM_CONFIG || env.SETTINGS) {
+    try {
+      const stored = await readStoredTenantPIIConfig(
+        { settings: env.SETTINGS, legacy: env.AUTHRIM_CONFIG },
+        input.tenantId
+      );
+      if (stored) {
+        piiConfig = stored;
+      }
+    } catch {
+      // Match AuditService.getTenantPIIConfig: fall back to DEFAULT_PII_CONFIG when unreadable.
+    }
+  }
+
+  let auditProfile: AuditProfile | undefined;
+  try {
+    auditProfile = await resolveTenantAuditProfileFromEnv(env, input.tenantId);
+  } catch {
+    auditProfile = BUILTIN_RUNTIME_PROFILES.find(
+      (profile): profile is AuditProfile =>
+        profile.kind === 'audit' && profile.id === DEFAULT_AUDIT_PROFILE_ID
+    );
+  }
+  if (!auditProfile) {
+    throw new Error('builtin_audit_profile_missing');
+  }
+
+  const deliveryPlan = await resolveAuditDeliveryPlanFromEnv(env, {
+    tenantId: input.tenantId,
+    logType: 'event',
+    ...(input.eventCategory ? { eventCategory: input.eventCategory } : {}),
+    ...(input.clientId ? { clientId: input.clientId } : {}),
+    auditProfile,
+  });
+  const { days } = resolveAuditRetention(
+    auditProfile,
+    piiConfig,
+    'event',
+    deliveryPlan?.retentionDays
+  );
+  return calculateRetentionUntil(days, createdAtDate);
 }
 
 type MirroredAuditLogEntry = Omit<AuditLogEntry, 'createdAt'> & {

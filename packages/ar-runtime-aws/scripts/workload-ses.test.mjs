@@ -66,7 +66,12 @@ test('workload SES resources exist only when SesDeliveryEnabled is true', () => 
 
 test('RuntimeSesPolicy grants only ses:SendEmail on regional identities and configuration sets', () => {
   const policy = workload.Resources.RuntimeSesPolicy.Properties;
-  assert.deepEqual(policy.Roles, [{ Ref: 'RuntimeRole' }]);
+  assert.deepEqual(policy.Roles, [
+    { Ref: 'RuntimeRole' },
+    {
+      'Fn::If': ['HasAdminTaskRole', { Ref: 'AdminTaskRole' }, { Ref: 'AWS::NoValue' }],
+    },
+  ]);
   assert.deepEqual(policy.PolicyDocument.Statement, [
     {
       Effect: 'Allow',

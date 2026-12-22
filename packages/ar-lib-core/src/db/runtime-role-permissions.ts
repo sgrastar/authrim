@@ -144,6 +144,18 @@ export interface RuntimeRolePermissionManifest {
   endUserPublicationReadTables?: readonly string[];
   /** The writes of that publication role, beside its reads. */
   endUserPublicationWriteExceptions?: readonly StandbyWriteException[];
+  /**
+   * The tables the scheduled maintenance login role (`<database>_maintenance`, used only by the
+   * non-HTTP scheduled task function) may SELECT when fewer than every manifest table and view.
+   * Absent: every manifest table and view.
+   */
+  maintenanceReadTables?: readonly string[];
+  /**
+   * The exact least-privilege writes of `<database>_maintenance` (scheduled Iceberg log
+   * export/GC/erasure, audit subject anonymization mapping, publication reconciliation, and
+   * expired operational row cleanup). Never inherits Admin API client/directory/user writer roles.
+   */
+  maintenanceWriteExceptions?: readonly StandbyWriteException[];
 }
 
 const PG_IDENTIFIER = /^[a-zA-Z_][a-zA-Z0-9_]*$/u;
@@ -586,6 +598,81 @@ export function tenantRuntimeRolePrivileges(
   return privileges;
 }
 
+export interface MaintenanceRoleGrant {
+  readTables: readonly string[];
+  readViews: readonly string[];
+  writes: readonly StandbyWriteException[];
+}
+
+/**
+ * The grant of a family's scheduled maintenance login role (`<database>_maintenance`), used only
+ * by the non-HTTP background task function. Validates every referenced table against the family
+ * manifest and excludes `migrationTables`.
+ */
+export function maintenanceRoleGrant(
+  manifest: RuntimeRolePermissionManifest
+): MaintenanceRoleGrant {
+  const fail = (): never => {
+    throw new Error(`runtime_role_permission_invalid_profile:maintenance:${manifest.family}`);
+  };
+  const writes = [...(manifest.maintenanceWriteExceptions ?? [])];
+  if (writes.length === 0) fail();
+  const readTables = manifest.maintenanceReadTables ?? manifest.tables;
+  const readViews = manifest.maintenanceReadTables ? [] : manifest.views;
+  const migration = new Set(manifest.migrationTables ?? []);
+  if (
+    readTables.length === 0 ||
+    readTables.some((table) => !manifest.tables.includes(table) || migration.has(table)) ||
+    writes.some(
+      (write) =>
+        !readTables.includes(write.table) ||
+        (!write.tablePrivileges?.length &&
+          !write.insertableColumns?.length &&
+          !write.updatableColumns?.length) ||
+        Boolean(write.tablePrivileges?.includes('INSERT') && write.insertableColumns?.length)
+    )
+  ) {
+    fail();
+  }
+  return { readTables, readViews, writes };
+}
+
+export function buildPostgresMaintenanceRoleGrantStatements(
+  manifest: RuntimeRolePermissionManifest,
+  granteeRole: string
+): string[] {
+  const grant = maintenanceRoleGrant(manifest);
+  return [
+    ...buildPostgresSelectOnlyGrantStatements(
+      { ...manifest, tables: grant.readTables, views: grant.readViews },
+      granteeRole
+    ),
+    ...exceptionGrantStatements(grant.writes, pgIdentifier(granteeRole)),
+  ];
+}
+
+export function maintenanceRolePrivileges(
+  manifest: RuntimeRolePermissionManifest
+): RuntimeRolePrivilege[] {
+  const grant = maintenanceRoleGrant(manifest);
+  const seen = new Set<string>();
+  const privileges: RuntimeRolePrivilege[] = [];
+  const push = (item: RuntimeRolePrivilege) => {
+    const key = `${item.table}:${item.privilege}:${item.column ?? '*'}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      privileges.push(item);
+    }
+  };
+  for (const table of [...grant.readTables, ...grant.readViews]) {
+    push({ table, privilege: 'SELECT' });
+  }
+  for (const write of grant.writes) {
+    for (const item of exceptionPrivileges(write)) push(item);
+  }
+  return privileges;
+}
+
 export const ADMIN_RUNTIME_PERMISSION_MANIFEST = {
   family: 'admin',
   tables: [
@@ -928,7 +1015,7 @@ export const ADMIN_RUNTIME_PERMISSION_MANIFEST = {
     },
     {
       table: 'admin_coordination_state',
-      updatableColumns: ['correlation_id', 'value_json', 'fencing_token', 'lease_owner'],
+      updatableColumns: ['correlation_id', 'value_json', 'lease_expires_at', 'lease_owner'],
     },
     {
       table: 'tenant_database_registry',
@@ -975,6 +1062,149 @@ export const ADMIN_RUNTIME_PERMISSION_MANIFEST = {
       ],
     },
   ],
+  // Scheduled background task role (`<admin database>_maintenance`, AdminTaskFunction only):
+  // audit event staging drain, scheduled Iceberg S3 export/retention/GC/subject-erasure,
+  // admin notice delivery/retention, and expired session/token/replay cleanup.
+  // Never granted: DELETE or broad UPDATE on `admin_audit_log`, or writes to `admin_users` /
+  // `admin_roles` / `admin_credentials` / `settings_documents`.
+  maintenanceWriteExceptions: [
+    {
+      table: 'log_iceberg_records',
+      tablePrivileges: ['INSERT', 'DELETE'],
+      updatableColumns: ['state', 'batch_id'],
+    },
+    {
+      table: 'log_object_catalog',
+      tablePrivileges: ['INSERT', 'DELETE'],
+      updatableColumns: [
+        'status',
+        'finalized',
+        'attempt_count',
+        'next_attempt_at',
+        'metadata_json',
+        'last_error_code',
+        'updated_at',
+        'deleted_at',
+      ],
+    },
+    {
+      table: 'log_iceberg_governance',
+      tablePrivileges: ['INSERT', 'DELETE'],
+      updatableColumns: [
+        'object_path',
+        'origin',
+        'witness_snapshot_id',
+        'owner_identity',
+        'operation_id',
+        'state',
+        'snapshot_id',
+        'scan_cursor_json',
+        'mutation_receipt_json',
+        'mutation_history_json',
+        'removed_count',
+        'removed_at',
+        'expires_at',
+        'cleanup_completed_at',
+        'updated_at',
+      ],
+    },
+    {
+      table: 'log_iceberg_outbox',
+      tablePrivileges: ['INSERT', 'DELETE'],
+      updatableColumns: [
+        'state',
+        'attempt_count',
+        'next_attempt_at',
+        'last_error_code',
+        'payload_erased_at',
+        'stream_observed_count',
+        'updated_at',
+      ],
+    },
+    {
+      table: 'admin_jobs',
+      tablePrivileges: ['INSERT', 'DELETE'],
+      updatableColumns: [
+        'status',
+        'purge_state',
+        'config',
+        'cursor_json',
+        'steps_json',
+        'result',
+        'progress',
+        'current_step',
+        'error_code',
+        'error_message',
+        'attempt_count',
+        'next_run_at',
+        'lease_owner',
+        'lease_expires_at',
+        'fencing_token',
+        'started_at',
+        'completed_at',
+        'dead_lettered_at',
+        'updated_at',
+        'object_catalog_id',
+        'result_object_key',
+      ],
+    },
+    {
+      table: 'admin_coordination_state',
+      tablePrivileges: ['INSERT', 'DELETE'],
+      updatableColumns: [
+        'status',
+        'epoch_or_version',
+        'correlation_id',
+        'value_json',
+        'lease_owner',
+        'lease_expires_at',
+        'updated_at',
+      ],
+    },
+    {
+      table: 'object_catalog',
+      updatableColumns: ['representations_json', 'deleted_at', 'updated_at'],
+    },
+    {
+      table: 'admin_sessions',
+      tablePrivileges: ['DELETE'],
+    },
+    {
+      table: 'admin_idempotency_records',
+      tablePrivileges: ['DELETE'],
+    },
+    {
+      table: 'admin_setup_tokens',
+      tablePrivileges: ['DELETE'],
+    },
+    {
+      table: 'admin_invitations',
+      tablePrivileges: ['DELETE'],
+    },
+    {
+      table: 'admin_notices',
+      tablePrivileges: ['INSERT', 'DELETE'],
+      updatableColumns: ['delivery_planned_at', 'resolved_at', 'resolved_by'],
+    },
+    {
+      table: 'admin_notice_deliveries',
+      tablePrivileges: ['INSERT', 'DELETE'],
+      updatableColumns: [
+        'status',
+        'attempts',
+        'next_attempt_at',
+        'lease_until',
+        'lease_token',
+        'last_error',
+        'updated_at',
+      ],
+    },
+    {
+      table: 'internal_notification_events',
+      tablePrivileges: ['DELETE'],
+      updatableColumns: ['status', 'updated_at', 'last_error', 'next_attempt_at'],
+    },
+  ],
 } as const satisfies RuntimeRolePermissionManifest;
 
 export const CONTROL_RUNTIME_PERMISSION_MANIFEST = {
@@ -1009,6 +1239,22 @@ export const CONTROL_RUNTIME_PERMISSION_MANIFEST = {
   views: [],
   migrationTables: ['migration_metadata'],
   readOnlyWriteExceptions: [],
+  maintenanceReadTables: [
+    'control_backup_boundaries',
+    'control_environments',
+    'control_migration_release_catalog',
+    'control_operation_targets',
+    'control_operations',
+    'control_release_migration_rollouts',
+    'control_release_migration_targets',
+  ],
+  maintenanceWriteExceptions: [
+    {
+      table: 'control_backup_boundaries',
+      tablePrivileges: ['INSERT', 'DELETE'],
+      updatableColumns: ['state', 'completed_at', 'updated_at'],
+    },
+  ],
 } as const satisfies RuntimeRolePermissionManifest;
 
 export const LOOKUP_RUNTIME_PERMISSION_MANIFEST = {
@@ -1982,6 +2228,54 @@ export const CORE_RUNTIME_PERMISSION_MANIFEST = {
       ],
     },
   ],
+  // Least-privilege writes of `<core database>_maintenance` (used only by `platformMaintenance` on
+  // `AdminTaskFunction`): expired operational sweeps and Core log publication reconciliation. No
+  // directory, client, or user management privileges are inherited or granted.
+  maintenanceWriteExceptions: [
+    {
+      table: 'flow_interactions',
+      updatableColumns: ['state', 'updated_at', 'context_json'],
+    },
+    {
+      table: 'password_reset_tokens',
+      tablePrivileges: ['DELETE'],
+    },
+    {
+      table: 'idempotency_records',
+      tablePrivileges: ['DELETE'],
+    },
+    {
+      table: 'device_secrets',
+      tablePrivileges: ['DELETE'],
+    },
+    {
+      table: 'core_audit_events',
+      insertableColumns: [
+        'id',
+        'tenant_id',
+        'event_category',
+        'event_type',
+        'iceberg_storage_generation',
+        'iceberg_record_id',
+        'iceberg_source_dataset',
+        'iceberg_payload_hmac',
+        'iceberg_source_digest',
+        'iceberg_source_token',
+        'iceberg_state',
+        'iceberg_body_prepared',
+        'iceberg_admission_expires_at',
+        'created_at',
+        'updated_at',
+      ],
+      updatableColumns: [
+        'iceberg_state',
+        'iceberg_lease_token',
+        'iceberg_lease_until',
+        'iceberg_admission_completed_at',
+        'updated_at',
+      ],
+    },
+  ],
 } as const satisfies RuntimeRolePermissionManifest;
 
 export const PII_RUNTIME_PERMISSION_MANIFEST = {
@@ -2134,6 +2428,45 @@ export const PII_RUNTIME_PERMISSION_MANIFEST = {
       // The deletion batches' guest epoch bump (PostgreSQL only; the row is seeded).
       table: 'pii_coordination_state',
       updatableColumns: ['epoch_or_version', 'updated_at'],
+    },
+  ],
+  // Least-privilege writes of `<pii database>_maintenance` (used only by `platformMaintenance` on
+  // `AdminTaskFunction`): empty PII anchor serialization + `anonymization_map` insert when draining
+  // audit events, expired `tombstone` deletion, and completed `pii_log_purge` coordination cleanup.
+  // Never profile column mutations (`email`, `phone_number`, `display_name`, etc.).
+  maintenanceWriteExceptions: [
+    {
+      table: 'account_pii_records',
+      insertableColumns: [
+        'tenant_id',
+        'account_id',
+        'user_id',
+        'subject_id',
+        'lifecycle_state',
+        'claims_json',
+        'custom_attributes_json',
+        'version',
+        'created_at',
+        'updated_at',
+      ],
+      updatableColumns: ['version', 'updated_at'],
+    },
+    {
+      table: 'pii_erasure_tombstones',
+      tablePrivileges: ['DELETE'],
+      insertableColumns: [
+        'tenant_id',
+        'erasure_kind',
+        'record_id',
+        'user_id',
+        'anonymized_user_id',
+        'created_at',
+        'updated_at',
+      ],
+    },
+    {
+      table: 'pii_coordination_state',
+      tablePrivileges: ['DELETE'],
     },
   ],
 } as const satisfies RuntimeRolePermissionManifest;

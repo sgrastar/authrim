@@ -1,4 +1,8 @@
-import { prepareLogIcebergRetentionScope } from './log-iceberg-retention-scope';
+import {
+  prepareLogIcebergRetentionScope,
+  shouldDeferLogIcebergRetentionScope,
+} from './log-iceberg-retention-scope';
+import { LOG_ICEBERG_DB_NOW, logIcebergDbNow } from './log-iceberg-lease';
 import type { LogArchiveRecord } from '@authrim/ar-lib-logging/iceberg/schema';
 import type { DatabaseAdapter, PreparedStatement } from '../db/adapter';
 import { assertLogIcebergActivated, resolveLogIcebergConfig } from './log-iceberg-config';
@@ -162,11 +166,19 @@ export async function prepareLogIcebergRowWrite(
   const fixedGuard = resolvedGuard
     ? { where: resolvedGuard.where, params: [...resolvedGuard.params] }
     : undefined;
-  const retention = await prepareLogIcebergRetentionScope(
-    config,
-    { tenantId, tenantKey: record.tenant_key, sourceDataset: record.source_dataset },
-    fixedGuard
-  );
+  const deferRetentionScope = shouldDeferLogIcebergRetentionScope(env, config);
+  const dbNow =
+    typeof (adminAdapter as Partial<DatabaseAdapter>).getType === 'function'
+      ? logIcebergDbNow(adminAdapter)
+      : LOG_ICEBERG_DB_NOW;
+  const retention = deferRetentionScope
+    ? []
+    : await prepareLogIcebergRetentionScope(
+        config,
+        { tenantId, tenantKey: record.tenant_key, sourceDataset: record.source_dataset },
+        fixedGuard,
+        dbNow
+      );
   if (config.mode === 'scheduled') {
     const { statements } = await new SqlLogIcebergRecordStore(adminAdapter, {
       tenantPurgeFence: config.hotOnly === true,

@@ -54,6 +54,7 @@ import {
   normalizeSetupLoginUi,
 } from './setup-login-ui-config.mjs';
 import { isSesEmailEnabled, normalizeSetupEmail } from './setup-email-delivery.mjs';
+import { normalizeSetupLogArchive } from './setup-log-archive.mjs';
 
 /**
  * Every stack of an environment is named `<name>` (the foundation) or `<name><suffix>`. A name
@@ -216,6 +217,7 @@ export function normalizeExecutionConfig(input) {
     'controlDatabase',
     'adminAudit',
     'signingKeyStore',
+    'logArchive',
   ]);
   if (
     input.formatVersion !== 1 ||
@@ -234,6 +236,7 @@ export function normalizeExecutionConfig(input) {
   const adminAudit = normalizeSetupAdminAudit(input);
   // `{}` only; a new environment (refused by name otherwise).
   const signingKeyStore = normalizeSetupSigningKeyStore(input);
+  const logArchive = normalizeSetupLogArchive(input);
   // With the public hosts, the serving function reads its signing keys through KMS: the store
   // (and so the foundation's private KMS endpoint) is required. Refused by its own name, before
   // the store's stacks are compared.
@@ -435,9 +438,17 @@ export function normalizeExecutionConfig(input) {
     if ((environment.console === undefined) !== (environment.loginUi === undefined)) fail();
     const oidc = normalizeSetupOidc(input, adminApi.origin);
     // Public hosts sign end users in, and only the scheduled admin task sweeps the sign-in state
-    // they leave (its schedule role is the admin task roles stack's). The same stack carries the
-    // right to a console or login host of its own.
-    if (oidc !== undefined && input.stacks[ADMIN_TASK_ROLES_STACK] === undefined) fail();
+    // they leave (its schedule role is the admin task roles stack's). Environments that provision
+    // the platform maintenance roles (`adminDatabase` + `adminAudit` + `controlDatabase`) or S3
+    // log archive also require the scheduled admin task so hot-only log expiry, notice delivery,
+    // and session/permit sweeps run even without OIDC public hosts.
+    const platformMaintenance =
+      adminDatabase !== undefined && adminAudit !== undefined && controlDatabase !== undefined;
+    if (
+      (oidc !== undefined || logArchive !== undefined || platformMaintenance) &&
+      input.stacks[ADMIN_TASK_ROLES_STACK] === undefined
+    )
+      fail();
     // The serving manifest's environment name rule (parseAwsFreshEnvironmentManifest).
     text(environment.environmentName, /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/u);
     // Regional (API Gateway) certificate of the public host the workload's custom domain serves
@@ -485,6 +496,7 @@ export function normalizeExecutionConfig(input) {
       ...(controlDatabase === undefined ? {} : { controlDatabase }),
       ...(adminAudit === undefined ? {} : { adminAudit }),
       ...(signingKeyStore === undefined ? {} : { signingKeyStore }),
+      ...(logArchive === undefined ? {} : { logArchive }),
     })
   );
 }

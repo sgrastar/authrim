@@ -56,6 +56,12 @@ import {
   emailDeliveryRuntimeBindParameters,
   emailDeliveryWorkloadParameters,
 } from './setup-email-delivery.mjs';
+import {
+  isLogArchiveEnabled,
+  logArchiveAdminTaskRolesParameters,
+  logArchiveFoundationParameters,
+  logArchiveWorkloadParameters,
+} from './setup-log-archive.mjs';
 
 const fail = (code) => {
   throw new AwsSetupError(`aws_setup_${code}`);
@@ -499,7 +505,12 @@ export async function executeAwsSetup(
       const profile = normalizeSetupAdminApi(config)?.profile;
       const users = profile === 'm5_users' || profile === 'm6_tenants';
       const signIn = config.freshEnvironment.oidc !== undefined;
-      if (!users && !signIn) return {};
+      const archive = isLogArchiveEnabled(config);
+      const platformMaintenance =
+        config.adminDatabase !== undefined &&
+        config.adminAudit !== undefined &&
+        config.controlDatabase !== undefined;
+      if (!users && !signIn && !archive && !platformMaintenance) return {};
       const roleArn = state.stages[ADMIN_TASK_ROLES_RECORD]?.outputs?.AdminTaskScheduleRoleArn;
       if (typeof roleArn !== 'string' || roleArn === '')
         fail(users ? 'users_requires_new_environment' : 'sign_in_requires_admin_task');
@@ -624,6 +635,11 @@ export async function executeAwsSetup(
               ...(separateAdminHost() === undefined ? {} : { AdminHost: separateAdminHost() }),
               // The same for a login host of its own.
               ...(separateLoginHost() === undefined ? {} : { LoginHost: separateLoginHost() }),
+              ...logArchiveAdminTaskRolesParameters(config, {
+                foundationStackName: config.stacks.foundation.name,
+                foundationCfnServiceRoleName: boot('FoundationCfnServiceRoleArn').split('/').at(-1),
+                runtimePermissionsBoundaryArn: boot('RuntimePermissionsBoundaryArn'),
+              }),
             },
             'bootstrap'
           );
@@ -645,6 +661,7 @@ export async function executeAwsSetup(
             ...(config.authState === undefined ? {} : { AuthStateBackend: authentication.backend }),
             ...signingKeyStoreFoundationParameters(config),
             ...emailDeliveryFoundationParameters(config),
+            ...logArchiveFoundationParameters(config),
           },
           'operator',
           boot('FoundationCfnServiceRoleArn')
@@ -923,6 +940,7 @@ export async function executeAwsSetup(
             ...emailDeliveryWorkloadParameters(config, () =>
               foundation('SesEndpointSecurityGroupId')
             ),
+            ...logArchiveWorkloadParameters(config, () => foundation('LogArchiveBucketName')),
             IssuerHost: publicHost(),
             CertificateArn: fresh
               ? config.freshEnvironment.certificateArn

@@ -260,6 +260,8 @@ test('admin task roles: the schedule role invokes only the task function; the wo
     'WorkloadAdminDomainPolicy',
     'WorkloadLoginDomainPolicy',
     'WorkloadTenantWildcardDomainPolicy',
+    'FoundationLogArchivePolicy',
+    'WorkloadAdminTaskRolePolicy',
   ]);
   const role = template.Resources.AdminTaskScheduleRole;
   assert.equal(role.Type, 'AWS::IAM::Role');
@@ -527,8 +529,25 @@ test('workload: the admin task function and its schedule exist only when enabled
   assert.equal(properties.Timeout, 900);
   assert.equal(properties.ReservedConcurrentExecutions, 1);
   assert.equal(properties.MemorySize, 1024);
-  for (const key of ['Runtime', 'Handler', 'Role', 'Code', 'VpcConfig'])
+  for (const key of ['Runtime', 'Handler', 'Code', 'VpcConfig'])
     assert.deepEqual(properties[key], serving[key], key);
+  assert.deepEqual(properties.Role, {
+    'Fn::If': [
+      'HasAdminTaskRole',
+      { 'Fn::GetAtt': ['AdminTaskRole', 'Arn'] },
+      { 'Fn::GetAtt': ['RuntimeRole', 'Arn'] },
+    ],
+  });
+  assert.deepEqual(evaluate(template, properties.Role, {}), {
+    'Fn::GetAtt': ['RuntimeRole', 'Arn'],
+  });
+  assert.deepEqual(
+    evaluate(template, properties.Role, {
+      AdminTaskEnabled: 'true',
+      LogArchiveBucketName: 'fresh-test-123456789012-ap-northeast-1-logs',
+    }),
+    { 'Fn::GetAtt': ['AdminTaskRole', 'Arn'] }
+  );
   assert.deepEqual(properties.LoggingConfig.LogGroup, serving.LoggingConfig.LogGroup);
   const {
     AUTHRIM_AWS_ISSUER_ORIGIN: _origin,
@@ -540,13 +559,17 @@ test('workload: the admin task function and its schedule exist only when enabled
     ...pins,
     AUTHRIM_AWS_DEPLOYMENT_KIND: 'fresh_environment',
   });
-  // No HTTP route reaches it: nothing else references the task function but the schedule and
-  // the Deny of the VPC APIs.
+  // No HTTP route reaches it: nothing else references the task function but the schedule,
+  // its error alarm and the Deny of the VPC APIs.
   const referencing = Object.entries(resources)
     .filter(([name]) => name !== 'AdminTaskFunction')
     .filter(([, resource]) => JSON.stringify(resource).includes('"AdminTaskFunction"'))
     .map(([name]) => name);
-  assert.deepEqual(referencing.sort(), ['AdminTaskSchedule', 'DenyFunctionCodeVpcApis']);
+  assert.deepEqual(referencing.sort(), [
+    'AdminTaskErrorAlarm',
+    'AdminTaskSchedule',
+    'DenyFunctionCodeVpcApis',
+  ]);
   assert.deepEqual(
     resources.DenyFunctionCodeVpcApis.Properties.PolicyDocument.Statement[0].Condition.ArnEquals[
       'lambda:SourceFunctionArn'
@@ -582,4 +605,16 @@ test('workload: the admin task function and its schedule exist only when enabled
     'arn:aws:iam::123456789012:role/authrim-dr/workload/fresh-test-workload-admin-schedule',
     new RegExp(template.Parameters.AdminTaskScheduleRoleArn.AllowedPattern, 'u')
   );
+  const metricFilter = resources.AdminTaskFailureMetricFilter;
+  assert.equal(metricFilter.Type, 'AWS::Logs::MetricFilter');
+  assert.equal(metricFilter.Condition, 'HasAdminTaskAlarm');
+  assert.deepEqual(metricFilter.Properties.LogGroupName, { Ref: 'RuntimeLogGroup' });
+  assert.equal(
+    metricFilter.Properties.FilterPattern,
+    '{ $.event = "authrim.aws_admin_task" && $.level = "ERROR" }'
+  );
+  const alarm = resources.AdminTaskErrorAlarm;
+  assert.equal(alarm.Type, 'AWS::CloudWatch::Alarm');
+  assert.equal(alarm.Condition, 'HasAdminTaskAlarm');
+  assert.equal(alarm.Properties.Metrics[0].Expression, 'SUM([m1, m2])');
 });

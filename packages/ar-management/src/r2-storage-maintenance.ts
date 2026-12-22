@@ -424,13 +424,18 @@ async function releaseTaskLease(env: Env, id: TaskId, token: string): Promise<vo
   );
 }
 
+export interface TrackedMaintenanceTaskOutcome {
+  status: 'succeeded' | 'failed' | 'disabled' | 'skipped';
+  errorCode?: string;
+}
+
 /** Runs a maintenance task under its lease and records its state for the dashboard. */
 export async function runTrackedMaintenanceTask(
   env: Env,
   id: TaskId,
   operation: (context: MaintenanceTaskContext) => Promise<Record<string, unknown>>,
   log: MaintenanceLogger
-): Promise<void> {
+): Promise<TrackedMaintenanceTaskOutcome> {
   const availability = await taskAvailability(env, id);
   if (!availability.enabled) {
     const previous = await readTaskState(env, id);
@@ -446,7 +451,10 @@ export async function runTrackedMaintenanceTask(
       },
       log
     );
-    return;
+    return {
+      status: 'disabled',
+      ...(availability.reason ? { errorCode: availability.reason } : {}),
+    };
   }
 
   const startedAt = Date.now();
@@ -460,13 +468,13 @@ export async function runTrackedMaintenanceTask(
       { taskId: id },
       error as Error
     );
-    return;
+    return { status: 'failed', errorCode: `${id}_lease_failed` };
   }
   if (!leased) {
     log.warn('R2 scheduled maintenance task skipped because another lease is active', {
       taskId: id,
     });
-    return;
+    return { status: 'skipped' };
   }
   await recordTaskStart(env, id, startedAt, log);
   try {
@@ -483,6 +491,7 @@ export async function runTrackedMaintenanceTask(
       },
       log
     );
+    return { status: 'succeeded' };
   } catch (error) {
     const rawErrorCode = error instanceof Error ? error.message : '';
     const errorCode = /^[a-z0-9][a-z0-9_:-]{0,127}$/u.test(rawErrorCode)
@@ -501,6 +510,7 @@ export async function runTrackedMaintenanceTask(
       log
     );
     log.error('R2 scheduled maintenance task failed', { taskId: id, errorCode }, error as Error);
+    return { status: 'failed', errorCode };
   } finally {
     try {
       await releaseTaskLease(env, id, leaseToken);

@@ -1,4 +1,5 @@
-import { ensureDatabaseAdapter } from '../db';
+import { ensureDatabaseAdapter, type DatabaseAdapter } from '../db';
+import { LOG_ICEBERG_DB_NOW, logIcebergDbNow } from './log-iceberg-lease';
 import type { LogArchiveRecord } from '@authrim/ar-lib-logging/iceberg/schema';
 import type { LogIcebergConfig } from './log-iceberg-config';
 import { createLogIcebergKeyResolver } from './log-iceberg-keys';
@@ -9,7 +10,10 @@ import {
 } from './log-iceberg-record';
 import { decodeLogIcebergRow, type LogIcebergSqlRow } from './log-iceberg-row-codec';
 import { LOG_ICEBERG_HOT_ONLY_PURGE_JOB_TYPE, SqlLogIcebergRecordStore } from './log-iceberg-store';
-import { prepareLogIcebergRetentionScope } from './log-iceberg-retention-scope';
+import {
+  prepareLogIcebergRetentionScope,
+  shouldDeferLogIcebergRetentionScope,
+} from './log-iceberg-retention-scope';
 import {
   logIcebergOutboxStatement,
   type LogArchiveWriteServiceBinding,
@@ -201,11 +205,19 @@ export function createSignInAttemptLogPort(
           record.payload_hmac,
         ],
       };
-      const scopes = await prepareLogIcebergRetentionScope(
-        config,
-        { tenantId: input.tenantId, tenantKey: record.tenant_key, sourceDataset: DATASET },
-        committedReceipt
-      );
+      const a = admin();
+      const dbNow =
+        typeof (a as Partial<DatabaseAdapter>).getType === 'function'
+          ? logIcebergDbNow(a)
+          : LOG_ICEBERG_DB_NOW;
+      const scopes = shouldDeferLogIcebergRetentionScope(env, config)
+        ? []
+        : await prepareLogIcebergRetentionScope(
+            config,
+            { tenantId: input.tenantId, tenantKey: record.tenant_key, sourceDataset: DATASET },
+            committedReceipt,
+            dbNow
+          );
       const statements =
         config.mode === 'scheduled'
           ? (

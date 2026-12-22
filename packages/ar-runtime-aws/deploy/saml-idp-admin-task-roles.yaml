@@ -42,11 +42,30 @@ Parameters:
     Default: ''
     AllowedPattern: '^$|^([a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z][a-z0-9-]*[a-z0-9]$'
     Description: The issuer host whose wildcard tenant domain (*.IssuerHost) the workload manages; empty grants no domain right.
+  FoundationStackName:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^[a-z][a-z0-9-]{0,27}$'
+    Description: Foundation stack name when S3 Iceberg cold log archive is enabled; empty grants no bucket right.
+  FoundationCfnServiceRoleName:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^[A-Za-z][A-Za-z0-9-]{0,52}-foundation-cfn$'
+    Description: Name of the bootstrap stack's foundation CloudFormation service role when S3 log archive is enabled.
+  RuntimePermissionsBoundaryArn:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^arn:(aws|aws-cn|aws-us-gov):iam::[0-9]{12}:policy/authrim-dr/boundary/[A-Za-z0-9+=,.@_-]+$'
+    Description: Runtime permissions boundary ARN required to create the dedicated AdminTaskRole when S3 log archive is enabled.
 
 Conditions:
   HasAdminHost: !Not [!Equals [!Ref AdminHost, '']]
   HasLoginHost: !Not [!Equals [!Ref LoginHost, '']]
   HasIssuerHost: !Not [!Equals [!Ref IssuerHost, '']]
+  HasFoundationLogArchive: !And
+    - !Not [!Equals [!Ref FoundationStackName, '']]
+    - !Not [!Equals [!Ref FoundationCfnServiceRoleName, '']]
+  HasRuntimeBoundary: !Not [!Equals [!Ref RuntimePermissionsBoundaryArn, '']]
 
 Resources:
   AdminTaskScheduleRole:
@@ -197,6 +216,85 @@ Resources:
               - !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}::/domainnames/*.${IssuerHost}'
               - !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}::/domainnames/*.${IssuerHost}/*'
               - !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}::/tags/*%2Fdomainnames%2F*.${IssuerHost}'
+
+  FoundationLogArchivePolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Condition: HasFoundationLogArchive
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Lets the foundation service role create and configure only the environment's private S3 Iceberg log archive bucket.
+        must:
+          - Exact stack-derived -logs bucket ARN only; no object read or delete rights.
+          - Retain the policy while the retained log archive bucket may still exist.
+    Properties:
+      ManagedPolicyName: !Sub '${AWS::StackName}-foundation-logs'
+      Path: /authrim-dr/cfn/
+      Description: S3 Iceberg cold log archive bucket lifecycle for the named foundation stack only.
+      Roles:
+        - !Ref FoundationCfnServiceRoleName
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: ManageExactFoundationLogArchiveBucket
+            Effect: Allow
+            # prettier-ignore
+            Action:
+              [s3:CreateBucket, s3:DeleteBucket, s3:GetBucketLocation, s3:GetBucketPolicy,
+               s3:PutBucketPolicy, s3:DeleteBucketPolicy, s3:GetBucketVersioning,
+               s3:PutBucketVersioning, s3:GetEncryptionConfiguration,
+               s3:PutEncryptionConfiguration, s3:GetBucketPublicAccessBlock,
+               s3:PutBucketPublicAccessBlock, s3:GetBucketOwnershipControls,
+               s3:PutBucketOwnershipControls, s3:GetLifecycleConfiguration,
+               s3:PutLifecycleConfiguration, s3:GetBucketTagging, s3:PutBucketTagging,
+               s3:ListBucket, s3:ListTagsForResource]
+            Resource: !Sub 'arn:${AWS::Partition}:s3:::${FoundationStackName}-${AWS::AccountId}-${AWS::Region}-logs'
+
+  WorkloadAdminTaskRolePolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Condition: HasRuntimeBoundary
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Lets the workload service role manage the dedicated boundary-capped AdminTaskRole separated from RuntimeRole.
+        must:
+          - Enforce RuntimePermissionsBoundaryArn on CreateRole and allow PassRole to lambda.amazonaws.com only.
+          - Exact role ARN ${WorkloadStackName}-admin-task only.
+    Properties:
+      ManagedPolicyName: !Sub '${AWS::StackName}-admin-task-role'
+      Path: /authrim-dr/cfn/
+      Description: Boundary-capped AdminTaskRole lifecycle for the named workload only.
+      Roles:
+        - !Ref WorkloadCfnServiceRoleName
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: CreateOnlyBoundaryCappedAdminTaskRole
+            Effect: Allow
+            Action: iam:CreateRole
+            Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/authrim-dr/workload/${WorkloadStackName}-admin-task'
+            Condition:
+              ArnEquals:
+                iam:PermissionsBoundary: !Ref RuntimePermissionsBoundaryArn
+          - Sid: ManageOnlyAdminTaskRoleInlinePolicy
+            Effect: Allow
+            # prettier-ignore
+            Action:
+              [iam:DeleteRole, iam:GetRole, iam:PutRolePolicy, iam:DeleteRolePolicy,
+               iam:GetRolePolicy, iam:ListRolePolicies, iam:ListAttachedRolePolicies,
+               iam:TagRole, iam:UntagRole]
+            Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/authrim-dr/workload/${WorkloadStackName}-admin-task'
+          - Sid: FindAdminTaskRoleByName
+            Effect: Allow
+            Action: iam:GetRole
+            Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${WorkloadStackName}-admin-task'
+          - Sid: PassOnlyAdminTaskRoleToLambda
+            Effect: Allow
+            Action: iam:PassRole
+            Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/authrim-dr/workload/${WorkloadStackName}-admin-task'
+            Condition:
+              StringEquals:
+                iam:PassedToService: lambda.amazonaws.com
 
 Outputs:
   AdminTaskScheduleRoleArn:

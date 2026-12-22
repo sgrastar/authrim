@@ -1,7 +1,7 @@
 import type { DatabaseAdapter, PreparedStatement } from '../db/adapter';
 import type { LogIcebergConfig, LogIcebergRemoteConfig } from './log-iceberg-config';
 import { logIcebergDigest, logIcebergGuard, type LogIcebergSqlGuard } from './log-iceberg-store';
-import { LOG_ICEBERG_DB_NOW } from './log-iceberg-lease';
+import { LOG_ICEBERG_DB_NOW, logIcebergDbNow } from './log-iceberg-lease';
 export interface LogIcebergRetentionScope {
   tenantId: string;
   tenantKey: string;
@@ -16,6 +16,18 @@ export interface LogIcebergRetentionJobConfig {
 }
 
 export const LOG_ICEBERG_RETENTION_JOB_TYPE = 'log_iceberg_retention';
+
+/**
+ * Whether serving log writers must omit inline `admin_jobs` retention-scope upserts and leave scope
+ * discovery to the scheduled maintenance task (e.g., least-privilege serving roles without `admin_jobs`
+ * `INSERT`, or hot-path serving isolated from maintenance table writes).
+ */
+export function shouldDeferLogIcebergRetentionScope(
+  env: { AUTHRIM_LOG_ARCHIVE_DEFER_RETENTION_SCOPE?: string },
+  config: Pick<LogIcebergConfig, 'mode'>
+): boolean {
+  return config.mode === 'scheduled' && env.AUTHRIM_LOG_ARCHIVE_DEFER_RETENTION_SCOPE === 'enabled';
+}
 
 export function encodeLogIcebergRetentionScopeKey(input: {
   tableUuid: string;
@@ -93,7 +105,7 @@ export const LOG_ICEBERG_PURGE_CUTOFF = Number.MAX_SAFE_INTEGER;
  * is idempotent and a purge never repeats. The job applies the request at its next clean start.
  */
 export async function requestLogIcebergTenantPurge(
-  admin: Pick<DatabaseAdapter, 'execute'>,
+  admin: Pick<DatabaseAdapter, 'execute'> & Partial<Pick<DatabaseAdapter, 'getType'>>,
   config: Pick<LogIcebergRemoteConfig, 'tableUuid' | 'generation'>,
   tenantKey: string
 ): Promise<number> {
@@ -105,8 +117,12 @@ export async function requestLogIcebergTenantPurge(
     tenantKey,
     sourceDataset: 'system.snapshot_gc',
   });
+  const dbNow =
+    typeof admin.getType === 'function'
+      ? logIcebergDbNow({ getType: admin.getType.bind(admin) })
+      : LOG_ICEBERG_DB_NOW;
   const result = await admin.execute(
-    `UPDATE admin_jobs SET purge_state='requested',updated_at=${LOG_ICEBERG_DB_NOW}
+    `UPDATE admin_jobs SET purge_state='requested',updated_at=${dbNow}
      WHERE job_type='log_iceberg_retention' AND tenant_key=? AND scope_key>=? AND scope_key<? AND scope_key<>? AND purge_state='none'`,
     [tenantKey, range.lower, range.upper, metadataKey]
   );
@@ -132,7 +148,8 @@ export function logIcebergRetentionScopeId(
 export async function prepareLogIcebergRetentionScope(
   config: LogIcebergConfig,
   scope: LogIcebergRetentionScope,
-  guard?: LogIcebergSqlGuard
+  guard?: LogIcebergSqlGuard,
+  dbNow: string = LOG_ICEBERG_DB_NOW
 ): Promise<PreparedStatement[]> {
   if (
     !scope.tenantId ||
@@ -161,7 +178,7 @@ export async function prepareLogIcebergRetentionScope(
     });
   return [
     {
-      sql: `INSERT INTO admin_jobs(id,tenant_id,tenant_key,job_type,status,scope_key,config,steps_json,purge_state,created_at,updated_at) SELECT ?,?,?,'log_iceberg_retention','completed',?,?,'[]','none',${LOG_ICEBERG_DB_NOW},${LOG_ICEBERG_DB_NOW} WHERE 1=1${condition.sql} ON CONFLICT(id) DO NOTHING`,
+      sql: `INSERT INTO admin_jobs(id,tenant_id,tenant_key,job_type,status,scope_key,config,steps_json,purge_state,created_at,updated_at) SELECT ?,?,?,'log_iceberg_retention','completed',?,?,'[]','none',${dbNow},${dbNow} WHERE 1=1${condition.sql} ON CONFLICT(id) DO NOTHING`,
       params: [id, scope.tenantId, scope.tenantKey, scopeKey, jobConfig, ...condition.params],
     },
   ];

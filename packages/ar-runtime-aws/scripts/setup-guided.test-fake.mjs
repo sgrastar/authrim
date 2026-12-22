@@ -151,11 +151,11 @@ export function createFakeAws(root, { bootstrap = 'role', zone = true } = {}) {
   const outputs = {
     bootstrap: {
       OperatorRoleArn: operatorRole,
-      FoundationCfnServiceRoleArn: role('foundation'),
+      FoundationCfnServiceRoleArn: `arn:aws:iam::${ACCOUNT}:role/authrim-dr/cfn/${NAME}-bootstrap-foundation-cfn`,
       // The bootstrap template's own name (CloudFormation checks it against the task roles
       // template's pattern).
       WorkloadCfnServiceRoleArn: `arn:aws:iam::${ACCOUNT}:role/authrim-dr/cfn/${NAME}-bootstrap-workload-cfn`,
-      RuntimePermissionsBoundaryArn: role('boundary'),
+      RuntimePermissionsBoundaryArn: `arn:aws:iam::${ACCOUNT}:policy/authrim-dr/boundary/${NAME}-bootstrap-runtime-boundary`,
       DbBootstrapCfnServiceRoleArn: role('job'),
       DbBootstrapPermissionsBoundaryArn: role('job-boundary'),
     },
@@ -165,6 +165,7 @@ export function createFakeAws(root, { bootstrap = 'role', zone = true } = {}) {
     },
     foundation: {
       AssetsBucketName: 'fresh-assets',
+      LogArchiveBucketName: 'fresh-logs',
       VpcId: 'vpc-123',
       PrivateSubnetIds: 'subnet-a,subnet-b',
       BootstrapSecurityGroupId: 'sg-123',
