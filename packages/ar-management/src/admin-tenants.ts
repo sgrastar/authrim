@@ -21,6 +21,7 @@ import {
 } from './tenant-service-flow-presets';
 import { samlDrAll } from '@authrim/ar-lib-core/services/tenant-portability/saml-dr-writer';
 import type { Context } from 'hono';
+import type { D1Database } from '@cloudflare/workers-types';
 import type { Env } from '@authrim/ar-lib-core';
 import {
   seedDefaultConsentStatements,
@@ -33,7 +34,6 @@ import {
   getPrimaryTenantId,
   getTenantIdFromContext,
   isReservedPlatformTenantId,
-  isReservedUiHost,
   // Contract provisioning
   TENANT_POLICY_PRESETS,
   type TenantContract,
@@ -89,7 +89,6 @@ import {
 import {
   decodeTenantProvisioningRoute,
   runTenantProvisioningSaga,
-  TenantProvisioningYieldError,
   type TenantProvisioningSagaDependencies,
 } from './tenant-provisioning-orchestrator';
 import { createControlRuntimeRegistrySigner } from './control-runtime-registry-signer';
@@ -495,7 +494,6 @@ function isConflictingTenantHost(env: Env, tenantId: string): boolean {
   } catch {
     return false;
   }
-  if (isReservedUiHost(env, candidateHost)) return true;
   const primaryId = getPrimaryTenantId(env);
   const reserved = [
     tryOriginHostname(env.ISSUER_URL),
@@ -668,7 +666,7 @@ async function seedTenantDefaultSettings(env: Env, tenantId: string) {
       `settings:tenant:${tenantId}:email-settings`,
       JSON.stringify(emailSettings)
     ),
-    env.PLUGIN_RUNNER
+    !env.TENANT_RUNTIME_PROVISIONER
       ? materializeDisabledTenantEmailProviderOrder(env, tenantId)
       : Promise.resolve(null),
     seedCanonical('tenant', tenantSettings),
@@ -739,10 +737,22 @@ function tenantDefaultAdapter(
   label: string
 ): DatabaseAdapter {
   const value = (env as unknown as Record<string, unknown>)[route.target.bindingRef];
-  if (!isDatabaseSource(value)) {
+  if (!value || typeof value !== 'object') {
     throw new Error('tenant_provisioning_default_binding_unavailable');
   }
-  return ensureDatabaseAdapter(value, label);
+  const candidate = value as Partial<DatabaseAdapter & D1Database>;
+  if (typeof candidate.prepare === 'function') {
+    return createD1Adapter(value as D1Database, label);
+  }
+  if (
+    typeof candidate.query === 'function' &&
+    typeof candidate.execute === 'function' &&
+    typeof candidate.batch === 'function' &&
+    typeof candidate.getType === 'function'
+  ) {
+    return value as DatabaseAdapter;
+  }
+  throw new Error('tenant_provisioning_default_binding_unavailable');
 }
 
 function aliasInput(
@@ -1138,7 +1148,11 @@ function tenantProvisioningDependencies(
       let completed = operation.seedSubstep ?? 0;
       const checkSeedYield = () => {
         if (shouldYield?.() === true) {
-          throw new TenantProvisioningYieldError(completed);
+          const error = new Error('tenant_provisioning_yield_for_deadline') as Error & {
+            seedSubstep?: number;
+          };
+          error.seedSubstep = completed;
+          throw error;
         }
       };
       checkSeedYield();
