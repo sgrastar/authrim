@@ -51,6 +51,11 @@ import {
   uploadExecutionArtifacts,
   uploadExecutionManifest,
 } from './setup-artifacts.mjs';
+import {
+  emailDeliveryFoundationParameters,
+  emailDeliveryRuntimeBindParameters,
+  emailDeliveryWorkloadParameters,
+} from './setup-email-delivery.mjs';
 
 const fail = (code) => {
   throw new AwsSetupError(`aws_setup_${code}`);
@@ -639,6 +644,7 @@ export async function executeAwsSetup(
             ...(config.stacks.foundation.parameters ?? {}),
             ...(config.authState === undefined ? {} : { AuthStateBackend: authentication.backend }),
             ...signingKeyStoreFoundationParameters(config),
+            ...emailDeliveryFoundationParameters(config),
           },
           'operator',
           boot('FoundationCfnServiceRoleArn')
@@ -856,6 +862,9 @@ export async function executeAwsSetup(
                 ...(oidc === undefined
                   ? {}
                   : { KmsEndpointSecurityGroupId: foundation('KmsEndpointSecurityGroupId') }),
+                ...emailDeliveryRuntimeBindParameters(config, () =>
+                  foundation('SesEndpointSecurityGroupId')
+                ),
                 // The API Gateway domain the workload may create: the issuer host (a new
                 // environment without public hosts: its console host).
                 IssuerHost: publicHost(),
@@ -911,6 +920,9 @@ export async function executeAwsSetup(
             // schedule role the bootstrap stage created. Otherwise the template defaults (no task).
             ...adminTaskParams(),
             ...hostParams(),
+            ...emailDeliveryWorkloadParameters(config, () =>
+              foundation('SesEndpointSecurityGroupId')
+            ),
             IssuerHost: publicHost(),
             CertificateArn: fresh
               ? config.freshEnvironment.certificateArn

@@ -65,6 +65,10 @@ Parameters:
     Type: String
     Default: ''
     AllowedPattern: '^$|^sg-[0-9a-f]+$'
+  SesEndpointSecurityGroupId:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^sg-[0-9a-f]+$'
   HttpApiId:
     Type: String
     Default: ''
@@ -141,6 +145,7 @@ Conditions:
   HasDatabaseSecurityGroup: !Not [!Equals [!Ref DatabaseSecurityGroupId, '']]
   HasSecretsEndpointSecurityGroup: !Not [!Equals [!Ref SecretsEndpointSecurityGroupId, '']]
   HasKmsEndpointSecurityGroup: !Not [!Equals [!Ref KmsEndpointSecurityGroupId, '']]
+  HasSesEndpointSecurityGroup: !Not [!Equals [!Ref SesEndpointSecurityGroupId, '']]
   HasHttpApiId: !Not [!Equals [!Ref HttpApiId, '']]
   HasIssuerHost: !Not [!Equals [!Ref IssuerHost, '']]
   HasFoundationIngressBinding: !And
@@ -165,16 +170,12 @@ Conditions:
   HasDbBootstrapSigningKey: !Not [!Equals [!Ref DbBootstrapSigningKeyKmsKeyArn, '']]
 
 Resources:
-  # Compact action arrays fit the 51,200-byte inline limit.
   RuntimePermissionsBoundary:
     Type: AWS::IAM::ManagedPolicy
     Metadata:
       com.aws.cloudformation.Context:
-        why: Caps future serving-role grants.
-        must:
-          - Optional selected-table data access only; no DynamoDB administration.
-          - No snapshot/secret reads before exact phase-two binding.
-          - Boundary required on RuntimeRole; no deployment or IAM grants.
+        why: Caps serving-role grants.
+        must: [Boundary required on RuntimeRole; no deployment or IAM grants.]
     Properties:
       Path: /authrim-dr/boundary/
       ManagedPolicyName: !Sub '${AWS::StackName}-runtime-boundary'
@@ -242,6 +243,14 @@ Resources:
               # prettier-ignore
               Condition: { StringEquals: { kms:EncryptionContext:purpose: authrim-key-manager-state } }
             - !Ref 'AWS::NoValue'
+          - !If
+            - HasSesEndpointSecurityGroup
+            - Sid: BoundSesSendEmail
+              Effect: Allow
+              Action: ses:SendEmail
+              # prettier-ignore
+              Resource: [!Sub 'arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:identity/*', !Sub 'arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:configuration-set/*']
+            - !Ref 'AWS::NoValue'
           - Sid: DenyFunctionCodeVpcManagement
             Effect: Deny
             # prettier-ignore
@@ -255,12 +264,8 @@ Resources:
     Type: AWS::IAM::Role
     Metadata:
       com.aws.cloudformation.Context:
-        why: Builds the fixed private foundation with retained data and an empty hidden API.
-        must:
-          - DynamoDB lifecycle only on the named foundation table; no item access.
-          - No Authrim IAM, Lambda, API routes/domains or direct secret management.
-          - Create only the tagged, endpoint-disabled foundation API; then immutable.
-          - Operator change sets restricted to FoundationStackName.
+        why: Builds the fixed private foundation.
+        must: [Operator change sets restricted to FoundationStackName.]
     Properties:
       Path: /authrim-dr/cfn/
       RoleName: !Sub '${AWS::StackName}-foundation-cfn'
@@ -403,11 +408,8 @@ Resources:
     Type: AWS::IAM::Role
     Metadata:
       com.aws.cloudformation.Context:
-        why: Builds one Lambda/API and its boundary-capped role.
-        must:
-          - IAM writes only to the exact workload RuntimeRole.
-          - Require RuntimePermissionsBoundary; no removal or bootstrap policy edits.
-          - Operator change sets restricted to WorkloadStackName.
+        why: Builds workload Lambda/API and boundary-capped role.
+        must: [Require RuntimePermissionsBoundary; restricted to WorkloadStackName.]
     Properties:
       Path: /authrim-dr/cfn/
       RoleName: !Sub '${AWS::StackName}-workload-cfn'
@@ -517,6 +519,10 @@ Resources:
                       - HasKmsEndpointSecurityGroup
                       - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/${KmsEndpointSecurityGroupId}'
                       - !Ref 'AWS::NoValue'
+                    - !If
+                      - HasSesEndpointSecurityGroup
+                      - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/${SesEndpointSecurityGroupId}'
+                      - !Ref 'AWS::NoValue'
                 - !Ref 'AWS::NoValue'
               - Sid: InspectWorkloadNetwork
                 Effect: Allow
@@ -589,10 +595,7 @@ Resources:
     Metadata:
       com.aws.cloudformation.Context:
         why: Caps maintenance permissions.
-        must:
-          - Optional selected-table data access only; no DynamoDB administration.
-          - Exact inputs read; runtime read/write.
-          - No IAM, code-driven ENIs, or unversioned reads.
+        must: [Exact inputs read; no IAM or code-driven ENIs.]
     Properties:
       Path: /authrim-dr/boundary/
       ManagedPolicyName: !Sub '${AWS::StackName}-db-bootstrap-boundary'
@@ -648,9 +651,7 @@ Resources:
     Metadata:
       com.aws.cloudformation.Context:
         why: Deploys the private job.
-        must:
-          - Exact resource, role and boundary scope.
-          - No network, public URLs, or serving resource changes.
+        must: [Exact resource, role and boundary scope.]
     Properties:
       Path: /authrim-dr/cfn/
       RoleName: !Sub '${AWS::StackName}-db-bootstrap-cfn'
@@ -676,13 +677,8 @@ Resources:
                 Action: [iam:GetRole, iam:DeleteRole, iam:PutRolePolicy, iam:DeleteRolePolicy, iam:GetRolePolicy, iam:ListRolePolicies, iam:ListAttachedRolePolicies, iam:TagRole, iam:UntagRole]
                 Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/authrim-dr/maintenance/${DbBootstrapStackName}-job'
               - Effect: Allow
-                Action:
-                  [
-                    iam:GetRole,
-                    iam:GetRolePolicy,
-                    iam:ListRolePolicies,
-                    iam:ListAttachedRolePolicies,
-                  ]
+                # prettier-ignore
+                Action: [iam:GetRole, iam:GetRolePolicy, iam:ListRolePolicies, iam:ListAttachedRolePolicies]
                 Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${DbBootstrapStackName}-job'
               - Effect: Allow
                 Action: iam:PassRole
@@ -718,12 +714,8 @@ Resources:
                 # prettier-ignore
                 Resource: [!Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/authrim/aws-saml/${DbBootstrapStackName}/job', !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/authrim/aws-saml/${DbBootstrapStackName}/job:*']
               - Effect: Allow
-                Action:
-                  [
-                    logs:DescribeLogGroups,
-                    logs:DescribeResourcePolicies,
-                    logs:DescribeIndexPolicies,
-                  ]
+                # prettier-ignore
+                Action: [logs:DescribeLogGroups, logs:DescribeResourcePolicies, logs:DescribeIndexPolicies]
                 Resource: '*'
                 Condition:
                   StringEquals: { 'aws:RequestedRegion': !Ref 'AWS::Region' }
@@ -740,10 +732,7 @@ Resources:
     Metadata:
       com.aws.cloudformation.Context:
         why: Controls the fixed deployment stacks.
-        must:
-          - Dormant trust until an exact same-account principal is bound.
-          - No IAM editing, direct foundation/serving mutation, or bootstrap-stack update.
-          - Preflight reads only these stacks/roles/user; simulation is advisory.
+        must: [Dormant trust until bound; no IAM editing.]
     Properties:
       Path: /authrim-dr/operator/
       RoleName: !Sub '${AWS::StackName}-operator'

@@ -114,10 +114,24 @@ export interface PutTransientKeyInput {
   ttlMs: number;
 }
 
+export interface UpdateSessionDataInput {
+  tenantId: string;
+  sessionId: string;
+  dataUpdates: Record<string, unknown>;
+  onlyIfGuestSession?: boolean;
+  ifDataMatches?: Record<string, unknown>;
+}
+
 export interface TransientStateStore {
   createSession(input: StoreSessionInput): Promise<TransientSession>;
   getSession(input: { tenantId: string; sessionId: string }): Promise<TransientSession | null>;
   deleteSession(input: { tenantId: string; sessionId: string }): Promise<boolean>;
+  updateSessionData?(input: UpdateSessionDataInput): Promise<TransientSession | null>;
+  listActiveSessions?(input: {
+    tenantId: string;
+    userId: string;
+    nowMs: number;
+  }): Promise<TransientSession[]>;
   storeChallenge(input: StoreChallengeInput): Promise<boolean>;
   claimChallenge(input: StoreChallengeInput): Promise<boolean>;
   consumeChallenge(input: ConsumeChallengeInput): Promise<TransientChallenge | null>;
@@ -194,6 +208,13 @@ export interface AccountAuthStateStore {
     accountId: string,
     provenAtMs: number
   ): Promise<{ v: 1; boundAtMs: number }>;
+  deleteCredentialStateRpc?(
+    tenantId: string,
+    userId: string,
+    accountId: string,
+    method: 'passkey' | 'totp',
+    credentialId: string
+  ): Promise<boolean>;
 }
 
 export interface CheckRateLimitInput {

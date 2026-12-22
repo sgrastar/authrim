@@ -878,6 +878,33 @@ export const ADMIN_RUNTIME_PERMISSION_MANIFEST = {
       tablePrivileges: ['INSERT'],
       updatableColumns: ['epoch_or_version'],
     },
+    {
+      // Admin team invitations (`/api/admin/admin-invitations*` and `/api/admin/invitations/*`):
+      // create, resend, revoke, expire, enrolment challenge CAS and acceptance.
+      table: 'admin_invitations',
+      tablePrivileges: ['INSERT'],
+      updatableColumns: [
+        'status',
+        'pending_email_key',
+        'code_hash',
+        'enrollment_token_hash',
+        'enrollment_phase',
+        'enrollment_expires_at',
+        'enrollment_json',
+        'expires_at',
+        'last_sent_at',
+        'last_delivery_status',
+        'last_delivery_error',
+        'accepted_at',
+        'accepted_ip',
+        'updated_at',
+      ],
+    },
+    {
+      // Activated invitation inserts the new administrator row (`admin-invitation-enrollment.ts`).
+      table: 'admin_users',
+      tablePrivileges: ['INSERT'],
+    },
   ],
   tenantsWriteExceptions: [
     {
@@ -1468,6 +1495,10 @@ export const CORE_RUNTIME_PERMISSION_MANIFEST = {
         'pii_field_keys_json',
         'directory_publication_state',
         'custom_fields_json',
+        'launcher_favorites_json',
+        'registration_pending_flow',
+        'registration_pending_created_at',
+        'registration_pending_expires_at',
         'deleted_at',
         'updated_at',
       ],
@@ -1532,6 +1563,7 @@ export const CORE_RUNTIME_PERMISSION_MANIFEST = {
       updatableColumns: [
         'status',
         'epoch_or_version',
+        'fencing_token',
         'correlation_id',
         'value_json',
         'expires_at',
@@ -1573,6 +1605,101 @@ export const CORE_RUNTIME_PERMISSION_MANIFEST = {
         'error_code',
         'updated_at',
       ],
+    },
+    {
+      // Account Self-Service Portal (`/api/account/passkeys*`, `/api/account/reauth/passkey/*`):
+      // register, rename, delete and counter/last-use mirror.
+      table: 'passkeys',
+      tablePrivileges: ['INSERT', 'DELETE'],
+      updatableColumns: ['device_name', 'counter', 'last_used_at'],
+    },
+    {
+      // Account Self-Service Portal consent withdrawals (`/api/account/consents/*`,
+      // `/api/user/consents*`).
+      table: 'protocol_release_consents',
+      tablePrivileges: ['INSERT'],
+      updatableColumns: [
+        'id',
+        'status',
+        'scope',
+        'selected_scopes',
+        'granted_at',
+        'expires_at',
+        'privacy_policy_version',
+        'tos_version',
+        'consent_version',
+        'consent_generation',
+        'revocation_generation',
+        'revoked_at',
+        'presented_json',
+        'approved_json',
+        'declined_json',
+        'labels_json',
+        'release_mode',
+        'release_basis',
+        'operation_id',
+        'decided_at',
+        'created_at',
+        'updated_at',
+      ],
+    },
+    {
+      table: 'user_consent_records',
+      tablePrivileges: ['INSERT'],
+      updatableColumns: [
+        'account_id',
+        'version_id',
+        'version',
+        'status',
+        'revision',
+        'withdrawal_generation',
+        'granted_at',
+        'withdrawn_at',
+        'expires_at',
+        'client_id',
+        'ip_address_hash',
+        'user_agent',
+        'receipt_id',
+        'retain_until',
+        'consent_settings_snapshot_at',
+        'record_retention_days_snapshot',
+        'reconsent_interval_days_snapshot',
+        'content_hash',
+        'history_json',
+        'updated_at',
+      ],
+    },
+    {
+      // Account Self-Service device inventory (`/api/account/devices*`, `/me/devices*`).
+      table: 'device_installations',
+      tablePrivileges: ['INSERT'],
+      updatableColumns: [
+        'client_id',
+        'trust_group_id',
+        'source_installation_id',
+        'source_client_id',
+        'linked_device_secret_id',
+        'session_id',
+        'display_name',
+        'device_platform',
+        'last_seen_at',
+        'revoked_at',
+        'revoke_reason',
+        'updated_at',
+      ],
+    },
+    {
+      table: 'device_secrets',
+      updatableColumns: ['device_name', 'is_active', 'revoked_at', 'revoke_reason', 'updated_at'],
+    },
+    {
+      // Account Self-Service Portal consent withdrawals (oauth-client-consent-withdrawal.ts,
+      // saml-release-consent-store.ts, statement-consent-transitions.ts): INSERT for the
+      // consent withdrawal audit record and UPDATE (retention_until, event_at, updated_at) for
+      // extending retention on prior consent_item audit events.
+      table: 'core_audit_events',
+      tablePrivileges: ['INSERT'],
+      updatableColumns: ['retention_until', 'event_at', 'updated_at'],
     },
   ],
   adminTenantWriterExceptions: [
@@ -1680,10 +1807,6 @@ export const CORE_RUNTIME_PERMISSION_MANIFEST = {
         'updated_at',
       ],
     },
-    {
-      table: 'core_audit_events',
-      tablePrivileges: ['INSERT'],
-    },
   ],
   // The tenant runtime's end-user role (`<core database>_end_user`): SELECT on every table, and
   // exactly the writes of what an end user does through it, each traced to its statements:
@@ -1706,13 +1829,20 @@ export const CORE_RUNTIME_PERMISSION_MANIFEST = {
   //   end-user-coordination-inserts.test.ts).
   // No DELETE anywhere.
   endUserWriteExceptions: [
-    // Needed by the last sign-in (recordLastLoginStatement: metadata_json.last_login_at and
-    // updated_at) and the enrolment link's account hold (updated_at alone). PostgreSQL cannot
-    // narrow a column grant to one JSON key, so the role may also rewrite the rest of
-    // metadata_json, which carries the account's lifecycle status fields (suspended_at,
-    // locked_until and the like, with the lifecycle version and operation), on any account row;
-    // only the statements keep the writes to `last_login_at` on an active account.
-    { table: 'identity_accounts', updatableColumns: ['updated_at', 'metadata_json'] },
+    {
+      table: 'identity_accounts',
+      updatableColumns: [
+        'updated_at',
+        'metadata_json',
+        'registration_pending_flow',
+        'registration_pending_created_at',
+        'registration_pending_expires_at',
+      ],
+    },
+    {
+      table: 'contact_points',
+      updatableColumns: ['verification_state', 'updated_at'],
+    },
     {
       table: 'core_coordination_state',
       insertableColumns: [

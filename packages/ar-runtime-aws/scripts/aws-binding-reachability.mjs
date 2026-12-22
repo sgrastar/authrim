@@ -31,6 +31,7 @@ export const ENTRIES = Object.freeze([
   'packages/ar-token/src/aws-token.ts',
   'packages/ar-userinfo/src/aws-userinfo.ts',
   'packages/ar-management/src/aws-token-management.ts',
+  'packages/ar-management/src/aws-account-self-service.ts',
 ]);
 
 /**
@@ -72,6 +73,7 @@ export const PORT_FOR_BINDING = Object.freeze({
   KEY_MANAGER: 'KEY_RUNTIME_PORTS',
   AUDIT_QUEUE: 'AUDIT_RUNTIME_PORTS',
   EVENT_QUEUE: 'EVENT_RUNTIME_PORTS',
+  PLUGIN_RUNNER: 'NOTIFICATION_DELIVERY_PORT',
 });
 
 /**
@@ -109,19 +111,11 @@ export const ALLOWED = Object.freeze({
     DIRECTORY_CONNECTOR_RELAY:
       'the directory relay route; its routes are not in the AWS end-user allow-set (aws-oidc-end-user.ts)',
   },
-  'packages/ar-auth/src/email-code.ts': {
-    RATE_LIMITER:
-      'email code sign-in; its routes are not in the AWS end-user allow-set (aws-oidc-end-user.ts)',
-  },
   'packages/ar-auth/src/end-user-credential-authorize.ts': {
     AUTH_CODE_STORE:
       'only for a wallet identity credential request, which arrives by PAR; the AWS surface does not mount PAR (refuseUnmounted)',
     PAR_REQUEST_STORE:
       'only for a wallet identity credential request, which arrives by PAR; the AWS surface does not mount PAR (refuseUnmounted)',
-  },
-  'packages/ar-auth/src/flow-email-verification.ts': {
-    RATE_LIMITER:
-      'the Flow email-verification send/verify routes; its routes are not in the AWS end-user allow-set (aws-oidc-end-user.ts)',
   },
   'packages/ar-auth/src/invitation-handlers.ts': {
     RATE_LIMITER:
@@ -151,9 +145,32 @@ export const ALLOWED = Object.freeze({
     REBAC_CACHE:
       'TOTP sign-in; its routes are not in the AWS end-user allow-set (aws-oidc-end-user.ts)',
   },
+  'packages/ar-management/src/account-directory-service.ts': {
+    TENANT_RUNTIME_REGISTRY:
+      'requireLookupRegistry returns early when ACCOUNT_STORES is present (`if (env.ACCOUNT_STORES) return;`), and aws-account-self-service.ts refuses without ACCOUNT_STORES',
+  },
+  'packages/ar-management/src/authentication-methods.ts': {
+    EXTERNAL_IDP: 'checked for presence first: absent lists no external providers',
+  },
   'packages/ar-management/src/index.ts': {
     VERSION_MANAGER:
       'only in the /api/internal/version-manager routes; aws-token-management.ts hands the Management app /revoke, /revoke/batch and /introspect only',
+  },
+  'packages/ar-management/src/lookup-bucket-write-route.ts': {
+    TENANT_RUNTIME_REGISTRY:
+      'lookupWriteRouteFromEnv and accountStoreResolverFromEnv take ACCOUNT_STORES first, so createLookupBucketWriteResolver is never called on AWS',
+  },
+  'packages/ar-management/src/lookup-hmac-reindex.ts': {
+    TENANT_RUNTIME_REGISTRY:
+      'a scheduled HMAC rotation processor imported by directory-scheduled.ts for Cloudflare scheduled sweeps; never invoked on HTTP request paths',
+  },
+  'packages/ar-management/src/lookup-hmac-runtime.ts': {
+    TENANT_RUNTIME_REGISTRY:
+      'loadLookupHmacRuntimeKeys returns early via LOOKUP_HMAC_KEYS when present (`if (env.LOOKUP_HMAC_KEYS)`), and aws-account-self-service.ts refuses without LOOKUP_HMAC_KEYS',
+  },
+  'packages/ar-lib-plugin/src/infra/policy/builtin/index.ts': {
+    REBAC_CACHE:
+      'an optional cache (`env.REBAC_CACHE ?? null`): absent skips KV caching and evaluates directly against the database',
   },
   'packages/ar-lib-core/src/entrypoints/RuntimeSmokeEntrypoint.ts': {
     TENANT_RUNTIME_REGISTRY: 'a Workers entrypoint class; the AWS runtime never instantiates it',
@@ -208,10 +225,6 @@ export const ALLOWED = Object.freeze({
   'packages/ar-lib-core/src/services/logout-fanout.ts': {
     KEY_MANAGER:
       'back-channel logout fan-out; logout.ts refuses it where the surface does not mount logout_propagation, as on AWS',
-  },
-  'packages/ar-lib-core/src/services/notification-email-quota.ts': {
-    RATE_LIMITER:
-      'email notification quota; absent throws by name, and no mounted route sends email',
   },
   'packages/ar-lib-core/src/services/runtime-data-context.ts': {
     TENANT_RUNTIME_REGISTRY: 'checked for presence first: absent is the single-tenant path',

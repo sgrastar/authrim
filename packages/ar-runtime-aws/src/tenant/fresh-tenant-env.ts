@@ -5,10 +5,19 @@
  * `/health/ready` answer aggregates the console's readiness with the tenant's
  * (fresh-health-readiness.ts). Nothing here opens a connection or reads anything.
  */
-import type { Env } from '@authrim/ar-lib-core';
+import type {
+  AuthAccountProvisioningServiceBinding,
+  Env,
+  NotificationDeliveryPort,
+} from '@authrim/ar-lib-core';
+import {
+  AWS_ACCOUNT_SELF_SERVICE_OVERLAY_KEY,
+  type AwsAccountSelfServiceOverlay,
+} from '@authrim/ar-management/aws-account-self-service';
 import type { AuditRuntimePorts } from '@authrim/ar-lib-core/types/audit-runtime-ports';
 import type { LookupBlindIndexKey } from '@authrim/ar-lib-core/services/lookup-directory/blind-index';
 import { createConfigKv } from '../config-kv';
+import { createDisabledNotificationDeliveryPort } from '../email/ses-notification-delivery';
 import type { LookupMembershipReader } from '../data-runtime';
 import { createAwsEventRuntimePorts, OIDC_TENANT_EVENT_TYPE } from '../event-runtime';
 import { createAwsAdminSettingsStore } from '../admin/admin-settings-store';
@@ -97,6 +106,15 @@ export interface CreateAwsFreshTenantRuntimeInput extends AwsTenantRoleConnectio
   flowHmacSecret: string;
   /** Verifies the login UI server's signed statements (base64url, 43-128 characters). */
   loginUiProxySecret: string;
+  /** Outbound notification delivery port (disabled by default; Amazon SES when enabled). */
+  notificationDeliveryPort?: NotificationDeliveryPort;
+  emailFrom?: string;
+  emailFromName?: string;
+  otpHmacSecret?: string;
+  /** In-process account provisioning adapter when the environment writes users (`m5_users` / `m6_tenants`). */
+  accountProvisioner?: AuthAccountProvisioningServiceBinding;
+  /** Writer-backed overlay for `/api/account/*` self-service mutations when the environment writes users. */
+  selfServiceOverlay?: AwsAccountSelfServiceOverlay;
   /** See tenant-readiness.ts; default: the passkey-only tenant-default Flow check. */
   loginFlow?: AwsTenantLoginFlowCheck;
   /** Test seam; default: the PostgreSQL grant check (tenant/end-user-grants.ts). */
@@ -216,6 +234,17 @@ export function createAwsFreshTenantEnv(input: CreateAwsFreshTenantEnvInput): {
     KV: UNAVAILABLE_KV,
     OIDC_PROTOCOL_SURFACE: surface,
     PASSKEY_ENROLMENT_PUBLICATION: passkeyEnrolmentPublication(ports, () => env),
+    NOTIFICATION_DELIVERY_PORT:
+      input.notificationDeliveryPort ?? createDisabledNotificationDeliveryPort(),
+    ...(input.emailFrom !== undefined ? { EMAIL_FROM: input.emailFrom } : {}),
+    ...(input.emailFromName !== undefined ? { EMAIL_FROM_NAME: input.emailFromName } : {}),
+    ...(input.otpHmacSecret !== undefined ? { OTP_HMAC_SECRET: input.otpHmacSecret } : {}),
+    ...(input.accountProvisioner !== undefined
+      ? { ACCOUNT_PROVISIONER: input.accountProvisioner }
+      : {}),
+    ...(input.selfServiceOverlay !== undefined
+      ? { [AWS_ACCOUNT_SELF_SERVICE_OVERLAY_KEY]: input.selfServiceOverlay }
+      : {}),
     ...tenantIdentityMappingPorts(ports),
   } as unknown as Env;
   const kmsProbe = createKmsProbe({

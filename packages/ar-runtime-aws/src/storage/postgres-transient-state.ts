@@ -19,6 +19,7 @@ export interface PostgresQueryClient {
 import type {
   TransientSession,
   StoreSessionInput,
+  UpdateSessionDataInput,
   StoreChallengeInput,
   ConsumeChallengeInput,
   TransientChallenge,
@@ -296,6 +297,111 @@ export class PostgresTransientStateStore {
     return result.rows.length === 1;
   }
 
+  async updateSessionData(input: UpdateSessionDataInput): Promise<TransientSession | null> {
+    assertTenantId(input.tenantId);
+    assertIdentifier(input.sessionId, 'session ID');
+    for (let attempt = 0; attempt < 16; attempt += 1) {
+      const current = await this.getSession({
+        tenantId: input.tenantId,
+        sessionId: input.sessionId,
+      });
+      if (!current) return null;
+      if (input.onlyIfGuestSession && current.data?.is_guest_session !== true) {
+        return current;
+      }
+      if (
+        input.ifDataMatches &&
+        !Object.entries(input.ifDataMatches).every(
+          ([field, value]) => JSON.stringify(current.data?.[field]) === JSON.stringify(value)
+        )
+      ) {
+        return current;
+      }
+      const mergedData = Object.fromEntries(
+        Object.entries({ ...(current.data ?? {}), ...input.dataUpdates }).filter(
+          ([, value]) => value !== undefined
+        )
+      );
+      const nextPayload = jsonObject({
+        userId: current.userId,
+        ...(Object.keys(mergedData).length > 0 ? { data: mergedData } : {}),
+      });
+      const expectedPayload = jsonObject({
+        userId: current.userId,
+        ...(current.data ? { data: current.data } : {}),
+      });
+      const result = await this.db.query<StoredRow>(
+        `/* aws-transient:update-session-data */
+         UPDATE ${TABLE} AS state
+            SET payload = $3::jsonb
+           FROM authrim_aws_account_auth_state AS account
+          WHERE state.tenant_id = $1 AND state.kind = 'session' AND state.id = $2
+            AND state.consumed_at_ms IS NULL AND state.expires_at_ms > ${DB_NOW_MS}
+            AND state.revocation_bound_at_ms = $4::bigint
+            AND state.payload = $5::jsonb
+            AND account.tenant_id = state.tenant_id
+            AND account.user_id = $6
+            AND account.account_id = 'account:' || $6
+            AND account.lifecycle = 'active'
+            AND (account.revoked_after_ms IS NULL
+                 OR state.revocation_bound_at_ms > account.revoked_after_ms)
+          RETURNING state.payload, state.created_at_ms, state.expires_at_ms,
+                    state.revocation_bound_at_ms`,
+        [
+          input.tenantId,
+          input.sessionId,
+          nextPayload,
+          current.revocationBoundAtMs,
+          expectedPayload,
+          current.userId,
+        ]
+      );
+      if (result.rows[0]) {
+        return this.readSession(result.rows[0], input.tenantId, input.sessionId);
+      }
+    }
+    if (
+      !(await this.getSession({
+        tenantId: input.tenantId,
+        sessionId: input.sessionId,
+      }))
+    ) {
+      return null;
+    }
+    throw new Error('aws_state_contention');
+  }
+
+  async listActiveSessions(input: {
+    tenantId: string;
+    userId: string;
+    nowMs: number;
+  }): Promise<TransientSession[]> {
+    assertTenantId(input.tenantId);
+    assertIdentifier(input.userId, 'user ID');
+    assertTimestamp(input.nowMs, 'session list timestamp');
+    const result = await this.db.query<StoredRow & { id: string }>(
+      `/* aws-transient:list-active-sessions */
+       SELECT state.id, state.payload, state.created_at_ms, state.expires_at_ms,
+              state.revocation_bound_at_ms
+       FROM ${TABLE} AS state
+       JOIN authrim_aws_account_auth_state AS account
+         ON account.tenant_id = state.tenant_id
+        AND account.user_id = $2
+        AND account.account_id = 'account:' || $2
+        AND account.lifecycle = 'active'
+        AND (account.revoked_after_ms IS NULL
+             OR state.revocation_bound_at_ms > account.revoked_after_ms)
+       WHERE state.tenant_id = $1 AND state.kind = 'session'
+         AND state.payload->>'userId' = $2
+         AND state.consumed_at_ms IS NULL
+         AND state.expires_at_ms > GREATEST($3::bigint, ${DB_NOW_MS})
+       ORDER BY state.created_at_ms DESC, state.id ASC
+       LIMIT 101`,
+      [input.tenantId, input.userId, input.nowMs]
+    );
+    return result.rows.map((row) => this.readSession(row, input.tenantId, row.id));
+  }
+
   private readSession(row: StoredRow, tenantId: string, sessionId: string): TransientSession {
     const payload = asObject(row.payload);
     if (typeof payload.userId !== 'string' || !payload.userId) {
@@ -314,6 +420,18 @@ export class PostgresTransientStateStore {
   }
 
   async storeChallenge(input: StoreChallengeInput): Promise<boolean> {
+    return this.writeChallenge(input, input.type === 'step_up_action');
+  }
+
+  /** An absent, consumed, or expired challenge ID is claimed atomically. */
+  async claimChallenge(input: StoreChallengeInput): Promise<boolean> {
+    return this.writeChallenge(input, false);
+  }
+
+  private async writeChallenge(
+    input: StoreChallengeInput,
+    allowStepUpActionUpdate: boolean
+  ): Promise<boolean> {
     assertTenantId(input.tenantId);
     assertIdentifier(input.id, 'challenge ID');
     assertIdentifier(input.type, 'challenge type', 128);
@@ -329,32 +447,140 @@ export class PostgresTransientStateStore {
       ...(input.redirectUri ? { redirectUri: input.redirectUri } : {}),
       ...(input.metadata ? { metadata: input.metadata } : {}),
     });
-    const result = await this.db.query<{ id: string }>(
-      `/* aws-transient:store-challenge */
-       WITH at AS (SELECT ${DB_NOW_MS} AS now_ms)
-       INSERT INTO ${TABLE} AS current
-         (tenant_id, kind, id, payload, immutable_payload, created_at_ms,
-          expires_at_ms, consumed_at_ms)
-       SELECT $1, 'challenge', $2, $3::jsonb, '{}'::jsonb,
-              at.now_ms, LEAST(at.now_ms + $4::bigint, COALESCE($5::bigint, at.now_ms + $4::bigint)),
-              NULL FROM at
-       WHERE LEAST(at.now_ms + $4::bigint, COALESCE($5::bigint, at.now_ms + $4::bigint)) > at.now_ms
-       ON CONFLICT (tenant_id, kind, id) DO UPDATE
-         SET payload = EXCLUDED.payload,
-             created_at_ms = EXCLUDED.created_at_ms,
-             expires_at_ms = EXCLUDED.expires_at_ms,
-             consumed_at_ms = NULL
-       WHERE current.consumed_at_ms IS NOT NULL
-          OR current.expires_at_ms <= ${DB_NOW_MS}
-       RETURNING id`,
-      [input.tenantId, input.id, payload, input.ttlMs, input.notAfterMs ?? null]
-    );
+    const stepUpMeta =
+      allowStepUpActionUpdate &&
+      input.metadata &&
+      typeof input.metadata.status === 'string' &&
+      ['pending', 'completed', 'failed', 'canceled', 'expired'].includes(input.metadata.status) &&
+      typeof input.metadata.attempts_used === 'number' &&
+      Number.isSafeInteger(input.metadata.attempts_used) &&
+      input.metadata.attempts_used >= 0 &&
+      typeof input.metadata.resend_count === 'number' &&
+      Number.isSafeInteger(input.metadata.resend_count) &&
+      input.metadata.resend_count >= 0
+        ? {
+            status: input.metadata.status as
+              | 'pending'
+              | 'completed'
+              | 'failed'
+              | 'canceled'
+              | 'expired',
+            attemptsUsed: input.metadata.attempts_used,
+            resendCount: input.metadata.resend_count,
+          }
+        : null;
+    if (stepUpMeta && stepUpMeta.status === 'failed' && stepUpMeta.attemptsUsed < 1) {
+      return false;
+    }
+    const isInitialStepUpCreate =
+      stepUpMeta !== null &&
+      stepUpMeta.status === 'pending' &&
+      stepUpMeta.attemptsUsed === 0 &&
+      stepUpMeta.resendCount === 0;
+    const result = stepUpMeta
+      ? isInitialStepUpCreate
+        ? await this.db.query<{ id: string }>(
+            `/* aws-transient:store-challenge */
+             WITH at AS (SELECT ${DB_NOW_MS} AS now_ms)
+             INSERT INTO ${TABLE} AS current
+               (tenant_id, kind, id, payload, immutable_payload, created_at_ms,
+                expires_at_ms, consumed_at_ms)
+             SELECT $1, 'challenge', $2, $3::jsonb, '{}'::jsonb,
+                    at.now_ms, LEAST(at.now_ms + $4::bigint, COALESCE($5::bigint, at.now_ms + $4::bigint)),
+                    NULL FROM at
+             WHERE LEAST(at.now_ms + $4::bigint, COALESCE($5::bigint, at.now_ms + $4::bigint)) > at.now_ms
+             ON CONFLICT (tenant_id, kind, id) DO UPDATE
+               SET payload = EXCLUDED.payload,
+                   created_at_ms = EXCLUDED.created_at_ms,
+                   expires_at_ms = EXCLUDED.expires_at_ms,
+                   consumed_at_ms = NULL
+             WHERE current.consumed_at_ms IS NOT NULL
+                OR (current.expires_at_ms <= ${DB_NOW_MS}
+                    AND (current.payload->>'type' <> 'step_up_action'
+                         OR COALESCE(current.payload->'metadata'->>'status', 'pending') = 'pending'))
+             RETURNING id`,
+            [input.tenantId, input.id, payload, input.ttlMs, input.notAfterMs ?? null]
+          )
+        : await this.db.query<{ id: string }>(
+            `/* aws-transient:store-challenge */
+             WITH at AS (SELECT ${DB_NOW_MS} AS now_ms)
+             UPDATE ${TABLE} AS current
+                SET payload = $3::jsonb,
+                    created_at_ms = at.now_ms,
+                    expires_at_ms = LEAST(at.now_ms + $4::bigint, COALESCE($5::bigint, at.now_ms + $4::bigint)),
+                    consumed_at_ms = NULL
+               FROM at
+              WHERE current.tenant_id = $1 AND current.kind = 'challenge' AND current.id = $2
+                AND LEAST(at.now_ms + $4::bigint, COALESCE($5::bigint, at.now_ms + $4::bigint)) > at.now_ms
+                AND current.consumed_at_ms IS NULL
+                AND ($7::text = 'expired' OR current.expires_at_ms > at.now_ms)
+                AND current.payload->>'type' = 'step_up_action'
+                AND current.payload->>'userId' = $6
+                AND jsonb_typeof(current.payload->'metadata'->'attempts_used') = 'number'
+                AND jsonb_typeof(current.payload->'metadata'->'resend_count') = 'number'
+                AND (
+                  ($7::text = 'pending'
+                    AND (current.payload->'metadata'->>'status') = 'pending'
+                    AND (
+                      ($8::int >= 1
+                        AND (current.payload->'metadata'->>'attempts_used')::int = $8::int - 1
+                        AND (current.payload->'metadata'->>'resend_count')::int = $9::int
+                        AND current.payload->>'challenge' = $10)
+                      OR ($9::int >= 1
+                        AND (current.payload->'metadata'->>'attempts_used')::int = $8::int
+                        AND (current.payload->'metadata'->>'resend_count')::int = $9::int - 1)
+                    ))
+                  OR ($7::text = 'failed'
+                    AND (current.payload->'metadata'->>'status') = 'pending'
+                    AND (current.payload->'metadata'->>'attempts_used')::int = $8::int - 1
+                    AND (current.payload->'metadata'->>'resend_count')::int = $9::int
+                    AND current.payload->>'challenge' = $10)
+                  OR ($7::text IN ('completed', 'expired')
+                    AND (current.payload->'metadata'->>'status') = 'pending'
+                    AND (current.payload->'metadata'->>'attempts_used')::int = $8::int
+                    AND (current.payload->'metadata'->>'resend_count')::int = $9::int
+                    AND current.payload->>'challenge' = $10)
+                  OR ($7::text = 'canceled'
+                    AND (current.payload->'metadata'->>'status') IN ('pending', 'canceled')
+                    AND (current.payload->'metadata'->>'attempts_used')::int = $8::int
+                    AND (current.payload->'metadata'->>'resend_count')::int = $9::int
+                    AND current.payload->>'challenge' = $10)
+                )
+             RETURNING current.id`,
+            [
+              input.tenantId,
+              input.id,
+              payload,
+              input.ttlMs,
+              input.notAfterMs ?? null,
+              input.userId,
+              stepUpMeta.status,
+              stepUpMeta.attemptsUsed,
+              stepUpMeta.resendCount,
+              input.challenge,
+            ]
+          )
+      : await this.db.query<{ id: string }>(
+          `/* aws-transient:store-challenge */
+           WITH at AS (SELECT ${DB_NOW_MS} AS now_ms)
+           INSERT INTO ${TABLE} AS current
+             (tenant_id, kind, id, payload, immutable_payload, created_at_ms,
+              expires_at_ms, consumed_at_ms)
+           SELECT $1, 'challenge', $2, $3::jsonb, '{}'::jsonb,
+                  at.now_ms, LEAST(at.now_ms + $4::bigint, COALESCE($5::bigint, at.now_ms + $4::bigint)),
+                  NULL FROM at
+           WHERE LEAST(at.now_ms + $4::bigint, COALESCE($5::bigint, at.now_ms + $4::bigint)) > at.now_ms
+           ON CONFLICT (tenant_id, kind, id) DO UPDATE
+             SET payload = EXCLUDED.payload,
+                 created_at_ms = EXCLUDED.created_at_ms,
+                 expires_at_ms = EXCLUDED.expires_at_ms,
+                 consumed_at_ms = NULL
+           WHERE current.consumed_at_ms IS NOT NULL
+              OR current.expires_at_ms <= ${DB_NOW_MS}
+           RETURNING id`,
+          [input.tenantId, input.id, payload, input.ttlMs, input.notAfterMs ?? null]
+        );
     return result.rows.length === 1;
-  }
-
-  /** An absent, consumed, or expired challenge ID is claimed atomically. */
-  async claimChallenge(input: StoreChallengeInput): Promise<boolean> {
-    return this.storeChallenge(input);
   }
 
   async consumeChallenge(input: ConsumeChallengeInput): Promise<TransientChallenge | null> {

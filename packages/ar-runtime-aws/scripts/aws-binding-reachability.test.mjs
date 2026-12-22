@@ -31,13 +31,14 @@ test('each allowance gives its reason', () => {
     for (const reason of Object.values(bindings)) assert.ok(reason.length > 10, reason);
 });
 
-test('reads the four mounts and the shared library behind them', () => {
+test('reads the five mounts and the shared library behind them', () => {
   const files = reachableFiles();
   for (const entry of [
     'packages/ar-auth/src/aws-oidc-end-user.ts',
     'packages/ar-token/src/aws-token.ts',
     'packages/ar-userinfo/src/aws-userinfo.ts',
     'packages/ar-management/src/aws-token-management.ts',
+    'packages/ar-management/src/aws-account-self-service.ts',
     'packages/ar-management/src/revoke.ts',
     'packages/ar-management/src/introspect.ts',
     'packages/ar-lib-core/src/index.ts',

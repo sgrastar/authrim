@@ -44,6 +44,7 @@ const LOGOUT_PATH = '/logout';
 
 const ROUTES: readonly RouteShape[] = Object.freeze([
   shape('GET', '/api/v1/consent-statements/:slug'),
+  shape('GET', '/api/v1/registration-fields'),
   shape('POST', '/api/v1/auth/passkey-enrolment/options'),
   shape('POST', '/api/v1/auth/passkey-enrolment/verify'),
   shape('POST', '/api/v1/auth/passkey-enrolment/status'),
@@ -56,8 +57,15 @@ const ROUTES: readonly RouteShape[] = Object.freeze([
   shape('POST', '/api/v1/login/interactions/:interaction_id/back'),
   shape('POST', '/api/v1/login/interactions/:interaction_id/cancel'),
   shape('POST', '/api/v1/login/interactions/:interaction_id/authenticate'),
+  shape('POST', '/api/v1/login/interactions/:interaction_id/email-verification/send'),
+  shape('POST', '/api/v1/login/interactions/:interaction_id/email-verification/verify'),
   shape('POST', '/api/v1/auth/direct/passkey/login/start'),
   shape('POST', '/api/v1/auth/direct/passkey/login/finish'),
+  shape('POST', '/api/v1/auth/direct/passkey/signup/start'),
+  shape('POST', '/api/v1/auth/direct/passkey/signup/finish'),
+  shape('POST', '/api/v1/auth/direct/email-code/send'),
+  shape('POST', '/api/v1/auth/direct/email-code/verify'),
+  shape('POST', '/api/v1/auth/account-provisioning/status'),
   shape('POST', '/api/v1/auth/direct/session'),
   shape('GET', '/auth/consent'),
   shape('POST', '/auth/consent'),

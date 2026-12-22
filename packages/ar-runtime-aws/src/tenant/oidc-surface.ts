@@ -76,13 +76,14 @@ const CODE_SIGN_IN = frozen({
 /**
  * Code sign-in with the token lifecycle: everything code sign-in mounts, plus the refresh token
  * grant (a code granted with `offline_access` issues a refresh token, rotated at each refresh),
- * token revocation (`/revoke`, and its batch form) and token introspection (`/introspect`). The
- * same features stay unmounted; a refresh never fetches anything either.
+ * token revocation (`/revoke`, and its batch form), token introspection (`/introspect`) and
+ * `prompt=create` sign-up initiation. A refresh never fetches anything externally.
  */
 const TOKEN_LIFECYCLE = frozen({
   ...CODE_SIGN_IN,
   endpoints: [...CODE_SIGN_IN.endpoints, 'revocation', 'introspection'],
   grantTypes: ['authorization_code', 'refresh_token'],
+  features: [...CODE_SIGN_IN.features, 'prompt_create'],
 });
 
 export const AWS_OIDC_SURFACE_BY_STAGE: Readonly<

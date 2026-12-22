@@ -58,6 +58,7 @@ import {
   originVerifySecretName,
   webAdapterLayerArn,
 } from './setup-console-config.mjs';
+import { normalizeSetupEmailValue } from './setup-email-delivery.mjs';
 
 const fail = (code) => {
   throw new AwsSetupError(`aws_setup_guided_${code}`);
@@ -162,6 +163,7 @@ export function normalizeGuidedAnswers(answers) {
     'database',
     'aurora',
     'caBundlePath',
+    'email',
   ];
   const required = ['name', 'region', 'bootstrapProfile', 'consoleOrigin'];
   const arn = (value, region) =>
@@ -222,11 +224,20 @@ export function normalizeGuidedAnswers(answers) {
         fail('answers_invalid');
     }
   }
+  let normalizedEmail;
+  if (answers.email !== undefined) {
+    try {
+      normalizedEmail = normalizeSetupEmailValue(answers.email);
+    } catch {
+      fail('answers_invalid');
+    }
+  }
   return {
     ...answers,
     issuerOrigin,
     loginUiOrigin,
     database: answers.database ?? 'postgresql',
+    ...(normalizedEmail !== undefined ? { email: normalizedEmail } : {}),
   };
 }
 
@@ -342,6 +353,7 @@ export function guidedConfiguration(
         secretVersionId: loginUiInputs?.secret?.versionId,
         package: normalizeConsolePackage(loginUiInputs?.package),
       },
+      ...(answers.email !== undefined ? { email: answers.email } : {}),
     },
   });
 }

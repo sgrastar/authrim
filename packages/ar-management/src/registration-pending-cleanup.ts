@@ -47,6 +47,7 @@ import { findActiveAccountLegalHold } from './account-legal-hold-guard';
 import { deleteAccount } from './account-deletion';
 import type { AccountDeletionRunResult } from './account-deletion-runner';
 import { releaseAbandonedAccountRouteAllocation } from './account-directory-producer';
+import { accountStoreResolverFromEnv } from './account-store-resolver';
 import { CrossShardAccountExactSearchService } from './cross-shard-account-list';
 
 const SETTINGS_ENABLED = 'account-lifecycle.registration.cleanup_enabled';
@@ -230,7 +231,7 @@ async function postpone(
 }
 
 function routeAdapter(env: Env, bindingRef: string, partition: 'core' | 'pii'): DatabaseAdapter {
-  const source = (env as unknown as Record<string, unknown>)[bindingRef];
+  const source = accountStoreResolverFromEnv(env).byBindingRef(bindingRef);
   if (!isDatabaseSource(source)) throw new Error('registration_cleanup_route_binding_unavailable');
   return ensureDatabaseAdapter(source, `registration-cleanup-${partition}`);
 }
@@ -319,7 +320,7 @@ async function cleanUpOne(
   shard: { adapter: DatabaseAdapter; bindingRef: string },
   row: PendingRow,
   nowSeconds: number,
-  log: Logger,
+  log: Pick<Logger, 'info' | 'warn' | 'error'>,
   startDeletion: () => boolean,
   stats: RegistrationCleanupStats
 ): Promise<RegistrationCleanupOutcome | 'limit'> {
@@ -541,7 +542,7 @@ async function cleanUpUnpublished(
     creation: { publication: AccountDirectoryPublication; leasedUntil: number | null };
     resuming: boolean;
     nowSeconds: number;
-    log: Logger;
+    log: Pick<Logger, 'info' | 'warn' | 'error'>;
     startDeletion: () => boolean;
     stats: RegistrationCleanupStats;
   }
@@ -689,11 +690,22 @@ async function sha256Hex(value: string): Promise<string> {
  * ones never take every run's time. Never throws: a tenant, a shard or a
  * row that fails is counted and the rest go on.
  */
+export interface RegistrationPendingCleanupOptions {
+  /** Overrides the default 10 s run budget (for example, remaining scheduled-task stage budget). */
+  budgetMs?: number;
+  /** Optional cursor store when `AUTHRIM_CONFIG` is read-only or unconfigured (AWS state store). */
+  cursorStore?: {
+    get(key: string): Promise<string | null>;
+    put(key: string, value: string): Promise<void>;
+  };
+}
+
 export async function processRegistrationPendingCleanup(
   env: Env,
   targets: RegistrationCleanupTarget[],
-  log: Logger,
-  now: () => number = Date.now
+  log: Pick<Logger, 'info' | 'warn' | 'error'>,
+  now: () => number = Date.now,
+  options?: RegistrationPendingCleanupOptions
 ): Promise<Record<RegistrationCleanupOutcome, number> & { skippedTenants: number }> {
   const counts = {
     deleted: 0,
@@ -712,7 +724,11 @@ export async function processRegistrationPendingCleanup(
     skippedTenants: 0,
   };
   const stats: RegistrationCleanupStats = { allocationsCommitted: 0 };
-  const runDeadline = now() + RUN_BUDGET_MS;
+  const budgetMs =
+    options?.budgetMs !== undefined && Number.isFinite(options.budgetMs) && options.budgetMs >= 0
+      ? options.budgetMs
+      : RUN_BUDGET_MS;
+  const runDeadline = now() + budgetMs;
   const shards = targets.flatMap((target) =>
     target.adapters.map((shard) => ({ tenantId: target.tenantId, shard }))
   );
@@ -726,16 +742,24 @@ export async function processRegistrationPendingCleanup(
   // or failing shard or row never holds every run on itself.
   let runIndex = 0;
   try {
-    const stored = Number.parseInt((await env.AUTHRIM_CONFIG?.get(cursorKey)) ?? '', 10);
+    const rawCursor = options?.cursorStore
+      ? await options.cursorStore.get(cursorKey)
+      : ((await env.AUTHRIM_CONFIG?.get(cursorKey)) ?? null);
+    const stored = Number.parseInt(rawCursor ?? '', 10);
     if (Number.isSafeInteger(stored) && stored >= 0) runIndex = stored;
   } catch {
     runIndex = 0;
   }
   const start = runIndex % shards.length;
-  await env.AUTHRIM_CONFIG?.put(cursorKey, String((runIndex + 1) % Number.MAX_SAFE_INTEGER), {
-    // Kept well past the longest round of the tenants (a page is visited again only after it).
-    expirationTtl: 180 * 24 * 3600,
-  }).catch(() => undefined);
+  const nextCursorValue = String((runIndex + 1) % Number.MAX_SAFE_INTEGER);
+  if (options?.cursorStore) {
+    await options.cursorStore.put(cursorKey, nextCursorValue).catch(() => undefined);
+  } else {
+    await env.AUTHRIM_CONFIG?.put(cursorKey, nextCursorValue, {
+      // Kept well past the longest round of the tenants (a page is visited again only after it).
+      expirationTtl: 180 * 24 * 3600,
+    }).catch(() => undefined);
+  }
   const policies = new Map<string, Awaited<ReturnType<typeof tenantPolicy>> | null>();
   const tenantDeadlines = new Map<string, number>();
   const deletions = new Map<string, number>();

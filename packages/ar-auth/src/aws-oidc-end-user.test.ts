@@ -47,6 +47,7 @@ function requestObject(claims: Record<string, unknown>): string {
 
 const EXPECTED_ROUTES = [
   'GET /api/v1/consent-statements/:slug',
+  'GET /api/v1/registration-fields',
   'POST /api/v1/auth/passkey-enrolment/options',
   'POST /api/v1/auth/passkey-enrolment/verify',
   'POST /api/v1/auth/passkey-enrolment/status',
@@ -59,8 +60,15 @@ const EXPECTED_ROUTES = [
   'POST /api/v1/login/interactions/:interaction_id/back',
   'POST /api/v1/login/interactions/:interaction_id/cancel',
   'POST /api/v1/login/interactions/:interaction_id/authenticate',
+  'POST /api/v1/login/interactions/:interaction_id/email-verification/send',
+  'POST /api/v1/login/interactions/:interaction_id/email-verification/verify',
   'POST /api/v1/auth/direct/passkey/login/start',
   'POST /api/v1/auth/direct/passkey/login/finish',
+  'POST /api/v1/auth/direct/passkey/signup/start',
+  'POST /api/v1/auth/direct/passkey/signup/finish',
+  'POST /api/v1/auth/direct/email-code/send',
+  'POST /api/v1/auth/direct/email-code/verify',
+  'POST /api/v1/auth/account-provisioning/status',
   'POST /api/v1/auth/direct/session',
   'GET /auth/consent',
   'POST /auth/consent',
@@ -113,7 +121,7 @@ describe('the end-user allow-set', () => {
       ['GET', '/api/v1/login/interactions/abc'],
       ['POST', '/api/v1/auth/direct/passkey/login/start/'],
       ['POST', '/api/v1/auth/direct/passkey/register/start'],
-      ['POST', '/api/v1/auth/direct/email-code/send'],
+      ['POST', '/api/v1/auth/direct/email-code/send/'],
       ['POST', '/api/v1/auth/direct/token'],
       ['POST', '/api/v1/auth/direct/logout/'],
       ['GET', '/api/v1/auth/direct/logout'],
@@ -147,6 +155,12 @@ describe('refuseUnmounted', () => {
     expect(refusal({ response_type: 'code', response_mode: 'form_post' })).toBeNull();
     expect(refusal({ response_type: 'code', dpop_jkt: 'x', resource: 'https://api' })).toBeNull();
     expect(refusal({ request: requestObject({ response_type: 'code' }) })).toBeNull();
+    expect(
+      refusal(
+        { response_type: 'code', prompt: 'create' },
+        { ...CODE_SIGN_IN, features: [...CODE_SIGN_IN.features, 'prompt_create'] }
+      )
+    ).toBeNull();
   });
 
   it.each([

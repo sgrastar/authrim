@@ -115,6 +115,8 @@ describe('aws init registration', () => {
       '--lang',
       '--login-host',
       '--name',
+      '--ses-from-address',
+      '--ses-from-name',
       '--source',
       '--web-adapter-layer-version',
       '--writes',

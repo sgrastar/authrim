@@ -679,6 +679,31 @@ Resources:
               Ref: StaticResponseHeadersPolicy
           - Ref: AWS::NoValue
         - Fn::If:
+          - IssuerHostServesLogin
+          - PathPattern: /verify-email-code*
+            TargetOriginId: login
+            ViewerProtocolPolicy: redirect-to-https
+            AllowedMethods:
+            - GET
+            - HEAD
+            - OPTIONS
+            - PUT
+            - POST
+            - PATCH
+            - DELETE
+            Compress: true
+            CachePolicyId:
+              Fn::FindInMap:
+              - ManagedPolicies
+              - Ids
+              - CachingDisabled
+            OriginRequestPolicyId:
+              Fn::FindInMap:
+              - ManagedPolicies
+              - Ids
+              - AllViewerExceptHostHeader
+          - Ref: AWS::NoValue
+        - Fn::If:
           - IssuerHostIsAdmin
           - PathPattern: /_authrim_admin/*
             TargetOriginId: console
@@ -830,6 +855,31 @@ Resources:
           - Ref: AWS::NoValue
         - Fn::If:
           - IssuerHostServesLogin
+          - PathPattern: /account*
+            TargetOriginId: login
+            ViewerProtocolPolicy: redirect-to-https
+            AllowedMethods:
+            - GET
+            - HEAD
+            - OPTIONS
+            - PUT
+            - POST
+            - PATCH
+            - DELETE
+            Compress: true
+            CachePolicyId:
+              Fn::FindInMap:
+              - ManagedPolicies
+              - Ids
+              - CachingDisabled
+            OriginRequestPolicyId:
+              Fn::FindInMap:
+              - ManagedPolicies
+              - Ids
+              - AllViewerExceptHostHeader
+          - Ref: AWS::NoValue
+        - Fn::If:
+          - IssuerHostServesLogin
           - PathPattern: /consent*
             TargetOriginId: login
             ViewerProtocolPolicy: redirect-to-https
@@ -932,6 +982,31 @@ Resources:
           - IssuerHostIsAdmin
           - PathPattern: /setup/*
             TargetOriginId: console
+            ViewerProtocolPolicy: redirect-to-https
+            AllowedMethods:
+            - GET
+            - HEAD
+            - OPTIONS
+            - PUT
+            - POST
+            - PATCH
+            - DELETE
+            Compress: true
+            CachePolicyId:
+              Fn::FindInMap:
+              - ManagedPolicies
+              - Ids
+              - CachingDisabled
+            OriginRequestPolicyId:
+              Fn::FindInMap:
+              - ManagedPolicies
+              - Ids
+              - AllViewerExceptHostHeader
+          - Ref: AWS::NoValue
+        - Fn::If:
+          - IssuerHostServesLogin
+          - PathPattern: /signup*
+            TargetOriginId: login
             ViewerProtocolPolicy: redirect-to-https
             AllowedMethods:
             - GET

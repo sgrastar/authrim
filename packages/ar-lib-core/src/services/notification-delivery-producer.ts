@@ -1,4 +1,8 @@
-import type { ImmediateNotificationDeliveryResult, PluginRunnerServiceBinding } from '../types/env';
+import type {
+  ImmediateNotificationDeliveryResult,
+  NotificationDeliveryPort,
+  PluginRunnerServiceBinding,
+} from '../types/env';
 import { encryptValue } from '../utils/pii-encryption';
 import {
   createNotificationDeliveryIntent,
@@ -16,6 +20,8 @@ const SAFE_ENVIRONMENT = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,255}$/u;
 
 export interface NotificationDeliveryProducerEnv
   extends NotificationIntentRoutingEnv, EmailQuotaEnv {
+  NOTIFICATION_DELIVERY_PORT?: NotificationDeliveryPort;
+  DEFAULT_TENANT_ID?: string;
   PLUGIN_RUNNER?: Pick<
     PluginRunnerServiceBinding,
     'deliverNotification' | 'encryptNotificationPayload' | 'resolveNotificationProviderOrder'
@@ -62,6 +68,9 @@ export async function isNotificationDeliveryAvailable(
   owner: NotificationIntentOwner
 ): Promise<boolean> {
   try {
+    if (env.NOTIFICATION_DELIVERY_PORT) {
+      return Boolean(await env.NOTIFICATION_DELIVERY_PORT.isAvailable(owner));
+    }
     configuration(env);
     if (!env.PLUGIN_RUNNER) return false;
     const target = await resolveNotificationIntentTarget(env, owner);
@@ -97,6 +106,48 @@ export async function produceNotificationDelivery(
   env: NotificationDeliveryProducerEnv,
   input: ProduceNotificationDeliveryInput
 ): Promise<ProduceNotificationDeliveryResult> {
+  if (env.NOTIFICATION_DELIVERY_PORT) {
+    const tenantId =
+      input.owner.owner === 'tenant'
+        ? input.owner.tenantId
+        : env.DEFAULT_TENANT_ID?.trim() || 'default';
+    if (input.payload.channel === 'email') {
+      await consumeEmailQuota(env, {
+        tenantId: input.owner.owner === 'tenant' ? tenantId : null,
+        notificationKind: input.notificationKind,
+      });
+    }
+    const delivered = await env.NOTIFICATION_DELIVERY_PORT.deliver({
+      owner: input.owner,
+      intentId: input.intentId,
+      outboxId: input.outboxId,
+      notificationKind: input.notificationKind,
+      idempotencyKey: input.idempotencyKey,
+      expiresAt: input.expiresAt,
+      accountId: input.accountId,
+      payload: input.payload,
+    });
+    const delivery: ImmediateNotificationDeliveryResult =
+      delivered.delivery === 'delivered' ||
+      delivered.delivery === 'pending' ||
+      delivered.delivery === 'permanent_failure'
+        ? delivered.delivery
+        : 'permanent_failure';
+    return {
+      reference: {
+        tenantId,
+        intentId: input.intentId,
+        outboxId: input.outboxId,
+        pluginInstallationId: 'notification-delivery-port',
+        notificationKind: input.notificationKind,
+        channel: input.payload.channel,
+        expiresAt: input.expiresAt,
+        state: delivery,
+      },
+      bindingRef: 'NOTIFICATION_DELIVERY_PORT',
+      delivery,
+    };
+  }
   const config = configuration(env);
   const target = await resolveNotificationIntentTarget(env, input.owner);
   if (!env.PLUGIN_RUNNER) {

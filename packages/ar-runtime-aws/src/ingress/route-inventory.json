@@ -186,6 +186,15 @@
       "aws": "supported"
     },
     {
+      "pattern": "/account",
+      "match": "prefix",
+      "role": "login-ui",
+      "origin": "login-lambda",
+      "servedOnSeparateLoginHost": true,
+      "servedFrom": "C",
+      "aws": "supported"
+    },
+    {
       "pattern": "/discover",
       "match": "prefix",
       "role": "login-ui",
@@ -212,11 +221,10 @@
       "match": "prefix",
       "role": "login-ui",
       "origin": "login-lambda",
-      "servedOnSeparateLoginHost": false,
-      "servedFrom": "B1",
+      "servedOnSeparateLoginHost": true,
+      "servedFrom": "C",
       "cloudflareRouterList": "LOGIN_UI_PATHS",
-      "aws": "refused",
-      "refusedUntil": "F"
+      "aws": "supported"
     },
     {
       "pattern": "/device",
@@ -245,11 +253,10 @@
       "match": "prefix",
       "role": "login-ui",
       "origin": "login-lambda",
-      "servedOnSeparateLoginHost": false,
-      "servedFrom": "B1",
+      "servedOnSeparateLoginHost": true,
+      "servedFrom": "C",
       "cloudflareRouterList": "LOGIN_UI_PATHS",
-      "aws": "refused",
-      "refusedUntil": "F"
+      "aws": "supported"
     },
     {
       "pattern": "/callback",
@@ -427,6 +434,15 @@
     {
       "pattern": "/introspect",
       "match": "exact",
+      "role": "api",
+      "origin": "api",
+      "servedOnSeparateLoginHost": false,
+      "servedFrom": "D",
+      "aws": "supported"
+    },
+    {
+      "pattern": "/me/devices",
+      "match": "prefix",
       "role": "api",
       "origin": "api",
       "servedOnSeparateLoginHost": false,

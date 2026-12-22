@@ -1638,7 +1638,8 @@ describe('optional admin database family', () => {
         (sql) => !/^(GRANT USAGE|REVOKE|GRANT SELECT)/u.test(sql)
       );
       expect(writes).toEqual([
-        'GRANT UPDATE ("updated_at", "metadata_json") ON TABLE "identity_accounts" TO "test_core_end_user"',
+        'GRANT UPDATE ("updated_at", "metadata_json", "registration_pending_flow", "registration_pending_created_at", "registration_pending_expires_at") ON TABLE "identity_accounts" TO "test_core_end_user"',
+        'GRANT UPDATE ("verification_state", "updated_at") ON TABLE "contact_points" TO "test_core_end_user"',
         'GRANT INSERT ("scope_id", "namespace", "state_key", "status", "epoch_or_version", "fencing_token", "correlation_id", "value_json", "created_at", "updated_at") ON TABLE "core_coordination_state" TO "test_core_end_user"',
         'GRANT UPDATE ("status", "epoch_or_version", "correlation_id", "updated_at", "fencing_token") ON TABLE "core_coordination_state" TO "test_core_end_user"',
         'GRANT INSERT ON TABLE "passkeys" TO "test_core_end_user"',

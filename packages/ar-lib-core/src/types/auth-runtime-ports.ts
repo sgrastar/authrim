@@ -39,13 +39,20 @@ export type AuthSessionRevocationRpc = Pick<
   | 'initializeAccountStateRpc'
   | 'advancePasskeyCounterRpc'
   | 'adoptCoreLifecycleRpc'
->;
+> &
+  Partial<
+    Pick<
+      SessionRevocationStore,
+      'listActiveSessionsRpc' | 'deleteCredentialStateRpc' | 'reserveGrantBoundRpc'
+    >
+  >;
 
 /** The session operations needed to complete and use a managed browser sign-in. */
 export type AuthSessionStoreRpc = Pick<
   SessionStore,
   'createSessionRpc' | 'getSessionRpc' | 'invalidateSessionRpc'
->;
+> &
+  Partial<Pick<SessionStore, 'updateSessionDataRpc'>>;
 
 /**
  * The authorization code authority: storing, redeeming once, registering the issued tokens,

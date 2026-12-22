@@ -175,7 +175,7 @@ describe('the stage B1 mounts against the route inventory', () => {
     const signIn = AWS_OIDC_END_USER_ROUTES.filter(
       (route) => !route.includes('/passkey-enrolment/') && !route.includes('/consent-statements/')
     );
-    expect(signIn).toHaveLength(17);
+    expect(signIn).toHaveLength(25);
     for (const route of signIn) {
       const path = concrete(route.split(' ')[1]);
       expect(servedApiEntry(path, 'C'), route).toBeDefined();

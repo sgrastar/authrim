@@ -214,6 +214,16 @@ Parameters:
     Default: 'false'
     AllowedValues: ['true', 'false']
     Description: Opt-in wildcard API custom domain (*.IssuerHost) when CertificateArn covers *.IssuerHost and tenant-host-edge is configured.
+  SesDeliveryEnabled:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Opt-in outbound email delivery via the foundation private Amazon SES interface endpoint (disabled by default).
+  SesEndpointSecurityGroupId:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^sg-[0-9a-f]+$'
+    Description: SesEndpointSecurityGroupId output of the foundation stack; required exactly when SesDeliveryEnabled is true.
 
 Rules:
   SeparateAdminHostNeedsCertificate:
@@ -270,6 +280,18 @@ Rules:
     Assertions:
       - Assert: !Equals [!Ref DeploymentKind, fresh_environment]
         AssertDescription: The wildcard tenant domain runs in a new environment only.
+  RequireSesEndpointForDelivery:
+    RuleCondition: !Equals [!Ref SesDeliveryEnabled, 'true']
+    Assertions:
+      - Assert: !Not [!Equals [!Ref SesEndpointSecurityGroupId, '']]
+        AssertDescription: Amazon SES delivery requires the foundation private SES endpoint security group.
+      - Assert: !Equals [!Ref DeploymentKind, fresh_environment]
+        AssertDescription: Amazon SES delivery runs in a new environment only.
+  RejectUnusedSesEndpoint:
+    RuleCondition: !Equals [!Ref SesDeliveryEnabled, 'false']
+    Assertions:
+      - Assert: !Equals [!Ref SesEndpointSecurityGroupId, '']
+        AssertDescription: The SES endpoint security group is used only when SesDeliveryEnabled is true.
   RequireAuthStateEndpoint:
     RuleCondition: !Not [!Equals [!Ref AuthStateTableArn, '']]
     Assertions:
@@ -301,6 +323,7 @@ Conditions:
   HasSigningKeyStore: !Not [!Equals [!Ref SigningKeyKmsKeyArn, '']]
   HasAdminTask: !Equals [!Ref AdminTaskEnabled, 'true']
   HasTenantWildcardDomain: !Equals [!Ref TenantWildcardEnabled, 'true']
+  HasSesDelivery: !Equals [!Ref SesDeliveryEnabled, 'true']
 
 Resources:
   AuthStateRuntimeEgress:
@@ -376,6 +399,38 @@ Resources:
           - Keep source bound to RuntimeSecurityGroup and port at 443.
     Properties:
       GroupId: !Ref KmsEndpointSecurityGroupId
+      Description: HTTPS from the Authrim serving Lambda only
+      IpProtocol: tcp
+      FromPort: 443
+      ToPort: 443
+      SourceSecurityGroupId: !Ref RuntimeSecurityGroup
+
+  RuntimeSesEgress:
+    Type: AWS::EC2::SecurityGroupEgress
+    Condition: HasSesDelivery
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Lets the serving function reach the private Amazon SES endpoint when email delivery is enabled.
+        must:
+          - Limit egress to TCP 443 and the foundation SES endpoint security group.
+    Properties:
+      GroupId: !Ref RuntimeSecurityGroup
+      Description: Amazon SES through the existing private VPC endpoint
+      IpProtocol: tcp
+      FromPort: 443
+      ToPort: 443
+      DestinationSecurityGroupId: !Ref SesEndpointSecurityGroupId
+
+  RuntimeSesIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: HasSesDelivery
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Lets only this stack's serving Lambda use the private Amazon SES endpoint.
+        must:
+          - Keep source bound to RuntimeSecurityGroup and port at 443.
+    Properties:
+      GroupId: !Ref SesEndpointSecurityGroupId
       Description: HTTPS from the Authrim serving Lambda only
       IpProtocol: tcp
       FromPort: 443
@@ -574,6 +629,27 @@ Resources:
             Condition:
               StringEquals:
                 kms:EncryptionContext:purpose: authrim-key-manager-state
+
+  RuntimeSesPolicy:
+    Type: AWS::IAM::Policy
+    Condition: HasSesDelivery
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Grants outbound email sending over Amazon SES v2 only when SES delivery is enabled.
+        must:
+          - Scoped to ses:SendEmail on verified identities and configuration sets in this account and Region.
+    Properties:
+      PolicyName: runtime-ses-send-email
+      Roles:
+        - !Ref RuntimeRole
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action: ses:SendEmail
+            Resource:
+              - !Sub 'arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:identity/*'
+              - !Sub 'arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:configuration-set/*'
 
   RuntimeFunction:
     Type: AWS::Lambda::Function

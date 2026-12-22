@@ -266,15 +266,31 @@ export async function emailCodeSendHandler(c: Context<{ Bindings: Env }>) {
       // Rate limiting check per email via RPC: the tenant's email send limit
       // (rate_limit.email_max_requests per rate_limit.email_window; 3 per 15 minutes by default)
       const emailSendLimit = await resolveEmailSendLimit(c.env, tenantId);
-      const rateLimiterId = c.env.RATE_LIMITER.idFromName(
-        buildDOKey('rate-limit', 'email-code', tenantId)
-      );
-      const rateLimiter = c.env.RATE_LIMITER.get(rateLimiterId);
-
-      const rateLimitResult = await rateLimiter.incrementRpc(`email_code:${email.toLowerCase()}`, {
-        windowSeconds: emailSendLimit.windowSeconds,
-        maxRequests: emailSendLimit.maxRequests,
-      });
+      const emailLimiterKey = buildDOKey('rate-limit', 'email-code', tenantId);
+      const emailRateLimiter = c.env.AUTH_RUNTIME_PORTS?.rateLimit;
+      const rateLimitResult = emailRateLimiter
+        ? await (async () => {
+            const checked = await emailRateLimiter.check({
+              tenantId,
+              key: `${emailLimiterKey}:email_code:${email.toLowerCase()}`,
+              windowSeconds: emailSendLimit.windowSeconds,
+              maxRequests: emailSendLimit.maxRequests,
+            });
+            return {
+              allowed: checked.allowed,
+              retryAfter: Math.min(
+                emailSendLimit.windowSeconds,
+                Math.max(1, Math.ceil(checked.resetAt - Date.now() / 1000))
+              ),
+            };
+          })()
+        : await c.env.RATE_LIMITER.get(c.env.RATE_LIMITER.idFromName(emailLimiterKey)).incrementRpc(
+            `email_code:${email.toLowerCase()}`,
+            {
+              windowSeconds: emailSendLimit.windowSeconds,
+              maxRequests: emailSendLimit.maxRequests,
+            }
+          );
 
       if (!rateLimitResult.allowed) {
         return createErrorResponse(c, AR_ERROR_CODES.RATE_LIMIT_EXCEEDED, {

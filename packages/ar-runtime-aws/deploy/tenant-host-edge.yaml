@@ -407,6 +407,37 @@ Resources:
           - Ref: AWS::NoValue
         - Fn::If:
           - HasLoginOrigin
+          - PathPattern: /verify-email-code*
+            TargetOriginId: login
+            ViewerProtocolPolicy: redirect-to-https
+            AllowedMethods:
+            - GET
+            - HEAD
+            - OPTIONS
+            - PUT
+            - POST
+            - PATCH
+            - DELETE
+            Compress: true
+            CachePolicyId:
+              Fn::FindInMap:
+              - ManagedPolicies
+              - Ids
+              - CachingDisabled
+            OriginRequestPolicyId:
+              Fn::FindInMap:
+              - ManagedPolicies
+              - Ids
+              - AllViewerExceptHostHeader
+            FunctionAssociations:
+            - EventType: viewer-request
+              FunctionARN:
+                Fn::GetAtt:
+                - TenantViewerHostFunction
+                - FunctionARN
+          - Ref: AWS::NoValue
+        - Fn::If:
+          - HasLoginOrigin
           - PathPattern: /_authrim_login/*
             TargetOriginId: login
             ViewerProtocolPolicy: redirect-to-https
@@ -531,6 +562,37 @@ Resources:
           - Ref: AWS::NoValue
         - Fn::If:
           - HasLoginOrigin
+          - PathPattern: /account*
+            TargetOriginId: login
+            ViewerProtocolPolicy: redirect-to-https
+            AllowedMethods:
+            - GET
+            - HEAD
+            - OPTIONS
+            - PUT
+            - POST
+            - PATCH
+            - DELETE
+            Compress: true
+            CachePolicyId:
+              Fn::FindInMap:
+              - ManagedPolicies
+              - Ids
+              - CachingDisabled
+            OriginRequestPolicyId:
+              Fn::FindInMap:
+              - ManagedPolicies
+              - Ids
+              - AllViewerExceptHostHeader
+            FunctionAssociations:
+            - EventType: viewer-request
+              FunctionARN:
+                Fn::GetAtt:
+                - TenantViewerHostFunction
+                - FunctionARN
+          - Ref: AWS::NoValue
+        - Fn::If:
+          - HasLoginOrigin
           - PathPattern: /consent*
             TargetOriginId: login
             ViewerProtocolPolicy: redirect-to-https
@@ -594,6 +656,37 @@ Resources:
         - Fn::If:
           - HasLoginOrigin
           - PathPattern: /reauth*
+            TargetOriginId: login
+            ViewerProtocolPolicy: redirect-to-https
+            AllowedMethods:
+            - GET
+            - HEAD
+            - OPTIONS
+            - PUT
+            - POST
+            - PATCH
+            - DELETE
+            Compress: true
+            CachePolicyId:
+              Fn::FindInMap:
+              - ManagedPolicies
+              - Ids
+              - CachingDisabled
+            OriginRequestPolicyId:
+              Fn::FindInMap:
+              - ManagedPolicies
+              - Ids
+              - AllViewerExceptHostHeader
+            FunctionAssociations:
+            - EventType: viewer-request
+              FunctionARN:
+                Fn::GetAtt:
+                - TenantViewerHostFunction
+                - FunctionARN
+          - Ref: AWS::NoValue
+        - Fn::If:
+          - HasLoginOrigin
+          - PathPattern: /signup*
             TargetOriginId: login
             ViewerProtocolPolicy: redirect-to-https
             AllowedMethods:

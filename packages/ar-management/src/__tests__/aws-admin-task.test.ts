@@ -6,7 +6,7 @@
  * them); here each simulated stage checks its deadline before each unit, as they do.
  */
 import { describe, expect, it, vi } from 'vitest';
-import type { Env } from '@authrim/ar-lib-core';
+import { createLookupBlindIndexes, type Env } from '@authrim/ar-lib-core';
 import type { AccountLifecycleAuditStore } from '@authrim/ar-lib-core';
 import {
   AWS_ADMIN_TASK_BOUNDS_MS,
@@ -1084,6 +1084,227 @@ describe('multi-tenant prune resilience', () => {
     expect(visitedTenants).toEqual(['alpha', 'bravo', 'charlie']);
     expect(run).toEqual({ units: 0, failed: 1, more: true });
     expect(state.values.get(AWS_ADMIN_TASK_PRUNE_TENANT_CURSOR_KEY)).toBeUndefined();
+  });
+});
+
+describe('recovery stage abandoned registration clean-up', () => {
+  it('clears registration_pending marks for already-proven accounts on AWS ACCOUNT_STORES using the task state cursor store', async () => {
+    const clearedUsers: string[] = [];
+    const baseAdapter = {
+      getType: () => 'postgres' as const,
+      transaction: vi.fn(),
+      batch: vi.fn(),
+      isHealthy: vi.fn(),
+      close: vi.fn(),
+    };
+    const indexes = await createLookupBlindIndexes('account_id', 'account:user-proven-1', [
+      { generation: 1, secret: new Uint8Array(32).fill(7) },
+    ]);
+    const publicationPayloadJson = JSON.stringify({
+      operationId: 'op-proven-1',
+      tenantId: 'alpha',
+      accountId: 'account:user-proven-1',
+      idempotencyKey: 'idem-proven-1',
+      routeProjection: {
+        schemaVersion: 1,
+        accountRouteGeneration: 1,
+        residencyPolicyId: 'global-default',
+        targets: [
+          {
+            dataRole: 'tenant_core/users',
+            residencyPartition: 'default',
+            shardId: 'platform-core-default',
+            bindingRef: 'PLATFORM_TDB_DEFAULT',
+            requiredBindingRouteGeneration: 1,
+          },
+          {
+            dataRole: 'tenant_pii',
+            residencyPartition: 'default',
+            shardId: 'platform-pii-default',
+            bindingRef: 'PLATFORM_TDB_PII_DEFAULT',
+            requiredBindingRouteGeneration: 1,
+          },
+        ],
+      },
+      indexes,
+    });
+    const coreAdapter = {
+      ...baseAdapter,
+      query: vi.fn(async (sql: string) => {
+        // 1. Account deletion recovery prepared-removal scan: none
+        if (sql.includes('FROM core_event_outbox')) return [];
+        // 2. Active tenants in multi-tenant mode
+        if (sql.includes('SELECT id FROM tenants')) return [{ id: 'alpha' }];
+        // 3. Expired registration_pending rows
+        if (sql.includes('registration_pending_created_at <> 0')) {
+          return [
+            {
+              user_id: 'user-proven-1',
+              flow: 'passkey',
+              created_at: 1_000,
+              expires_at: 2_000,
+            },
+          ];
+        }
+        return [];
+      }),
+      queryOne: vi.fn(async (sql: string) => {
+        if (sql.includes('SELECT COUNT(*) AS n FROM identity_accounts')) return { n: 0 };
+        if (sql.includes('JOIN core_event_outbox outbox')) {
+          return {
+            id: 'account:user-proven-1',
+            user_id: 'user-proven-1',
+            tenant_id: 'alpha',
+            account_type: 'user',
+            lifecycle_state: 'active',
+            display_label: null,
+            created_at: 1_000,
+            account_route_generation: 1,
+            directory_publication_state: 'active',
+            payload_json: publicationPayloadJson,
+          };
+        }
+        if (sql.includes('FROM identity_accounts WHERE tenant_id = ? AND user_id = ?')) {
+          return {
+            id: 'account:user-proven-1',
+            registration_state: 'registered',
+            lifecycle_state: 'active',
+            directory_publication_state: 'active',
+            // Already signed in -> proven() returns true and drops the pending mark!
+            last_login_at: 1_800_000_000_000,
+            metadata_json: null,
+            account_route_generation: 1,
+            updated_at: 1_800_000_000_000,
+          };
+        }
+        // unpublishedCreation check on core_event_outbox -> published
+        if (sql.includes("event_type = 'account_created'")) return null;
+        return null;
+      }),
+      execute: vi.fn(async (sql: string, params?: unknown[]) => {
+        if (sql.includes('SET registration_pending_flow = NULL')) {
+          if (typeof params?.[1] === 'string') clearedUsers.push(params[1]);
+          return { rowsAffected: 1, success: true };
+        }
+        return { rowsAffected: 0, success: true };
+      }),
+    };
+    const piiAdapter = {
+      ...baseAdapter,
+      query: vi.fn(async () => []),
+      queryOne: vi.fn(async () => ({ owner_id: 'user-proven-1' })),
+      execute: vi.fn(async () => ({ rowsAffected: 0, success: true })),
+    };
+    const lookupKey = 'A'.repeat(43);
+    const env = {
+      BASE_DOMAIN: 'id.example.test',
+      DB: coreAdapter,
+      SETTINGS: { get: vi.fn(async () => null) },
+      CONTROL: {
+        listAccountDirectorySourceShards: vi.fn(
+          async ({ afterShardId }: { afterShardId: string | null }) =>
+            afterShardId === null
+              ? [
+                  {
+                    shardId: 'platform-core-default',
+                    bindingRef: 'PLATFORM_TDB_DEFAULT',
+                    residencyPartition: 'default',
+                    routeGeneration: 1,
+                  },
+                ]
+              : []
+        ),
+      },
+      LOOKUP_HMAC_KEYS: {
+        load: vi.fn(async () => ({
+          environmentId: 'test',
+          activeWriteGeneration: 1,
+          writeKeys: [{ generation: 1, secret: new Uint8Array(32).fill(7) }],
+          readKeys: [{ generation: 1, secret: new Uint8Array(32).fill(7) }],
+          retiredGenerations: new Set<number>(),
+          keyIdByGeneration: new Map([[1, lookupKey]]),
+        })),
+      },
+      RUNTIME_DATA_PORTS: {
+        coreDbForTenant: () => coreAdapter,
+        accountDirectoryRead: {
+          resolveExactIdentifier: vi.fn(async () => ({
+            status: 'resolved',
+            accountId: 'account:user-proven-1',
+            accountRouteGeneration: 1,
+            routeProjection: {
+              schemaVersion: 1,
+              accountRouteGeneration: 1,
+              residencyPolicyId: 'global-default',
+              targets: [
+                {
+                  dataRole: 'tenant_core/users',
+                  residencyPartition: 'default',
+                  shardId: 'platform-core-default',
+                  bindingRef: 'PLATFORM_TDB_DEFAULT',
+                  requiredBindingRouteGeneration: 1,
+                },
+                {
+                  dataRole: 'tenant_pii',
+                  residencyPartition: 'default',
+                  shardId: 'platform-pii-default',
+                  bindingRef: 'PLATFORM_TDB_PII_DEFAULT',
+                  requiredBindingRouteGeneration: 1,
+                },
+              ],
+            },
+          })),
+        },
+      },
+      ACCOUNT_STORES: {
+        byBindingRef: vi.fn((ref: string) => {
+          if (ref === 'PLATFORM_TDB_DEFAULT') return coreAdapter;
+          if (ref === 'PLATFORM_TDB_PII_DEFAULT') return piiAdapter;
+          return null;
+        }),
+        activeSources: vi.fn(async (_tenantId: string, role: string) =>
+          role === 'tenant_core/users'
+            ? [
+                {
+                  dataRole: 'tenant_core/users' as const,
+                  residencyPartition: 'default',
+                  shardId: 'platform-core-default',
+                  bindingRef: 'PLATFORM_TDB_DEFAULT',
+                  routeGeneration: 1,
+                  store: coreAdapter,
+                },
+              ]
+            : [
+                {
+                  dataRole: 'tenant_pii' as const,
+                  residencyPartition: 'default',
+                  shardId: 'platform-pii-default',
+                  bindingRef: 'PLATFORM_TDB_PII_DEFAULT',
+                  routeGeneration: 1,
+                  store: piiAdapter,
+                },
+              ]
+        ),
+        lookupForBucket: vi.fn(),
+      },
+    } as unknown as Env;
+
+    const state = memoryState();
+    const stages = createAwsAdminTaskStages({
+      env,
+      tenantId: 'default',
+      state,
+      log: log(),
+    });
+    const run = await stages.recovery({
+      deadlineMs: START + 30 * S,
+      clock: () => START,
+    });
+    expect(clearedUsers).toEqual(['user-proven-1']);
+    expect(run).toEqual({ units: 1, failed: 0, more: false });
+    expect(
+      [...state.values.keys()].some((k) => k.startsWith('jobs:registration-cleanup:shard-cursor:'))
+    ).toBe(true);
   });
 });
 

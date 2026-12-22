@@ -111,10 +111,10 @@ describe('the AWS protocol surface', () => {
       'subjectTypes',
       'tokenEndpointAuthMethods',
       'logout',
-      'features',
     ] as const) {
       expect(surface[member], member).toEqual(code[member]);
     }
+    expect(surface.features).toEqual([...code.features, 'prompt_create']);
     expect(surface.requestObjects).toEqual(code.requestObjects);
     // The code sign-in row itself is unchanged.
     expect(code.grantTypes).toEqual(['authorization_code']);

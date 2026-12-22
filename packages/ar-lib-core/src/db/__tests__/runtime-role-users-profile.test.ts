@@ -22,7 +22,7 @@ const PII_WRITER = 'p_pii_admin_writer';
 const FORBIDDEN = /TRUNCATE|ALL PRIVILEGES|REFERENCES|TRIGGER|migration_metadata/u;
 
 describe('the Admin users grant profile', () => {
-  it('gives the Admin runtime role the clients grants plus the identifier-write ban, nothing else', () => {
+  it('gives the Admin runtime role the clients grants plus the identifier-write ban and team invitations, nothing else', () => {
     const clients = buildPostgresRuntimeGrantStatements(
       ADMIN_RUNTIME_PERMISSION_MANIFEST,
       ROLE,
@@ -37,16 +37,22 @@ describe('the Admin users grant profile', () => {
     expect(users.slice(clients.length)).toEqual([
       `GRANT INSERT ON TABLE "admin_coordination_state" TO "${ROLE}"`,
       `GRANT UPDATE ("epoch_or_version") ON TABLE "admin_coordination_state" TO "${ROLE}"`,
+      `GRANT INSERT ON TABLE "admin_invitations" TO "${ROLE}"`,
+      `GRANT UPDATE ("status", "pending_email_key", "code_hash", "enrollment_token_hash", "enrollment_phase", "enrollment_expires_at", "enrollment_json", "expires_at", "last_sent_at", "last_delivery_status", "last_delivery_error", "accepted_at", "accepted_ip", "updated_at") ON TABLE "admin_invitations" TO "${ROLE}"`,
+      `GRANT INSERT ON TABLE "admin_users" TO "${ROLE}"`,
     ]);
+    const clientsPrivileges = runtimeRolePrivileges(ADMIN_RUNTIME_PERMISSION_MANIFEST, 'clients');
     const privileges = runtimeRolePrivileges(ADMIN_RUNTIME_PERMISSION_MANIFEST, 'users');
-    expect(privileges.slice(-2)).toEqual([
-      { table: 'admin_coordination_state', privilege: 'INSERT' },
-      { table: 'admin_coordination_state', privilege: 'UPDATE', column: 'epoch_or_version' },
-    ]);
-    expect(privileges.slice(0, -2)).toEqual(
-      runtimeRolePrivileges(ADMIN_RUNTIME_PERMISSION_MANIFEST, 'clients')
+    expect(privileges.slice(0, clientsPrivileges.length)).toEqual(clientsPrivileges);
+    expect(privileges.slice(clientsPrivileges.length)).toEqual(
+      expect.arrayContaining([
+        { table: 'admin_coordination_state', privilege: 'INSERT' },
+        { table: 'admin_coordination_state', privilege: 'UPDATE', column: 'epoch_or_version' },
+        { table: 'admin_invitations', privilege: 'INSERT' },
+        { table: 'admin_users', privilege: 'INSERT' },
+      ])
     );
-    // No DELETE of the identifier-write rows, no mapped_identifiers or admin_jobs write.
+    // No DELETE of the identifier-write or invitation rows, no mapped_identifiers or admin_jobs write.
     expect(users.slice(clients.length).join('\n')).not.toMatch(
       /DELETE|mapped_identifiers|admin_jobs/u
     );
@@ -117,7 +123,7 @@ describe('the Admin API Core writer role at the users level', () => {
     'users'
   );
 
-  it('is the clients grant set plus the user create, update, lifecycle, delete and enrolment link writes', () => {
+  it('is the clients grant set plus the user create, update, lifecycle, delete, self-service and enrolment link writes', () => {
     expect(users.slice(0, clients.length)).toEqual(clients);
     expect(users.slice(clients.length)).toEqual([
       `GRANT INSERT ON TABLE "identity_onboarding_operations" TO "${CORE_WRITER}"`,
@@ -125,7 +131,7 @@ describe('the Admin API Core writer role at the users level', () => {
       `GRANT INSERT ON TABLE "identity_subjects" TO "${CORE_WRITER}"`,
       `GRANT UPDATE ("primary_account_id", "lifecycle_state", "display_label", "locale", "zoneinfo", "profile_json", "deleted_at", "updated_at") ON TABLE "identity_subjects" TO "${CORE_WRITER}"`,
       `GRANT INSERT ON TABLE "identity_accounts" TO "${CORE_WRITER}"`,
-      `GRANT UPDATE ("lifecycle_state", "display_label", "metadata_json", "version", "email_verified", "phone_number_verified", "pii_field_keys_json", "directory_publication_state", "custom_fields_json", "deleted_at", "updated_at") ON TABLE "identity_accounts" TO "${CORE_WRITER}"`,
+      `GRANT UPDATE ("lifecycle_state", "display_label", "metadata_json", "version", "email_verified", "phone_number_verified", "pii_field_keys_json", "directory_publication_state", "custom_fields_json", "launcher_favorites_json", "registration_pending_flow", "registration_pending_created_at", "registration_pending_expires_at", "deleted_at", "updated_at") ON TABLE "identity_accounts" TO "${CORE_WRITER}"`,
       `GRANT INSERT ON TABLE "subject_account_links" TO "${CORE_WRITER}"`,
       `GRANT INSERT ON TABLE "contact_points" TO "${CORE_WRITER}"`,
       `GRANT UPDATE ("subject_id", "account_id", "contact_type", "purpose", "normalized_hash", "value_storage_ref", "display_label", "is_primary", "verification_state", "lifecycle_state", "updated_at", "deleted_at") ON TABLE "contact_points" TO "${CORE_WRITER}"`,
@@ -133,21 +139,31 @@ describe('the Admin API Core writer role at the users level', () => {
       `GRANT INSERT, DELETE ON TABLE "core_event_outbox" TO "${CORE_WRITER}"`,
       `GRANT UPDATE ("status", "attempt_count", "lease_owner", "lease_expires_at", "next_attempt_at", "last_error_code", "completed_at", "dead_lettered_at", "metadata_json", "updated_at") ON TABLE "core_event_outbox" TO "${CORE_WRITER}"`,
       `GRANT INSERT ON TABLE "core_coordination_state" TO "${CORE_WRITER}"`,
-      `GRANT UPDATE ("status", "epoch_or_version", "correlation_id", "value_json", "expires_at", "created_at", "updated_at") ON TABLE "core_coordination_state" TO "${CORE_WRITER}"`,
+      `GRANT UPDATE ("status", "epoch_or_version", "fencing_token", "correlation_id", "value_json", "expires_at", "created_at", "updated_at") ON TABLE "core_coordination_state" TO "${CORE_WRITER}"`,
       `GRANT DELETE ON TABLE "role_assignments" TO "${CORE_WRITER}"`,
       `GRANT DELETE ON TABLE "group_memberships" TO "${CORE_WRITER}"`,
       `GRANT INSERT, DELETE ON TABLE "dynamic_group_evaluations" TO "${CORE_WRITER}"`,
       `GRANT UPDATE ("input_revision", "user_id", "result_json", "unknown_groups_json", "binding_ref", "publication_generation", "cursor_id", "status", "lease_token", "lease_until", "error_code", "updated_at") ON TABLE "dynamic_group_evaluations" TO "${CORE_WRITER}"`,
+      `GRANT INSERT, DELETE ON TABLE "passkeys" TO "${CORE_WRITER}"`,
+      `GRANT UPDATE ("device_name", "counter", "last_used_at") ON TABLE "passkeys" TO "${CORE_WRITER}"`,
+      `GRANT INSERT ON TABLE "protocol_release_consents" TO "${CORE_WRITER}"`,
+      `GRANT UPDATE ("id", "status", "scope", "selected_scopes", "granted_at", "expires_at", "privacy_policy_version", "tos_version", "consent_version", "consent_generation", "revocation_generation", "revoked_at", "presented_json", "approved_json", "declined_json", "labels_json", "release_mode", "release_basis", "operation_id", "decided_at", "created_at", "updated_at") ON TABLE "protocol_release_consents" TO "${CORE_WRITER}"`,
+      `GRANT INSERT ON TABLE "user_consent_records" TO "${CORE_WRITER}"`,
+      `GRANT UPDATE ("account_id", "version_id", "version", "status", "revision", "withdrawal_generation", "granted_at", "withdrawn_at", "expires_at", "client_id", "ip_address_hash", "user_agent", "receipt_id", "retain_until", "consent_settings_snapshot_at", "record_retention_days_snapshot", "reconsent_interval_days_snapshot", "content_hash", "history_json", "updated_at") ON TABLE "user_consent_records" TO "${CORE_WRITER}"`,
+      `GRANT INSERT ON TABLE "device_installations" TO "${CORE_WRITER}"`,
+      `GRANT UPDATE ("client_id", "trust_group_id", "source_installation_id", "source_client_id", "linked_device_secret_id", "session_id", "display_name", "device_platform", "last_seen_at", "revoked_at", "revoke_reason", "updated_at") ON TABLE "device_installations" TO "${CORE_WRITER}"`,
+      `GRANT UPDATE ("device_name", "is_active", "revoked_at", "revoke_reason", "updated_at") ON TABLE "device_secrets" TO "${CORE_WRITER}"`,
+      `GRANT INSERT ON TABLE "core_audit_events" TO "${CORE_WRITER}"`,
+      `GRANT UPDATE ("retention_until", "event_at", "updated_at") ON TABLE "core_audit_events" TO "${CORE_WRITER}"`,
     ]);
     const writes = users.slice(clients.length).join('\n');
     expect(writes).not.toMatch(FORBIDDEN);
-    // Never the password or external id, never a session, passkey or Core audit write.
-    expect(writes).not.toMatch(
-      /password_hash|external_id|"sessions"|"passkeys"|core_audit_events/u
-    );
+    // Never the password or external id, never a session write, never a Core audit DELETE.
+    expect(writes).not.toMatch(/password_hash|external_id|"sessions"/u);
+    expect(writes).not.toMatch(/DELETE[^\n]*"core_audit_events"/u);
     // The enrolment link row is never deleted, and its namespace columns are never rewritten.
     expect(writes).not.toMatch(/DELETE[^\n]*"core_coordination_state"/u);
-    expect(writes).not.toMatch(/"(scope_id|namespace|state_key|fencing_token)"/u);
+    expect(writes).not.toMatch(/"(scope_id|namespace|state_key)"/u);
     expect(
       adminDirectoryWriterPrivileges(CORE_RUNTIME_PERMISSION_MANIFEST, 'users').slice(
         0,

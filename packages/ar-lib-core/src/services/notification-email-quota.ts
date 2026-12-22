@@ -39,7 +39,10 @@ export class NotificationQuotaExceededError extends Error {
   }
 }
 
-export type EmailQuotaEnv = EffectiveSettingsEnv & { RATE_LIMITER?: Env['RATE_LIMITER'] };
+export type EmailQuotaEnv = EffectiveSettingsEnv & {
+  RATE_LIMITER?: Env['RATE_LIMITER'];
+  AUTH_RUNTIME_PORTS?: Env['AUTH_RUNTIME_PORTS'];
+};
 
 export interface EmailQuotaLimits {
   tenantHourlyMax: number;
@@ -120,12 +123,30 @@ export async function consumeEmailQuota(
     if (check.max <= 0) continue;
     let result: { allowed: boolean; retryAfter: number };
     try {
-      if (!env.RATE_LIMITER) throw new Error('rate_limiter_binding_missing');
-      const stub = env.RATE_LIMITER.get(env.RATE_LIMITER.idFromName(check.objectName()));
-      result = await stub.incrementRpc(check.key, {
-        windowSeconds: EMAIL_QUOTA_WINDOW_SECONDS,
-        maxRequests: check.max,
-      });
+      if (env.AUTH_RUNTIME_PORTS?.rateLimit) {
+        const checked = await env.AUTH_RUNTIME_PORTS.rateLimit.check({
+          ...(check.scope === 'tenant' && input.tenantId !== null
+            ? { tenantId: input.tenantId }
+            : {}),
+          key: `${check.objectName()}:${check.key}`,
+          windowSeconds: EMAIL_QUOTA_WINDOW_SECONDS,
+          maxRequests: check.max,
+        });
+        result = {
+          allowed: checked.allowed,
+          retryAfter: Math.min(
+            EMAIL_QUOTA_WINDOW_SECONDS,
+            Math.max(1, Math.ceil(checked.resetAt - Date.now() / 1000))
+          ),
+        };
+      } else {
+        if (!env.RATE_LIMITER) throw new Error('rate_limiter_binding_missing');
+        const stub = env.RATE_LIMITER.get(env.RATE_LIMITER.idFromName(check.objectName()));
+        result = await stub.incrementRpc(check.key, {
+          windowSeconds: EMAIL_QUOTA_WINDOW_SECONDS,
+          maxRequests: check.max,
+        });
+      }
     } catch (error) {
       log.error('E-mail quota limiter unavailable; sending without the cap', {
         action: 'email_quota_limiter_unavailable',

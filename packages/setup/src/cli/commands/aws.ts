@@ -186,6 +186,14 @@ export function registerAwsCommands(program: Command): void {
       '--login-host <host>',
       'Login screen host name (asked when omitted; default: issuer host)'
     )
+    .option(
+      '--ses-from-address <email>',
+      'Opt-in Amazon SES sender address (disabled by default; enables private SES VPC endpoint)'
+    )
+    .option(
+      '--ses-from-name <name>',
+      'Optional Amazon SES sender display name (used only with --ses-from-address)'
+    )
     .action(async (options: AwsInitOptions) => {
       // Loaded on use: the guided flow imports this module for its script lookup.
       const { runAwsInit } = await import('./aws-guided.js');

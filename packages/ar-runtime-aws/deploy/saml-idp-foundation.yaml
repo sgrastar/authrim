@@ -96,6 +96,11 @@ Parameters:
     Default: disabled
     AllowedValues: [disabled, enabled]
     Description: Opt-in private KMS endpoint for the bootstrap job only (the sealed signing-key store); a retained interface endpoint in both subnets.
+  SesInterfaceEndpoint:
+    Type: String
+    Default: disabled
+    AllowedValues: [disabled, enabled]
+    Description: Opt-in private Amazon SES API endpoint for outbound email delivery (~0.48 USD/day when enabled; disabled by default).
 
 Rules:
   RequireDynamoDbGatewayPrefix:
@@ -114,6 +119,7 @@ Conditions:
   IsAurora: !Equals [!Ref DatabaseEngine, aurora-postgresql]
   IsRdsInstance: !Not [!Condition IsAurora]
   HasKmsInterfaceEndpoint: !Equals [!Ref KmsInterfaceEndpoint, enabled]
+  HasSesInterfaceEndpoint: !Equals [!Ref SesInterfaceEndpoint, enabled]
 
 Resources:
   AuthStateTable:
@@ -497,6 +503,28 @@ Resources:
       ToPort: 443
       DestinationSecurityGroupId: !Ref KmsEndpointSecurityGroup
 
+  SesEndpointSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Condition: HasSesInterfaceEndpoint
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Restricts the private Amazon SES interface endpoint to the serving Lambda security group.
+        must:
+          - No VPC-wide or public ingress; workload stack adds its serving Lambda group only when SES is enabled.
+          - Replace EC2's default allow-all egress with a non-routable localhost-only rule.
+    Properties:
+      GroupDescription: Authrim private Amazon SES endpoint ingress
+      VpcId: !Ref PrivateVpc
+      Tags:
+        - Key: 'authrim:stack'
+          Value: !Ref 'AWS::StackName'
+      SecurityGroupEgress:
+        - Description: Remove default allow-all egress; stateful replies remain allowed
+          IpProtocol: '-1'
+          CidrIp: 127.0.0.1/32
+
   S3GatewayEndpoint:
     Type: AWS::EC2::VPCEndpoint
     DeletionPolicy: Retain
@@ -563,6 +591,31 @@ Resources:
         - !Ref PrivateSubnetB
       SecurityGroupIds:
         - !Ref KmsEndpointSecurityGroup
+      Tags:
+        - Key: 'authrim:stack'
+          Value: !Ref 'AWS::StackName'
+
+  SesInterfaceEndpointResource:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: HasSesInterfaceEndpoint
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Lets the serving Lambda call Amazon SES v2 SendEmail privately without NAT or internet egress.
+        must:
+          - Keep private DNS and VPC DNS enabled.
+          - Keep ingress scoped to the workload security group when SES is enabled.
+    Properties:
+      VpcId: !Ref PrivateVpc
+      VpcEndpointType: Interface
+      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.email'
+      PrivateDnsEnabled: true
+      SubnetIds:
+        - !Ref PrivateSubnetA
+        - !Ref PrivateSubnetB
+      SecurityGroupIds:
+        - !Ref SesEndpointSecurityGroup
       Tags:
         - Key: 'authrim:stack'
           Value: !Ref 'AWS::StackName'
@@ -740,6 +793,10 @@ Outputs:
     Condition: HasKmsInterfaceEndpoint
     Description: KMS private endpoint group; only the bootstrap job may reach it so far.
     Value: !Ref KmsEndpointSecurityGroup
+  SesEndpointSecurityGroupId:
+    Condition: HasSesInterfaceEndpoint
+    Description: Amazon SES private endpoint group; workload adds its serving Lambda group when SES is enabled.
+    Value: !Ref SesEndpointSecurityGroup
   S3GatewayPrefixListId:
     Description: Region-verified AWS-managed S3 prefix list passed to the workload stack.
     Value: !Ref S3GatewayPrefixListId

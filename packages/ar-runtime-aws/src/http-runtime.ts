@@ -258,6 +258,16 @@ async function tenantHandlerFor(
   const tokenManagement = await import('@authrim/ar-management/aws-token-management');
   if (tokenManagement.isAwsTokenManagementRoute(method, pathname))
     return tokenManagement.fetchAwsTokenManagement;
+  if (
+    pathname.startsWith('/api/account/') ||
+    pathname.startsWith('/me/devices') ||
+    pathname.startsWith('/api/user/consents') ||
+    pathname.startsWith('/auth/step-up/')
+  ) {
+    const selfService = await import('@authrim/ar-management/aws-account-self-service');
+    if (selfService.isAwsAccountSelfServiceRoute(method, pathname))
+      return selfService.fetchAwsAccountSelfService;
+  }
   return undefined;
 }
 

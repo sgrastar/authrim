@@ -1,10 +1,16 @@
 import { describe, expect, it, vi } from 'vitest';
 import { createAuthRuntimePorts } from '../auth-runtime';
-import type {
+import {
   PostgresTransientStateStore,
-  TransientChallenge,
-  TransientSession,
+  type TransientChallenge,
+  type TransientSession,
 } from '../storage/postgres-transient-state';
+import { PostgresAccountAuthStateStore } from '../storage/postgres-account-auth-state';
+import {
+  createDynamoStateClient,
+  DynamoStateTable,
+  DynamoTransientStateStore,
+} from '../storage/dynamodb-state';
 
 const now = Date.now();
 const sessionId = 'g1:apac:0:session_abcdefghijklmnopqrstuv';
@@ -21,11 +27,14 @@ function stores() {
     createSession: vi.fn(),
     getSession: vi.fn(),
     deleteSession: vi.fn().mockResolvedValue(true),
+    updateSessionData: vi.fn(),
+    listActiveSessions: vi.fn().mockResolvedValue([]),
   };
   const accountAuthentication = {
     getAccountStateRpc: vi.fn().mockResolvedValue({ lifecycle: 'active', revokedAfterMs: null }),
     initializeAccountStateRpc: vi.fn(),
     advancePasskeyCounterRpc: vi.fn(),
+    deleteCredentialStateRpc: vi.fn().mockResolvedValue(true),
     adoptCoreLifecycleRpc: vi
       .fn()
       .mockResolvedValue({ state: {}, endedSessions: [], changed: false }),
@@ -485,5 +494,223 @@ describe('the refresh family port', () => {
     ).rejects.toThrow('auth_runtime_tenant_invalid');
     expect(refreshTokens.forFamily).not.toHaveBeenCalled();
     expect(refreshTokens.revokeUserFamilies).not.toHaveBeenCalled();
+  });
+});
+
+describe('self-service and step-up runtime ports', () => {
+  it('merges session data updates via updateSessionDataRpc while enforcing tenant/session identity and lifecycle', async () => {
+    const { state, accountAuthentication, ports } = stores();
+    const base = session();
+    state.getSession.mockResolvedValue(base);
+    state.updateSessionData.mockResolvedValue({
+      ...base,
+      data: { amr: ['hwk'], reauth_proven_amr: ['hwk'], reauth_proven_at: now },
+    });
+
+    const rpc = ports.sessions.forSession({ tenantId: 'tenant-a', sessionId });
+    await expect(rpc.updateSessionDataRpc?.('other-session', { amr: ['hwk'] })).rejects.toThrow(
+      'auth_runtime_session_identity_mismatch'
+    );
+
+    const updated = await rpc.updateSessionDataRpc?.(
+      sessionId,
+      { reauth_proven_amr: ['hwk'], reauth_proven_at: now },
+      { onlyIfGuestSession: false }
+    );
+    expect(updated?.data).toMatchObject({
+      reauth_proven_amr: ['hwk'],
+      reauth_proven_at: now,
+    });
+
+    accountAuthentication.getAccountStateRpc.mockResolvedValueOnce({
+      lifecycle: 'suspended',
+      revokedAfterMs: now + 1,
+    });
+    await expect(rpc.updateSessionDataRpc?.(sessionId, { acr: 'aal2' })).resolves.toBeNull();
+  });
+
+  it('lists active sessions and deletes credential state scoped to the account', async () => {
+    const { state, accountAuthentication, ports } = stores();
+    state.listActiveSessions.mockResolvedValue([
+      {
+        ...session(),
+        data: { ipAddress: '192.0.2.10', userAgent: 'Mozilla/5.0' },
+      },
+    ]);
+
+    const rev = ports.sessionRevocation.forAccount({ tenantId: 'tenant-a', userId: 'user-a' });
+    await expect(
+      rev.listActiveSessionsRpc?.('tenant-b', 'user-a', 'account:user-a', now)
+    ).rejects.toThrow('auth_runtime_account_identity_mismatch');
+
+    const listed = await rev.listActiveSessionsRpc?.('tenant-a', 'user-a', 'account:user-a', now);
+    expect(listed).toEqual([
+      {
+        sessionId,
+        tenantId: 'tenant-a',
+        userId: 'user-a',
+        accountId: 'account:user-a',
+        createdAtMs: now,
+        expiresAtMs: now + 60_000,
+        revocationBoundAtMs: now,
+        ipAddress: '192.0.2.10',
+        userAgent: 'Mozilla/5.0',
+      },
+    ]);
+
+    await expect(
+      rev.deleteCredentialStateRpc?.('tenant-a', 'user-a', 'account:user-a', 'passkey', 'pk_1')
+    ).resolves.toBe(true);
+    expect(accountAuthentication.deleteCredentialStateRpc).toHaveBeenCalledWith(
+      'tenant-a',
+      'user-a',
+      'account:user-a',
+      'passkey',
+      'pk_1'
+    );
+  });
+
+  it('allows step_up_action challenge updates on Postgres while keeping claimChallenge and normal challenges fail-closed', async () => {
+    const queries: Array<{ sql: string; values: unknown[] }> = [];
+    const pgState = new PostgresTransientStateStore({
+      query: vi.fn(async (sql: string, values: unknown[]) => {
+        queries.push({ sql, values });
+        return { rows: [{ id: 'sua_action_1' }] as never[], rowCount: 1 };
+      }),
+    });
+    await expect(
+      pgState.storeChallenge({
+        tenantId: 'tenant-a',
+        id: 'sua_action_1234567890123456',
+        type: 'step_up_action',
+        userId: 'user-a',
+        challenge: '123456',
+        ttlMs: 300_000,
+        metadata: { status: 'completed', attempts_used: 0, resend_count: 0 },
+      })
+    ).resolves.toBe(true);
+    expect(queries[0]?.sql).toContain("current.payload->>'type' = 'step_up_action'");
+    expect(queries[0]?.sql).toContain("current.payload->'metadata'->>'attempts_used'");
+
+    await expect(
+      pgState.claimChallenge({
+        tenantId: 'tenant-a',
+        id: 'sua_action_1234567890123456',
+        type: 'step_up_action',
+        userId: 'user-a',
+        challenge: '123456',
+        ttlMs: 300_000,
+      })
+    ).resolves.toBe(true);
+    expect(queries[1]?.sql).not.toContain("current.payload->>'type' = 'step_up_action'");
+
+    const contendedPgState = new PostgresTransientStateStore({
+      query: vi.fn(async (sql: string) => {
+        if (sql.includes('update-session-data')) {
+          return { rows: [] as never[], rowCount: 0 };
+        }
+        return {
+          rows: [
+            {
+              payload: { userId: 'user-a', data: { authTime: 1 } },
+              created_at_ms: 1,
+              expires_at_ms: now + 60_000,
+              revocation_bound_at_ms: 2,
+            },
+          ] as never[],
+          rowCount: 1,
+        };
+      }),
+    });
+    await expect(
+      contendedPgState.updateSessionData({
+        tenantId: 'tenant-a',
+        sessionId,
+        dataUpdates: { authTime: 99 },
+      })
+    ).rejects.toThrow('aws_state_contention');
+
+    const authQueries: Array<{ sql: string; values: unknown[] }> = [];
+    const pgAccountAuth = new PostgresAccountAuthStateStore({
+      query: vi.fn(async (sql: string, values: unknown[]) => {
+        authQueries.push({ sql, values });
+        return { rows: [{ credential_id: 'pk_1' }] as never[], rowCount: 1 };
+      }),
+    });
+    await expect(
+      pgAccountAuth.deleteCredentialStateRpc(
+        'tenant-a',
+        'user-a',
+        'account:user-a',
+        'passkey',
+        'pk_1'
+      )
+    ).resolves.toBe(true);
+    expect(authQueries[0]?.sql).toContain('DELETE FROM authrim_aws_passkey_counters');
+    await expect(
+      pgAccountAuth.deleteCredentialStateRpc(
+        'tenant-a',
+        'user-a',
+        'account:user-a',
+        'totp',
+        'totp_1'
+      )
+    ).resolves.toBe(false);
+
+    const dynamoClient = createDynamoStateClient({
+      region: 'ap-northeast-1',
+      credentials: { accessKeyId: 'localtest', secretAccessKey: 'localtest' },
+    });
+    const putInputs: Array<{
+      ConditionExpression?: string;
+      ExpressionAttributeValues?: Record<string, unknown>;
+    }> = [];
+    vi.spyOn(dynamoClient, 'send').mockImplementation((async (command: { input: unknown }) => {
+      putInputs.push(
+        command.input as {
+          ConditionExpression?: string;
+          ExpressionAttributeValues?: Record<string, unknown>;
+        }
+      );
+      return {};
+    }) as never);
+    const dynamoStore = new DynamoTransientStateStore(
+      new DynamoStateTable({
+        client: dynamoClient,
+        tableName: 'test-state',
+        namespace: 'generation-one',
+        now: () => now,
+      })
+    );
+    for (const metadata of [
+      { status: 'pending', attempts_used: 0, resend_count: 0 },
+      { status: 'pending', attempts_used: 1, resend_count: 0 },
+      { status: 'pending', attempts_used: 0, resend_count: 1 },
+      { status: 'pending', attempts_used: 1, resend_count: 1 },
+      { status: 'failed', attempts_used: 5, resend_count: 0 },
+      { status: 'completed', attempts_used: 0, resend_count: 0 },
+      { status: 'canceled', attempts_used: 0, resend_count: 0 },
+      { status: 'expired', attempts_used: 0, resend_count: 0 },
+    ]) {
+      await expect(
+        dynamoStore.storeChallenge({
+          tenantId: 'tenant-a',
+          id: 'sua_action_1234567890123456',
+          type: 'step_up_action',
+          userId: 'user-a',
+          challenge: '123456',
+          ttlMs: 300_000,
+          metadata,
+        })
+      ).resolves.toBe(true);
+    }
+    expect(putInputs).toHaveLength(8);
+    for (const put of putInputs) {
+      const referenced = Array.from(
+        new Set(put.ConditionExpression?.match(/:[A-Za-z][A-Za-z0-9]*/gu) ?? [])
+      ).sort();
+      const provided = Object.keys(put.ExpressionAttributeValues ?? {}).sort();
+      expect(provided).toEqual(referenced);
+    }
   });
 });

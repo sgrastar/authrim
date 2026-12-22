@@ -78,6 +78,10 @@ import {
   recoverPreparedPasskeyRoutes,
 } from './passkey-route-publication';
 import { accountStoreHolding } from './rbac-account-stores';
+import {
+  processRegistrationPendingCleanup,
+  type RegistrationCleanupTarget,
+} from './registration-pending-cleanup';
 
 /** The one event the task function accepts (the schedule's input). */
 export const AWS_ADMIN_TASK_EVENT = Object.freeze({
@@ -178,6 +182,9 @@ export const AWS_ADMIN_TASK_SETTLEMENT_CURSOR_KEY = 'account-lifecycle:intent-sw
 /** Multi-tenant prune stage's active-tenant resume cursor (empty: from the first active tenant). */
 export const AWS_ADMIN_TASK_PRUNE_TENANT_CURSOR_KEY =
   'account-webhook-snapshot:prune-tenant-cursor';
+/** Multi-tenant abandoned registration clean-up tenant resume cursor. */
+export const AWS_ADMIN_TASK_REGISTRATION_CLEANUP_TENANT_CURSOR_KEY =
+  'registration-cleanup:tenant-cursor';
 const PRUNE_TENANT_PAGE_LIMIT = 25;
 const PROVISIONING_FIRST_CHANCE_BUDGET_MS = 30_000;
 
@@ -575,10 +582,73 @@ export function createAwsAdminTaskStages(input: {
         now: clock,
         cursorStore: state,
       });
+      let cleanupUnits = 0;
+      let cleanupFailed = 0;
+      let cleanupHasMoreTenants = false;
+      if (clock() < deadlineMs) {
+        try {
+          const resumeFrom =
+            multiTenant && taskEnv.DB
+              ? ((await state.get(AWS_ADMIN_TASK_REGISTRATION_CLEANUP_TENANT_CURSOR_KEY)) ?? '')
+              : '';
+          const tenantIds =
+            multiTenant && taskEnv.DB ? await activeTenantPage(resumeFrom) : [tenantId];
+          if (multiTenant && taskEnv.DB && tenantIds.length === 0) {
+            if (resumeFrom !== '') {
+              await state.put(AWS_ADMIN_TASK_REGISTRATION_CLEANUP_TENANT_CURSOR_KEY, '');
+              cleanupHasMoreTenants = true;
+            }
+          } else {
+            const targets: RegistrationCleanupTarget[] = [];
+            for (const targetTenantId of tenantIds) {
+              if (clock() >= deadlineMs) break;
+              const sources = await stores.activeSources(targetTenantId, 'tenant_core/users');
+              targets.push({
+                tenantId: targetTenantId,
+                adapters: sources.map((source) => ({
+                  adapter: ensureDatabaseAdapter(
+                    source.store,
+                    `admin-task-registration-cleanup:${source.bindingRef}`
+                  ),
+                  bindingRef: source.bindingRef,
+                })),
+              });
+            }
+            if (targets.length > 0 && clock() < deadlineMs) {
+              const counts = await processRegistrationPendingCleanup(taskEnv, targets, log, clock, {
+                budgetMs: Math.max(0, deadlineMs - clock()),
+                cursorStore: state,
+              });
+              const { skippedTenants: _skippedTenants, failed, ...outcomes } = counts;
+              cleanupUnits =
+                Object.values(outcomes).reduce((sum, count) => sum + count, 0) + failed;
+              cleanupFailed = failed;
+            }
+            if (multiTenant && taskEnv.DB) {
+              if (targets.length < tenantIds.length) {
+                const stoppedAt = tenantIds[targets.length];
+                if (stoppedAt) {
+                  await state.put(AWS_ADMIN_TASK_REGISTRATION_CLEANUP_TENANT_CURSOR_KEY, stoppedAt);
+                }
+                cleanupHasMoreTenants = true;
+              } else if (tenantIds.length >= PRUNE_TENANT_PAGE_LIMIT) {
+                const last = tenantIds[tenantIds.length - 1];
+                await state.put(AWS_ADMIN_TASK_REGISTRATION_CLEANUP_TENANT_CURSOR_KEY, `>${last}`);
+                cleanupHasMoreTenants = true;
+              } else if (resumeFrom !== '') {
+                await state.put(AWS_ADMIN_TASK_REGISTRATION_CLEANUP_TENANT_CURSOR_KEY, '');
+              }
+            }
+          }
+        } catch (error) {
+          cleanupFailed += 1;
+          log.warn('Abandoned registration clean-up deferred', { code: errorCode(error) });
+        }
+      }
       return {
-        units: result.attempted,
-        failed: result.failed,
-        more: clock() >= deadlineMs,
+        units: result.attempted + cleanupUnits,
+        failed: result.failed + cleanupFailed,
+        more: clock() >= deadlineMs || cleanupHasMoreTenants,
       };
     },
     async 'credential-publication'({ deadlineMs, clock }) {
@@ -656,8 +726,14 @@ export function createAwsAdminTaskStages(input: {
         }
       : {}),
     async position(stage) {
-      if (stage === 'recovery')
-        return (await state.get(ACCOUNT_DELETION_RECOVERY_CURSOR_KEY)) ?? '';
+      if (stage === 'recovery') {
+        const deletionCursor = (await state.get(ACCOUNT_DELETION_RECOVERY_CURSOR_KEY)) ?? '';
+        const cleanupTenantCursor =
+          (await state.get(AWS_ADMIN_TASK_REGISTRATION_CLEANUP_TENANT_CURSOR_KEY)) ?? '';
+        return cleanupTenantCursor
+          ? `${deletionCursor}\u0000${cleanupTenantCursor}`
+          : deletionCursor;
+      }
       if (stage === 'settlement')
         return (await state.get(AWS_ADMIN_TASK_SETTLEMENT_CURSOR_KEY)) ?? '';
       if (stage === 'prune') {

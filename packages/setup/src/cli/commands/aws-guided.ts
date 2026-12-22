@@ -94,6 +94,10 @@ export interface AwsInitOptions {
   issuerHost?: string;
   /** The login screen host (asked when omitted; default: the issuer host). */
   loginHost?: string;
+  /** Opt-in Amazon SES sender address (disabled by default). */
+  sesFromAddress?: string;
+  /** Optional Amazon SES sender display name (requires sesFromAddress). */
+  sesFromName?: string;
   /** i18n is already initialised (the startup menu started this command). */
   initialized?: boolean;
 }
@@ -621,6 +625,14 @@ class Flow {
       })
     ).trim();
 
+    const sesFromAddress = this.options.sesFromAddress?.trim();
+    const sesFromName = this.options.sesFromName?.trim();
+    if (sesFromAddress !== undefined && (!sesFromAddress || !GUIDED_EMAIL.test(sesFromAddress))) {
+      throw new GuidedStop('failed', undefined, t('awsGuided.invalid.email'));
+    }
+    if (sesFromName !== undefined && !sesFromAddress) {
+      throw new GuidedStop('failed', undefined, t('awsGuided.invalid.email'));
+    }
     const answers = buildGuidedAnswers({
       name: this.name,
       region,
@@ -631,6 +643,8 @@ class Flow {
       layer,
       database,
       caPath: ca.path,
+      ...(sesFromAddress ? { sesFromAddress } : {}),
+      ...(sesFromName ? { sesFromName } : {}),
     });
     return {
       answers,

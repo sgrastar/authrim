@@ -375,6 +375,10 @@ describe('AWS Admin API M5 (users) surface', () => {
     ['POST', '/api/admin/users/user-1/passkey-enrolment-links'],
     ['GET', '/api/admin/users/user-1/passkey-enrolment-links/current'],
     ['DELETE', '/api/admin/users/user-1/passkey-enrolment-links/current'],
+    ['GET', '/api/admin/admin-invitations'],
+    ['POST', '/api/admin/admin-invitations'],
+    ['POST', '/api/admin/admin-invitations/inv-1/resend'],
+    ['DELETE', '/api/admin/admin-invitations/inv-1'],
   ];
 
   it.each(USERS)('reaches %s %s under m5_users only', (method, path) => {

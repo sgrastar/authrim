@@ -88,7 +88,9 @@ const hostsOf = (input: NewEnvironmentInput) => {
 const sameInput = (left: NewEnvironmentInput, right: NewEnvironmentInput) =>
   INPUT_KEYS.every((key) => left[key] === right[key]) &&
   hostsOf(left) === hostsOf(right) &&
-  writesOf(left) === writesOf(right);
+  writesOf(left) === writesOf(right) &&
+  (left.sesFromAddress ?? '') === (right.sesFromAddress ?? '') &&
+  (left.sesFromName ?? '') === (right.sesFromName ?? '');
 const STAGE_STATUS = /^[A-Za-z][A-Za-z-]{0,31}$/u;
 const MAX_STAGES = 64;
 /** The detailed log keeps this many lines (the latest ones). */
@@ -254,6 +256,9 @@ export interface NewEnvironmentInput {
    * environment's guided record, so a finalize after a restart of the wizard still takes it.
    */
   writes?: AwsGuidedWrites;
+  /** Opt-in Amazon SES sender address; absent keeps outbound email disabled (`0` extra USD/day). */
+  sesFromAddress?: string;
+  sesFromName?: string;
 }
 
 export interface AwsGuidedRunnerOptions {
@@ -365,12 +370,26 @@ interface Reviewed {
   caDigest: string;
 }
 
-/** Two flat records with the same keys and the same values. */
-const sameRecord = (left: Record<string, unknown>, right: Record<string, unknown>) => {
+/** Two records with the same keys and the same JSON-serializable values. */
+const sameRecord = (left: Record<string, unknown>, right: Record<string, unknown>): boolean => {
   const keys = Object.keys(left).sort();
   return (
     keys.join('\n') === Object.keys(right).sort().join('\n') &&
-    keys.every((key) => left[key] === right[key])
+    keys.every((key) => {
+      const a = left[key];
+      const b = right[key];
+      if (
+        a &&
+        b &&
+        typeof a === 'object' &&
+        typeof b === 'object' &&
+        !Array.isArray(a) &&
+        !Array.isArray(b)
+      ) {
+        return sameRecord(a as Record<string, unknown>, b as Record<string, unknown>);
+      }
+      return JSON.stringify(a) === JSON.stringify(b);
+    })
   );
 };
 

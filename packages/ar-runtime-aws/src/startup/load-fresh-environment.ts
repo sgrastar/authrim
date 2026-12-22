@@ -14,11 +14,22 @@
  */
 import { Pool } from 'pg';
 import { KMSClient } from '@aws-sdk/client-kms';
+import type { Env } from '@authrim/ar-lib-core';
+import { createAwsAccountProvisioner } from '@authrim/ar-management/aws-account-provisioner';
+import type { AwsAccountSelfServiceOverlay } from '@authrim/ar-management/aws-account-self-service';
 import type { LookupBlindIndexKey } from '@authrim/ar-lib-core/services/lookup-directory/blind-index';
 import type { DatabaseAdapter } from '@authrim/ar-lib-core/db/adapter';
 import { withReplicationSqlQueries } from '@authrim/ar-lib-core/services/deployment-replication/write-effects';
+import { AWS_ADMIN_API_PROFILE_WRITES_PII } from '../admin/admin-api-config';
+import { AWS_ADMIN_AUDIT_STORE_ENV_KEYS, type AwsAdminRuntime } from '../admin/admin-env';
 import { createAuthRuntimePorts } from '../auth-runtime';
 import type { AwsTenantAdminApiInput } from '../bootstrap';
+import {
+  createAwsSesClient,
+  createAwsSesNotificationDeliveryPort,
+  createDisabledNotificationDeliveryPort,
+  type AwsSesEmailClient,
+} from '../email/ses-notification-delivery';
 import { assertAwsRuntimeSchemaReady } from '../import/aws-schema-bootstrap';
 import {
   createAwsFreshAdminRuntime,
@@ -36,7 +47,7 @@ import type { PostgresQueryClient } from '../storage/postgres-transient-state';
 import { createAwsAdminDatabaseAdapter } from '../admin/admin-database';
 import type { AwsFreshIngressOptions } from '../http-runtime';
 import { createKmsKeyStateDataKeys, type KmsKeyStateClient } from '../keys/kms-data-keys';
-import type { AwsFreshOidcManifest } from './deployment-config';
+import type { AwsFreshEmailManifest, AwsFreshOidcManifest } from './deployment-config';
 import {
   createAwsFreshTenantRuntime,
   type AwsFreshTenantRuntime,
@@ -91,6 +102,10 @@ export interface LoadAwsFreshEnvironmentInput {
   control?: { connectionString: string };
   /** The admin audit log store (deployment secret adminAuditLogStore), where present. */
   adminAuditLogStore?: AwsAdminAuditLogStore;
+  /** The 256-bit base64url HMAC secret for hashing email OTP codes at rest, where present. */
+  otpHmacSecret?: string;
+  /** Outbound email configuration (`disabled` by default; `ses` when opted in). */
+  email?: AwsFreshEmailManifest;
   /** The manifest's `oidc` block with its secrets, where present. */
   tenant?: LoadAwsFreshTenantInput;
 }
@@ -116,6 +131,8 @@ export interface LoadAwsFreshEnvironmentDependencies {
   tenantStatePoolMax?: number;
   /** The KMS client of the tenant's key state (Decrypt only); production: the SDK client. */
   createKmsClient?: () => KmsKeyStateClient;
+  /** The SES v2 client when `email.provider === 'ses'`; production: the SDK client. */
+  createSesClient?: (region: string) => AwsSesEmailClient;
   /** See tenant/tenant-readiness.ts; default: the passkey-only tenant-default Flow check. */
   tenantLoginFlow?: AwsTenantLoginFlowCheck;
   tenantOptions?: AwsFreshTenantRuntimeOptions;
@@ -174,6 +191,35 @@ export async function loadAwsFreshEnvironment(
     cleanup.push(() => stateDb.end());
     const stores = createAwsStateStores({ backend: 'postgresql', db: stateDb });
     const multiTenant = input.adminApi.config.profile === 'm6_tenants';
+    let cachedSesClient: AwsSesEmailClient | undefined;
+    const notificationDeliveryPort =
+      input.email?.provider === 'ses'
+        ? createAwsSesNotificationDeliveryPort({
+            client: {
+              send: (command) => {
+                cachedSesClient ??= (dependencies.createSesClient ?? createAwsSesClient)(
+                  process.env.AWS_REGION ?? ''
+                );
+                return cachedSesClient.send(command);
+              },
+            },
+            fromAddress: input.email.fromAddress,
+            ...(input.email.fromName !== undefined ? { fromName: input.email.fromName } : {}),
+            ...(input.email.configurationSetName !== undefined
+              ? { configurationSetName: input.email.configurationSetName }
+              : {}),
+          })
+        : createDisabledNotificationDeliveryPort();
+    const emailEnvConfig = {
+      notificationDeliveryPort,
+      ...(input.email?.provider === 'ses'
+        ? {
+            emailFrom: input.email.fromAddress,
+            ...(input.email.fromName !== undefined ? { emailFromName: input.email.fromName } : {}),
+          }
+        : {}),
+      ...(input.otpHmacSecret !== undefined ? { otpHmacSecret: input.otpHmacSecret } : {}),
+    };
     let cachedDataKeys: ReturnType<typeof createKmsKeyStateDataKeys> | undefined;
     const ensureDataKeys = () => {
       if (!input.tenant) throw new Error('aws_fresh_tenant_input_invalid');
@@ -230,6 +276,7 @@ export async function loadAwsFreshEnvironment(
       ...(input.control ? { controlDatabaseUrl: input.control.connectionString } : {}),
       loggingCursorHmacSecret: input.adminApi.loggingCursorHmacSecret,
       ...(input.adminAuditLogStore ? { adminAuditLogStore: input.adminAuditLogStore } : {}),
+      ...emailEnvConfig,
       // From the manifest's `oidc` block: the tenant info screen's issuer origin (without setting
       // ISSUER_URL) and the login UI origin a passkey enrolment link is issued for.
       ...(input.tenant
@@ -267,7 +314,15 @@ export async function loadAwsFreshEnvironment(
     // delay or fail the console's startup (its connections open on first use).
     const tenant =
       input.tenant !== undefined && dependencies.withoutTenant !== true
-        ? openTenant(input, input.tenant, dependencies, cleanup, ensureDataKeys())
+        ? openTenant(
+            input,
+            input.tenant,
+            dependencies,
+            cleanup,
+            ensureDataKeys(),
+            admin,
+            emailEnvConfig
+          )
         : undefined;
     return {
       platformAdmin: {
@@ -292,7 +347,14 @@ function openTenant(
   tenant: LoadAwsFreshTenantInput,
   dependencies: LoadAwsFreshEnvironmentDependencies,
   cleanup: Array<() => Promise<void>>,
-  dataKeys: ReturnType<typeof createKmsKeyStateDataKeys>
+  dataKeys: ReturnType<typeof createKmsKeyStateDataKeys>,
+  admin: AwsAdminRuntime,
+  emailEnvConfig: {
+    notificationDeliveryPort: ReturnType<typeof createDisabledNotificationDeliveryPort>;
+    emailFrom?: string;
+    emailFromName?: string;
+    otpHmacSecret?: string;
+  }
 ): AwsFreshTenantRuntime {
   const poolMax = dependencies.tenantStatePoolMax ?? DEFAULT_TENANT_STATE_POOL_MAX;
   if (!Number.isSafeInteger(poolMax) || poolMax < 1 || poolMax > 32)
@@ -322,6 +384,45 @@ function openTenant(
   const stateStores = createAwsStateStores({ backend: 'postgresql', db: stateDb });
   const audit = createPostgresAuditRuntimePorts(stateDb, '*');
   const assertStateReady = () => assertAwsRuntimeSchemaReady(stateDb);
+  const writesUsers = AWS_ADMIN_API_PROFILE_WRITES_PII[input.adminApi.config.profile];
+  const accountProvisioner = writesUsers
+    ? createAwsAccountProvisioner({
+        getEnv: () => admin.env(),
+        getDirectoryEnv: () => admin.accountDirectoryEnv?.() ?? admin.env(),
+        directoryBudgetMs: 20_000,
+      })
+    : undefined;
+  const selfServiceOverlay: AwsAccountSelfServiceOverlay | undefined = writesUsers
+    ? {
+        getSelfServiceEnv(tenantEnv: Env): Env {
+          const adminEnv = admin.env() as unknown as Record<string, unknown>;
+          const merged: Record<string, unknown> = {
+            ...(tenantEnv as unknown as Record<string, unknown>),
+            RUNTIME_DATA_PORTS: adminEnv.RUNTIME_DATA_PORTS,
+            ACCOUNT_STORES: adminEnv.ACCOUNT_STORES,
+            LOOKUP_HMAC_KEYS: adminEnv.LOOKUP_HMAC_KEYS,
+            ACCOUNT_EVENT_TARGETS: adminEnv.ACCOUNT_EVENT_TARGETS,
+            TOMBSTONE_HMAC_KEYRING: adminEnv.TOMBSTONE_HMAC_KEYRING,
+            DB_ADMIN: adminEnv.DB_ADMIN,
+            LOGGING_CURSOR_HMAC_SECRET: adminEnv.LOGGING_CURSOR_HMAC_SECRET,
+          };
+          for (const key of AWS_ADMIN_AUDIT_STORE_ENV_KEYS) {
+            if (adminEnv[key] !== undefined) {
+              merged[key] = adminEnv[key];
+            }
+          }
+          return merged as unknown as Env;
+        },
+        getDirectoryEnv(_tenantEnv: Env): Env {
+          return admin.accountDirectoryEnv?.() ?? admin.env();
+        },
+      }
+    : undefined;
+  const sharedTenantPorts = {
+    ...emailEnvConfig,
+    ...(accountProvisioner ? { accountProvisioner } : {}),
+    ...(selfServiceOverlay ? { selfServiceOverlay } : {}),
+  };
   const issuerHost = new URL(tenant.manifest.issuerOrigin).host;
   const dynamicCache = new Map<
     string,
@@ -382,6 +483,7 @@ function openTenant(
       dataKeys,
       flowHmacSecret: tenant.flowHmacSecret,
       loginUiProxySecret: tenant.loginUiProxySecret,
+      ...sharedTenantPorts,
       ...(dependencies.tenantLoginFlow ? { loginFlow: dependencies.tenantLoginFlow } : {}),
       ...(dependencies.tenantOptions ? { options: dependencies.tenantOptions } : {}),
     });
@@ -416,6 +518,7 @@ function openTenant(
     dataKeys,
     flowHmacSecret: tenant.flowHmacSecret,
     loginUiProxySecret: tenant.loginUiProxySecret,
+    ...sharedTenantPorts,
     ...(dependencies.tenantLoginFlow ? { loginFlow: dependencies.tenantLoginFlow } : {}),
     ...(dependencies.tenantOptions ? { options: dependencies.tenantOptions } : {}),
   });
