@@ -955,6 +955,14 @@ export interface Env extends LogIcebergSettingsEnv {
    */
   ADMIN_USER_UPDATE_RESTRICTIONS?: string;
   /**
+   * Deployment composition only (never KV; set per request by the AWS Admin API ingress): the
+   * moment (epoch milliseconds) by which work a request starts in the background must hand over.
+   * A host that waits for that work inside the request's own time limit sets it, so tenant
+   * provisioning started by a request saves its position and leaves the rest to the scheduled
+   * task. Unset (Cloudflare): no bound from the request.
+   */
+  REQUEST_BACKGROUND_DEADLINE_MS?: number;
+  /**
    * Deployment composition only (never KV): exactly `enabled` lets a read-only Admin API also take
    * the three setup-token enrolment requests (see middleware/admin-api-read-only.ts).
    */

@@ -107,6 +107,9 @@ export async function createAccountReturnHandler(c: Context<{ Bindings: Env }>):
     id: `account_page_return:${id}`,
     tenantId,
     type: 'account_page_return',
+    // Created before sign-in: no account is known yet. Stores that require a user take the same
+    // placeholder as the other pre-sign-in challenges.
+    userId: 'anonymous',
     challenge: id,
     ttl: ACCOUNT_RETURN_TTL_SECONDS,
     metadata: {

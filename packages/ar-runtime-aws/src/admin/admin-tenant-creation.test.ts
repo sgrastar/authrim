@@ -8,7 +8,10 @@ import { createAwsFreshAdminEnv, type CreateAwsFreshAdminEnvInput } from './admi
 import { fetchAwsAdminRequest, type AwsAdminHost } from './admin-http';
 import { createAwsSamlRuntime } from '../http-runtime';
 import { createAwsSingleStoreTenantProvisioning } from '../control/local-tenant-provisioning';
-import { tenantSubdomainOriginOf } from './admin-tenant-provisioner';
+import {
+  createAwsTenantRuntimeProvisioner,
+  tenantSubdomainOriginOf,
+} from './admin-tenant-provisioner';
 import { memoryKms } from '../__tests__/fresh-tenant-fixture';
 
 vi.mock('@authrim/ar-management/aws-admin-api', () => ({
@@ -193,6 +196,35 @@ describe('m6_tenants composition and single-store Control provisioning', () => {
         decodeBase64Url(parts[2])
       )
     ).toBe(true);
+  });
+
+  it('refuses a tenant whose full hostname is longer than a DNS name may be', async () => {
+    const label = 'a'.repeat(63);
+    // 4 labels of 63 and their dots: 255 characters before the tenant's own label is added.
+    const issuerHost = `${label}.${label}.${label}.${'b'.repeat(57)}.test`;
+    const provisioner = createAwsTenantRuntimeProvisioner({
+      issuerHost,
+      tokenFamilyId: 'family',
+      dataKeys: {} as never,
+      adminAuditLogEnv: {},
+    });
+    const adapter = {} as unknown as DatabaseAdapter;
+    expect(`acme.${issuerHost}`.length).toBeGreaterThan(253);
+    await expect(
+      provisioner.seedTenantRuntime?.({
+        tenantId: 'acme',
+        adminAdapter: adapter,
+        coreAdapter: adapter,
+        hasSelectedLoginFlow: true,
+      } as never)
+    ).rejects.toThrow('aws_tenant_provisioner_tenant_invalid');
+    await expect(
+      provisioner.activateTenantRuntime?.({
+        tenantId: 'acme',
+        adminAdapter: adapter,
+        coreAdapter: adapter,
+      } as never)
+    ).rejects.toThrow('aws_tenant_provisioner_tenant_invalid');
   });
 
   it('computes canonical tenant subdomain origins', () => {

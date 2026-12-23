@@ -133,6 +133,50 @@ describe('the fresh admin Env SETTINGS binding', () => {
     expect(db.prepare('SELECT * FROM settings_documents').all()).toEqual(before);
   });
 
+  it("lists one client's documents from the canonical rows, and nothing wider", async () => {
+    const { adapter } = adminDatabase();
+    const settings = manager(adapter);
+    const scope = { type: 'client', tenantId: 'acme', id: 'app-1' } as const;
+    const other = { type: 'client', tenantId: 'acme', id: 'app-2' } as const;
+    for (const target of [scope, other]) {
+      const { version } = await settings.getAll('client', target);
+      await settings.patch(
+        'client',
+        target,
+        { ifMatch: version, set: { 'client.sso_enabled': false } },
+        'admin-1'
+      );
+    }
+    const store = createAwsAdminSettingsStore(adapter);
+    const page = await store.list({ prefix: 'settings:client:acme:app-1:' });
+    expect(page).toEqual({
+      keys: [{ name: 'settings:client:acme:app-1:client' }],
+      list_complete: true,
+      cacheStatus: null,
+    });
+    await expect(store.get(page.keys[0]?.name ?? '')).resolves.toEqual(expect.any(String));
+    await expect(store.list({ prefix: 'settings:client:acme:app-3:' })).resolves.toMatchObject({
+      keys: [],
+    });
+    for (const prefix of [
+      undefined,
+      '',
+      'settings:',
+      'settings:client:',
+      'settings:client:acme:',
+      'settings:client:acme:app-1',
+      'settings:client:acme:app-1:cl',
+      'settings:tenant:acme:',
+      'settings:platform:',
+    ])
+      await expect(store.list(prefix === undefined ? undefined : { prefix })).rejects.toThrow(
+        'aws_admin_settings_write_refused'
+      );
+    await expect(
+      store.list({ prefix: 'settings:client:acme:app-1:', cursor: 'x' })
+    ).rejects.toThrow('aws_admin_settings_write_refused');
+  });
+
   it('ends a save applied, and the next runtime read on any instance sees it', async () => {
     const { db, adapter } = adminDatabase();
     // Two instances: each its own binding (and so its own runtime settings manager).

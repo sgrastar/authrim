@@ -19,7 +19,10 @@
  *   copy to write, so it only acknowledges a settings document key whose canonical document already
  *   holds exactly `value` (same version); every other key or value is refused. A save then ends
  *   `applied`, and nothing can be written through this binding.
- * - `delete`, `list`: refused.
+ * - `list({ prefix })`: only one client's documents (`settings:client:<tenant>:<client>:`), read
+ *   from the canonical rows; what a copy of an application's policy asks for. Any other prefix, and
+ *   a list without one, is refused: nothing here enumerates tenants or clients.
+ * - `delete`: refused.
  *
  * Rows are read and checked by the canonical store itself (DatabaseSettingsCanonicalStore.load:
  * row selection, version format, size bound, digest).
@@ -75,8 +78,17 @@ export interface AwsAdminSettingsStore extends SettingsRuntimeCachePolicy {
   get<T = unknown>(key: string, type: 'json' | { type: 'json' }): Promise<T | null>;
   put(key: string, value: string): Promise<void>;
   delete(key: string): Promise<void>;
-  list(): Promise<never>;
+  list(options?: { prefix?: string; cursor?: string }): Promise<AwsAdminSettingsList>;
 }
+
+/** One complete page: a client holds at most one document per known category. */
+export interface AwsAdminSettingsList {
+  keys: Array<{ name: string }>;
+  list_complete: true;
+  cacheStatus: null;
+}
+
+const CLIENT_PREFIX = new RegExp(`^settings:client:${PART}:${PART}:$`, 'u');
 
 function refused(): never {
   throw new Error('aws_admin_settings_write_refused');
@@ -112,6 +124,24 @@ export function createAwsAdminSettingsStore(admin: DatabaseAdapter): AwsAdminSet
       if (!current || current.version !== generateVersion(sanitizeObject(parsed))) refused();
     },
     delete: async (_key: string): Promise<void> => refused(),
-    list: async (): Promise<never> => refused(),
+    async list(options?: { prefix?: string; cursor?: string }): Promise<AwsAdminSettingsList> {
+      const match = CLIENT_PREFIX.exec(options?.prefix ?? '');
+      if (!match || options?.cursor !== undefined) refused();
+      const tenantId = match[1] ?? '';
+      const clientId = match[2] ?? '';
+      const rows = await admin.query<{ category: string }>(
+        `SELECT category_or_key AS category FROM settings_documents
+          WHERE doc_kind = 'settings_document' AND tenant_id = ?
+            AND scope_kind = 'client' AND scope_id = ?
+          ORDER BY category_or_key`,
+        [tenantId, clientId]
+      );
+      const keys = rows
+        .map((row) => `${options?.prefix ?? ''}${row.category}`)
+        // Only keys `get` answers: a known category under exactly the stored key.
+        .filter((name) => documentOf(name) !== null)
+        .map((name) => ({ name }));
+      return { keys, list_complete: true, cacheStatus: null };
+    },
   });
 }

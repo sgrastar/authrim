@@ -208,6 +208,15 @@ describe('activation guards', () => {
 });
 
 describe('activation batch', () => {
+  it('undoes the activation when the invitation is no longer the pending one', async () => {
+    await activate({}, {});
+    // A database that runs the batch as an ordinary transaction lets a revocation commit between
+    // its statements: both statements that depend on the pending invitation must find one row.
+    for (const fragment of ['INSERT INTO admin_users', 'UPDATE admin_invitations']) {
+      expect((stmt(fragment) as { expectedRowsAffected?: number }).expectedRowsAffected).toBe(1);
+    }
+  });
+
   it('writes the admin, passkey, role, session and invitation atomically', async () => {
     const before = Date.now();
     const result = await activate({}, { 'cf-connecting-ip': '198.51.100.4', 'user-agent': 'UA/1' });

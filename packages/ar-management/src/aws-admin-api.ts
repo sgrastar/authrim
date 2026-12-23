@@ -396,6 +396,15 @@ const USER_WRITE_PROFILES: ReadonlySet<AwsAdminApiProfileName> = new Set([
 /** How long a request may wait for the in-process account directory (publish or remove). */
 export const AWS_ADMIN_ACCOUNT_DIRECTORY_BUDGET_MS = 20_000;
 
+/**
+ * How long work a request starts in the background may run before it hands over. The serving
+ * function is cut at 30 s and answers only after that work has settled, so this leaves 20 s for
+ * the sub-step in progress, its saved position and the response. The bound is looked at between
+ * sub-steps only: one that outlasts the rest is cut with the function, the request fails, and the
+ * operation (durable, under a lease) is resumed by the scheduled task.
+ */
+export const AWS_ADMIN_REQUEST_BACKGROUND_BUDGET_MS = 10_000;
+
 export interface AwsAdminApiRequestOptions {
   /**
    * A profile that writes users (`m5_users`): the Env the in-process account directory publishes
@@ -582,6 +591,9 @@ async function fetchWithAccountDirectory(
     ),
     // The update's refusals that need the stored account (after authentication).
     ADMIN_USER_UPDATE_RESTRICTIONS: AWS_ADMIN_USER_UPDATE_RESTRICTIONS_ENABLED,
+    // The host waits for background work before it answers: what a request starts there (a
+    // tenant's provisioning) hands over to the scheduled task at this moment.
+    REQUEST_BACKGROUND_DEADLINE_MS: startedAt + AWS_ADMIN_REQUEST_BACKGROUND_BUDGET_MS,
   };
   if (method === 'POST' && USER_LIFECYCLE_PATH.test(pathname))
     return awsLifecycleRequest(request, async (forwarded) =>

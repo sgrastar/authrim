@@ -147,6 +147,10 @@ export function createAwsTenantRuntimeProvisioner(
       throw new Error('aws_tenant_provisioner_tenant_invalid');
     }
     const candidateHost = `${tenantId}.${normalizedIssuerHost}`;
+    // A DNS name is at most 253 characters: a longer host could be enabled but never served.
+    if (candidateHost.length > 253) {
+      throw new Error('aws_tenant_provisioner_tenant_invalid');
+    }
     if (
       candidateHost === normalizedIssuerHost ||
       input.reservedHosts?.has(candidateHost) === true
