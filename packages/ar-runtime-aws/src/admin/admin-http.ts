@@ -23,6 +23,8 @@ import type { Env } from '@authrim/ar-lib-core';
 import type { AwsAdminRuntime } from './admin-env';
 import { sharesAwsAdminHost } from './admin-api-config';
 import { PLATFORM_TENANT_ID } from './admin-setup-state';
+import { logRequestFailure } from '../logging/diagnostics';
+import type { AdminRouteProfiles } from '../logging/request-log';
 
 type AwsAdminTenant = AwsTenantRuntime & { admin: AwsAdminRuntime };
 
@@ -161,29 +163,9 @@ type FailureStage =
   | 'handler'
   | 'background';
 
-/**
- * One structured line per failure, in the runtime's diagnostic format (see
- * rehearsal/browser-sp-diagnostics.ts). Only a safe identifier of the error: its name, and its
- * message only when it is a named error code. Never other messages, stacks, headers or URLs.
- */
+/** One structured line per failure (logging/diagnostics.ts): identifiers only. */
 function logFailure(stage: FailureStage, tenantId: string, error: unknown): void {
-  const name = error instanceof Error ? error.name : undefined;
-  const message = error instanceof Error ? error.message : undefined;
-  try {
-    process.stderr.write(
-      JSON.stringify({
-        timestamp: new Date().toISOString(),
-        level: 'ERROR',
-        event: 'authrim.aws_admin_request_failure',
-        stage,
-        tenantId,
-        errorName: name && /^[A-Za-z][A-Za-z0-9_]{0,63}$/u.test(name) ? name : 'unknown',
-        ...(message && /^[a-z0-9_]{1,80}$/u.test(message) ? { errorCode: message } : {}),
-      }) + '\n'
-    );
-  } catch {
-    // A diagnostic failure must not change the response.
-  }
+  logRequestFailure('authrim.aws_admin_request_failure', stage, tenantId, error);
 }
 
 /**
@@ -340,13 +322,23 @@ export async function fetchAwsAdminRequest(
   const profile = API_PROFILES[routeProfile];
   let entries;
   try {
-    const [api, signIn, setup] = await Promise.all([
+    // The request log is loaded here, not at the top: the login UI's start bundle takes two small
+    // parsers from this file and must not carry the route tables with them.
+    const [{ adminProfileRouteEntries, noteAwsRoutes }, api, signIn, setup] = await Promise.all([
+      import('../logging/request-log'),
       import('@authrim/ar-management/aws-admin-api'),
       import('@authrim/ar-auth/aws-admin-sign-in'),
       // Loaded only while the deployment is in its setup profile.
       routeProfile === 'm0_setup' ? import('@authrim/ar-auth/aws-admin-setup') : undefined,
     ]);
     entries = { api, signIn, setup };
+    noteAwsRoutes('admin-api', () => {
+      // Exported by the module, but not listed in its public types.
+      const { AWS_ADMIN_API_PROFILES: profiles } = api as unknown as {
+        AWS_ADMIN_API_PROFILES: AdminRouteProfiles;
+      };
+      return adminProfileRouteEntries(profiles);
+    });
   } catch (error) {
     logFailure('load', tenant.tenantId, error);
     return refuse('temporarily_unavailable', 503);

@@ -120,7 +120,8 @@ async function postInBrowser(
 }
 
 async function get(path: string): Promise<PresentationProgress> {
-	const response = await adminFetch(`${BASE}${path}`, { credentials: 'include' });
+	// The server acts on a verified presentation the first time it is read: never read twice.
+	const response = await adminFetch(`${BASE}${path}`, { credentials: 'include', once: true });
 	// The enrolment answers a refusal of the final step with its status in the body.
 	const body: unknown = await response
 		.clone()

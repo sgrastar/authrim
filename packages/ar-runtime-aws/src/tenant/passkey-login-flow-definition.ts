@@ -22,6 +22,9 @@ export const BASELINE_LOGIN_ASSIGNMENT_ID = 'flow-assignment-default-login';
 export const PASSKEY_LOGIN_FLOW_ID = 'flow-passkey-login';
 export const PASSKEY_LOGIN_FLOW_VERSION_ID = 'flow-version-passkey-login-v1';
 
+/** The screen the Flow's sign-in step shows: the built-in sign-in screen's key. */
+export const LOGIN_FLOW_SCREEN_REF = 'login';
+
 function passkeyLoginEditor(): FlowEditorState {
   return {
     nodes: [
@@ -36,7 +39,13 @@ function passkeyLoginEditor(): FlowEditorState {
         type: 'authentication',
         title: 'Authentication Method',
         position: { x: 360, y: 160 },
-        config: { authentication_profile_ref: 'default', output_handles: ['passkey'] },
+        // The login UI draws a sign-in step only from its screen; a step that names none shows
+        // "no screen is set" instead of the passkey entry. `login` is the built-in sign-in screen.
+        config: {
+          authentication_profile_ref: 'default',
+          output_handles: ['passkey'],
+          screen_ref: LOGIN_FLOW_SCREEN_REF,
+        },
       },
       {
         id: 'oidc-authorization-complete',

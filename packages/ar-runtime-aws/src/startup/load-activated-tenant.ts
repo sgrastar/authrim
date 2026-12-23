@@ -8,6 +8,7 @@ import { PostgresAdapter } from '@authrim/ar-lib-core';
 import { createPostgresSafeInt8TypeParsers } from '@authrim/ar-lib-core/db/postgres-types';
 import { withReplicationSqlQueries } from '@authrim/ar-lib-core/services/deployment-replication/write-effects';
 import type { LookupBlindIndexKey } from '@authrim/ar-lib-core/services/lookup-directory/blind-index';
+import { logDatabaseConnectionLost } from '../logging/diagnostics';
 import { createPostgresAuditRuntimePorts } from '../storage/postgres-audit';
 import { assertAwsRuntimeSchemaReady } from '../import/aws-schema-bootstrap';
 import {
@@ -83,13 +84,13 @@ function invalid(): never {
 
 /** `types` is for connections that need their own type parsers; the default leaves pg untouched. */
 export function boundedClient(connectionString: string, types?: ClientConfig['types']): Client {
-  return withReplicationSqlQueries(
-    new Client({
-      connectionString,
-      connectionTimeoutMillis: 5_000,
-      ...(types ? { types } : {}),
-    })
-  );
+  const client = new Client({
+    connectionString,
+    connectionTimeoutMillis: 5_000,
+    ...(types ? { types } : {}),
+  });
+  client.on('error', logDatabaseConnectionLost('role'));
+  return withReplicationSqlQueries(client);
 }
 
 async function adapterClient(connectionString: string) {
@@ -106,6 +107,7 @@ async function adapterClient(connectionString: string) {
       return { rows: result.rows as T[], rowCount: result.rowCount ?? result.rows.length };
     },
     end: () => client.end(),
+    on: (event: 'error', listener: (error: unknown) => void) => client.on(event, listener),
   };
 }
 
@@ -228,13 +230,13 @@ async function load(
       )
     );
     if (new Set(targets).size !== 3) invalid();
-    const stateDb = withReplicationSqlQueries(
-      new Pool({
-        connectionString: plan.state.connectionString,
-        max: 2,
-        connectionTimeoutMillis: 5_000,
-      })
-    );
+    const statePool = new Pool({
+      connectionString: plan.state.connectionString,
+      max: 2,
+      connectionTimeoutMillis: 5_000,
+    });
+    statePool.on('error', logDatabaseConnectionLost('state'));
+    const stateDb = withReplicationSqlQueries(statePool);
     cleanup.push(() => stateDb.end());
     const authenticationState = selectAwsAuthState(
       {

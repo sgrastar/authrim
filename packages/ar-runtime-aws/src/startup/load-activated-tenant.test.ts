@@ -17,12 +17,14 @@ vi.mock('pg', () => ({
   Client: class {
     constructor(private config: { connectionString: string }) {}
     connect = vi.fn(async () => undefined);
+    on = vi.fn();
     end = vi.fn(async () => undefined);
     query = vi.fn(async () => ({
       rows: [{ identity: this.config.connectionString, schema: 'public' }],
     }));
   },
   Pool: class {
+    on = vi.fn();
     end = vi.fn(async () => {
       h.closes.push('state');
     });

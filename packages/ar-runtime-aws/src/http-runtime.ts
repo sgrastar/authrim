@@ -21,6 +21,8 @@ import {
 } from './admin/admin-http';
 import { PLATFORM_TENANT_ID } from './admin/admin-setup-state';
 import { runSamlDrCoveredOperation } from '@authrim/ar-lib-core/services/tenant-portability/saml-dr-writer';
+import { logRequestFailure } from './logging/diagnostics';
+import { noteAwsRequestSide, noteAwsRoutes, type AwsRequestSide } from './logging/request-log';
 import { AWS_RUNTIME_STAGE } from './stage';
 import {
   buildAwsHostMap,
@@ -113,6 +115,22 @@ export interface AwsFreshIngressOptions {
   >;
 }
 
+type TenantFailureStage =
+  | 'resolve_tenant'
+  | 'load'
+  | 'phase'
+  | 'ready'
+  /** The handler, or the background work it registered. */
+  | 'handler';
+
+function logTenantFailure(
+  stage: TenantFailureStage,
+  tenantId: string | undefined,
+  error: unknown
+): void {
+  logRequestFailure('authrim.aws_tenant_request_failure', stage, tenantId, error);
+}
+
 function refuseFresh(error: string, status: number): Response {
   return Response.json({ error }, { status, headers: { 'Cache-Control': 'no-store' } });
 }
@@ -146,7 +164,8 @@ export const defaultFreshReadiness: AwsFreshReadiness = async ({
   if (host.roles.has('admin')) return fetchAwsAdminReadiness(request, platformAdmin);
   try {
     await tenant.assertReady();
-  } catch {
+  } catch (error) {
+    logTenantFailure('ready', tenant.tenantId, error);
     return refuseFresh('temporarily_unavailable', 503);
   }
   return Response.json({ status: 'ready' }, { headers: { 'Cache-Control': 'no-store' } });
@@ -190,6 +209,7 @@ function assertFreshTenantEnvironment(
  * registered, and all of them are awaited before the response is returned.
  */
 async function runTenantOperation(
+  tenantId: string,
   env: Env,
   operation: (env: Env, context: ExecutionContext) => Response | Promise<Response>
 ): Promise<Response> {
@@ -222,7 +242,8 @@ async function runTenantOperation(
         await Promise.allSettled(pending);
       }
     });
-  } catch {
+  } catch (error) {
+    logTenantFailure('handler', tenantId, error);
     await Promise.allSettled(pending);
     return refuseFresh('temporarily_unavailable', 503);
   }
@@ -234,6 +255,11 @@ type TenantHandler = (
   context: ExecutionContext
 ) => Response | Promise<Response>;
 
+interface TenantEntry {
+  serve: TenantHandler;
+  side: AwsRequestSide;
+}
+
 /**
  * The entrypoint that answers a tenant route, chosen by each entrypoint's own allow-set: the
  * discovery documents, the login UI's public reads of the Admin API package, or the end-user
@@ -243,21 +269,27 @@ type TenantHandler = (
 async function tenantHandlerFor(
   method: string,
   pathname: string
-): Promise<TenantHandler | undefined> {
+): Promise<TenantEntry | undefined> {
   const discovery = await import('@authrim/ar-discovery/aws-discovery');
-  if (discovery.isAwsDiscoveryRoute(method, pathname)) return discovery.fetchAwsDiscovery;
+  if (discovery.isAwsDiscoveryRoute(method, pathname))
+    return { serve: discovery.fetchAwsDiscovery, side: 'tenant' };
   const endUser = await import('@authrim/ar-auth/aws-oidc-end-user');
-  if (endUser.isAwsOidcEndUserRoute(method, pathname)) return endUser.fetchAwsOidcEndUser;
+  if (endUser.isAwsOidcEndUserRoute(method, pathname)) {
+    noteAwsRoutes('end-user', () => endUser.AWS_OIDC_END_USER_ROUTES);
+    return { serve: endUser.fetchAwsOidcEndUser, side: 'tenant' };
+  }
   const bootstrap = await import('@authrim/ar-management/aws-public-bootstrap');
   if (bootstrap.isAwsPublicBootstrapRoute(method, pathname))
-    return bootstrap.fetchAwsPublicBootstrap;
+    return { serve: bootstrap.fetchAwsPublicBootstrap, side: 'ui-public' };
   const token = await import('@authrim/ar-token/aws-token');
-  if (token.isAwsTokenRoute(method, pathname)) return token.fetchAwsToken;
+  if (token.isAwsTokenRoute(method, pathname))
+    return { serve: token.fetchAwsToken, side: 'tenant' };
   const userinfo = await import('@authrim/ar-userinfo/aws-userinfo');
-  if (userinfo.isAwsUserinfoRoute(method, pathname)) return userinfo.fetchAwsUserinfo;
+  if (userinfo.isAwsUserinfoRoute(method, pathname))
+    return { serve: userinfo.fetchAwsUserinfo, side: 'tenant' };
   const tokenManagement = await import('@authrim/ar-management/aws-token-management');
   if (tokenManagement.isAwsTokenManagementRoute(method, pathname))
-    return tokenManagement.fetchAwsTokenManagement;
+    return { serve: tokenManagement.fetchAwsTokenManagement, side: 'tenant' };
   if (
     pathname.startsWith('/api/account/') ||
     pathname.startsWith('/me/devices') ||
@@ -265,8 +297,10 @@ async function tenantHandlerFor(
     pathname.startsWith('/auth/step-up/')
   ) {
     const selfService = await import('@authrim/ar-management/aws-account-self-service');
-    if (selfService.isAwsAccountSelfServiceRoute(method, pathname))
-      return selfService.fetchAwsAccountSelfService;
+    if (selfService.isAwsAccountSelfServiceRoute(method, pathname)) {
+      noteAwsRoutes('self-service', () => selfService.AWS_ACCOUNT_SELF_SERVICE_ROUTES);
+      return { serve: selfService.fetchAwsAccountSelfService, side: 'tenant' };
+    }
   }
   return undefined;
 }
@@ -283,6 +317,9 @@ function extractTenantSubdomain(requestHost: string, issuerHost: string): string
   return label;
 }
 
+/** `note` is told which side answers, once that is decided. */
+type FreshFetch = (raw: Request, note: (side: AwsRequestSide) => void) => Promise<Response>;
+
 /**
  * A fresh environment with its tenant, in this order: the CloudFront provenance check (before any
  * other header is read), the viewer address, the browser context (from the raw headers, before
@@ -293,13 +330,13 @@ function fetchFreshEnvironment(
   tenant: AwsTenantRuntime,
   platformAdmin: AwsPlatformAdminRuntime,
   ingress: AwsFreshIngressOptions
-): (raw: Request) => Promise<Response> {
+): FreshFetch {
   const hosts = buildAwsHostMap(ingress.layout);
   const issuerHost = new URL(ingress.layout.issuerOrigin).host;
   const verify = platformAdmin.ingress;
   if (!verify) throw new Error('aws_tenant_inventory_invalid');
   const readiness = ingress.readiness ?? defaultFreshReadiness;
-  const answer = async (raw: Request): Promise<Response> => {
+  const answer: FreshFetch = async (raw, note) => {
     if (!verifyOriginSecret(raw, verify)) return refuseFresh('untrusted_ingress', 403);
     const viewerIp = parseViewerAddress(raw.headers.get(VIEWER_ADDRESS_HEADER));
     if (!viewerIp) return refuseFresh('untrusted_ingress', 400);
@@ -320,7 +357,9 @@ function fetchFreshEnvironment(
           | undefined;
         try {
           dynamicTenant = await ingress.resolveDynamicTenant(subdomainTenantId);
-        } catch {
+        } catch (error) {
+          // The host's label names no tenant yet, and anyone can ask for any label: not logged.
+          logTenantFailure('resolve_tenant', undefined, error);
           return refuseFresh('temporarily_unavailable', 503);
         }
         if (dynamicTenant) {
@@ -350,6 +389,7 @@ function fetchFreshEnvironment(
     const route = dispatchAwsRequest(host, raw.method, url.pathname, AWS_RUNTIME_STAGE);
     if (route === 'not_found') return refuseFresh('not_found', 404);
     const isReadyRoute = url.pathname === '/health/ready';
+    note(route);
     if (route === 'admin' || isReadyRoute) {
       // The admin side checks the CloudFront hop and `X-Tenant-Id` itself, so
       // those headers stay on `admin` routes; non-admin readiness still drops `X-Tenant-Id`.
@@ -374,16 +414,19 @@ function fetchFreshEnvironment(
       }
       return fetchAwsAdminRequest(adminRequest, platformAdmin, undefined);
     }
-    let handler: TenantHandler | undefined;
+    let entry: TenantEntry | undefined;
     try {
-      handler = await tenantHandlerFor(raw.method, url.pathname);
-    } catch {
+      entry = await tenantHandlerFor(raw.method, url.pathname);
+    } catch (error) {
+      logTenantFailure('load', activeTenant.tenantId, error);
       return refuseFresh('temporarily_unavailable', 503);
     }
-    if (!handler) return refuseFresh('not_found', 404);
+    if (!entry) return refuseFresh('not_found', 404);
+    note(entry.side);
     // The phase gate: before the tenant's readiness, rate limit, keys or data are touched. A
     // phase that cannot be read is not `enabled`.
-    if (activeTenant.phase && !(await isTenantEnabled(activeTenant.phase))) {
+    const logPhase = (error: unknown) => logTenantFailure('phase', activeTenant.tenantId, error);
+    if (activeTenant.phase && !(await isTenantEnabled(activeTenant.phase, logPhase))) {
       return Response.json(
         { error: 'temporarily_unavailable', error_description: TENANT_BOOTSTRAP_INCOMPLETE },
         { status: 503, headers: { 'Cache-Control': 'no-store' } }
@@ -391,14 +434,17 @@ function fetchFreshEnvironment(
     }
     try {
       await activeTenant.assertReady();
-    } catch {
+    } catch (error) {
+      logTenantFailure('ready', activeTenant.tenantId, error);
       return refuseFresh('temporarily_unavailable', 503);
     }
     const request = rebuildTenantRequest(raw, context, activeLayout);
-    const serve = handler;
-    return runTenantOperation(activeTenant.env, (env, execution) => serve(request, env, execution));
+    const { serve } = entry;
+    return runTenantOperation(activeTenant.tenantId, activeTenant.env, (env, execution) =>
+      serve(request, env, execution)
+    );
   };
-  return async (raw) => noStoreUnlessSuccessful(await answer(raw));
+  return async (raw, note) => noStoreUnlessSuccessful(await answer(raw, note));
 }
 
 /** A copy of `headers` without the browser-origin evidence and the login UI's statement. */
@@ -473,7 +519,7 @@ export function createAwsSamlRuntime(options: AwsSamlRuntimeOptions) {
     platformAdmin === undefined
       ? indexAwsAdminHosts(tenants)
       : indexAwsPlatformAdminHost(platformAdmin);
-  let fresh: ((raw: Request) => Promise<Response>) | undefined;
+  let fresh: FreshFetch | undefined;
   if (platformAdmin !== undefined && freshTenants.length === 1 && options.freshIngress) {
     assertFreshTenantEnvironment(freshTenants[0], platformAdmin, options.freshIngress);
     fresh = fetchFreshEnvironment(freshTenants[0], platformAdmin, options.freshIngress);
@@ -497,12 +543,16 @@ export function createAwsSamlRuntime(options: AwsSamlRuntimeOptions) {
     },
   });
 
-  const app = new Hono<{ Bindings: { requestContext?: { http?: { sourceIp?: string } } } }>();
+  const app = new Hono<{
+    Bindings: { event?: object; requestContext?: { http?: { sourceIp?: string } } };
+  }>();
   app.all('*', async (c) => {
-    if (fresh) return fresh(c.req.raw);
+    const note = (side: AwsRequestSide) => noteAwsRequestSide(c.env?.event, side);
+    if (fresh) return fresh(c.req.raw, note);
     const url = new URL(c.req.url);
     const adminTenant = adminHosts.get(url.host);
     if (adminTenant) {
+      note('admin');
       // The console's handlers never see browser-origin evidence or a login UI statement a client
       // sent: only the fresh environment's ingress sets them, and not on this path.
       const adminRaw = new Request(c.req.raw, {
@@ -537,9 +587,11 @@ export function createAwsSamlRuntime(options: AwsSamlRuntimeOptions) {
     if (!isReadyRoute && !isLoginRoute && !isAuthRoute && !isProtocolRoute) {
       return c.json({ error: 'not_found' }, 404);
     }
+    note('tenant');
     try {
       await tenant.assertReady();
-    } catch {
+    } catch (error) {
+      logTenantFailure('ready', tenant.tenantId, error);
       return c.json({ error: 'temporarily_unavailable' }, 503);
     }
     if (isReadyRoute) return c.json({ status: 'ready' });
@@ -597,7 +649,8 @@ export function createAwsSamlRuntime(options: AwsSamlRuntimeOptions) {
           await Promise.allSettled(pending);
         }
       });
-    } catch {
+    } catch (error) {
+      logTenantFailure('handler', tenant.tenantId, error);
       await Promise.allSettled(pending);
       return c.json({ error: 'temporarily_unavailable' }, 503);
     }

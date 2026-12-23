@@ -91,7 +91,11 @@ describe('the phase reader', () => {
     await expect(reader.read()).rejects.toThrow(TENANT_PHASE_UNAVAILABLE);
     await expect(reader.read()).rejects.toThrow(TENANT_PHASE_UNAVAILABLE);
     expect(db.queryOne).toHaveBeenCalledTimes(3);
-    expect(await isTenantEnabled(reader)).toBe(false);
+    const onUnavailable = vi.fn();
+    expect(await isTenantEnabled(reader, onUnavailable)).toBe(false);
+    expect(onUnavailable).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ message: TENANT_PHASE_UNAVAILABLE })
+    );
   });
 
   it('keeps a read phase for its cache lifetime', async () => {

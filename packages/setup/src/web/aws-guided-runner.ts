@@ -32,6 +32,7 @@ import { createGuidedIo, type GuidedIo } from '../cli/commands/aws-guided-io.js'
 import {
   afterInfrastructure,
   buildGuidedAnswers,
+  type AwsGuidedDatabaseClass,
   certificatesIssued,
   DEFAULT_GUIDED_WRITES,
   DEFAULT_WEB_ADAPTER_LAYER_VERSION,
@@ -87,6 +88,7 @@ const hostsOf = (input: NewEnvironmentInput) => {
 };
 const sameInput = (left: NewEnvironmentInput, right: NewEnvironmentInput) =>
   INPUT_KEYS.every((key) => left[key] === right[key]) &&
+  left.databaseClass === right.databaseClass &&
   hostsOf(left) === hostsOf(right) &&
   writesOf(left) === writesOf(right) &&
   (left.sesFromAddress ?? '') === (right.sesFromAddress ?? '') &&
@@ -245,6 +247,8 @@ export interface NewEnvironmentInput {
   profile: string;
   region: string;
   host: string;
+  /** The RDS class of a `postgresql` environment. */
+  databaseClass?: AwsGuidedDatabaseClass;
   /** The issuer host (absent: the console host). */
   issuerHost?: string;
   /** The login screen host (absent: the issuer host). */
@@ -363,12 +367,17 @@ const blocked = (code: string): Blocked => ({
 /** Everything the review showed that the build depends on. */
 interface Reviewed {
   input: NewEnvironmentInput;
+  /** The environment was saved without a database class, so none is sent to `configure`. */
+  unsized: boolean;
   accountId: string;
   principal: string;
   layer: number;
   caPath: string;
   caDigest: string;
 }
+
+const reviewedInput = ({ input, unsized }: Reviewed): NewEnvironmentInput =>
+  unsized ? { ...input, databaseClass: undefined } : input;
 
 /** Two records with the same keys and the same JSON-serializable values. */
 const sameRecord = (left: Record<string, unknown>, right: Record<string, unknown>): boolean => {
@@ -552,6 +561,11 @@ export class AwsGuidedWebRunner {
         deriveArguments(input.profile, input.region, input.host, input)
       );
       const region = plainText(derived.region, input.region);
+      // Saved answers without a class are an environment on the template defaults: it is shown
+      // and configured that way, since the engine refuses a class added now.
+      const saved = await this.io.readEnvironmentFile(this.root, input.name, 'answers.json');
+      const unsized = saved?.database === 'postgresql' && saved.databaseClass === undefined;
+      const sized = unsized ? { ...input, databaseClass: undefined } : input;
       const ca = await this.caBundle(activity, input.name, region);
       const facts = {
         account: plainText(derived.accountId, '?'),
@@ -560,6 +574,7 @@ export class AwsGuidedWebRunner {
         host: input.host,
         ...factHosts(resolveGuidedHosts(input)),
         database: input.database,
+        ...(sized.databaseClass ? { databaseClass: sized.databaseClass } : {}),
         layer: DEFAULT_WEB_ADAPTER_LAYER_VERSION,
         caPath: ca.path,
         caDigest: ca.sha256,
@@ -572,6 +587,7 @@ export class AwsGuidedWebRunner {
       if (ACCOUNT_ID.test(facts.account) && GUIDED_PRINCIPAL.test(facts.principal))
         this.reviewed = {
           input: { ...input },
+          unsized,
           accountId: facts.account,
           principal: facts.principal,
           layer: facts.layer,
@@ -822,7 +838,11 @@ export class AwsGuidedWebRunner {
       if (!result.ok) throw new Stop('failed', `aws_web_build_failed_${step.id}`);
     }
     this.phase('configure');
-    const answers = buildGuidedAnswers({ ...input, layer: reviewed.layer, caPath: ca.path });
+    const answers = buildGuidedAnswers({
+      ...reviewedInput(reviewed),
+      layer: reviewed.layer,
+      caPath: ca.path,
+    });
     const file = await this.io.writeAnswers(answers);
     try {
       await this.call(activity, 'configure', [
@@ -860,7 +880,7 @@ export class AwsGuidedWebRunner {
     const config = await this.io.readEnvironmentFile(this.root, name, 'config.json');
     if (!answers || !config) return false;
     const expected = buildGuidedAnswers({
-      ...reviewed.input,
+      ...reviewedInput(reviewed),
       layer: reviewed.layer,
       caPath: reviewed.caPath,
     });

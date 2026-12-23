@@ -44,7 +44,7 @@ export function defaultScreenKeyForRuntimeComponent(component?: string): string 
 
 /** The screen row a step with `screenRef` shows, or null when none resolves. */
 export async function resolveRuntimeScreenRow(
-  db: DatabaseAdapter,
+  db: Pick<DatabaseAdapter, 'queryOne'>,
   tenantId: string,
   screenRef: string | null,
   component: string | undefined

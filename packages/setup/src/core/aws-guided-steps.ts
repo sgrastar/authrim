@@ -31,6 +31,50 @@ export const AWS_GUIDED_DATABASES: readonly AwsGuidedDatabase[] = [
   'postgresql',
   'aurora-postgresql',
 ];
+/**
+ * The RDS PostgreSQL classes the wizard offers, each with the requests it serves at the same time.
+ * The engine derives the numbers (setup-capacity.mjs); aws-guided-steps.test.ts keeps these equal.
+ */
+export const AWS_GUIDED_DATABASE_CLASSES = {
+  'db.t4g.micro': 3,
+  'db.t4g.small': 11,
+  'db.t4g.medium': 26,
+  'db.t4g.large': 57,
+} as const;
+export type AwsGuidedDatabaseClass = keyof typeof AWS_GUIDED_DATABASE_CLASSES;
+export const DEFAULT_GUIDED_DATABASE_CLASS: AwsGuidedDatabaseClass = 'db.t4g.small';
+export const isGuidedDatabaseClass = (value: unknown): value is AwsGuidedDatabaseClass =>
+  typeof value === 'string' && Object.hasOwn(AWS_GUIDED_DATABASE_CLASSES, value);
+
+/** What a sized environment gets, as the engine's `status` reports it. */
+export interface GuidedCapacity {
+  databaseClass: AwsGuidedDatabaseClass;
+  servingConcurrency: number;
+  apiRateLimit: number;
+  apiBurstLimit: number;
+  uiConcurrency: number;
+}
+
+export function guidedCapacity(databaseClass: AwsGuidedDatabaseClass): GuidedCapacity {
+  const n: number = AWS_GUIDED_DATABASE_CLASSES[databaseClass];
+  return {
+    databaseClass,
+    servingConcurrency: n,
+    apiRateLimit: 2 * n,
+    apiBurstLimit: Math.max(10, 2 * n),
+    uiConcurrency: Math.min(20, Math.max(5, 2 * n)),
+  };
+}
+
+/** The numbers of a sizing as the parameters of its one-line text. */
+export const guidedCapacityParams = (capacity: GuidedCapacity) => ({
+  databaseClass: capacity.databaseClass,
+  n: capacity.servingConcurrency,
+  rate: capacity.apiRateLimit,
+  burst: capacity.apiBurstLimit,
+  ui: capacity.uiConcurrency,
+});
+
 /** What `finalize` enables when nothing else was chosen (the CLI's default for `--writes`). */
 export const DEFAULT_GUIDED_WRITES: AwsGuidedWrites = 'tenants';
 /** The write sets the web wizard offers a new environment (the CLI's `--writes` takes them all). */
@@ -361,6 +405,24 @@ export interface GuidedProgress {
   adminEmail?: string;
   /** The sign-in side, prepared after the console: absent, inProgress, blocked or complete. */
   tenant?: string;
+  /** How the environment is sized; absent for one on the template defaults. */
+  capacity?: GuidedCapacity;
+}
+
+/** The engine's sizing, when every value of it is well formed. */
+function readGuidedCapacity(value: unknown): GuidedCapacity | undefined {
+  const item = (value ?? {}) as Record<string, unknown>;
+  const { databaseClass, servingConcurrency, apiRateLimit, apiBurstLimit, uiConcurrency } = item;
+  const numbers = [servingConcurrency, apiRateLimit, apiBurstLimit, uiConcurrency];
+  if (!isGuidedDatabaseClass(databaseClass) || !numbers.every((n) => Number.isSafeInteger(n)))
+    return undefined;
+  return {
+    databaseClass,
+    servingConcurrency: servingConcurrency as number,
+    apiRateLimit: apiRateLimit as number,
+    apiBurstLimit: apiBurstLimit as number,
+    uiConcurrency: uiConcurrency as number,
+  };
 }
 
 const PROGRESS_STAGE = /^[a-z0-9][a-z0-9-]{0,63}$/u;
@@ -371,7 +433,9 @@ export function readGuidedProgress(value: Record<string, unknown>): GuidedProgre
   const text = (item: unknown) => (typeof item === 'string' ? item : undefined);
   const stage = text(value.stage);
   const adminEmail = text(value.adminEmail);
+  const capacity = readGuidedCapacity(value.capacity);
   return {
+    ...(capacity ? { capacity } : {}),
     ...(stage && PROGRESS_STAGE.test(stage) ? { stage } : {}),
     ...(adminEmail && adminEmail.length <= 254 && GUIDED_EMAIL.test(adminEmail)
       ? { adminEmail }
@@ -536,6 +600,8 @@ export interface GuidedAnswersInput {
   loginHost?: string;
   layer: number;
   database: AwsGuidedDatabase;
+  /** The RDS class (`postgresql` only); absent leaves it to the engine. */
+  databaseClass?: AwsGuidedDatabaseClass;
   caPath: string;
   /** Opt-in Amazon SES sender address; absent keeps outbound email disabled (`0` extra USD/day). */
   sesFromAddress?: string;
@@ -554,6 +620,9 @@ export const buildGuidedAnswers = (input: GuidedAnswersInput) => {
     loginUiOrigin: `https://${hosts.loginHost}`,
     webAdapterLayerVersion: input.layer,
     database: input.database,
+    ...(input.database === 'postgresql' && input.databaseClass
+      ? { databaseClass: input.databaseClass }
+      : {}),
     caBundlePath: input.caPath,
     ...(input.sesFromAddress
       ? {
@@ -749,6 +818,8 @@ export interface GuidedFacts {
   /** The login UI host, when it is not the issuer host. */
   loginHost?: string;
   database: AwsGuidedDatabase;
+  /** The RDS class of a sized environment (absent: Aurora, or the template defaults). */
+  databaseClass?: AwsGuidedDatabaseClass;
   layer: number;
   caPath: string;
   caDigest: string;
@@ -770,7 +841,10 @@ export function savedGuidedFacts(
 ): Omit<GuidedFacts, 'caDigest'> {
   const target = (config.target ?? {}) as Record<string, unknown>;
   const hosts = savedGuidedHosts(answers);
+  const stacks = (config.stacks ?? {}) as Record<string, { parameters?: Record<string, unknown> }>;
+  const databaseClass = stacks.foundation?.parameters?.DatabaseInstanceClass;
   return {
+    ...(isGuidedDatabaseClass(databaseClass) ? { databaseClass } : {}),
     account: plainText(target.accountId, '?'),
     region: plainText(target.region ?? answers.region, '?'),
     host: hosts.consoleHost,
@@ -841,6 +915,14 @@ export function guidedSummaryItems(facts: GuidedFacts, name: string): GuidedText
             : 'awsGuided.database.rds',
       },
     },
+    ...(facts.databaseClass
+      ? [
+          {
+            key: 'awsGuided.summary.capacity',
+            params: guidedCapacityParams(guidedCapacity(facts.databaseClass)),
+          },
+        ]
+      : []),
     { key: 'awsGuided.summary.console', params: { url: `https://${facts.host}` } },
     { key: 'awsGuided.summary.issuer', params: { url: `https://${factLayout(facts).issuer}` } },
     { key: 'awsGuided.summary.login', params: { url: `https://${factLayout(facts).login}` } },
@@ -910,6 +992,15 @@ export function guidedSummaryTable(facts: GuidedFacts, name: string): GuidedSumm
             ? 'awsGuided.database.aurora'
             : 'awsGuided.database.rds',
       },
+      ...(facts.databaseClass
+        ? [
+            {
+              label: 'awsWeb.summary.capacity',
+              valueKey: 'awsWeb.summary.capacityValue',
+              valueParams: guidedCapacityParams(guidedCapacity(facts.databaseClass)),
+            },
+          ]
+        : []),
       { label: 'awsWeb.summary.console', value: `https://${facts.host}` },
       { label: 'awsWeb.summary.issuer', value: `https://${factLayout(facts).issuer}` },
       { label: 'awsWeb.summary.login', value: `https://${factLayout(facts).login}` },

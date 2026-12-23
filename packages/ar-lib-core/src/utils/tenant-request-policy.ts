@@ -27,7 +27,7 @@ const SETTINGS_METADATA_PATH =
 const SETTINGS_PLATFORM_PATH = /^\/api\/admin\/settings\/cache-mode(?:\/info)?\/?$/;
 const RUNTIME_PROFILE_PLATFORM_PATH = /^\/api\/admin\/runtime-profiles(?:\/.*)?\/?$/;
 const ADMIN_PLATFORM_AUTH_PATH =
-  /^\/api\/admin\/(?:auth\/.*|setup-token\/.*|sessions\/me|me\/session|logout)\/?$/;
+  /^\/api\/admin\/(?:auth\/.*|setup-token\/.*|sessions\/me|me\/session|me\/api-surface|logout)\/?$/;
 const INITIAL_ADMIN_SETUP_PATH =
   /^(?:\/admin-init-setup|\/api\/admin-init-setup\/(?:status|initialize|complete))\/?$/;
 // An invited administrator has no session and no tenant context yet. The code-gated enrollment

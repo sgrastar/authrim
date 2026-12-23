@@ -11,6 +11,7 @@ import {
   TENANT,
   type FreshTenantDatabases,
 } from '../__tests__/fresh-tenant-fixture';
+import { passkeyLoginFlowDefinition } from '../tenant/passkey-login-flow-definition';
 import {
   assertPasskeyOnlyLoginRuntimeProfile,
   assertPasskeyOnlyOidcFlowReady,
@@ -23,11 +24,20 @@ beforeEach(async () => {
   databases = await freshTenantDatabases();
 }, 60_000);
 
-function runtime(block?: unknown): unknown {
-  const value = JSON.parse(passkeyOnlyOidcLoginFlowSnapshots().runtime) as {
-    ui: { steps: Array<{ config?: Record<string, unknown> }> };
-  };
+type Runtime = { ui: { steps: Array<{ config?: Record<string, unknown> }> } };
+
+function runtime(block?: unknown): Runtime {
+  const value = JSON.parse(passkeyOnlyOidcLoginFlowSnapshots().runtime) as Runtime;
   value.ui.steps[2].config = block === undefined ? {} : { completion_block: block };
+  return value;
+}
+
+/** The same Flow with the sign-in step's screen set to `screenRef` (undefined: none named). */
+function withScreen(value: Runtime, screenRef: string | undefined): Runtime {
+  const config = { ...value.ui.steps[1].config };
+  if (screenRef === undefined) delete config.screen_ref;
+  else config.screen_ref = screenRef;
+  value.ui.steps[1].config = config;
   return value;
 }
 
@@ -89,7 +99,37 @@ describe('the passkey-only login profile', () => {
     expect(() => assertPasskeyOnlySamlRuntimeProfile(runtime({ protocol: 'oidc' }))).toThrow(
       'aws_login_flow_profile_unsupported'
     );
-    expect(() => assertPasskeyOnlySamlRuntimeProfile(runtime({ protocol: 'saml' }))).not.toThrow();
+    // The SAML page draws its own form: its Flow names no screen.
+    expect(() =>
+      assertPasskeyOnlySamlRuntimeProfile(withScreen(runtime({ protocol: 'saml' }), undefined))
+    ).not.toThrow();
+    expect(() => assertPasskeyOnlySamlRuntimeProfile(runtime({ protocol: 'saml' }))).toThrow(
+      'aws_login_flow_profile_unsupported'
+    );
+  });
+
+  it('needs the sign-in step to name the built-in sign-in screen', () => {
+    // The login UI draws the step from its screen and offers nothing to sign in with without one.
+    for (const screenRef of [undefined, 'custom', 'registration', '', 'Login']) {
+      expect(
+        () =>
+          assertPasskeyOnlyLoginRuntimeProfile(withScreen(runtime(), screenRef), {
+            completion: 'oidc',
+          }),
+        String(screenRef)
+      ).toThrow('aws_login_flow_profile_unsupported');
+    }
+  });
+
+  it('takes the Flow a new tenant is given', () => {
+    const { runtime: published } = passkeyLoginFlowDefinition();
+    expect(() =>
+      assertPasskeyOnlyLoginRuntimeProfile(published, { completion: 'oidc' })
+    ).not.toThrow();
+    const step = published.ui.steps.find(
+      (entry) => entry.component === 'authentication_method_selector'
+    );
+    expect((step?.config as Record<string, unknown>).screen_ref).toBe('login');
   });
 });
 
@@ -107,6 +147,11 @@ describe('the tenant-default login Flow check', () => {
     addOrigin(LOGIN, 0);
     expect(await check()).toBe('aws_login_origin_unavailable');
     databases.coreDb.exec('UPDATE web_origin_registry SET handoff_allowed = 1');
+    expect(await check()).toBe('ready');
+    // The sign-in screen the Flow names has to be there to draw.
+    databases.coreDb.exec("UPDATE screens SET is_active = 0 WHERE screen_key LIKE 'login%'");
+    expect(await check()).toBe('aws_login_screen_missing');
+    databases.coreDb.exec("UPDATE screens SET is_active = 1 WHERE screen_key LIKE 'login%'");
     expect(await check()).toBe('ready');
     // A disabled or secret-holding client is not the login client.
     databases.coreDb.exec("UPDATE oauth_clients SET enabled = 0 WHERE client_id = 'login-ui'");
@@ -168,6 +213,7 @@ describe('the tenant-default login Flow check', () => {
       'flow_versions',
       'flows',
       'oauth_clients',
+      'screens',
       'web_origin_registry',
     ]);
     for (const table of tables)

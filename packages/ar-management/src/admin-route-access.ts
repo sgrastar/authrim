@@ -380,6 +380,7 @@ export const ADMIN_ROUTE_ACCESS_RULES: AdminRouteAccessRule[] = [
     'internal Worker version status'
   ),
   authenticated('/api/admin/me/session', 'current admin session'),
+  authenticated('/api/admin/me/api-surface', 'Admin API routes this deployment serves'),
   authenticated('/api/admin/logout', 'current admin logout'),
   authenticated('/api/admin/sessions/me', 'removed legacy session endpoint'),
   authenticated('/api/admin/me/passkeys', 'current admin passkey management'),

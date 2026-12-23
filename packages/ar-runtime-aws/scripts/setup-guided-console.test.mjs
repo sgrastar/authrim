@@ -297,6 +297,7 @@ test('zone in the account: certificates, records, the console stack and readines
     ConsoleRoleArn: `arn:aws:iam::${ACCOUNT}:role/${NAME}-console-function`,
     StaticBucketName: BUCKET,
     PublicApiBaseUrl: CONSOLE,
+    ReservedConcurrency: '20',
     WebAdapterLayerArn: LAYER,
   });
   assert.equal(
@@ -396,6 +397,7 @@ test('zone in the account: certificates, records, the console stack and readines
       LoginUiSecretVersionId: loginUiConfig.secretVersionId,
       StaticBucketName: LOGIN_BUCKET,
       LoginRoleArn: `arn:aws:iam::${ACCOUNT}:role/${NAME}-login-function`,
+      ReservedConcurrency: '20',
     }
   );
   assert.equal(

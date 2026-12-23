@@ -812,6 +812,9 @@ function isPlatformAdminSessionPath(path: string): boolean {
   return (
     path === '/api/admin/me/session' ||
     path === '/api/admin/me/session/' ||
+    // Read beside the session, before a tenant is chosen.
+    path === '/api/admin/me/api-surface' ||
+    path === '/api/admin/me/api-surface/' ||
     // Logout revokes the current session in its home tenant, regardless of tenant selection.
     path === '/api/admin/logout' ||
     path === '/api/admin/logout/' ||

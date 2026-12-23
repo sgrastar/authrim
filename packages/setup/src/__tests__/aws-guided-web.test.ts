@@ -240,6 +240,8 @@ function setupRunner(
   saved: {
     answers?: Record<string, unknown>;
     profile?: string;
+    /** answers.json of an environment that is not configured yet. */
+    unconfigured?: Record<string, unknown>;
     resolveHost?: (host: string) => Promise<boolean>;
     buildLines?: string[];
   } = {}
@@ -286,7 +288,9 @@ function setupRunner(
                 },
                 stacks: {},
               }
-          : undefined,
+          : file === 'answers.json'
+            ? saved.unconfigured
+            : undefined,
       sleep: async (ms) => {
         fake.clock.now += ms;
         await new Promise((done) => setTimeout(done, 0));
@@ -418,9 +422,24 @@ describe('AWS web API boundary', () => {
     }
     expect(runner.startNew).not.toHaveBeenCalled();
     expect((await request('/start', NEW)).status).toBe(202);
-    expect(runner.startNew).toHaveBeenCalledWith(NEW);
+    expect(runner.startNew).toHaveBeenCalledWith({ ...NEW, databaseClass: 'db.t4g.small' });
     const response = await request('/snapshot', {});
     expect(response.headers.get('Cache-Control')).toBe('no-store');
+  });
+
+  it('takes a database class for RDS PostgreSQL only, from the offered ones', async () => {
+    const runner = fakeRunner();
+    const { request } = client(runner);
+    for (const body of [
+      { ...NEW, databaseClass: 'db.r6g.large' },
+      { ...NEW, database: 'aurora-postgresql', databaseClass: 'db.t4g.small' },
+    ]) {
+      const response = await request('/start', body);
+      expect(response.status).toBe(400);
+      expect(await response.json()).toMatchObject({ field: 'databaseClass' });
+    }
+    expect((await request('/start', { ...NEW, databaseClass: 'db.t4g.large' })).status).toBe(202);
+    expect(runner.startNew).toHaveBeenLastCalledWith({ ...NEW, databaseClass: 'db.t4g.large' });
   });
 
   it('takes the write set a new environment finishes with: clients or users only', async () => {
@@ -436,7 +455,11 @@ describe('AWS web API boundary', () => {
     }
     expect(runner.startNew).not.toHaveBeenCalled();
     expect((await request('/start', { ...NEW, writes: 'users' })).status).toBe(202);
-    expect(runner.startNew).toHaveBeenCalledWith({ ...NEW, writes: 'users' });
+    expect(runner.startNew).toHaveBeenCalledWith({
+      ...NEW,
+      databaseClass: 'db.t4g.small',
+      writes: 'users',
+    });
   });
 
   it('answers with stable codes only, never a thrown message', async () => {
@@ -583,6 +606,7 @@ describe('AWS web runner with a fake engine', () => {
       loginUiOrigin: 'https://console.example.com',
       webAdapterLayerVersion: 30,
       database: 'postgresql',
+      databaseClass: 'db.t4g.small',
       caBundlePath: join(root, '.authrim/aws/prod/rds-ca.pem'),
     });
 
@@ -789,6 +813,20 @@ describe('AWS web runner with a fake engine', () => {
     await start({ ...NEW, host: 'other.example.com' });
     expect(await settle()).toMatchObject({ state: 'blocked', code: 'aws_web_environment_differs' });
     expect(fake.subs().filter((sub) => sub !== 'derive')).toEqual(['status']);
+  });
+
+  it('shows and configures an environment saved without a database class without one', async () => {
+    const fake = fakeEngine(root);
+    const { json, request, settle } = client(
+      setupRunner(root, fake, { unconfigured: { database: 'postgresql' } })
+    );
+    const reviewed = await json('/review', NEW);
+    expect(JSON.stringify(reviewed.summary)).not.toContain('awsWeb.summary.capacity');
+    expect((await request('/start', NEW)).status).toBe(202);
+    await settle();
+    expect(JSON.parse(await readFile(join(root, 'saved-answers.json'), 'utf8'))).not.toHaveProperty(
+      'databaseClass'
+    );
   });
 
   // Finding 2: what /start builds is what the review showed, in the reviewed account.
@@ -1469,7 +1507,11 @@ describe('AWS web: the public hosts and the sign-in side', () => {
     expect(runner.derive).not.toHaveBeenCalled();
 
     expect((await request('/start', { ...NEW, ...HOSTS })).status).toBe(202);
-    expect(runner.startNew).toHaveBeenCalledWith({ ...NEW, ...HOSTS });
+    expect(runner.startNew).toHaveBeenCalledWith({
+      ...NEW,
+      ...HOSTS,
+      databaseClass: 'db.t4g.small',
+    });
     await request('/derive', { profile: 'admin', host: NEW.host, ...HOSTS });
     expect(runner.derive).toHaveBeenCalledWith({ profile: 'admin', host: NEW.host, ...HOSTS });
   });
