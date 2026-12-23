@@ -105,7 +105,7 @@
 	const save = () => new Promise((resolve) => setTimeout(resolve, 700)).then(() => {});
 </script>
 
-<SaveScope draft={settings} onsave={save}>
+<SaveScope subject={c('tokens')} draft={settings} onsave={save}>
 	<div style="display:grid;gap:16px;max-width:720px">
 		<Card title={c('tokens')}>
 			<div style="display:grid;gap:14px">

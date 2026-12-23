@@ -16,6 +16,7 @@
 	import LoadingState from '#lib/ui/patterns/LoadingState.svelte';
 	import PageHeader from '#lib/ui/patterns/PageHeader.svelte';
 	import SaveBar from '#lib/ui/patterns/SaveBar.svelte';
+	import { saveSubject } from '#lib/ui/save/save-subject.js';
 	import BackLink from '#lib/ui/primitives/BackLink.svelte';
 	import Button from '#lib/ui/primitives/Button.svelte';
 	import IconButton from '#lib/ui/primitives/IconButton.svelte';
@@ -351,6 +352,7 @@
 	{/if}
 	{#if editable && phase === 'ready'}
 		<SaveBar
+			subject={saveSubject(t('sp.list.title'), name)}
 			{dirty}
 			saving={busy}
 			invalid={nameError !== '' || fieldsInvalid}

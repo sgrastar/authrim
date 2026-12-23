@@ -306,6 +306,8 @@ export const de = {
 	'common.retry': 'Erneut versuchen',
 	'common.discard': 'Änderungen verwerfen',
 	'common.unsaved': 'Es gibt ungespeicherte Änderungen',
+	'common.saveOf': 'Speichern: {subject}',
+	'common.saveName': '„{name}“',
 	'common.saving': 'Wird gespeichert…',
 	'common.saveFailed':
 		'Die Änderungen konnten nicht gespeichert werden. Bitte versuchen Sie es erneut.',

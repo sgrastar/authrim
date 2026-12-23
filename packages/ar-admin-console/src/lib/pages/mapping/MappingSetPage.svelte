@@ -12,6 +12,7 @@
 	import LoadingState from '#lib/ui/patterns/LoadingState.svelte';
 	import PageHeader from '#lib/ui/patterns/PageHeader.svelte';
 	import SaveBar from '#lib/ui/patterns/SaveBar.svelte';
+	import { saveSubject } from '#lib/ui/save/save-subject.js';
 	import { provideSaveScope } from '#lib/ui/save/save-scope.js';
 	import BackLink from '#lib/ui/primitives/BackLink.svelte';
 	import Button from '#lib/ui/primitives/Button.svelte';
@@ -441,6 +442,10 @@
 		{#if editable && !editor.readonlyReason}
 			<BusyScope busy={editor.locked || deleting !== null}>
 				<SaveBar
+					subject={saveSubject(
+						t('nav.data.mappingSets'),
+						editor.detail?.display_name ?? editor.form.value.name
+					)}
 					dirty={editor.dirty}
 					saving={editor.phase === 'saving'}
 					invalid={blockedReason !== ''}

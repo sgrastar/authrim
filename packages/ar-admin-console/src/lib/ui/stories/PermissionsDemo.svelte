@@ -12,7 +12,7 @@
 	const save = () => new Promise((resolve) => setTimeout(resolve, 900)).then(() => {});
 </script>
 
-<SaveScope draft={role} onsave={save}>
+<SaveScope subject={sample('permTitle')} draft={role} onsave={save}>
 	<Card title={sample('permTitle')} description={sample('permHint')}>
 		<Columns align="stretch" minWidth="260px">
 			<CheckboxGroup

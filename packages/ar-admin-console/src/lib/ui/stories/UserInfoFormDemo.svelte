@@ -29,7 +29,7 @@
 	const save = () => new Promise((resolve) => setTimeout(resolve, 900)).then(() => {});
 </script>
 
-<SaveScope draft={user} onsave={save}>
+<SaveScope subject={sample('userInfo')} draft={user} onsave={save}>
 	<Card title={sample('userInfo')}>
 		<Form label={sample('userInfo')} onsubmit={(event) => event.preventDefault()}>
 			<Columns {columns} minWidth={columns === 3 ? '180px' : '240px'}>

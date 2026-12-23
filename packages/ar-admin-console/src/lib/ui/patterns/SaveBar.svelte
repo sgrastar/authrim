@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
 	import { t } from '#lib/i18n/i18n.svelte.js';
+	import type { SaveSubject } from '../save/save-subject';
 	import Button from '../primitives/Button.svelte';
 
 	/**
@@ -10,8 +11,16 @@
 	 * It floats as a compact card, centred on the column it is placed in (measured, so it
 	 * follows the left nav and narrow screens), and while shown the page keeps room at its end
 	 * so the last setting can be scrolled above it. Normally placed by SaveScope.
+	 * Its first line names what Save will save, so the admin never has to guess which of the
+	 * things on screen it belongs to.
 	 */
 	interface Props {
+		/**
+		 * What is saved (`saveSubject('Session profile', 'Default')`), shown as the bar's
+		 * heading: the feature on one line, the name of the thing edited on the next. A plain
+		 * string is a feature with nothing to name.
+		 */
+		subject: SaveSubject | string;
 		dirty: boolean;
 		saving?: boolean;
 		/** A field holds something that cannot be saved: the bar says so, Save points to it. */
@@ -27,6 +36,7 @@
 	}
 
 	let {
+		subject,
 		dirty,
 		saving = false,
 		invalid = false,
@@ -38,6 +48,12 @@
 	}: Props = $props();
 
 	const shown = $derived(dirty || saving);
+	const feature = $derived(typeof subject === 'string' ? subject : subject.feature);
+	const name = $derived(typeof subject === 'string' ? undefined : subject.name);
+	/** The line that says "… — save": the quoted name where there is one, else the feature. */
+	const saved = $derived(
+		t('common.saveOf', { subject: name ? t('common.saveName', { name }) : feature })
+	);
 
 	let slot = $state<HTMLDivElement>();
 	let bar = $state<HTMLDivElement>();
@@ -101,20 +117,29 @@
 		style:width="{place.width}px"
 	>
 		<div class="save-bar__card">
-			<p class="save-bar__msg" class:is-invalid={invalid} role="status">
-				{shown ? (invalid ? (invalidMessage ?? t('common.fixErrors')) : t('common.unsaved')) : ''}
-			</p>
-			<div class="save-bar__actions">
-				<Button variant="ghost" disabled={saving} onclick={ondiscard}>{t('common.discard')}</Button>
-				<Button
-					variant="primary"
-					attention={!invalid}
-					loading={saving}
-					data-guide={saveGuide}
-					onclick={onsave}
-				>
-					{saving ? t('common.saving') : (saveLabel ?? t('common.save'))}
-				</Button>
+			<!-- Cut short after two lines: the whole of it stays readable on hover. -->
+			<div class="save-bar__subject">
+				{#if name}<p class="save-bar__feature">{feature}</p>{/if}
+				<p class="save-bar__saved" title={saved}>{saved}</p>
+			</div>
+			<div class="save-bar__row">
+				<p class="save-bar__msg" class:is-invalid={invalid} role="status">
+					{shown ? (invalid ? (invalidMessage ?? t('common.fixErrors')) : t('common.unsaved')) : ''}
+				</p>
+				<div class="save-bar__actions">
+					<Button variant="ghost" disabled={saving} onclick={ondiscard}
+						>{t('common.discard')}</Button
+					>
+					<Button
+						variant="primary"
+						attention={!invalid}
+						loading={saving}
+						data-guide={saveGuide}
+						onclick={onsave}
+					>
+						{saving ? t('common.saving') : (saveLabel ?? t('common.save'))}
+					</Button>
+				</div>
 			</div>
 		</div>
 	</div>
@@ -151,13 +176,12 @@
 			visibility 0s 260ms;
 	}
 
-	/* As wide as what it says, never wider than the column. */
+	/* Wide enough to be found at a glance, never wider than the column. */
 	.save-bar__card {
 		display: flex;
-		flex-wrap: wrap;
-		align-items: center;
-		gap: 10px 24px;
-		max-width: 100%;
+		flex-direction: column;
+		gap: 6px;
+		width: min(100%, 680px);
 		padding: 10px 12px 10px 20px;
 		border: 1px solid var(--border-strong);
 		border-radius: var(--radius-panel);
@@ -176,6 +200,41 @@
 		transition:
 			translate 320ms cubic-bezier(0.2, 0.9, 0.3, 1),
 			opacity 160ms ease-out;
+	}
+
+	/* What is being saved, above the message: the feature, then the name. */
+	.save-bar__subject {
+		display: grid;
+		gap: 1px;
+		color: var(--text-secondary);
+		font-size: var(--fs-small);
+	}
+
+	.save-bar__feature {
+		margin: 0;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+
+	/* Up to two lines, cut short after that. */
+	.save-bar__saved {
+		display: -webkit-box;
+		margin: 0;
+		overflow: hidden;
+		color: var(--text-primary);
+		font-weight: var(--fw-semibold);
+		overflow-wrap: anywhere;
+		-webkit-box-orient: vertical;
+		-webkit-line-clamp: 2;
+		line-clamp: 2;
+	}
+
+	.save-bar__row {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 10px 24px;
 	}
 
 	.save-bar__msg {

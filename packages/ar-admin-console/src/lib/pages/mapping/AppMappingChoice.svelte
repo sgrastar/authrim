@@ -15,6 +15,7 @@
 	import RadioGroup from '#lib/ui/primitives/RadioGroup.svelte';
 	import Select from '#lib/ui/primitives/Select.svelte';
 	import { Draft } from '#lib/ui/save/draft.svelte.js';
+	import { saveSubject } from '#lib/ui/save/save-subject.js';
 	import SaveScope from '#lib/ui/save/SaveScope.svelte';
 	import MappingSection from './MappingSection.svelte';
 	import ChainList from './ChainList.svelte';
@@ -153,7 +154,7 @@
 			</div>
 		</Card>
 
-		<SaveScope {draft} {onstate} onsave={save}>
+		<SaveScope subject={saveSubject(t('mc.app.choice'), app?.name)} {draft} {onstate} onsave={save}>
 			<Card title={t('mc.app.choice')}>
 				<div class="form">
 					<RadioGroup

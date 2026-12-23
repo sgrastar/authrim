@@ -80,6 +80,7 @@
 				client={probedClient}
 				target={{ level: 'client', clientId, tenantId: tenantScope.tenantId }}
 				framed={false}
+				subject={t('cs.live.runtime')}
 				{disabled}
 				onstate={(state) => {
 					dirty = state.dirty;

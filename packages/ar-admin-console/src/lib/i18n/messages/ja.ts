@@ -306,6 +306,8 @@ export const ja = {
 	'common.retry': 'もう一度試す',
 	'common.discard': '変更を破棄',
 	'common.unsaved': '保存していない変更があります',
+	'common.saveOf': '{subject} の保存',
+	'common.saveName': '“{name}”',
 	'common.saving': '保存中…',
 	'common.saveFailed': '保存できませんでした。もう一度お試しください。',
 	'common.rateLimited': 'リクエストが多すぎます。少し待ってからもう一度お試しください。',

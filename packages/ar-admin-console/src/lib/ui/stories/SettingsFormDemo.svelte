@@ -41,7 +41,7 @@
 	}
 </script>
 
-<SaveScope {draft} onsave={save}>
+<SaveScope subject={sample('settings')} {draft} onsave={save}>
 	<Card title={sample('settings')}>
 		<Form label={sample('settings')} onsubmit={(event) => event.preventDefault()}>
 			<Columns>

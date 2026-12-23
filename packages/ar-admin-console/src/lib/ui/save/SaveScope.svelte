@@ -23,6 +23,7 @@
 	import LeaveConfirm from './LeaveConfirm.svelte';
 	import { leaveDecision } from './leave-guard';
 	import { provideSaveScope, SaveStopped } from './save-scope';
+	import type { SaveSubject } from './save-subject';
 
 	/**
 	 * Every settings page that is confirmed with Save wraps its form in a SaveScope:
@@ -38,12 +39,10 @@
 	 * A form with its own Save button (a dialog, a short inline form) sets `bar={false}` and
 	 * uses the controls passed to its content; the marks and the leave check still apply.
 	 */
-	interface Props {
+	interface BaseProps {
 		draft: Draft<T>;
 		/** Persist the values; throw to keep them unsaved (the error is shown as a toast). */
 		onsave: (value: T) => Promise<void> | void;
-		/** Show the save bar. Off for forms with their own Save button. */
-		bar?: boolean;
 		/** A containing page may own the combined settings/mapping leave guard. */
 		guardNavigation?: boolean;
 		/** In-place page navigation must also protect unsaved work and running saves. */
@@ -51,7 +50,27 @@
 		children: Snippet<[SaveControls]>;
 	}
 
-	let { draft, onsave, bar = true, guardNavigation = true, onstate, children }: Props = $props();
+	/** A scope that can show the save bar must say what the bar saves (`saveSubject`). */
+	type Props = BaseProps &
+		(
+			| {
+					/** Show the save bar. Off for forms with their own Save button. */
+					bar?: boolean;
+					/** What is saved, shown as the bar's heading. */
+					subject: SaveSubject | string;
+			  }
+			| { bar: false; subject?: SaveSubject | string }
+		);
+
+	let {
+		draft,
+		onsave,
+		bar = true,
+		subject,
+		guardNavigation = true,
+		onstate,
+		children
+	}: Props = $props();
 
 	let saving = $state(false);
 	$effect(() => {
@@ -130,7 +149,14 @@
 
 {@render children(controls)}
 {#if bar}
-	<SaveBar dirty={draft.dirty} {saving} {invalid} onsave={save} ondiscard={() => draft.discard()} />
+	<SaveBar
+		subject={subject ?? ''}
+		dirty={draft.dirty}
+		{saving}
+		{invalid}
+		onsave={save}
+		ondiscard={() => draft.discard()}
+	/>
 {/if}
 
 <LeaveConfirm open={leaveTo !== null} onleave={leave} onstay={() => (leaveTo = null)} />

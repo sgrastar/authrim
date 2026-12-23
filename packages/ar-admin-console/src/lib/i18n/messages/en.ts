@@ -304,6 +304,8 @@ export const en = {
 	'common.retry': 'Try again',
 	'common.discard': 'Discard changes',
 	'common.unsaved': 'You have unsaved changes',
+	'common.saveOf': 'Saving: {subject}',
+	'common.saveName': '“{name}”',
 	'common.saving': 'Saving…',
 	'common.saveFailed': 'The changes could not be saved. Please try again.',
 	'common.rateLimited': 'Too many requests. Wait a moment, then try again.',

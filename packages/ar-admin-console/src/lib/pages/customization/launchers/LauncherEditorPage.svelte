@@ -21,6 +21,7 @@
 	import { Draft } from '#lib/ui/save/draft.svelte.js';
 	import { SaveStopped } from '#lib/ui/save/save-scope.js';
 	import SaveScope from '#lib/ui/save/SaveScope.svelte';
+	import { saveSubject } from '#lib/ui/save/save-subject.js';
 	import Page from '#lib/ui/templates/Page.svelte';
 	import { toast } from '#lib/ui/toast/toast.svelte.js';
 	import LauncherAppFields from './LauncherAppFields.svelte';
@@ -408,7 +409,7 @@
 	/>
 {/snippet}
 
-<SaveScope {draft} onsave={save}>
+<SaveScope subject={saveSubject(t('nav.custom.launchers'), value.name)} {draft} onsave={save}>
 	{#snippet children(controls)}
 		<Page>
 			<PageHeader
