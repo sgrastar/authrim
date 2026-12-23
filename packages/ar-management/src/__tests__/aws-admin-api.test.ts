@@ -586,6 +586,11 @@ describe('AWS Admin API M5 user update and lifecycle requests', () => {
     expect(worker.fetch).toHaveBeenCalledTimes(1);
     const [, requestEnv] = vi.mocked(worker.fetch).mock.calls[0] as [Request, Env];
     expect(requestEnv.ADMIN_USER_UPDATE_RESTRICTIONS).toBe('aws_m5_users');
+    // Background work a request starts hands over well inside the function's 30 s.
+    const bound = requestEnv.REQUEST_BACKGROUND_DEADLINE_MS ?? 0;
+    expect(bound).toBeGreaterThan(Date.now());
+    expect(bound).toBeLessThanOrEqual(Date.now() + 10_000);
+    expect(env.REQUEST_BACKGROUND_DEADLINE_MS).toBeUndefined();
     // The shared Env is not changed.
     expect(env.ADMIN_USER_UPDATE_RESTRICTIONS).toBeUndefined();
   });

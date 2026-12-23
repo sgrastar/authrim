@@ -773,6 +773,7 @@ adminInvitationEnrollmentApp.post('/api/admin/invitations/activate', async (c) =
                  AND i.enrollment_phase = 'authentication'
                  AND i.enrollment_expires_at > ?`,
         params: [now, clientIp, now, now, invitation.id, now, now, enrollmentTokenHash, now],
+        expectedRowsAffected: 1,
       },
       {
         sql: `INSERT INTO admin_credentials (
@@ -850,6 +851,10 @@ adminInvitationEnrollmentApp.post('/api/admin/invitations/activate', async (c) =
                  AND enrollment_phase = 'authentication'
                  AND enrollment_expires_at > ?`,
         params: [now, clientIp, now, invitation.id, enrollmentTokenHash, now],
+        // The statements above only read the invitation, so on a database that runs a batch as an
+        // ordinary transaction a revocation or a re-send can commit between them and this one.
+        // Finding no pending invitation here undoes the whole activation.
+        expectedRowsAffected: 1,
       },
       ...preparedAudit.statements,
     ]);

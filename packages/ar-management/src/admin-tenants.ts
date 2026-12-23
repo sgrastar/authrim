@@ -505,6 +505,18 @@ function isConflictingTenantHost(env: Env, tenantId: string): boolean {
   return reserved.some((host) => host !== null && host === candidateHost);
 }
 
+/** A DNS name is at most 253 characters; a tenant whose host is longer could never be served. */
+const MAX_HOSTNAME_LENGTH = 253;
+
+function isTenantHostTooLong(env: Env, tenantId: string): boolean {
+  if (!env.BASE_DOMAIN?.trim()) return false;
+  try {
+    return new URL(buildIssuerUrl(env, tenantId)).hostname.length > MAX_HOSTNAME_LENGTH;
+  } catch {
+    return false;
+  }
+}
+
 const UpdateTenantSchema = z
   .object({
     name: z.string().min(1).max(200).optional(),
@@ -1345,6 +1357,16 @@ function tenantProvisioningDependencies(
   };
 }
 
+/**
+ * The bound of a provisioning step a request starts: where the host waits for background work
+ * inside the request's own time limit, the step yields at that moment (between sub-steps, after
+ * saving its position) and the scheduled task carries on.
+ */
+function requestProvisioningBound(env: Env): { deadlineMs?: number } {
+  const deadlineMs = env.REQUEST_BACKGROUND_DEADLINE_MS;
+  return typeof deadlineMs === 'number' && Number.isFinite(deadlineMs) ? { deadlineMs } : {};
+}
+
 export async function processNextTenantProvisioning(
   env: Env,
   options: { deadlineMs?: number; nowMs?: () => number } = {}
@@ -1519,11 +1541,21 @@ export async function beginTenantProvisioning(
     ) {
       c.executionCtx?.waitUntil(
         runTenantBackupCoveredEffect(c.env, { tenantId: input.id }, () =>
-          processNextTenantProvisioning(c.env)
+          processNextTenantProvisioning(c.env, requestProvisioningBound(c.env))
         )
       );
     }
     return { tenant, operation: existingOperation };
+  }
+  // Every way of starting a new tenant (create, copy) passes here; an operation already accepted
+  // is answered above as before.
+  if (isTenantHostTooLong(c.env, input.id)) {
+    return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_VALUE, {
+      variables: {
+        field: 'id',
+        reason: 'id makes the tenant hostname longer than 253 characters',
+      },
+    });
   }
 
   const existingTenant = await platformAdapter.queryOne<{ id: string }>(
@@ -1624,7 +1656,7 @@ export async function beginTenantProvisioning(
   }
   c.executionCtx?.waitUntil(
     runTenantBackupCoveredEffect(c.env, { tenantId: input.id }, () =>
-      processNextTenantProvisioning(c.env)
+      processNextTenantProvisioning(c.env, requestProvisioningBound(c.env))
     )
   );
   return { tenant, operation };
@@ -1903,7 +1935,9 @@ export async function adminTenantProvisioningStatusHandler(c: Context<{ Bindings
   }
   if (['queued', 'waiting_retry', 'running'].includes(operation.status)) {
     c.executionCtx?.waitUntil(
-      runTenantBackupCoveredEffect(c.env, { tenantId }, () => processNextTenantProvisioning(c.env))
+      runTenantBackupCoveredEffect(c.env, { tenantId }, () =>
+        processNextTenantProvisioning(c.env, requestProvisioningBound(c.env))
+      )
     );
   }
   return c.json(await formatTenantProvisioningStatus(c.env, operation));
@@ -2665,7 +2699,7 @@ export async function adminTenantProvisioningRetryHandler(c: Context<{ Bindings:
       if (!retried) throw new Error('tenant_provisioning_retry_conflict');
       c.executionCtx?.waitUntil(
         runTenantBackupCoveredEffect(c.env, { tenantId: id }, () =>
-          processNextTenantProvisioning(c.env)
+          processNextTenantProvisioning(c.env, requestProvisioningBound(c.env))
         )
       );
       await recordAdminOperationAudit(c, {

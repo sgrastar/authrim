@@ -100,6 +100,8 @@ describe('Account Page return transaction API', () => {
         id: 'account_page_return:ret_001',
         tenantId: 'default',
         type: 'account_page_return',
+        // No account is known before sign-in; stores that require a user get the placeholder.
+        userId: 'anonymous',
         ttl: 300,
         metadata: {
           path: '/mypage/security?tab=passkeys',
