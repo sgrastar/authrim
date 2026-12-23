@@ -278,6 +278,54 @@ describe('Logger', () => {
   });
 
   describe('Redaction and field integrity', () => {
+    /** The `error` field of each line a console spy received. */
+    const loggedErrors = (spy: unknown): unknown[] =>
+      (spy as { mock: { calls: unknown[][] } }).mock.calls.map(
+        (call) => (JSON.parse(String(call[0])) as { error?: unknown }).error
+      );
+
+    it('should mask an error message as it masks a string field', () => {
+      const logger = createLogger({ tenantId: 'tenant-1' });
+      logger.warn(
+        'Lookup failed',
+        {},
+        new Error('row for admin@example.com rejected: Bearer raw-token')
+      );
+
+      expect(loggedErrors(consoleWarnSpy)).toEqual([
+        { message: 'row for [EMAIL_REDACTED] rejected: Bearer [redacted]' },
+      ]);
+    });
+
+    it('should mask an error stack when stacks are logged', () => {
+      setLoggerConfig({ ...getLoggerConfig(), includeErrorStack: true });
+      const logger = createLogger({ tenantId: 'tenant-1' });
+      const error = new Error('refused');
+      error.stack = 'Error: refused for admin@example.com\n    at send (Bearer raw-token)';
+      logger.error('Send failed', {}, error);
+
+      expect(loggedErrors(consoleErrorSpy)).toEqual([
+        {
+          message: 'refused',
+          stack: 'Error: refused for [EMAIL_REDACTED]\n    at send (Bearer [redacted])',
+        },
+      ]);
+    });
+
+    it('should not throw for a caught value that is not an Error', () => {
+      // A logger keeps the settings it was created under.
+      setLoggerConfig({ ...getLoggerConfig(), includeErrorStack: true });
+      const logger = createLogger({ tenantId: 'tenant-1' });
+      for (const caught of ['plain text', { code: 7 }, { message: 42, stack: null }])
+        expect(() => logger.error('Hook failed', {}, caught as unknown as Error)).not.toThrow();
+
+      expect(loggedErrors(consoleErrorSpy)).toEqual([
+        { message: 'plain text' },
+        { message: 'unknown_error' },
+        { message: 'unknown_error' },
+      ]);
+    });
+
     it('should redact sensitive extra fields recursively', () => {
       const logger = createLogger({ tenantId: 'tenant-1' });
       logger.info('Token issued', {

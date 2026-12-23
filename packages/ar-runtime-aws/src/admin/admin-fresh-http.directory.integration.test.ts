@@ -360,6 +360,7 @@ describe('fresh environment with directory writes: intent, marker and outcome', 
     });
     const items = list.body.items as Array<Record<string, unknown>>;
     expect(items.map((item) => [item.action, item.result]).sort()).toEqual([
+      ['admin.login', 'success'],
       ['tenant.updated', 'success'],
       ['tenant.updated.requested', 'success'],
     ]);

@@ -285,6 +285,23 @@ function migratedSqlite(family: 'core' | 'pii' | 'control') {
     expect(verified).toMatchObject({ status: 200, body: { verified: true, userId: FIRST } });
     cookie = /authrim_admin_session=[^;]+/u.exec(verified.cookie ?? '')?.[0];
     expect(cookie).toBeDefined();
+    // The sign-in stored its own encrypted record and receipt.
+    expect(await auditRows()).toEqual([1, 1, 1]);
+    const audited = await send(writing.app, '/api/admin/admin-audit-log', {
+      cookie,
+      tenant: 'default',
+    });
+    expect(audited.body.items).toEqual([
+      expect.objectContaining({
+        action: 'admin.login',
+        resource_type: 'admin_session',
+        admin_user_id: FIRST,
+        result: 'success',
+      }),
+    ]);
+    // Back to an empty log store for the counts below.
+    await owner.query('DELETE FROM log_iceberg_records');
+    await owner.query('DELETE FROM admin_audit_log');
   }, 60_000);
 
   it('is ready with exactly the settings grants, checked on the role itself', async () => {

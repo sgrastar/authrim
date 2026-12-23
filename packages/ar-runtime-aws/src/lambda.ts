@@ -16,6 +16,7 @@ import {
   createAwsLambdaEntry,
 } from './admin/admin-task';
 import { parseAwsLogArchiveConfigFromEnv } from './logging/aws-log-archive';
+import { applyServingApplicationLogLevel } from './logging/application-log-level';
 import { withAwsRequestLog } from './logging/request-log';
 import {
   createReplicatedAwsSamlLambdaHandler,
@@ -26,6 +27,9 @@ const reader = createAwsSdkAssetReader(process.env.AWS_REGION);
 
 /** The API function's handler (API Gateway HTTP API v2 events only). */
 function apiHandler() {
+  // The function's own log filter admits the request line's level, so the application logger is
+  // held at its level here. The admin task function keeps the logger's default.
+  applyServingApplicationLogLevel({ LOG_LEVEL: process.env.LOG_LEVEL });
   // AUTHRIM_AWS_DEPLOYMENT_KIND set: a fresh environment (the console, and the tenant runtime when
   // its manifest has the `oidc` block). Any value other than
   // `fresh_environment`, an issuer origin or a replication configuration beside it is refused when
