@@ -76,6 +76,46 @@ describe('the Admin tenants grant profile and writer level', () => {
       ])
     );
 
+    // A flow and its versions are never deleted; assignments and screens are.
+    const held = (table: string) =>
+      corePrivileges
+        .filter((item) => item.table === table && item.privilege !== 'SELECT')
+        .map((item) => (item.column ? `${item.privilege} ${item.column}` : item.privilege))
+        .sort();
+    expect(held('flows')).toEqual(
+      [
+        'INSERT',
+        ...[
+          'slug',
+          'name',
+          'display_name',
+          'description',
+          'template_id',
+          'kind',
+          'graph_definition',
+          'compiled_plan',
+          'draft_editor_json',
+          'draft_runtime_base_json',
+          'deleted_at',
+          'status',
+          'is_active',
+          'is_builtin',
+          'published_version_id',
+          'updated_by',
+          'updated_at',
+        ].map((column) => `UPDATE ${column}`),
+      ].sort()
+    );
+    expect(held('flow_versions')).toEqual(['INSERT']);
+    expect(held('flow_assignments')).toEqual([
+      'DELETE',
+      'INSERT',
+      'UPDATE enabled',
+      'UPDATE flow_id',
+      'UPDATE updated_at',
+    ]);
+    expect(held('screens')).toEqual(expect.arrayContaining(['DELETE', 'INSERT']));
+
     expect(
       buildPostgresAdminDirectoryWriterGrantStatements(
         LOOKUP_RUNTIME_PERMISSION_MANIFEST,

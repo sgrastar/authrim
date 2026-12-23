@@ -49,28 +49,22 @@ import { recordAdminOperationAudit } from './admin-operation-audit';
 type AdminContext = Context<{ Bindings: Env }>;
 type Row = Record<string, unknown>;
 
+/**
+ * Records a screen change. A failure is the caller's failure: the handler answers an error rather
+ * than a success no audit record stands behind.
+ */
 async function recordScreenAudit(
   c: AdminContext,
   event: string,
   screenId: string,
   metadata: Record<string, unknown>
 ): Promise<void> {
-  try {
-    await recordAdminOperationAudit(c, {
-      action: event,
-      resourceType: 'screen',
-      resourceId: screenId,
-      metadata: metadata,
-    });
-  } catch (error) {
-    getLogger(c)
-      .module('ADMIN_SCREENS')
-      .warn('Failed to record screen audit event', {
-        event,
-        screen_id: screenId,
-        error: error instanceof Error ? error.message : 'unknown',
-      });
-  }
+  await recordAdminOperationAudit(c, {
+    action: event,
+    resourceType: 'screen',
+    resourceId: screenId,
+    metadata: metadata,
+  });
 }
 
 const SCREEN_KINDS = new Set<ScreenKind>([

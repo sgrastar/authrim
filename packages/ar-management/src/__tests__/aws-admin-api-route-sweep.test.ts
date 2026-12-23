@@ -223,4 +223,56 @@ describe('the AWS Admin API profiles against every registered route', () => {
     ]);
     expect(reachable(reads, 'm5_users')).toEqual(expect.arrayContaining([...before]));
   });
+
+  // `m6_tenants` is `m5_users` plus tenant creation and the service flow and screen pages.
+  it('reaches under m6_tenants the writes of m5_users plus tenant creation, service flow and screen writes', () => {
+    expect(
+      reachable(writes, 'm6_tenants').filter(
+        (entry) => !reachable(writes, 'm5_users').includes(entry)
+      )
+    ).toEqual([
+      'DELETE /api/admin/screens/id-1',
+      'PATCH /api/admin/flows/id-1',
+      'PATCH /api/admin/flows/id-1/protection',
+      'POST /api/admin/flows',
+      'POST /api/admin/flows/id-1/publish',
+      'POST /api/admin/screens',
+      'POST /api/admin/tenants',
+      'POST /api/admin/tenants/id-1/provisioning/retry',
+      'PUT /api/admin/clients/id-1/service-flow',
+      'PUT /api/admin/flow-assignments',
+      'PUT /api/admin/screens/id-1',
+    ]);
+    expect(reachable(writes, 'm6_tenants')).toEqual(
+      expect.arrayContaining(reachable(writes, 'm5_users'))
+    );
+  });
+
+  // The two tenant settings categories are named literally, so the sweep's stand-in category is
+  // refused and they do not show up here.
+  it('reaches under m6_tenants the reads of m5_users plus tenants, service flows, screens and what those pages choose from', () => {
+    const reads = registered(READS);
+    const before = new Set(reachable(reads, 'm5_users'));
+    expect(reachable(reads, 'm6_tenants').filter((entry) => !before.has(entry))).toEqual([
+      'GET /api/admin/authentication-method-profiles',
+      'GET /api/admin/authentication-method-profiles/id-1',
+      'GET /api/admin/clients/id-1/service-flow',
+      'GET /api/admin/consent-statements',
+      'GET /api/admin/consent-statements/id-1',
+      'GET /api/admin/consent-statements/sid-1/versions',
+      'GET /api/admin/consent-statements/sid-1/versions/vid-1/localizations',
+      'GET /api/admin/consent-statements/usage',
+      'GET /api/admin/custom-claims',
+      'GET /api/admin/flow-assignments',
+      'GET /api/admin/flows/id-1',
+      'GET /api/admin/screens',
+      'GET /api/admin/screens/id-1',
+      'GET /api/admin/session-profiles',
+      'GET /api/admin/session-profiles/id-1',
+      'GET /api/admin/tenant-flow-presets',
+      'GET /api/admin/tenants/id-1',
+      'GET /api/admin/tenants/id-1/provisioning',
+    ]);
+    expect(reachable(reads, 'm6_tenants')).toEqual(expect.arrayContaining([...before]));
+  });
 });
