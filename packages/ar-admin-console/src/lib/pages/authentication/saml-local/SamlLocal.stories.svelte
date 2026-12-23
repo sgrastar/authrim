@@ -1,6 +1,6 @@
 <script module lang="ts">
 	import { defineMeta } from '@storybook/sveltekit';
-	import { expect, userEvent, within } from 'storybook/test';
+	import { expect, userEvent, waitFor, within } from 'storybook/test';
 	import { persona } from '#lib/access/personas.js';
 	import { createFakeSamlSettings, mockSamlSettings } from '#lib/api/fake/saml-settings-fake.js';
 	import { t } from '#lib/i18n/i18n.svelte.js';
@@ -15,7 +15,7 @@
 			docs: {
 				description: {
 					component:
-						'Authentication → SAML, the lower part of the page: the tenant’s own SAML identity. For each role (IdP, SP) what a partner registers — entity ID, metadata URL and its download — and the signing certificates as slots: in use, next, backup. A rollover is “Issue the next certificate” (a dialog for the subject, validity, key size and DNS names), then “Switch to the next certificate” once partners have it; the previous one stays as the backup until it is retired. Below: the published entity ID style and the interactive sign-in address (with the IDs the other style would give, before saving), the emergency key recreation, and the signing-key DR bundle (export with a passphrase typed twice; import of the JSON file, confirmed, replacing the keys). Operations that the Admin API protects with a step-up are run through `withStepUp`. Without the update permission the page is read-only; the DR bundle part needs its own two permissions, which the tenant admin and the super admin hold and the viewer does not.'
+						'Authentication → SAML, the lower part of the page: the tenant’s own SAML identity. For each role (IdP, SP) what a partner registers — entity ID, metadata URL and its download — and the signing certificates as slots: in use, next, backup. A rollover is “Issue the next certificate” (a dialog for the subject, validity, key size and DNS names), then “Switch to the next certificate” once partners have it; the previous one stays as the backup until it is retired. Below: the published entity ID style and the interactive sign-in address (with the IDs the other style would give, before saving; the two are confirmed with the save bar), the emergency key recreation, and the signing-key DR bundle (export with a passphrase typed twice; import of the JSON file, confirmed, replacing the keys). Operations that the Admin API protects with a step-up are run through `withStepUp`. Without the update permission the page is read-only; the DR bundle part needs its own two permissions, which the tenant admin and the super admin hold and the viewer does not.'
 				}
 			}
 		}
@@ -89,6 +89,34 @@
 		);
 		await expect(await canvas.findAllByText(t('sl.pub.afterSave'))).toHaveLength(2);
 		await canvas.findByText('https://acme.authrim.example/saml/idp');
+	}}
+>
+	{#snippet template()}
+		<SamlLocal client={createFakeSamlSettings()} access={tenantAdmin} />
+	{/snippet}
+</Story>
+
+<!-- The two publication choices are confirmed with the page's save bar. -->
+<Story
+	name="Publication choice saved from the save bar"
+	play={async ({ canvasElement }) => {
+		const canvas = within(canvasElement);
+		const role = await canvas.findByRole('radio', {
+			name: new RegExp(`^${t('sl.pub.style.roleUrl')}`)
+		});
+		const bar = () => canvas.queryByRole('region', { name: t('common.unsaved') });
+		await expect(bar()).toBeNull();
+		await userEvent.click(role);
+		await waitFor(() => expect(bar()).not.toBeNull());
+		// Discard puts the saved choice back.
+		await userEvent.click(canvas.getByRole('button', { name: t('common.discard') }));
+		await waitFor(() => expect(bar()).toBeNull());
+		await expect(role).not.toBeChecked();
+		await userEvent.click(role);
+		await userEvent.click(await canvas.findByRole('button', { name: t('common.save') }));
+		await waitFor(() => expect(bar()).toBeNull());
+		await expect(role).toBeChecked();
+		await expect(canvas.queryByText(t('sl.pub.afterSave'))).toBeNull();
 	}}
 >
 	{#snippet template()}

@@ -26,7 +26,8 @@
 		PRESET_PAGE_ID,
 		duplicatePage,
 		newPage,
-		pageState
+		pageStateIn,
+		shownToUsers
 	} from './account-page-model';
 
 	/**
@@ -164,11 +165,13 @@
 	]);
 
 	function actionsFor(page: PageRecord): MenuAction[] {
-		const inUse = data?.document.default_page_id === page.id;
+		const inUse = data ? shownToUsers(data, page) : false;
+		// The preset's page while the built-in page is shown is not published from here yet.
+		const chosen = data?.document.default_page_id === page.id;
 		const list: MenuAction[] = [
 			{
 				label: t('ap.action.setDefault'),
-				disabled: inUse || !page.published,
+				disabled: chosen || !page.published,
 				onselect: () => makeDefault(page)
 			},
 			{
@@ -181,8 +184,9 @@
 				label: t('ap.action.delete'),
 				icon: 'trash',
 				danger: true,
-				// The page users see, and the last page, are kept.
-				disabled: inUse || pages.length <= 1,
+				// The page users see, the default page (the server keeps it in the document) and the
+				// last page are kept.
+				disabled: inUse || chosen || pages.length <= 1,
 				onselect: () => (deleting = page)
 			}
 		];
@@ -230,13 +234,13 @@
 					{#if column.key === 'name'}
 						<CellText title={row.name} />
 						<span class="marks">
-							{#if data?.document.default_page_id === row.id}
+							{#if data && shownToUsers(data, row)}
 								<Badge tone="success" dot size="sm">{t('ap.inUse')}</Badge>
 							{/if}
 							{#if row.id === PRESET_PAGE_ID}<Badge size="sm">{t('ap.preset')}</Badge>{/if}
 						</span>
 					{:else if column.key === 'state'}
-						{@const status = pageState(row, data?.screens)}
+						{@const status = data ? pageStateIn(data, row) : 'unpublished'}
 						<Badge
 							tone={status === 'published'
 								? 'success'

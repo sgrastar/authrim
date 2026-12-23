@@ -132,7 +132,6 @@ export const jaSamlLocal = {
 		'これらは環境の設定です。相手はメタデータを定期的に取り直す前提で、validUntil とキャッシュ期間が決まります。',
 	'sl.pub.warning':
 		'Entity ID やログイン先を変えると、相手に登録済みの値と一致しなくなります。変更後は相手にメタデータを取り直してもらってください。',
-	'sl.pub.save': '保存',
 	'sl.pub.saved': '公開設定を保存しました。',
 
 	// ---- DR bundle ----

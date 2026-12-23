@@ -73,7 +73,7 @@ export const arOnboarding: Record<keyof typeof jaOnboarding, string> = {
 	'ob.theme.apply.title': 'طبّقها على شاشة تسجيل الدخول',
 	'ob.theme.apply.body':
 		'الحفظ وحده لا يغيّر شاشة تسجيل الدخول. بالتطبيق تصبح هذه السمة المرئية مظهر شاشة تسجيل الدخول لهذا المستأجر.',
-	'ob.theme.apply.action': 'اضغط «تطبيق» ثم أكّد. ينتهي الدليل هناك.',
+	'ob.theme.apply.action': 'شغّل مفتاح «تطبيق» ثم أكّد. ينتهي الدليل هناك.',
 
 	'ob.schema.title': 'أضف إلى المخطط أو غيّره',
 	'ob.schema.desc': 'أضف أو غيّر السمات التي تُحفظ عن كل مستخدم.',

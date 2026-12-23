@@ -39,6 +39,7 @@ export const deAccountPages: Record<keyof typeof jaAccountPages, string> = {
 	'ap.toast.default': 'Diese Seite wird jetzt Nutzern angezeigt.',
 	'ap.toast.saved': 'Gespeichert.',
 	'ap.toast.published': 'Veröffentlicht.',
+	'ap.toast.unpublished': 'Veröffentlichung zurückgezogen.',
 
 	'ap.err.limit': 'Es sind höchstens 24 Seiten möglich.',
 	'ap.err.conflict':
@@ -65,6 +66,8 @@ export const deAccountPages: Record<keyof typeof jaAccountPages, string> = {
 		'Diese Seite stammt aus der Vorlage. Beim Speichern wird sie für diesen Tenant abgelegt.',
 	'ap.publish': 'Veröffentlichen',
 	'ap.publish.nothing': 'Veröffentlicht, nichts hat sich geändert.',
+	'ap.publish.changes': 'Änderungen veröffentlichen',
+	'ap.publish.inUse': 'Die Seite, die Benutzer sehen, kann nicht zurückgezogen werden.',
 	'ap.tab.builder': 'Aufbau',
 	'ap.tab.preview': 'Vorschau',
 	'ap.tab.localize': 'Lokalisierung',

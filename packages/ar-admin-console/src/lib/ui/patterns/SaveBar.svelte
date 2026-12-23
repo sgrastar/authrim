@@ -22,6 +22,8 @@
 		saveLabel?: string;
 		/** What is wrong, in words, when `invalid` (instead of the general "fix the errors"). */
 		invalidMessage?: string;
+		/** A `data-guide` name for the Save button, where a guide points at it. */
+		saveGuide?: string;
 	}
 
 	let {
@@ -31,7 +33,8 @@
 		onsave,
 		ondiscard,
 		saveLabel,
-		invalidMessage
+		invalidMessage,
+		saveGuide
 	}: Props = $props();
 
 	const shown = $derived(dirty || saving);
@@ -103,7 +106,13 @@
 			</p>
 			<div class="save-bar__actions">
 				<Button variant="ghost" disabled={saving} onclick={ondiscard}>{t('common.discard')}</Button>
-				<Button variant="primary" attention={!invalid} loading={saving} onclick={onsave}>
+				<Button
+					variant="primary"
+					attention={!invalid}
+					loading={saving}
+					data-guide={saveGuide}
+					onclick={onsave}
+				>
 					{saving ? t('common.saving') : (saveLabel ?? t('common.save'))}
 				</Button>
 			</div>

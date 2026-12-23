@@ -126,7 +126,6 @@ export const deSamlLocal: Record<keyof typeof jaSamlLocal, string> = {
 		'Einstellungen der Umgebung. validUntil und die Cache-Dauer setzen voraus, dass Partner die Metadaten regelmäßig neu abrufen.',
 	'sl.pub.warning':
 		'Eine Änderung der Entity-ID oder der Anmeldeadresse weicht von dem ab, was Partner registriert haben. Bitten Sie die Partner danach, die Metadaten neu abzurufen.',
-	'sl.pub.save': 'Speichern',
 	'sl.pub.saved': 'Die Veröffentlichungseinstellungen wurden gespeichert.',
 
 	'sl.dr.title': 'DR-Bündel der Signaturschlüssel',

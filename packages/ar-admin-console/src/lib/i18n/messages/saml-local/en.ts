@@ -125,7 +125,6 @@ export const enSamlLocal: Record<keyof typeof jaSamlLocal, string> = {
 		'Environment settings. validUntil and the cache duration assume partners fetch the metadata again regularly.',
 	'sl.pub.warning':
 		'Changing the entity ID or the sign-in address makes them differ from what partners have registered. Ask partners to fetch the metadata again afterward.',
-	'sl.pub.save': 'Save',
 	'sl.pub.saved': 'The publication settings were saved.',
 
 	'sl.dr.title': 'Signing-key DR bundle',

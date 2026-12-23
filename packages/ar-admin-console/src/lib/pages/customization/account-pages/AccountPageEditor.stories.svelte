@@ -146,6 +146,7 @@
 	{/snippet}
 </Story>
 
+<!-- A page never published: the switch saves it and makes it the live page. -->
 <Story
 	name="Publish"
 	play={async ({ canvasElement }) => {
@@ -153,18 +154,75 @@
 		const body = within(canvasElement.ownerDocument.body);
 		toast.dismissAll();
 		await canvas.findByText(t('ap.state.unpublished'));
-		await userEvent.click(canvas.getByRole('button', { name: t('ap.publish') }));
+		const publish = canvas.getByRole('switch', { name: t('ap.publish') });
+		await expect(publish).not.toBeChecked();
+		await userEvent.click(publish);
 		await body.findByText(t('ap.toast.published'));
 		await canvas.findByText(t('ap.state.published'));
-		await canvas.findByText(t('ap.inUse'));
+		await waitFor(() => expect(publish).toBeChecked());
+		// Published, nothing changed since: nothing more to publish.
 		await waitFor(() =>
-			expect(canvas.getByRole('button', { name: t('ap.publish') })).toBeDisabled()
+			expect(canvas.getByRole('button', { name: t('ap.publish.changes') })).toBeDisabled()
 		);
+		// Users see another page, so this one can be taken back.
+		await waitForSettledToasts();
+		await userEvent.click(publish);
+		await body.findByText(t('ap.toast.unpublished'));
+		await canvas.findByText(t('ap.state.unpublished'));
+		await expect(publish).not.toBeChecked();
 		await waitForSettledToasts();
 	}}
 >
 	{#snippet template()}
 		<Toaster />
+		<AccountPageEditor
+			client={fakeAccountPages({ document: sampleDocument() })}
+			id="trial"
+			canWrite
+			{listHref}
+			{screenHref}
+		/>
+	{/snippet}
+</Story>
+
+<!-- The applied theme asks for this page, so users see it although another page is the default. -->
+<Story
+	name="The page the applied theme shows"
+	play={async ({ canvasElement }) => {
+		const canvas = within(canvasElement);
+		await canvas.findByText(t('ap.inUse'));
+		const publish = canvas.getByRole('switch', { name: t('ap.publish') });
+		await expect(publish).toBeChecked();
+		await expect(publish).toBeDisabled();
+	}}
+>
+	{#snippet template()}
+		<AccountPageEditor
+			client={fakeAccountPages({ document: sampleDocument(), themePageId: 'partners' })}
+			id="partners"
+			canWrite
+			{listHref}
+			{screenHref}
+		/>
+	{/snippet}
+</Story>
+
+<!-- Right after setup users see the built-in page, which the preset's page stands for. -->
+<Story
+	name="The preset page before anything is published"
+	play={async ({ canvasElement }) => {
+		const canvas = within(canvasElement);
+		await canvas.findByText(t('ap.state.published'));
+		await canvas.findByText(t('ap.inUse'));
+		const publish = canvas.getByRole('switch', { name: t('ap.publish') });
+		await expect(publish).toBeChecked();
+		// What users see is not taken back from publication.
+		await expect(publish).toBeDisabled();
+		await expect(publish).toHaveAccessibleDescription(t('ap.publish.inUse'));
+		await expect(canvas.getByRole('button', { name: t('ap.publish.changes') })).toBeDisabled();
+	}}
+>
+	{#snippet template()}
 		<AccountPageEditor
 			client={fakeAccountPages()}
 			id="authrim-default"
@@ -182,17 +240,22 @@
 		const body = within(canvasElement.ownerDocument.body);
 		toast.dismissAll();
 		await canvas.findByText(t('ap.state.unpublished'));
-		await userEvent.click(canvas.getByRole('button', { name: t('ap.publish') }));
+		const publish = canvas.getByRole('switch', { name: t('ap.publish') });
+		await userEvent.click(publish);
 		await body.findByText(/turned off or does not exist/);
 		await canvas.findByText(t('ap.state.unpublished'));
+		await expect(publish).not.toBeChecked();
 		await waitForSettledToasts();
 	}}
 >
 	{#snippet template()}
 		<Toaster />
 		<AccountPageEditor
-			client={fakeAccountPages({ screens: sampleAccountScreens().slice(1) })}
-			id="authrim-default"
+			client={fakeAccountPages({
+				document: sampleDocument(),
+				screens: sampleAccountScreens().slice(1)
+			})}
+			id="trial"
 			canWrite
 			{listHref}
 			{screenHref}
@@ -230,7 +293,8 @@
 	play={async ({ canvasElement }) => {
 		const canvas = within(canvasElement);
 		await canvas.findByText(t('ap.state.changed'));
-		await expect(canvas.getByRole('button', { name: t('ap.publish') })).toBeEnabled();
+		await expect(canvas.getByRole('switch', { name: t('ap.publish') })).toBeChecked();
+		await expect(canvas.getByRole('button', { name: t('ap.publish.changes') })).toBeEnabled();
 	}}
 >
 	{#snippet template()}
@@ -249,7 +313,8 @@
 	play={async ({ canvasElement }) => {
 		const canvas = within(canvasElement);
 		await canvas.findByText(t('ap.editor.readOnly'));
-		await expect(canvas.queryByRole('button', { name: t('ap.publish') })).toBeNull();
+		await expect(canvas.queryByRole('switch', { name: t('ap.publish') })).toBeNull();
+		await expect(canvas.queryByRole('button', { name: t('ap.publish.changes') })).toBeNull();
 		await expect(canvas.queryByRole('button', { name: t('ap.editor.editName') })).toBeNull();
 		// A reader sees the page in the preview; the layout is not offered to be changed.
 		await expect(canvas.queryByRole('tab', { name: t('ap.tab.builder') })).toBeNull();

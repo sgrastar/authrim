@@ -52,7 +52,6 @@ export const enStatements: Record<keyof typeof jaStatements, string> = {
 		'This consent statement was retired. It cannot be turned on again; its records are kept.',
 	'cs.editor.saved': 'Saved.',
 	'cs.editor.turnOff': 'Turn off',
-	'cs.editor.turnOn': 'Turn on',
 	'cs.editor.turnOffTitle': 'Turn off this consent statement?',
 	'cs.editor.turnOffBody':
 		'People will no longer be asked to agree to it. Records of earlier agreement are kept, and you can turn it on again.',

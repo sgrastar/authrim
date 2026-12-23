@@ -75,7 +75,8 @@ export const jaOnboarding = {
 	'ob.theme.apply.title': 'ログイン画面に適用する',
 	'ob.theme.apply.body':
 		'保存しただけでは、ログイン画面は変わりません。適用すると、このテナントのログイン画面がこのテーマになります。',
-	'ob.theme.apply.action': '適用を押し、確認して適用してください。案内はそこで終わりです。',
+	'ob.theme.apply.action':
+		'適用のスイッチをオンにし、確認して適用してください。案内はそこで終わりです。',
 
 	'ob.schema.title': 'スキーマを追加、変更してみよう',
 	'ob.schema.desc': '利用者について保存する項目（属性）を追加、変更します。',

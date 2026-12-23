@@ -50,6 +50,10 @@ export const deCustomization: Record<keyof typeof jaCustomization, string> = {
 	'th.page.nameRequired': 'Geben Sie einen Namen ein.',
 	'th.page.save': 'Speichern',
 	'th.page.applyUnsaved': 'Es gibt ungespeicherte Änderungen. Speichern Sie sie vor dem Anwenden.',
+	'th.page.notApplied': 'Nicht angewendet',
+	'th.page.appliedNote':
+		'Dieses Design ist angewendet. Wenn Sie ein anderes Design anwenden, wird dieses abgelöst.',
+	'th.page.applyChanges': 'Änderungen anwenden',
 	'th.page.notFound': 'Das Theme wurde nicht gefunden.',
 	'th.page.loadFailed': 'Das Theme konnte nicht geladen werden.',
 	'th.status.draft': 'Unveröffentlichte Änderungen',

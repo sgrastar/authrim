@@ -79,7 +79,8 @@ export const deOnboarding: Record<keyof typeof jaOnboarding, string> = {
 	'ob.theme.apply.title': 'Auf die Anmeldeseite anwenden',
 	'ob.theme.apply.body':
 		'Das Speichern allein ändert die Anmeldeseite nicht. Mit „Anwenden“ erhält die Anmeldeseite dieses Mandanten dieses Design.',
-	'ob.theme.apply.action': 'Drücke „Anwenden“ und bestätige. Damit endet die Anleitung.',
+	'ob.theme.apply.action':
+		'Schalte den Schalter „Anwenden“ ein und bestätige. Damit endet die Anleitung.',
 
 	'ob.schema.title': 'Das Schema erweitern oder ändern',
 	'ob.schema.desc': 'Attribute, die zu jedem Benutzer gespeichert werden, hinzufügen oder ändern.',

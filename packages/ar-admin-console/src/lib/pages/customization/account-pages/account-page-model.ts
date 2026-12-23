@@ -497,6 +497,65 @@ export function pageState(page: PageRecord, screens?: readonly Screen[]): PageSt
 	return screens && snapshotsStale(page, screens) ? 'changed' : 'published';
 }
 
+/** What tells which page users see: the document, the applied theme's page, the older single page. */
+export interface ShownContext {
+	document: PagesDocument;
+	themePageId?: string | null;
+	legacyPublished?: unknown;
+	screens?: readonly Screen[];
+}
+
+/**
+ * The page of the document users see, as the server chooses it: the applied theme's page while
+ * it is published, else the default page while it is published; null when neither is (users then
+ * see the page an older console published, or the built-in page).
+ */
+export function shownPageId(state: ShownContext): string | null {
+	const published = (id: string | null | undefined) =>
+		id ? state.document.pages.some((page) => page.id === id && page.published) : false;
+	// The theme's page, when published, replaces the default; else the default decides alone.
+	const chosen = published(state.themePageId) ? state.themePageId : state.document.default_page_id;
+	return published(chosen) ? (chosen ?? null) : null;
+}
+
+/** Whether users see no page of the document (right after setup, until one is published). */
+export function builtInShown(state: ShownContext): boolean {
+	return shownPageId(state) === null;
+}
+
+/** What users see while no page of the document is shown. */
+function fallbackDefinition(state: ShownContext): PageDefinition {
+	if (typeof state.legacyPublished === 'string' && state.legacyPublished.trim()) {
+		try {
+			return normalizeDefinition(JSON.parse(state.legacyPublished));
+		} catch {
+			// Unreadable: the server shows the built-in page.
+		}
+	}
+	return presetDefinition();
+}
+
+/**
+ * Whether `page` is what users see: the page the server chooses, or, while it chooses none, the
+ * preset's page (it stands for the built-in page in the list).
+ */
+export function shownToUsers(state: ShownContext, page: PageRecord): boolean {
+	const shown = shownPageId(state);
+	return shown === null ? page.id === PRESET_PAGE_ID : shown === page.id;
+}
+
+/**
+ * The state of a page as the admin should read it. As `pageState`, except for the preset's page
+ * while no page of the document is shown: it was never published from here, yet it stands for
+ * what users see, so it is `published` while its draft is that page and `changed` once it differs.
+ */
+export function pageStateIn(state: ShownContext, page: PageRecord): PageState {
+	if (page.published || page.id !== PRESET_PAGE_ID || !builtInShown(state)) {
+		return pageState(page, state.screens);
+	}
+	return sameDefinition(page.draft, fallbackDefinition(state)) ? 'published' : 'changed';
+}
+
 // ---- Publishing ----
 
 export type PublishProblem =
@@ -568,6 +627,13 @@ export function buildPublication(
 }
 
 /** The page after publishing its draft: the live page and a new version. */
+/** The page taken back from publication: its draft stays, the live page is gone. */
+export function unpublishedPage(page: PageRecord, nowMs: number): PageRecord {
+	const { published: _live, ...rest } = page;
+	void _live;
+	return { ...rest, published_at: '', updated_at: nowMs };
+}
+
 export function publishedPage(
 	page: PageRecord,
 	definition: PageDefinition,
