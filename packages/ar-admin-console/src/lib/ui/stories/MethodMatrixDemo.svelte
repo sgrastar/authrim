@@ -70,7 +70,7 @@
 	const save = () => new Promise((resolve) => setTimeout(resolve, 900)).then(() => {});
 </script>
 
-<SaveScope draft={uses} onsave={save}>
+<SaveScope subject={sample('builtInMethods')} draft={uses} onsave={save}>
 	<Card title={sample('builtInMethods')} description={sample('builtInDesc')} flush>
 		<DataTable
 			caption={sample('builtInMethods')}

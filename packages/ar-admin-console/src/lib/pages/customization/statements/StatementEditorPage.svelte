@@ -25,6 +25,7 @@
 	import { Draft } from '#lib/ui/save/draft.svelte.js';
 	import { SaveStopped } from '#lib/ui/save/save-scope.js';
 	import SaveScope from '#lib/ui/save/SaveScope.svelte';
+	import { saveSubject } from '#lib/ui/save/save-subject.js';
 	import Page from '#lib/ui/templates/Page.svelte';
 	import { toast } from '#lib/ui/toast/toast.svelte.js';
 	import StatementContentCard from './StatementContentCard.svelte';
@@ -482,6 +483,7 @@
 </script>
 
 <SaveScope
+	subject={saveSubject(t('nav.custom.statements'), statement ? title : '')}
 	{draft}
 	onsave={save}
 	onstate={(state) => ((dirty = state.dirty), (saving = state.saving))}

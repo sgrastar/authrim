@@ -97,7 +97,7 @@
 	const save = () => new Promise((resolve) => setTimeout(resolve, 900)).then(() => {});
 </script>
 
-<SaveScope draft={settings} onsave={save}>
+<SaveScope subject={sample('langShown')} draft={settings} onsave={save}>
 	<div style="display:grid;gap:16px">
 		<Card title={sample('langShown')} description={sample('langShownDesc')}>
 			<ChoiceGrid

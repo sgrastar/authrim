@@ -29,6 +29,7 @@
 	import LoadingState from '#lib/ui/patterns/LoadingState.svelte';
 	import PageHeader from '#lib/ui/patterns/PageHeader.svelte';
 	import SaveBar from '#lib/ui/patterns/SaveBar.svelte';
+	import { saveSubject } from '#lib/ui/save/save-subject.js';
 	import {
 		federationFormOf,
 		federationInUse,
@@ -584,7 +585,14 @@
 	{#if canEdit}
 		<!-- While the SP role's mapping has unsaved changes its own bar is the one shown; the page's
 		     returns once the mapping is saved (which puts the set into this form). -->
-		<SaveBar dirty={dirty && !mappingDirty} {saving} {invalid} onsave={save} ondiscard={discard} />
+		<SaveBar
+			subject={saveSubject(t('sf.protocol.federation'), source.name)}
+			dirty={dirty && !mappingDirty}
+			{saving}
+			{invalid}
+			onsave={save}
+			ondiscard={discard}
+		/>
 	{/if}
 {/if}
 

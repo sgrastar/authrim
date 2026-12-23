@@ -11,7 +11,7 @@
 
 <div class="demo">
 	<Card title={t('highlight.title')} flush><HighlightSettings /></Card>
-	<SaveScope {draft} onsave={() => {}} guardNavigation={false}>
+	<SaveScope subject={t('time.example')} {draft} onsave={() => {}} guardNavigation={false}>
 		<Card title={t('time.example')}>
 			<TextField label="Application name" bind:value={draft.value.name} field="name" />
 			<Checkbox bind:checked={draft.value.enabled} field="enabled">Require approval</Checkbox>

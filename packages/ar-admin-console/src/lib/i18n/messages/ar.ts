@@ -304,6 +304,8 @@ export const ar = {
 	'common.retry': 'أعد المحاولة',
 	'common.discard': 'تجاهل التغييرات',
 	'common.unsaved': 'لديك تغييرات غير محفوظة',
+	'common.saveOf': 'حفظ: {subject}',
+	'common.saveName': '«{name}»',
 	'common.saving': 'جارٍ الحفظ…',
 	'common.saveFailed': 'تعذّر حفظ التغييرات. يُرجى المحاولة مرة أخرى.',
 	'common.rateLimited': 'طلبات كثيرة جدًا. انتظر قليلًا ثم أعد المحاولة.',

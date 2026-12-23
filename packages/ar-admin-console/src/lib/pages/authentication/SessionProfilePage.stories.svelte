@@ -92,6 +92,13 @@
 		await expect(sso).toHaveValue('true');
 		await userEvent.selectOptions(sso, 'false');
 		const bar = await canvas.findByRole('region', { name: t('common.unsaved') });
+		// The bar names what it saves: the feature, and under it this profile.
+		await expect(within(bar).getByText(t('sp.list.title'))).toBeVisible();
+		await expect(
+			within(bar).getByText(
+				t('common.saveOf', { subject: t('common.saveName', { name: 'Default' }) })
+			)
+		).toBeVisible();
 		await userEvent.click(within(bar).getByRole('button', { name: t('common.discard') }));
 		// Discarding starts the fields over: the value is back as it was.
 		await waitFor(() =>

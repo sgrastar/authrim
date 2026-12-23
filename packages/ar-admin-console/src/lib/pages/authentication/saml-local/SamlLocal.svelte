@@ -9,6 +9,7 @@
 	import DangerZone from '#lib/ui/patterns/DangerZone.svelte';
 	import LoadingState from '#lib/ui/patterns/LoadingState.svelte';
 	import SaveBar from '#lib/ui/patterns/SaveBar.svelte';
+	import { saveSubject } from '#lib/ui/save/save-subject.js';
 	import Button from '#lib/ui/primitives/Button.svelte';
 	import { toast } from '#lib/ui/toast/toast.svelte.js';
 	import { SAML_ROLES } from './local-signing-model';
@@ -180,6 +181,7 @@
 	{/if}
 </section>
 <SaveBar
+	subject={saveSubject(t('nav.auth.enterprise'), t('sl.pub.title'))}
 	dirty={unsaved.dirty}
 	saving={unsaved.saving}
 	onsave={() => void publication?.save()}

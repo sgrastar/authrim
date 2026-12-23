@@ -60,7 +60,7 @@
 		docs: {
 			description: {
 				story:
-					'`attention` marks the one action that can be taken now (Next when a step is complete, Save when there is something to save). The frame pulses slowly. It stops while the button is disabled or running, holds still (marked, not moving) with reduced motion, and should be on one button per view at most.'
+					'`attention` marks the one action that can be taken now (Next when a step is complete; the save bar glows as a whole instead). The frame pulses slowly. It stops while the button is disabled or running, holds still (marked, not moving) with reduced motion, and should be on one button per view at most.'
 			}
 		}
 	}}

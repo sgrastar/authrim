@@ -101,7 +101,11 @@
 	);
 </script>
 
-<SaveScope draft={destination} onsave={() => new Promise((resolve) => setTimeout(resolve, 600))}>
+<SaveScope
+	subject="Source / Destination"
+	draft={destination}
+	onsave={() => new Promise((resolve) => setTimeout(resolve, 600))}
+>
 	<div style="display:grid;gap:16px;max-width:1100px">
 		<Card
 			title={c([

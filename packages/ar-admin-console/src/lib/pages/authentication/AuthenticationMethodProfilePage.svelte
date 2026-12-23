@@ -20,6 +20,7 @@
 	import LoadingState from '#lib/ui/patterns/LoadingState.svelte';
 	import PageHeader from '#lib/ui/patterns/PageHeader.svelte';
 	import SaveBar from '#lib/ui/patterns/SaveBar.svelte';
+	import { saveSubject } from '#lib/ui/save/save-subject.js';
 	import TitleEditor from '#lib/ui/patterns/TitleEditor.svelte';
 	import BackLink from '#lib/ui/primitives/BackLink.svelte';
 	import Button from '#lib/ui/primitives/Button.svelte';
@@ -364,7 +365,14 @@
 		</EmptyState>
 	{/if}
 	{#if editable && phase === 'ready'}
-		<SaveBar {dirty} saving={busy} invalid={nameError !== ''} onsave={save} ondiscard={discard} />
+		<SaveBar
+			subject={saveSubject(t('am.list.title'), name)}
+			{dirty}
+			saving={busy}
+			invalid={nameError !== ''}
+			onsave={save}
+			ondiscard={discard}
+		/>
 	{/if}
 </Page>
 

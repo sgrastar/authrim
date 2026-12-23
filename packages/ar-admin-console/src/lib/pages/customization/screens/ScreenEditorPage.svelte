@@ -44,6 +44,7 @@
 	import { Draft, sameValue } from '#lib/ui/save/draft.svelte.js';
 	import { SaveStopped } from '#lib/ui/save/save-scope.js';
 	import SaveScope from '#lib/ui/save/SaveScope.svelte';
+	import { saveSubject } from '#lib/ui/save/save-subject.js';
 	import Page from '#lib/ui/templates/Page.svelte';
 	import { guideSignal } from '#lib/onboarding/signals.js';
 	import { toast } from '#lib/ui/toast/toast.svelte.js';
@@ -547,7 +548,7 @@
 	};
 </script>
 
-<SaveScope {draft} onsave={save}>
+<SaveScope subject={saveSubject(t('nav.custom.screens'), value.name)} {draft} onsave={save}>
 	{#snippet children(controls)}
 		<Page>
 			<PageHeader {title}>

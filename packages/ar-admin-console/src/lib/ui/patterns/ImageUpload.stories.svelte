@@ -62,7 +62,7 @@
 <Story name="In a settings page">
 	{#snippet template()}
 		<div style="max-width:620px">
-			<SaveScope draft={branding} onsave={save}>
+			<SaveScope subject={sample('logo')} draft={branding} onsave={save}>
 				<Card title={sample('logo')}>
 					<ImageUpload
 						field="logo"

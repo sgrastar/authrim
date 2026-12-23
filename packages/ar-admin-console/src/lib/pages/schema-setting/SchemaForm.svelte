@@ -18,6 +18,7 @@
 	import type { Draft } from '#lib/ui/save/draft.svelte.js';
 	import { SaveStopped } from '#lib/ui/save/save-scope.js';
 	import SaveScope from '#lib/ui/save/SaveScope.svelte';
+	import { saveSubject } from '#lib/ui/save/save-subject.js';
 	import { problemsOf, type EditForm } from './edit-model';
 	import { TYPE_KEY } from './labels';
 	import RulesEditor from './RulesEditor.svelte';
@@ -75,7 +76,12 @@
 	}
 </script>
 
-<SaveScope {draft} onsave={save} {onstate}>
+<SaveScope
+	subject={saveSubject(t('nav.data.schema'), schema.label || schema.fieldKey)}
+	{draft}
+	onsave={save}
+	{onstate}
+>
 	<Card title={t('ss.section.identity')}>
 		<RowStack ruled>
 			<FieldRow label={t('ss.field.key')} plain align="text">

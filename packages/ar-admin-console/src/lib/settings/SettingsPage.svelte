@@ -24,6 +24,7 @@
 	import OnOff from '#lib/ui/primitives/OnOff.svelte';
 	import { copyValue, Draft } from '#lib/ui/save/draft.svelte.js';
 	import { SaveStopped } from '#lib/ui/save/save-scope.js';
+	import type { SaveSubject } from '#lib/ui/save/save-subject.js';
 	import SaveScope from '#lib/ui/save/SaveScope.svelte';
 	import Page from '#lib/ui/templates/Page.svelte';
 	import ConflictDialog, { type ConflictChoice } from './ConflictDialog.svelte';
@@ -82,6 +83,8 @@
 		guardNavigation?: boolean;
 		/** Whether there are unsaved changes, and whether a save is running (for a page around it). */
 		onstate?: (state: { dirty: boolean; saving: boolean }) => void;
+		/** What the save bar says it saves; the page's title unless given. */
+		subject?: SaveSubject | string;
 	}
 
 	let {
@@ -92,7 +95,8 @@
 		framed = true,
 		disabled = false,
 		guardNavigation = true,
-		onstate
+		onstate,
+		subject
 	}: Props = $props();
 
 	const who = $derived(access ?? adminAccess.current);
@@ -279,7 +283,7 @@
 				>{t('settings.readOnly.body')}</Callout
 			>
 		{/if}
-		<SaveScope {draft} onsave={save} {guardNavigation} {onstate}>
+		<SaveScope {draft} subject={subject ?? t(page.title)} onsave={save} {guardNavigation} {onstate}>
 			<div class="settings">
 				{#each page.sections as section (section.id)}
 					{@const view = sectionView(section, draft!.value, levels, draft!.saved)}

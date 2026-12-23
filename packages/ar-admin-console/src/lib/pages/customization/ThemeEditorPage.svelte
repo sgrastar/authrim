@@ -10,6 +10,7 @@
 	import LoadingState from '#lib/ui/patterns/LoadingState.svelte';
 	import PageHeader from '#lib/ui/patterns/PageHeader.svelte';
 	import SaveBar from '#lib/ui/patterns/SaveBar.svelte';
+	import { saveSubject } from '#lib/ui/save/save-subject.js';
 	import BackLink from '#lib/ui/primitives/BackLink.svelte';
 	import Badge from '#lib/ui/primitives/Badge.svelte';
 	import Button from '#lib/ui/primitives/Button.svelte';
@@ -153,6 +154,8 @@
 		const target = id;
 		const current = () => !gone && turn === loads && id === target;
 		phase = 'loading';
+		// Starting over from what is stored: a name error from before no longer applies.
+		nameError = undefined;
 		if (isNew) {
 			name = '';
 			nameBeforeEdit = '';
@@ -428,8 +431,10 @@
 	{#if canWrite && phase === 'ready'}
 		<!-- A new theme is not stored yet: the bar is there from the start. -->
 		<SaveBar
+			subject={saveSubject(t('nav.custom.branding'), name)}
 			dirty={dirty || isNew}
 			saving={savingNow}
+			invalid={!!nameError}
 			saveLabel={t('th.page.save')}
 			saveGuide="theme-save"
 			onsave={save}

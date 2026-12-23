@@ -26,7 +26,7 @@
 			<Toggle label={sample('enableFlow')} bind:checked={enabled} />
 		</SettingRow>
 	</Card>
-	<SaveScope draft={methods} onsave={save}>
+	<SaveScope subject={sample('loginMethods')} draft={methods} onsave={save}>
 		<Card title={sample('loginMethods')} description={sample('notUntilSaved')}>
 			<div style="display:grid;gap:12px">
 				<Checkbox

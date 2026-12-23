@@ -279,7 +279,7 @@
 				</div>
 			</Callout>
 		{/if}
-		<SaveScope {draft} onsave={save}>
+		<SaveScope subject={t('lu.page')} {draft} onsave={save}>
 			<div class="login-ui">
 				<Card title={t('lu.shown')} description={t('lu.shown.desc')}>
 					{#if editable('shown')}

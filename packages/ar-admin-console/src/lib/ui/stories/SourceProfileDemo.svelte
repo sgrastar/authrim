@@ -157,7 +157,11 @@
 	);
 </script>
 
-<SaveScope draft={profile} onsave={() => new Promise((resolve) => setTimeout(resolve, 600))}>
+<SaveScope
+	subject="Source / Destination"
+	draft={profile}
+	onsave={() => new Promise((resolve) => setTimeout(resolve, 600))}
+>
 	<div style="display:grid;gap:16px;max-width:1100px">
 		<Card
 			title={c(['受け取る属性', 'Attributes received', 'Empfangene Attribute', 'السمات المستلمة'])}

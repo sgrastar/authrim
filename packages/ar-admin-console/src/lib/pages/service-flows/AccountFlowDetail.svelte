@@ -20,6 +20,7 @@
 	import Button from '#lib/ui/primitives/Button.svelte';
 	import { copyValue, Draft } from '#lib/ui/save/draft.svelte.js';
 	import SaveScope from '#lib/ui/save/SaveScope.svelte';
+	import { saveSubject } from '#lib/ui/save/save-subject.js';
 	import {
 		aboutPart,
 		FLOWS,
@@ -234,7 +235,13 @@
 	<BackLink onclick={goBack}>{t('sf.detail.back')}</BackLink>
 {/snippet}
 
-<SaveScope {draft} onsave={save} bar={!readOnly} onstate={(state) => onDirty?.(state.dirty)}>
+<SaveScope
+	subject={saveSubject(t('nav.apps.all'), name)}
+	{draft}
+	onsave={save}
+	bar={!readOnly}
+	onstate={(state) => onDirty?.(state.dirty)}
+>
 	<PageHeader
 		title={name}
 		description={t(def.summary)}

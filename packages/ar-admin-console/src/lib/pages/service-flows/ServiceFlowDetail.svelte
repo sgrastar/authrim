@@ -19,6 +19,7 @@
 	import Button from '#lib/ui/primitives/Button.svelte';
 	import { copyValue, Draft } from '#lib/ui/save/draft.svelte.js';
 	import SaveScope from '#lib/ui/save/SaveScope.svelte';
+	import { saveSubject } from '#lib/ui/save/save-subject.js';
 	import {
 		canActivate,
 		EXTRA_PARTS,
@@ -350,7 +351,7 @@
 			serviceDirty ||
 			servicePending)}
 />
-<SaveScope {draft} onsave={save}>
+<SaveScope subject={saveSubject(t('nav.apps.all'), name)} {draft} onsave={save}>
 	<PageHeader
 		title={name}
 		description={blurb}

@@ -19,6 +19,7 @@
 	import Badge from '#lib/ui/primitives/Badge.svelte';
 	import Select from '#lib/ui/primitives/Select.svelte';
 	import SaveBar from '#lib/ui/patterns/SaveBar.svelte';
+	import { saveSubject } from '#lib/ui/save/save-subject.js';
 	import MappingSetPanel from '../mapping/MappingSetPanel.svelte';
 	import LeaveGuard from './LeaveGuard.svelte';
 	import { CHANGE_PREVIEW_FEATURES } from './change-preview.js';
@@ -526,6 +527,7 @@
 	</div>
 	{#if !readonly && !disabled && !shared.readonlyReason && !profileBusy}
 		<SaveBar
+			subject={saveSubject(t('sf.row.mappingSet'), shared.form.value.name)}
 			dirty={shared.dirty}
 			saving={shared.phase === 'saving'}
 			invalid={blocked}

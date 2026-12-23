@@ -18,6 +18,7 @@
 	import Tabs from '../patterns/Tabs.svelte';
 	import { Draft, sameValue } from '../save/draft.svelte';
 	import SaveScope from '../save/SaveScope.svelte';
+	import { saveSubject } from '#lib/ui/save/save-subject.js';
 	import PartSettingsPanel from '#lib/pages/customization/screens/PartSettingsPanel.svelte';
 	import ScreenPreview from '#lib/pages/customization/screens/ScreenPreview.svelte';
 	import {
@@ -174,7 +175,11 @@
 	const save = () => new Promise((resolve) => setTimeout(resolve, 900)).then(() => {});
 </script>
 
-<SaveScope draft={screen} onsave={save}>
+<SaveScope
+	subject={saveSubject(t('nav.custom.screens'), sample('screenName'))}
+	draft={screen}
+	onsave={save}
+>
 	<Tabs
 		label={sample('screenName')}
 		bind:value={tab}
