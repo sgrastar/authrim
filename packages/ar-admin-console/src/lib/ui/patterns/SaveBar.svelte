@@ -11,13 +11,17 @@
 	 * It floats as a compact card, centred on the column it is placed in (measured, so it
 	 * follows the left nav and narrow screens), and while shown the page keeps room at its end
 	 * so the last setting can be scrolled above it. Normally placed by SaveScope.
+	 * While there is something to save its outline glows softly in the main colour (it holds
+	 * still while saving and while a field needs fixing), and the card lets a little of the
+	 * page show through.
 	 * Its first line names what Save will save, so the admin never has to guess which of the
 	 * things on screen it belongs to.
 	 */
 	interface Props {
 		/**
 		 * What is saved (`saveSubject('Session profile', 'Default')`), shown as the bar's
-		 * heading: the feature on one line, the name of the thing edited on the next. A plain
+		 * heading: the feature, then the name of the thing edited — on one line where they fit,
+		 * the name on a line of its own where they do not. A plain
 		 * string is a feature with nothing to name.
 		 */
 		subject: SaveSubject | string;
@@ -116,7 +120,7 @@
 		style:left="{place.left}px"
 		style:width="{place.width}px"
 	>
-		<div class="save-bar__card">
+		<div class="save-bar__card" class:is-glowing={shown && !invalid && !saving}>
 			<!-- Cut short after two lines: the whole of it stays readable on hover. -->
 			<div class="save-bar__subject">
 				{#if name}<p class="save-bar__feature">{feature}</p>{/if}
@@ -130,13 +134,7 @@
 					<Button variant="ghost" disabled={saving} onclick={ondiscard}
 						>{t('common.discard')}</Button
 					>
-					<Button
-						variant="primary"
-						attention={!invalid}
-						loading={saving}
-						data-guide={saveGuide}
-						onclick={onsave}
-					>
+					<Button variant="primary" loading={saving} data-guide={saveGuide} onclick={onsave}>
 						{saving ? t('common.saving') : (saveLabel ?? t('common.save'))}
 					</Button>
 				</div>
@@ -185,11 +183,22 @@
 		padding: 10px 12px 10px 20px;
 		border: 1px solid var(--border-strong);
 		border-radius: var(--radius-panel);
-		background: var(--surface-bg);
-		-webkit-backdrop-filter: var(--surface-backdrop);
-		backdrop-filter: var(--surface-backdrop);
+		/* Slightly see-through (the page shows faintly behind it), softened so text stays clear. */
+		--bar-bg: color-mix(in srgb, var(--bg-card) 90%, transparent);
+
+		background: var(--bar-bg);
+		-webkit-backdrop-filter: blur(6px);
+		backdrop-filter: blur(6px);
 		box-shadow: var(--shadow-lg), var(--surface-highlight);
 		pointer-events: auto;
+	}
+
+	/* A theme whose surfaces are glass already keeps its own. */
+	:global([data-admin-theme='frosted']) .save-bar__card {
+		--bar-bg: var(--surface-bg);
+
+		-webkit-backdrop-filter: var(--surface-backdrop);
+		backdrop-filter: var(--surface-backdrop);
 	}
 
 	/* Rises with a slight overshoot-free ease-out; sinks faster with an ease-in. */
@@ -202,17 +211,21 @@
 			opacity 160ms ease-out;
 	}
 
-	/* What is being saved, above the message: the feature, then the name. */
+	/* What is being saved, above the message: the feature and the name side by side; where
+	   they do not fit on one line, the name moves to a line of its own. */
 	.save-bar__subject {
-		display: grid;
-		gap: 1px;
-		color: var(--text-secondary);
+		display: flex;
+		flex-wrap: wrap;
+		align-items: baseline;
+		gap: 1px 6px;
 		font-size: var(--fs-small);
 	}
 
 	.save-bar__feature {
+		max-width: 100%;
 		margin: 0;
 		overflow: hidden;
+		color: var(--text-secondary);
 		text-overflow: ellipsis;
 		white-space: nowrap;
 	}
@@ -220,9 +233,9 @@
 	/* Up to two lines, cut short after that. */
 	.save-bar__saved {
 		display: -webkit-box;
+		min-width: 0;
 		margin: 0;
 		overflow: hidden;
-		color: var(--text-primary);
 		font-weight: var(--fw-semibold);
 		overflow-wrap: anywhere;
 		-webkit-box-orient: vertical;
@@ -246,7 +259,31 @@
 	/* Same colour as the changes it saves. */
 	:global(:root[data-change-highlight='on']) .is-shown .save-bar__card {
 		border-color: var(--changed-edge);
-		background: linear-gradient(var(--changed-bg), var(--changed-bg)), var(--surface-bg);
+		background: linear-gradient(var(--changed-bg), var(--changed-bg)), var(--bar-bg);
+	}
+
+	/* The outline stays a hairline; only the halo around it breathes in the main colour. */
+	.save-bar__card.is-glowing {
+		border-color: color-mix(in srgb, var(--primary) 55%, var(--border-strong));
+		animation: save-bar-glow 2.2s ease-in-out infinite;
+	}
+
+	@keyframes save-bar-glow {
+		0%,
+		100% {
+			box-shadow:
+				var(--shadow-lg),
+				var(--surface-highlight),
+				0 0 8px 0 color-mix(in srgb, var(--primary) 14%, transparent);
+		}
+
+		50% {
+			box-shadow:
+				var(--shadow-lg),
+				var(--surface-highlight),
+				0 0 0 1px color-mix(in srgb, var(--primary) 28%, transparent),
+				0 0 24px 3px color-mix(in srgb, var(--primary) 40%, transparent);
+		}
 	}
 
 	.save-bar__actions {
@@ -266,6 +303,16 @@
 
 		.save-bar.is-shown {
 			transition: opacity 120ms;
+		}
+
+		/* No movement: the halo just stays. */
+		.save-bar__card.is-glowing {
+			animation: none;
+			box-shadow:
+				var(--shadow-lg),
+				var(--surface-highlight),
+				0 0 0 1px color-mix(in srgb, var(--primary) 24%, transparent),
+				0 0 16px 2px color-mix(in srgb, var(--primary) 28%, transparent);
 		}
 	}
 

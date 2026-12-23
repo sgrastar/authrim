@@ -23,8 +23,8 @@
 		/** Stretch to the container width (auth pages, narrow layouts). */
 		block?: boolean;
 		/**
-		 * The one action to take now (Next when the step is complete, Save when there is something
-		 * to save): the frame pulses slowly. At most one on screen; it stops while the button is
+		 * The one action to take now (Next when the step is complete): the frame pulses slowly.
+		 * The save bar marks itself instead: its own outline glows. At most one on screen; it stops while the button is
 		 * disabled or running, and holds still for people who ask for less motion.
 		 */
 		attention?: boolean;

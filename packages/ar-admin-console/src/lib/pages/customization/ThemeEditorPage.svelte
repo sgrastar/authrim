@@ -154,6 +154,8 @@
 		const target = id;
 		const current = () => !gone && turn === loads && id === target;
 		phase = 'loading';
+		// Starting over from what is stored: a name error from before no longer applies.
+		nameError = undefined;
 		if (isNew) {
 			name = '';
 			nameBeforeEdit = '';
@@ -432,6 +434,7 @@
 			subject={saveSubject(t('nav.custom.branding'), name)}
 			dirty={dirty || isNew}
 			saving={savingNow}
+			invalid={!!nameError}
 			saveLabel={t('th.page.save')}
 			saveGuide="theme-save"
 			onsave={save}

@@ -20,7 +20,7 @@
 			docs: {
 				description: {
 					component:
-						'Rises from the bottom of the viewport as soon as there are unsaved changes and sinks back once they are saved or discarded; it sticks to the bottom while the page scrolls, so long forms can always be saved or discarded. Its heading names what is saved (`saveSubject`): the feature on one line and, where the thing edited has a name, that name on the next. Pages do not place it themselves — SaveScope does (see Patterns / Save scope).'
+						'Rises from the bottom of the viewport as soon as there are unsaved changes, its outline glowing softly while there is something to save, and sinks back once they are saved or discarded; it sticks to the bottom while the page scrolls, so long forms can always be saved or discarded. Its heading names what is saved (`saveSubject`): the feature and, where the thing edited has a name, that name — on one line where they fit, the name on its own line (two at most) where they do not. Pages do not place it themselves — SaveScope does (see Patterns / Save scope).'
 				}
 			}
 		}
@@ -30,9 +30,10 @@
 <Story
 	name="Unsaved changes"
 	play={async ({ canvasElement }) => {
-		// Save is the action to take, and its frame is marked (a slow pulse; Button's own story).
+		// There is something to save: the card's outline glows; Save itself holds still.
 		const save = within(canvasElement).getByRole('button', { name: t('common.save') });
-		await expect(save).toHaveClass('btn--attention');
+		await expect(save).not.toHaveClass('btn--attention');
+		await expect(canvasElement.querySelector('.save-bar__card')).toHaveClass('is-glowing');
 		// The bar says what Save saves: the feature, and under it the name of the thing edited.
 		await expect(within(canvasElement).getByText('Session profile')).toBeVisible();
 		await expect(
@@ -76,7 +77,8 @@
 	play={async ({ canvasElement }) => {
 		// Running: nothing to press, so nothing to draw the eye to.
 		const save = within(canvasElement).getByRole('button', { name: t('common.saving') });
-		await expect(save).not.toHaveClass('btn--attention');
+		await expect(save).toBeVisible();
+		await expect(canvasElement.querySelector('.save-bar__card')).not.toHaveClass('is-glowing');
 	}}
 />
 
@@ -84,8 +86,9 @@
 	name="A field cannot be saved"
 	args={{ invalid: true }}
 	play={async ({ canvasElement }) => {
-		// The bar is asking for a fix first: Save does not pulse.
+		// The bar is asking for a fix first: it does not glow.
 		const save = within(canvasElement).getByRole('button', { name: t('common.save') });
-		await expect(save).not.toHaveClass('btn--attention');
+		await expect(save).toBeVisible();
+		await expect(canvasElement.querySelector('.save-bar__card')).not.toHaveClass('is-glowing');
 	}}
 />

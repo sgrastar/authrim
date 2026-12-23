@@ -48,6 +48,8 @@
 		await userEvent.click(canvas.getByRole('button', { name: t('th.page.save') }));
 		const shown = await canvas.findByText(t('th.page.nameRequired'));
 		await waitFor(() => expect(shown).toBeVisible());
+		// The bar asks for the fix too, and holds still until it is made.
+		await expect(canvasElement.querySelector('.save-bar__card')).not.toHaveClass('is-glowing');
 		await userEvent.type(name, 'Autumn');
 		await userEvent.click(canvas.getByRole('button', { name: t('th.page.save') }));
 		await waitFor(() => expect(oncreated).toHaveBeenCalledWith('thm_1'));
