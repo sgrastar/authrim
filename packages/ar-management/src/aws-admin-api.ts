@@ -323,9 +323,32 @@ const M5_USERS: AwsAdminApiProfile = {
   ],
 };
 
+const FLOWS = '/api/admin/flows';
+const SCREENS = '/api/admin/screens';
+const CONSENT_STATEMENTS = '/api/admin/consent-statements';
+
+/** Static segments registered directly under `/api/admin/flows/`. */
+const FLOWS_STATIC = ['node-types', 'import'] as const;
+
+/**
+ * A flow id: the parameter characters and the colon its built-in forms carry
+ * (`flow-passkey-login:<tenant>`, `rp-service:<tenant>:<client>`), as itself or as the `%3A` a
+ * client's `encodeURIComponent` sends. A colon is not a path delimiter, so both spellings name the
+ * same single segment the app routes; every other encoded character stays refused.
+ */
+const FLOW_ID = `${PARAM}(?:(?::|%3A)${PARAM})*`;
+
+/** `/api/admin/flows/:id` with an optional static suffix, never one of the static segments. */
+function flowShape(method: string, suffix = ''): { method: string; path: RegExp } {
+  const statics = `(?!(?:${FLOWS_STATIC.join('|')})${suffix === '' ? '$' : '/'})`;
+  return { method, path: new RegExp(`^${FLOWS}/${statics}${FLOW_ID}${suffix}$`, 'u') };
+}
+/** Static segments registered directly under `/api/admin/consent-statements/`. */
+const CONSENT_STATEMENTS_STATIC = ['usage', 'reference-audit'] as const;
+
 /**
  * M6 (tenants): M5 plus multi-tenant creation, detail, provisioning inspection/retry, and
- * service-flow preset choices for a new tenant:
+ * service-flow preset choices for a new tenant, and the console's service flow and screen pages:
  *
  * - `POST /api/admin/tenants`: create and provision a tenant (immediately served on
  *   `https://<tenant>.<IssuerHost>` once active).
@@ -334,18 +357,70 @@ const M5_USERS: AwsAdminApiProfile = {
  *   inspect or retry a tenant's provisioning operation.
  * - `GET /api/admin/tenant-flow-presets`: published service-flow choices when copying from an
  *   existing tenant during creation.
+ * - Service flows: a tenant's flow assignments (read, set), one flow (create, read, update,
+ *   publish, protect) and a client's own service flow (read, save). Each write changes the Core
+ *   database and is then recorded in the admin audit log.
+ * - Screens: list, create, read, update and delete. The list, and the read of a built-in screen
+ *   still in its older form, also create or bring up to date the tenant's built-in screens.
+ * - What those two pages choose from, read only: authentication method and session profiles,
+ *   consent statements (with their usage, versions and localizations), custom claims, and the
+ *   tenant's `rate-limit` and `login-ui` settings (these two categories by name, no other).
+ *
+ * Not here, each for a named reason: a screen's response records (their PII stores are found
+ * through the tenant's runtime registry snapshot, which only a tenant created through this API
+ * has: the platform tenant's read would fail); the flow list, delete, copy, validate, compile,
+ * versions, export, import and node types, removing an assignment, and a client's usage (neither
+ * page calls them); saving tenant settings, and every write of a profile, a consent statement or a
+ * custom claim (none has been checked on AWS). A flow id may carry
+ * colons (FLOW_ID); every other parameter refuses any encoded character.
  */
 const M6_TENANTS: AwsAdminApiProfile = {
   exact: new Set([
     ...M5_USERS.exact,
     'POST /api/admin/tenants',
     'GET /api/admin/tenant-flow-presets',
+    // Service flows
+    'GET /api/admin/flow-assignments',
+    'PUT /api/admin/flow-assignments',
+    `POST ${FLOWS}`,
+    // Screens
+    `GET ${SCREENS}`,
+    `POST ${SCREENS}`,
+    // What the two pages choose from
+    'GET /api/admin/authentication-method-profiles',
+    'GET /api/admin/session-profiles',
+    `GET ${CONSENT_STATEMENTS}`,
+    `GET ${CONSENT_STATEMENTS}/usage`,
+    'GET /api/admin/custom-claims',
   ]),
   patterns: [
     ...M5_USERS.patterns,
     shape('GET', '/api/admin/tenants/:id'),
     shape('GET', '/api/admin/tenants/:id/provisioning'),
     shape('POST', '/api/admin/tenants/:id/provisioning/retry'),
+    // Service flows (`node-types` and `import` are registered beside `:id`)
+    flowShape('GET'),
+    flowShape('PATCH'),
+    flowShape('POST', '/publish'),
+    flowShape('PATCH', '/protection'),
+    shape('GET', '/api/admin/clients/:id/service-flow', ['bulk']),
+    shape('PUT', '/api/admin/clients/:id/service-flow', ['bulk']),
+    // Screens
+    shape('GET', `${SCREENS}/:id`),
+    shape('PUT', `${SCREENS}/:id`),
+    shape('DELETE', `${SCREENS}/:id`),
+    // What the two pages choose from
+    shape('GET', '/api/admin/authentication-method-profiles/:id'),
+    shape('GET', '/api/admin/session-profiles/:id'),
+    shapeExcept('GET', CONSENT_STATEMENTS, CONSENT_STATEMENTS_STATIC),
+    shape('GET', `${CONSENT_STATEMENTS}/:id/versions`, CONSENT_STATEMENTS_STATIC),
+    shape(
+      'GET',
+      `${CONSENT_STATEMENTS}/:id/versions/:version/localizations`,
+      CONSENT_STATEMENTS_STATIC
+    ),
+    shape('GET', '/api/admin/tenants/:id/settings/rate-limit'),
+    shape('GET', '/api/admin/tenants/:id/settings/login-ui'),
   ],
 };
 

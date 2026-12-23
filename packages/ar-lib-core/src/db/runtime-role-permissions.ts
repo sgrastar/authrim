@@ -2000,8 +2000,11 @@ export const CORE_RUNTIME_PERMISSION_MANIFEST = {
       ],
     },
     {
+      // The admin screen handlers (admin-screens.ts): the built-in screens a new tenant, the list
+      // and the detail seed (ensureDefaultScreensIn), and an administrator's own screens. DELETE:
+      // deleting one of the latter (adminScreenDeleteHandler).
       table: 'screens',
-      tablePrivileges: ['INSERT'],
+      tablePrivileges: ['INSERT', 'DELETE'],
       updatableColumns: [
         'display_name',
         'description',
@@ -2016,9 +2019,25 @@ export const CORE_RUNTIME_PERMISSION_MANIFEST = {
       ],
     },
     {
+      // The admin flow handlers (admin-flows.ts). The names, `template_id`, `kind` and the draft
+      // documents: the draft update (adminFlowUpdateHandler). The draft documents again, and
+      // `deleted_at` (cleared, a client's flow is used again): saving a client's service flow
+      // (adminRpServiceFlowPutHandler). `published_version_id`: publishing. `is_builtin`: the
+      // protection switch (adminFlowProtectionHandler).
       table: 'flows',
       tablePrivileges: ['INSERT'],
       updatableColumns: [
+        'slug',
+        'name',
+        'display_name',
+        'description',
+        'template_id',
+        'kind',
+        'graph_definition',
+        'compiled_plan',
+        'draft_editor_json',
+        'draft_runtime_base_json',
+        'deleted_at',
         'status',
         'is_active',
         'is_builtin',
@@ -2032,8 +2051,11 @@ export const CORE_RUNTIME_PERMISSION_MANIFEST = {
       tablePrivileges: ['INSERT'],
     },
     {
+      // DELETE: an assignment is replaced as a DELETE and an INSERT in one batch, for a tenant or a
+      // client (adminFlowAssignmentUpsertHandler) and for a client's own service flow
+      // (adminRpServiceFlowPutHandler).
       table: 'flow_assignments',
-      tablePrivileges: ['INSERT'],
+      tablePrivileges: ['INSERT', 'DELETE'],
       updatableColumns: ['flow_id', 'enabled', 'updated_at'],
     },
     {

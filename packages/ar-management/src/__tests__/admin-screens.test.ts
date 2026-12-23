@@ -8,7 +8,21 @@ const mocks = vi.hoisted(() => {
   };
   /** The tenant's `login-ui` settings as KV holds them (account pages), or null. */
   const settings = { loginUi: null as string | null };
-  return { db, settings };
+  /** When set, recording a screen change fails with this error. */
+  const audit = { failure: null as Error | null };
+  return { db, settings, audit };
+});
+
+vi.mock('../admin-operation-audit', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../admin-operation-audit')>();
+  return {
+    ...actual,
+    // These contexts carry no signed-in administrator, so nothing real can be recorded.
+    recordAdminOperationAudit: vi.fn<typeof actual.recordAdminOperationAudit>(async () => {
+      if (mocks.audit.failure) throw mocks.audit.failure;
+      return null;
+    }),
+  };
 });
 
 vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
@@ -131,6 +145,7 @@ async function readJson(response: Response): Promise<Record<string, unknown>> {
 beforeEach(() => {
   rows.length = 0;
   mocks.settings.loginUi = null;
+  mocks.audit.failure = null;
   mocks.db.query.mockReset();
   mocks.db.queryOne.mockReset();
   mocks.db.execute.mockReset();
@@ -338,6 +353,23 @@ describe('admin screens', () => {
       expect(String((await readJson(response)).error_description)).toContain(reason);
       expect(rows.some((row) => row.screen_key === 'terms')).toBe(false);
     });
+  });
+
+  it('answers an error when a saved screen cannot be recorded in the audit log', async () => {
+    const screen = {
+      screen_key: 'staff_details',
+      display_name: 'Staff details',
+      screen_kind: 'custom',
+      fields: [{ field: 'staff_note', label: 'Staff note', type: 'text' }],
+    };
+    expect((await adminScreenCreateHandler(createMutationContext(screen))).status).toBe(201);
+
+    mocks.audit.failure = new Error('admin_audit_write_failed');
+    const response = await adminScreenCreateHandler(
+      createMutationContext({ ...screen, screen_key: 'staff_details_two' })
+    );
+    expect(response.status).toBe(500);
+    expect(await readJson(response)).toMatchObject({ error: 'server_error' });
   });
 
   it('rejects unsupported blocks in Account screens', async () => {

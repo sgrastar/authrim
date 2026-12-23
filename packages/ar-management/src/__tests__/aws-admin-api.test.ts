@@ -666,6 +666,131 @@ describe('AWS Admin API M6 tenant creation and provisioning surface', () => {
   });
 });
 
+describe('AWS Admin API M6 service flow and screen surface', () => {
+  const PAGES: ReadonlyArray<[string, string]> = [
+    // Service flows
+    ['GET', '/api/admin/flow-assignments'],
+    ['PUT', '/api/admin/flow-assignments'],
+    ['POST', '/api/admin/flows'],
+    ['GET', '/api/admin/flows/flow-1'],
+    ['PATCH', '/api/admin/flows/flow-1'],
+    // A built-in flow id carries colons, sent as they are or as `%3A`
+    ['GET', '/api/admin/flows/flow-passkey-login%3Atenant-1'],
+    ['GET', '/api/admin/flows/flow-passkey-login:tenant-1'],
+    ['PATCH', '/api/admin/flows/rp-service%3Atenant-1%3Aclient-1/protection'],
+    ['POST', '/api/admin/flows/rp-service:tenant-1:client-1:registration/publish'],
+    ['POST', '/api/admin/flows/flow-1/publish'],
+    ['PATCH', '/api/admin/flows/flow-1/protection'],
+    ['GET', '/api/admin/clients/client-1/service-flow'],
+    ['PUT', '/api/admin/clients/client-1/service-flow'],
+    // Screens
+    ['GET', '/api/admin/screens'],
+    ['POST', '/api/admin/screens'],
+    ['GET', '/api/admin/screens/screen-1'],
+    ['PUT', '/api/admin/screens/screen-1'],
+    ['DELETE', '/api/admin/screens/screen-1'],
+    // What the two pages choose from
+    ['GET', '/api/admin/authentication-method-profiles'],
+    ['GET', '/api/admin/authentication-method-profiles/default'],
+    ['GET', '/api/admin/session-profiles'],
+    ['GET', '/api/admin/session-profiles/default'],
+    ['GET', '/api/admin/consent-statements'],
+    ['GET', '/api/admin/consent-statements/usage'],
+    ['GET', '/api/admin/consent-statements/statement-1'],
+    ['GET', '/api/admin/consent-statements/statement-1/versions'],
+    ['GET', '/api/admin/consent-statements/statement-1/versions/version-1/localizations'],
+    ['GET', '/api/admin/custom-claims'],
+    ['GET', '/api/admin/tenants/tenant-1/settings/rate-limit'],
+    ['GET', '/api/admin/tenants/tenant-1/settings/login-ui'],
+  ];
+
+  it.each(PAGES)('reaches %s %s under m6_tenants only', (method, path) => {
+    expect(isAwsAdminApiRoute(method, path, 'm6_tenants')).toBe(true);
+    for (const profile of [
+      'm0',
+      'm1_settings',
+      'm2_admin',
+      'm3_directory',
+      'm4_clients',
+      'm5_users',
+    ] as const)
+      expect(isAwsAdminApiRoute(method, path, profile)).toBe(false);
+  });
+
+  it.each(PAGES)('refuses %s %s with a trailing slash', (method, path) => {
+    expect(isAwsAdminApiRoute(method, `${path}/`, 'm6_tenants')).toBe(false);
+  });
+
+  it.each([
+    // Flow routes neither page calls, and the static segments beside a flow id
+    ['GET', '/api/admin/flows'],
+    ['GET', '/api/admin/flows/node-types'],
+    ['PATCH', '/api/admin/flows/node-types'],
+    ['POST', '/api/admin/flows/import'],
+    ['GET', '/api/admin/flows/import'],
+    ['PATCH', '/api/admin/flows/import'],
+    ['POST', '/api/admin/flows/import/publish'],
+    ['PATCH', '/api/admin/flows/node-types/protection'],
+    ['PUT', '/api/admin/flows/flow-1'],
+    ['DELETE', '/api/admin/flows/flow-1'],
+    ['POST', '/api/admin/flows/flow-1/copy'],
+    ['POST', '/api/admin/flows/flow-1/validate'],
+    ['POST', '/api/admin/flows/flow-1/compile'],
+    ['GET', '/api/admin/flows/flow-1/versions'],
+    ['GET', '/api/admin/flows/flow-1/export'],
+    ['DELETE', '/api/admin/flow-assignments'],
+    ['POST', '/api/admin/flow-assignments'],
+    ['GET', '/api/admin/clients/bulk/service-flow'],
+    ['PUT', '/api/admin/clients/bulk/service-flow'],
+    ['DELETE', '/api/admin/clients/client-1/service-flow'],
+    ['GET', '/api/admin/clients/client-1/usage'],
+    // Encoded and unencoded characters outside the parameter set
+    ['GET', '/api/admin/flows/flow%2D1'],
+    ['GET', '/api/admin/flows/flow-passkey-login%3atenant-1'],
+    ['GET', '/api/admin/flows/flow-passkey-login%3Atenant-1%2Fpublish'],
+    ['GET', '/api/admin/flows/import%3Atenant-1/../x'],
+    ['GET', '/api/admin/flows/:tenant-1'],
+    ['GET', '/api/admin/flows/flow-1:'],
+    ['GET', '/api/admin/flows/flow-1%3A%3Atenant-1'],
+    ['GET', '/api/admin/clients/client%3A1/service-flow'],
+    ['GET', '/api/admin/flows/node%2Dtypes'],
+    ['PUT', '/api/admin/clients/client%2D1/service-flow'],
+    ['DELETE', '/api/admin/screens/screen%2D1'],
+    ['GET', '/api/admin/consent-statements/us%61ge'],
+    // Screens
+    ['PATCH', '/api/admin/screens/screen-1'],
+    ['GET', '/api/admin/screens/screen-1/responses'],
+    // Writes and further reads of what the pages choose from
+    ['POST', '/api/admin/authentication-method-profiles'],
+    ['PUT', '/api/admin/authentication-method-profiles/default'],
+    ['DELETE', '/api/admin/authentication-method-profiles/profile-1'],
+    ['POST', '/api/admin/session-profiles'],
+    ['PUT', '/api/admin/session-profiles/default'],
+    ['DELETE', '/api/admin/session-profiles/profile-1'],
+    ['GET', '/api/admin/platform/session-profiles'],
+    ['POST', '/api/admin/consent-statements'],
+    ['PUT', '/api/admin/consent-statements/statement-1'],
+    ['DELETE', '/api/admin/consent-statements/statement-1'],
+    ['GET', '/api/admin/consent-statements/reference-audit'],
+    ['GET', '/api/admin/consent-statements/usage/versions'],
+    ['GET', '/api/admin/consent-statements/reference-audit/versions'],
+    ['GET', '/api/admin/consent-statements/usage/versions/version-1/localizations'],
+    ['POST', '/api/admin/consent-statements/statement-1/versions'],
+    ['GET', '/api/admin/consent-statements/statement-1/versions/version-1'],
+    ['PUT', '/api/admin/consent-statements/statement-1/versions/version-1/localizations/en'],
+    ['POST', '/api/admin/custom-claims'],
+    ['GET', '/api/admin/custom-claims/claim-1'],
+    ['GET', '/api/admin/custom-claims/presets'],
+    ['GET', '/api/admin/tenants/tenant-1/settings/oauth'],
+    ['GET', '/api/admin/tenants/tenant-1/settings/login-ui-lite'],
+    ['GET', '/api/admin/tenants/tenant-1/settings'],
+    ['PATCH', '/api/admin/tenants/tenant-1/settings/login-ui'],
+    ['PATCH', '/api/admin/tenants/tenant-1/settings/rate-limit'],
+  ])('refuses %s %s under m6_tenants', (method, path) => {
+    expect(isAwsAdminApiRoute(method, path, 'm6_tenants')).toBe(false);
+  });
+});
+
 describe('AWS Admin API served-route list', () => {
   const profiles = Object.keys(
     implementation.AWS_ADMIN_API_PROFILES
@@ -731,6 +856,8 @@ describe('AWS Admin API served-route list', () => {
       const path = route.path
         .replace(/^\^|\$$/gu, '')
         .replace(/\(\?![^()]*(?:\([^()]*\))?[^()]*\)/gu, '')
+        // A flow id's optional colon-separated parts
+        .replaceAll('(?:(?::|%3A)[A-Za-z0-9._~-]+)*', '')
         .replaceAll('[A-Za-z0-9._~-]+', 'id-1')
         .replaceAll('\\/', '/');
       expect(path).toMatch(new RegExp(route.path, 'u'));
