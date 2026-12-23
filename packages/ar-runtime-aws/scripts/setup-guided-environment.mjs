@@ -33,6 +33,7 @@
  */
 import { randomBytes, randomUUID } from 'node:crypto';
 import { AwsSetupError, createAwsSetupCli, readAwsProfileRegion } from './setup-aws-cli.mjs';
+import { capacityFor, DEFAULT_DATABASE_CLASS } from './setup-capacity.mjs';
 import { createSetupConfiguration } from './setup-config.mjs';
 import {
   NEW_ENVIRONMENT_MODE,
@@ -146,8 +147,16 @@ export async function deriveGuidedTarget({ bootstrapProfile, region }, dependenc
  * optionally gives a host other than the console host its ARNs (`{ regional?, global? }`;
  * `regional` only where the host needs one). `tenantId`, when given, must be `default`: a new
  * environment serves exactly that tenant.
+ *
+ * `databaseClass` (`postgresql` only) sizes the environment (setup-capacity.mjs) and defaults to
+ * DEFAULT_DATABASE_CLASS. `saved` is the environment's earlier answers, if any: saved answers
+ * without a class belong to an environment that runs on the template defaults, and a re-run
+ * without one keeps it that way instead of changing its class or concurrency.
+ *
+ * `alarmTopicArn` is an existing SNS topic in the target account and Region for the workload's
+ * alarms; absent, the alarms have no action.
  */
-export function normalizeGuidedAnswers(answers) {
+export function normalizeGuidedAnswers(answers, saved) {
   const allowed = [
     'name',
     'region',
@@ -162,6 +171,8 @@ export function normalizeGuidedAnswers(answers) {
     'webAdapterLayerVersion',
     'database',
     'aurora',
+    'databaseClass',
+    'alarmTopicArn',
     'caBundlePath',
     'email',
   ];
@@ -195,6 +206,12 @@ export function normalizeGuidedAnswers(answers) {
     (answers.database !== undefined &&
       !['postgresql', 'aurora-postgresql'].includes(answers.database)) ||
     (answers.aurora !== undefined && answers.database !== 'aurora-postgresql') ||
+    (answers.databaseClass !== undefined && answers.database === 'aurora-postgresql') ||
+    (answers.alarmTopicArn !== undefined &&
+      (typeof answers.alarmTopicArn !== 'string' ||
+        !new RegExp(`^arn:aws:sns:${answers.region}:\\d{12}:[A-Za-z0-9_-]{1,256}$`, 'u').test(
+          answers.alarmTopicArn
+        ))) ||
     typeof answers.caBundlePath !== 'string' ||
     !answers.caBundlePath.startsWith('/') ||
     (answers.issuerOrigin !== undefined && typeof answers.issuerOrigin !== 'string') ||
@@ -232,11 +249,20 @@ export function normalizeGuidedAnswers(answers) {
       fail('answers_invalid');
     }
   }
+  const database = answers.database ?? 'postgresql';
+  const legacy = saved !== undefined && saved.databaseClass === undefined;
+  const databaseClass =
+    database === 'postgresql'
+      ? (answers.databaseClass ?? (legacy ? undefined : DEFAULT_DATABASE_CLASS))
+      : undefined;
+  // Refuses an unsupported class by its own code.
+  if (databaseClass !== undefined) capacityFor(databaseClass);
   return {
     ...answers,
     issuerOrigin,
     loginUiOrigin,
-    database: answers.database ?? 'postgresql',
+    database,
+    ...(databaseClass !== undefined ? { databaseClass } : {}),
     ...(normalizedEmail !== undefined ? { email: normalizedEmail } : {}),
   };
 }
@@ -315,6 +341,19 @@ export function guidedConfiguration(
     outputPath
   );
   if (config.signingKeyStore === undefined) throw new AwsSetupError('aws_kms_endpoint_required');
+  if (
+    answers.alarmTopicArn !== undefined &&
+    answers.alarmTopicArn.split(':')[4] !== derived.accountId
+  )
+    fail('answers_invalid');
+  // Written out in full, so that the plan shows what was chosen.
+  const capacity =
+    answers.databaseClass === undefined ? undefined : capacityFor(answers.databaseClass);
+  const sized = (stack, parameters) =>
+    Object.keys(parameters).length === 0
+      ? stack
+      : { ...stack, parameters: { ...stack.parameters, ...parameters } };
+  const uiParameters = capacity ? { ReservedConcurrency: String(capacity.uiConcurrency) } : {};
   return normalizeExecutionConfig({
     ...config,
     identities: {
@@ -326,11 +365,31 @@ export function guidedConfiguration(
     },
     stacks: {
       ...config.stacks,
-      [CONSOLE_STACK]: { name: `${answers.name}-console`, disposition: 'create' },
+      foundation: sized(
+        config.stacks.foundation,
+        capacity ? { DatabaseInstanceClass: capacity.databaseClass } : {}
+      ),
+      workload: sized(config.stacks.workload, {
+        ...(capacity
+          ? {
+              ReservedConcurrency: String(capacity.servingConcurrency),
+              ApiRateLimit: String(capacity.apiRateLimit),
+              ApiBurstLimit: String(capacity.apiBurstLimit),
+            }
+          : {}),
+        ...(answers.alarmTopicArn ? { AlarmTopicArn: answers.alarmTopicArn } : {}),
+      }),
+      [CONSOLE_STACK]: sized(
+        { name: `${answers.name}-console`, disposition: 'create' },
+        uiParameters
+      ),
       [CONSOLE_ROLES_STACK]: { name: `${answers.name}-console-roles`, disposition: 'create' },
       [EDGE_STACK]: { name: `${answers.name}-edge`, disposition: 'create' },
       [TENANT_EDGE_STACK]: { name: `${answers.name}-tenant-edge`, disposition: 'create' },
-      [LOGIN_UI_STACK]: { name: `${answers.name}-login`, disposition: 'create' },
+      [LOGIN_UI_STACK]: sized(
+        { name: `${answers.name}-login`, disposition: 'create' },
+        uiParameters
+      ),
       [LOGIN_UI_ROLES_STACK]: { name: `${answers.name}-login-roles`, disposition: 'create' },
     },
     freshEnvironment: {

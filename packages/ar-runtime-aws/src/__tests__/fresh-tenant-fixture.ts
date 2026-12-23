@@ -189,7 +189,7 @@ export function passkeyOnlyOidcLoginFlowSnapshots(): { runtime: string; editor: 
             source_node_id: 'authentication',
             component: 'authentication_method_selector',
             render: true,
-            config: { output_handles: ['passkey'] },
+            config: { output_handles: ['passkey'], screen_ref: 'login' },
           },
           {
             id: 'oidc-authorization-complete:step',

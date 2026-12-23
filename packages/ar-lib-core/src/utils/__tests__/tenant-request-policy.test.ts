@@ -23,6 +23,7 @@ describe('tenant request path classification', () => {
     '/api/admin/setup-token/passkey/options',
     '/api/admin/setup-token/passkey/complete',
     '/api/admin/me/session',
+    '/api/admin/me/api-surface',
     '/api/admin/sessions/me',
     '/api/admin/logout',
     '/api/admin/me/passkeys',

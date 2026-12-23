@@ -129,11 +129,14 @@ describe('noteUnavailableAnswer', () => {
 
 describe('adminFetch', () => {
 	it('shows the notice for a 429 and still hands the answer to the caller', async () => {
+		// A refused read is tried again; `Retry-After: 0` keeps those tries from waiting.
 		vi.stubGlobal(
 			'fetch',
-			vi.fn().mockResolvedValueOnce(json(429, { error: 'rate_limit_exceeded' }))
+			vi.fn(async () => json(429, { error: 'rate_limit_exceeded' }, { 'Retry-After': '0' }))
 		);
-		const response = await adminFetch('/api/admin/identity-mapping/sets');
+		const pending = adminFetch('/api/admin/identity-mapping/sets');
+		await vi.advanceTimersByTimeAsync(10);
+		const response = await pending;
 		expect(response.status).toBe(429);
 		expect(await response.json()).toEqual({ error: 'rate_limit_exceeded' });
 		expect(toast.items.map((item) => item.tone)).toEqual(['warning']);

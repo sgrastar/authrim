@@ -640,3 +640,105 @@ test('secrets: created once over stdin, adopted after a lost response, refused w
   });
   assert.ok(!fresh.calls.some((call) => call.action === 'get-secret-value'));
 });
+
+const configurationFor = (extra) =>
+  guidedConfiguration(
+    normalizeGuidedAnswers({ ...answers, ...extra }),
+    derived,
+    secret,
+    certificates,
+    '/tmp/x/config.json',
+    consoleInputs,
+    oidcInputs,
+    loginUiInputs
+  );
+
+test('answers: the database class defaults to small, and only for RDS PostgreSQL', () => {
+  assert.equal(normalizeGuidedAnswers(answers).databaseClass, 'db.t4g.small');
+  for (const databaseClass of ['db.t4g.micro', 'db.t4g.small', 'db.t4g.medium', 'db.t4g.large'])
+    assert.equal(
+      normalizeGuidedAnswers({ ...answers, databaseClass }).databaseClass,
+      databaseClass
+    );
+  assert.throws(() => normalizeGuidedAnswers({ ...answers, databaseClass: 'db.r6g.large' }), {
+    code: 'aws_setup_database_class_unsupported',
+  });
+  assert.throws(
+    () =>
+      normalizeGuidedAnswers({
+        ...answers,
+        database: 'aurora-postgresql',
+        databaseClass: 'db.t4g.small',
+      }),
+    { code: 'aws_setup_guided_answers_invalid' }
+  );
+  assert.equal(
+    Object.hasOwn(
+      normalizeGuidedAnswers({ ...answers, database: 'aurora-postgresql' }),
+      'databaseClass'
+    ),
+    false
+  );
+});
+
+test('answers: saved answers without a class are not given one on a re-run', () => {
+  const { databaseClass: _class, ...saved } = normalizeGuidedAnswers(answers);
+  assert.deepEqual(normalizeGuidedAnswers(answers, saved), saved);
+  // A saved class keeps the default rule.
+  assert.equal(
+    normalizeGuidedAnswers(answers, normalizeGuidedAnswers(answers)).databaseClass,
+    'db.t4g.small'
+  );
+});
+
+test('configure: the class sizes the database, the API and the UI functions', () => {
+  const { stacks } = configurationFor({ databaseClass: 'db.t4g.micro' });
+  assert.equal(stacks.foundation.parameters.DatabaseInstanceClass, 'db.t4g.micro');
+  assert.deepEqual(stacks.workload.parameters, {
+    ReservedConcurrency: '3',
+    ApiRateLimit: '6',
+    ApiBurstLimit: '10',
+  });
+  assert.deepEqual(stacks.console.parameters, { ReservedConcurrency: '6' });
+  assert.deepEqual(stacks.loginUi.parameters, { ReservedConcurrency: '6' });
+  const aurora = configurationFor({ database: 'aurora-postgresql' });
+  assert.equal(Object.hasOwn(aurora.stacks.foundation.parameters, 'DatabaseInstanceClass'), false);
+  for (const name of ['workload', 'console', 'loginUi'])
+    assert.equal(aurora.stacks[name].parameters, undefined);
+});
+
+test('configure: the plan allows only the added keys on the UI stacks', () => {
+  const config = configurationFor({});
+  for (const name of ['console', 'loginUi'])
+    assert.throws(
+      () =>
+        normalizeExecutionConfig({
+          ...config,
+          stacks: {
+            ...config.stacks,
+            [name]: { ...config.stacks[name], parameters: { ApiRateLimit: '1' } },
+          },
+        }),
+      { code: 'aws_setup_config_invalid' }
+    );
+});
+
+test('configure: an alarm topic of the target account and Region reaches the workload', () => {
+  const topic = `arn:aws:sns:${region}:${account}:alarms`;
+  assert.equal(
+    configurationFor({ alarmTopicArn: topic }).stacks.workload.parameters.AlarmTopicArn,
+    topic
+  );
+  assert.equal(
+    Object.hasOwn(configurationFor({}).stacks.workload.parameters, 'AlarmTopicArn'),
+    false
+  );
+  for (const bad of [`arn:aws:sns:us-east-1:${account}:alarms`, 'alarms', 1])
+    assert.throws(() => normalizeGuidedAnswers({ ...answers, alarmTopicArn: bad }), {
+      code: 'aws_setup_guided_answers_invalid',
+    });
+  assert.throws(
+    () => configurationFor({ alarmTopicArn: `arn:aws:sns:${region}:999999999999:alarms` }),
+    { code: 'aws_setup_guided_answers_invalid' }
+  );
+});

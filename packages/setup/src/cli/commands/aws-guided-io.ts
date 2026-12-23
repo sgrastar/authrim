@@ -27,6 +27,7 @@ export interface GuidedPrompts {
   select<T extends string>(options: {
     message: string;
     choices: { value: T; name: string }[];
+    default?: T;
   }): Promise<T>;
   confirm(options: { message: string; default?: boolean }): Promise<boolean>;
 }

@@ -117,6 +117,7 @@ import {
   TENANT_EDGE_RECORD,
   TENANT_EDGE_STACK,
 } from './setup-guided-hosts.mjs';
+import { CONSOLE_STACK } from './setup-console-config.mjs';
 import { loginUiBuildEnvironment } from './setup-login-ui-config.mjs';
 import {
   CONSOLE_READY_STAGE,
@@ -534,6 +535,21 @@ async function jobContext(paths, session) {
   return { deployment, aws, functionArn, directory: `${deployment.statePath}.assets` };
 }
 
+/** The sizing the saved configuration holds; none for an environment on the template defaults. */
+function configuredCapacity(config) {
+  const databaseClass = config.stacks.foundation.parameters?.DatabaseInstanceClass;
+  const workload = config.stacks.workload.parameters;
+  if (databaseClass === undefined || workload?.ReservedConcurrency === undefined) return undefined;
+  const ui = config.stacks[CONSOLE_STACK]?.parameters?.ReservedConcurrency;
+  return {
+    databaseClass,
+    servingConcurrency: Number(workload.ReservedConcurrency),
+    apiRateLimit: Number(workload.ApiRateLimit),
+    apiBurstLimit: Number(workload.ApiBurstLimit),
+    ...(ui === undefined ? {} : { uiConcurrency: Number(ui) }),
+  };
+}
+
 const commands = {
   async derive({ options, dependencies }) {
     if (!options['bootstrap-profile']) fail('arguments_invalid');
@@ -593,10 +609,13 @@ const commands = {
       fail('arguments_invalid');
     if (options.writes !== undefined && !FINALIZE_WRITES.includes(options.writes))
       fail('arguments_invalid');
-    const answers = normalizeGuidedAnswers(await readSetupJson(resolve(options.answers)));
+    const given = await readSetupJson(resolve(options.answers));
+    let answers = normalizeGuidedAnswers(given);
     const paths = guidedPaths(home, answers.name);
     return withGuidedLock(paths, dependencies, async () => {
       const saved = await readGuidedFile(paths.answers);
+      // Read again beside the saved answers: what they never held is not defaulted in now.
+      answers = normalizeGuidedAnswers(given, saved);
       if (saved && !same(saved, answers)) fail('answers_changed');
       const derived = await deriveGuidedTarget(
         { bootstrapProfile: answers.bootstrapProfile, region: answers.region },
@@ -1055,9 +1074,11 @@ const commands = {
         };
       }
     }
+    const capacity = configuredCapacity(config);
     return {
       status: 'status',
       name: options.name,
+      ...(capacity ? { capacity } : {}),
       steps: {
         configure: true,
         run: state?.status ?? 'absent',

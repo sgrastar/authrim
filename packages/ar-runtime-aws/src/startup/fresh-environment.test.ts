@@ -875,12 +875,6 @@ describe('loadAwsFreshEnvironment', () => {
         tenantDbs.push(db);
         return db;
       });
-      const tenantEnd = vi.fn(async () => undefined);
-      const tenantStateQuery = vi.fn(async () => ({ rows: [], rowCount: null }));
-      const createTenantStateDb = vi.fn((_connectionString: string, _max: number) => ({
-        query: tenantStateQuery,
-        end: tenantEnd,
-      }));
       const kms = { send: vi.fn(async () => ({})) };
       const createKmsClient = vi.fn(() => kms);
       const input: LoadAwsFreshEnvironmentInput = {
@@ -904,20 +898,17 @@ describe('loadAwsFreshEnvironment', () => {
         ...harness,
         input,
         tenantDbs,
-        tenantEnd,
-        tenantStateQuery,
         kms,
         dependencies: {
           createDatabase: harness.createDatabase,
           createStateDb: harness.createStateDb,
           createTenantDatabase,
-          createTenantStateDb,
           createKmsClient,
         },
       };
     }
 
-    it('opens the seven tenant roles and its own state pool, and never waits for the tenant', async () => {
+    it('opens the seven tenant roles beside the one state pool, and never waits for the tenant', async () => {
       const harness = tenantHarness();
       const loaded = await loadAwsFreshEnvironment(harness.input, harness.dependencies);
       // The console's Env names the login UI's origin (the origin an enrolment link is for) and
@@ -940,10 +931,7 @@ describe('loadAwsFreshEnvironment', () => {
         tenantSecrets.adminIdentityMappingReaderDatabaseUrl,
         tenantSecrets.adminIdentityMappingReviewWriterDatabaseUrl,
       ]);
-      expect(harness.dependencies.createTenantStateDb).toHaveBeenCalledWith(
-        secret.stateDatabaseUrl,
-        4
-      );
+      expect(harness.createStateDb.mock.calls).toEqual([[secret.stateDatabaseUrl]]);
       for (const owner of OWNER_URLS) {
         expect(harness.createDatabase).not.toHaveBeenCalledWith(owner);
         expect(harness.dependencies.createTenantDatabase).not.toHaveBeenCalledWith(owner);
@@ -953,7 +941,6 @@ describe('loadAwsFreshEnvironment', () => {
         expect(db.query).not.toHaveBeenCalled();
         expect(db.queryOne).not.toHaveBeenCalled();
       }
-      expect(harness.tenantStateQuery).not.toHaveBeenCalled();
       expect(harness.kms.send).not.toHaveBeenCalled();
       expect(loaded.tenant?.tenantId).toBe('default');
       expect(loaded.tenant?.fresh).toBe(true);
@@ -967,7 +954,6 @@ describe('loadAwsFreshEnvironment', () => {
       for (const db of [...harness.opened, ...harness.tenantDbs])
         expect(db.close).toHaveBeenCalledTimes(1);
       expect(harness.end).toHaveBeenCalledTimes(1);
-      expect(harness.tenantEnd).toHaveBeenCalledTimes(1);
     });
 
     it('builds no tenant for the admin task, nor when the console is not ready', async () => {
@@ -1031,15 +1017,6 @@ describe('loadAwsFreshEnvironment', () => {
         'aws_fresh_environment_load_failed'
       );
       expect(broken.dependencies.createTenantDatabase).not.toHaveBeenCalled();
-    });
-
-    it('refuses a pool size out of range and closes what it opened', async () => {
-      const harness = tenantHarness();
-      await expect(
-        loadAwsFreshEnvironment(harness.input, { ...harness.dependencies, tenantStatePoolMax: 0 })
-      ).rejects.toThrow('aws_fresh_environment_load_failed');
-      for (const db of harness.opened) expect(db.close).toHaveBeenCalledTimes(1);
-      expect(harness.end).toHaveBeenCalledTimes(1);
     });
 
     it('parses opt-in email manifest blocks and wires SES, OTP HMAC, provisioner, and self-service overlay at m5_users', async () => {

@@ -10,7 +10,7 @@ Assessment basis: This is an Authrim self-assessment report. It records evidence
 listed OWASP ASVS requirements and is not a third-party audit, certification, or penetration-test
 attestation.
 
-Generated at: 2026-12-17T07:39:39.298Z
+Generated at: 2026-12-23T12:18:00.506Z
 
 ## Table of Contents
 
@@ -135,14 +135,14 @@ Generated at: 2026-12-17T07:39:39.298Z
 | V6.2.8-2 | V6.2.8 | Reference | Connector request body uses input.password directly. | packages/ar-auth/src/directory-password.ts:107 |
 | V6.3.1-1 | V6.3.1 | Reference | Directory password login applies strict rate limiting. | packages/ar-auth/src/index.ts:255 |
 | V6.3.1-2 | V6.3.1 | Reference | Rate-limit tests cover the strict profile. | packages/ar-lib-core/src/middleware/__tests__/rate-limit.test.ts:712 |
-| V6.3.2-1 | V6.3.2 | Evidence check passed | Migrations and setup source do not seed enabled root/admin/sa default user accounts. | 299 migration/setup files scanned |
+| V6.3.2-1 | V6.3.2 | Evidence check passed | Migrations and setup source do not seed enabled root/admin/sa default user accounts. | 301 migration/setup files scanned |
 | V6.3.2-2 | V6.3.2 | Evidence check passed | Initial admin setup requires a setup token, rejects already-initialized systems, and permanently disables setup after completion. | packages/ar-auth/src/setup.ts; packages/ar-lib-core/src/utils/setup-token.ts |
 | V6.3.2-3 | V6.3.2 | Reference | First administrator is created during deployment setup with passkey registration. | docs/getting-started/deployment.md:403 |
 | V6.3.2-4 | V6.3.2 | Reference | Setup API is permanently disabled after the first admin account is created. | packages/ar-auth/src/index.ts:548 |
 | V6.4.1-1 | V6.4.1 | Evidence check passed | Setup token generation uses 32 random bytes and all storage paths enforce expiring setup tokens. | packages/ar-lib-core/src/utils/setup-token.ts; scripts/setup-keys.sh; packages/setup/src/core/admin.ts; packages/setup/src/core/cloudflare.ts |
 | V6.4.1-2 | V6.4.1 | Evidence check passed | Admin UI passkey setup tokens are random UUIDs, start pending, expire, and have status/usage tracking. | packages/ar-auth/src/setup.ts; packages/ar-lib-core/src/repositories/base.ts; migrations/admin/d1/001_0_4_0_admin_baseline.sql |
 | V6.4.1-3 | V6.4.1 | Reference | Initial administrator setup uses passkey/WebAuthn rather than a long-term initial password. | docs/getting-started/deployment.md:403 |
-| V6.4.2-1 | V6.4.2 | Evidence check passed | Auth runtime, management API, login UI, and migrations expose no password-hint or knowledge-based authentication surfaces. | 1163 runtime/schema files scanned |
+| V6.4.2-1 | V6.4.2 | Evidence check passed | Auth runtime, management API, login UI, and migrations expose no password-hint or knowledge-based authentication surfaces. | 1198 runtime/schema files scanned |
 | V6.4.2-2 | V6.4.2 | Reference | Initial admin setup is passwordless and does not describe password hints or knowledge-based authentication. | docs/getting-started/deployment.md:403 |
 | V7.2.1-1 | V7.2.1 | Evidence check passed | Session tokens are verified through backend SessionStore lookup with format, expiry, and revocation checks. | packages/ar-auth/src/direct-auth.ts; packages/ar-lib-core/src/durable-objects/SessionStore.ts |
 | V7.2.1-2 | V7.2.1 | Reference | validateSession rejects invalid session identifiers and loads session state from SessionStore. | packages/ar-auth/src/direct-auth.ts:607 |

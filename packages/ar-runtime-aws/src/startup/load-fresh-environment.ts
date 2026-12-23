@@ -8,9 +8,9 @@
  * admin sessions' transient state and the audit writer), exactly as a restored tenant's admin
  * side uses them. The tenant Core and PII owner URLs are not part of this input at all. With the
  * Control database, also its SELECT-only runtime role (the release rollout fence's read); never
- * its owner. The tenant runtime opens only its two SELECT-only roles (Core end user, Admin
- * settings reader) and its own small pool on the state database, all lazily, and KMS for Decrypt;
- * the console's startup never waits for it.
+ * its owner. The tenant runtime opens only its own roles, all lazily, and KMS for Decrypt; the
+ * console's startup never waits for it. Both sides use the one state pool, and every role
+ * connection takes a slot of the instance's connection budget (connection-budget.ts).
  */
 import { Pool } from 'pg';
 import { KMSClient } from '@aws-sdk/client-kms';
@@ -69,9 +69,12 @@ import type { PostgresQueryClient } from '../storage/postgres-transient-state';
 import {
   AWS_ADMIN_USERS_STATEMENT_TIMEOUT_MS,
   createAwsAdminDatabaseAdapter,
+  type AwsAdminDatabaseOptions,
 } from '../admin/admin-database';
 import type { AwsFreshIngressOptions } from '../http-runtime';
 import { createKmsKeyStateDataKeys, type KmsKeyStateClient } from '../keys/kms-data-keys';
+import { logDatabaseConnectionLost } from '../logging/diagnostics';
+import { createServingConnectionBudget } from './connection-budget';
 import type { AwsFreshEmailManifest, AwsFreshOidcManifest } from './deployment-config';
 import {
   createAwsFreshTenantRuntime,
@@ -110,8 +113,12 @@ export interface LoadAwsFreshTenantInput {
   loginUiProxySecret: string;
 }
 
-/** The tenant's own pool on the state database: separate from the console's. */
-export const DEFAULT_TENANT_STATE_POOL_MAX = 4;
+/**
+ * The state database's pool, shared by the console and the tenant. One connection is enough: every
+ * state store sends single statements through `pool.query`, so none waits for a second connection
+ * while it holds the first.
+ */
+const STATE_POOL_MAX = 1;
 const MAX_CACHED_DYNAMIC_TENANTS = 128;
 const DYNAMIC_TENANT_ACTIVE_TTL_MS = 5_000;
 
@@ -150,23 +157,16 @@ export interface LoadAwsFreshEnvironmentInput {
 
 export interface LoadAwsFreshEnvironmentDependencies {
   /**
-   * The admin connections (Control included); production uses the admin adapter (the admin task:
-   * the statement-bounded one). Also a test seam.
+   * The admin connections (Control included); production uses the admin adapter within the
+   * connection budget (the admin task: the statement-bounded one, outside it). Also a test seam.
    */
   createDatabase?: (connectionString: string) => DatabaseAdapter & { close(): Promise<void> };
-  /** The state database; production uses a small bounded pool. Also a test seam. */
+  /** The state database of both sides; production uses a pool of one. Also a test seam. */
   createStateDb?: (connectionString: string) => PostgresQueryClient & { end(): Promise<void> };
   /** Skip the tenant runtime even when the input has one (the admin task function). */
   withoutTenant?: boolean;
-  /** The tenant's two reader connections; production uses the bounded int8-as-number adapter. */
+  /** The tenant's role connections; production uses the admin adapter within the budget. */
   createTenantDatabase?: (connectionString: string) => DatabaseAdapter & { close(): Promise<void> };
-  /** The tenant's state pool; production: a pool of `tenantStatePoolMax` connections. */
-  createTenantStateDb?: (
-    connectionString: string,
-    max: number
-  ) => PostgresQueryClient & { end(): Promise<void> };
-  /** Default DEFAULT_TENANT_STATE_POOL_MAX. */
-  tenantStatePoolMax?: number;
   /** The KMS client of the tenant's key state (Decrypt only); production: the SDK client. */
   createKmsClient?: () => KmsKeyStateClient;
   /** The SES v2 client when `email.provider === 'ses'`; production: the SDK client. */
@@ -200,10 +200,17 @@ export interface LoadedAwsFreshEnvironment {
   close(): Promise<void>;
 }
 
-function createStateDb(connectionString: string, max = 2) {
-  return withReplicationSqlQueries(
-    new Pool({ connectionString, max, connectionTimeoutMillis: 5_000 })
-  );
+function createStateDb(connectionString: string) {
+  const pool = new Pool({
+    connectionString,
+    max: STATE_POOL_MAX,
+    connectionTimeoutMillis: 5_000,
+    // Does not run while the instance is frozen; the pool then drops a connection the server closed
+    // when it learns of it, and the listener keeps that event from ending the process.
+    idleTimeoutMillis: 10_000,
+  });
+  pool.on('error', logDatabaseConnectionLost('state'));
+  return withReplicationSqlQueries(pool);
 }
 
 function createKmsClient(): KmsKeyStateClient {
@@ -230,6 +237,9 @@ export async function loadAwsFreshEnvironment(
   try {
     const stateDb = (dependencies.createStateDb ?? createStateDb)(input.state.connectionString);
     cleanup.push(() => stateDb.end());
+    const budget = createServingConnectionBudget({ reserved: STATE_POOL_MAX });
+    const openRoleDatabase = (connectionString: string, options: AwsAdminDatabaseOptions = {}) =>
+      createAwsAdminDatabaseAdapter(connectionString, { ...options, budget });
     const stores = createAwsStateStores({ backend: 'postgresql', db: stateDb });
     const multiTenant = input.adminApi.config.profile === 'm6_tenants';
     let cachedSesClient: AwsSesEmailClient | undefined;
@@ -338,7 +348,7 @@ export async function loadAwsFreshEnvironment(
           }
         : {}),
       assertStateReady: () => assertAwsRuntimeSchemaReady(stateDb),
-      ...(dependencies.createDatabase ? { createDatabase: dependencies.createDatabase } : {}),
+      createDatabase: dependencies.createDatabase ?? openRoleDatabase,
       ...(dependencies.assertAdminGrantsReady
         ? { assertAdminGrantsReady: dependencies.assertAdminGrantsReady }
         : {}),
@@ -458,6 +468,8 @@ export async function loadAwsFreshEnvironment(
             input,
             input.tenant,
             dependencies,
+            stateDb,
+            dependencies.createTenantDatabase ?? openRoleDatabase,
             cleanup,
             ensureDataKeys(),
             admin,
@@ -487,6 +499,8 @@ function openTenant(
   input: LoadAwsFreshEnvironmentInput,
   tenant: LoadAwsFreshTenantInput,
   dependencies: LoadAwsFreshEnvironmentDependencies,
+  stateDb: PostgresQueryClient,
+  openDatabase: NonNullable<LoadAwsFreshEnvironmentDependencies['createTenantDatabase']>,
   cleanup: Array<() => Promise<void>>,
   dataKeys: ReturnType<typeof createKmsKeyStateDataKeys>,
   admin: AwsAdminRuntime,
@@ -497,17 +511,6 @@ function openTenant(
     otpHmacSecret?: string;
   }
 ): AwsFreshTenantRuntime {
-  const poolMax = dependencies.tenantStatePoolMax ?? DEFAULT_TENANT_STATE_POOL_MAX;
-  if (!Number.isSafeInteger(poolMax) || poolMax < 1 || poolMax > 32)
-    throw new Error('aws_fresh_tenant_input_invalid');
-  const stateDb = (dependencies.createTenantStateDb ?? createStateDb)(
-    input.state.connectionString,
-    poolMax
-  );
-  cleanup.push(() => stateDb.end());
-  const openDatabase =
-    dependencies.createTenantDatabase ??
-    ((connectionString: string) => createAwsAdminDatabaseAdapter(connectionString));
   const coreEndUserDb = openDatabase(tenant.coreEndUserDatabaseUrl);
   cleanup.push(() => coreEndUserDb.close());
   const settingsReaderDb = openDatabase(tenant.settingsReaderDatabaseUrl);

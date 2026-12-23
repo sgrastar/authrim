@@ -16,6 +16,7 @@ import {
   createAwsLambdaEntry,
 } from './admin/admin-task';
 import { parseAwsLogArchiveConfigFromEnv } from './logging/aws-log-archive';
+import { withAwsRequestLog } from './logging/request-log';
 import {
   createReplicatedAwsSamlLambdaHandler,
   hasReplicationDiscoveryConfiguration,
@@ -65,7 +66,7 @@ function apiHandler() {
               return { tenants: [loaded.runtime], close: () => loaded.close() };
             },
           });
-  return lambda.handler;
+  return withAwsRequestLog(lambda.handler);
 }
 
 /**

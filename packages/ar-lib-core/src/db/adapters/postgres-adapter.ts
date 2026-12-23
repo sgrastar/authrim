@@ -20,6 +20,8 @@ interface PgQueryResult<T = unknown> {
 interface PgClientLike {
   query<T = unknown>(sql: string, params?: unknown[]): Promise<PgQueryResult<T>>;
   end(): Promise<void>;
+  /** A `pg` client's own event: the connection failed while no query was waiting for it. */
+  on?(event: 'error', listener: (error: unknown) => void): unknown;
 }
 
 /** Private lease: the caller owns termination and cannot lend it to normal adapter queries. */
@@ -40,6 +42,60 @@ export interface PostgresAdapterConfig {
   statementConsentClientFactory?: (
     connectionString: string
   ) => Promise<PgClientLike> | PgClientLike;
+  /**
+   * Replace the cached connection when an operation starts more than this many milliseconds after
+   * the previous one ended. Compared when the connection is used, not by a timer, so it also holds
+   * after the process was suspended. Default: no limit.
+   */
+  maxIdleMs?: number;
+  /** The clock of `maxIdleMs` and `idleSince()`; a test seam. */
+  now?: () => number;
+  /** Called when the last queued operation has ended: `dropIdleConnection()` may now succeed. */
+  onIdle?: () => void;
+}
+
+/**
+ * SQLSTATEs with which the server ends the session itself. Class 08 is not taken as a whole: 08P01
+ * is also an ordinary statement error (a wrong number of bind parameters).
+ */
+const SESSION_ENDED_SQLSTATES: ReadonlySet<string> = new Set([
+  '08000', // connection_exception
+  '08003', // connection_does_not_exist
+  '08006', // connection_failure
+  '25P03', // idle_in_transaction_session_timeout
+  '25P04', // transaction_timeout
+  '57P01', // admin_shutdown
+  '57P02', // crash_shutdown
+  '57P03', // cannot_connect_now
+  '57P04', // database_dropped
+  '57P05', // idle_session_timeout
+]);
+const SOCKET_LOST_CODES: ReadonlySet<string> = new Set([
+  'ECONNABORTED',
+  'ECONNRESET',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'ENOTCONN',
+  'EPIPE',
+  'ERR_STREAM_DESTROYED',
+  'ERR_STREAM_WRITE_AFTER_END',
+  'ETIMEDOUT',
+]);
+/** What `pg` rejects a query with, without a code, once its connection is gone. */
+const CLIENT_LOST_MESSAGES: ReadonlySet<string> = new Set([
+  'Connection terminated',
+  'Connection terminated unexpectedly',
+  'Client has encountered a connection error and is not queryable',
+  'Client was closed and is not queryable',
+]);
+
+/** The connection is gone, as opposed to a statement the server refused. */
+function isConnectionLost(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const code = (error as { code?: unknown }).code;
+  if (typeof code === 'string')
+    return SESSION_ENDED_SQLSTATES.has(code) || SOCKET_LOST_CODES.has(code);
+  return CLIENT_LOST_MESSAGES.has(error.message);
 }
 
 function toPostgresSql(sql: string): string {
@@ -92,6 +148,11 @@ export class PostgresAdapter implements DatabaseAdapter {
   private readonly statementConsentClientFactory?: PostgresAdapterConfig['statementConsentClientFactory'];
   private readonly usedStatementConsentClients = new WeakSet<PgClientLike>();
   private readonly ordinaryStatementConsentExclusions = new WeakSet<PgClientLike>();
+  private readonly maxIdleMs: number | undefined;
+  private readonly now: () => number;
+  private readonly onIdle: (() => void) | undefined;
+  /** When the last operation ended. */
+  private lastUsedAt = 0;
 
   constructor(config: PostgresAdapterConfig) {
     this.connectionString = config.connectionString ?? config.hyperdrive?.connectionString ?? '';
@@ -109,16 +170,30 @@ export class PostgresAdapter implements DatabaseAdapter {
         }
       : undefined;
     this.statementConsentClientFactory = config.statementConsentClientFactory;
+    this.maxIdleMs = config.maxIdleMs;
+    this.now = config.now ?? (() => Date.now());
+    this.onIdle = config.onIdle;
   }
 
+  /** Called once at the start of each operation, inside its admission: never mid-transaction. */
   private async getClient(): Promise<PgClientLike> {
+    if (
+      this.client &&
+      this.maxIdleMs !== undefined &&
+      this.now() - this.lastUsedAt > this.maxIdleMs
+    ) {
+      await this.discardClient(this.client);
+    }
     if (this.client) {
       return this.client;
     }
 
     if (this.clientFactory) {
-      this.client = await this.clientFactory(this.connectionString);
-      return this.client;
+      const client = await this.clientFactory(this.connectionString);
+      this.client = client;
+      // Without a listener, a connection lost between two operations ends the process.
+      client.on?.('error', () => void this.discardClient(client));
+      return client;
     }
 
     const pgModule = await import('pg');
@@ -146,6 +221,45 @@ export class PostgresAdapter implements DatabaseAdapter {
     return this.client;
   }
 
+  /** Forget `client` at once, so the next operation reconnects, then close it as far as possible. */
+  private async discardClient(client: PgClientLike): Promise<void> {
+    if (this.client === client) this.client = null;
+    try {
+      await client.end();
+    } catch {
+      // The connection is being thrown away: how it ended does not matter.
+    }
+  }
+
+  /**
+   * One ordinary statement. When its connection turns out to be gone, the next operation gets a new
+   * one; the statement itself is never sent again, since it may have been applied.
+   */
+  private async queryOnClient<T>(sql: string, params?: unknown[]): Promise<PgQueryResult<T>> {
+    const client = await this.getClient();
+    try {
+      return await client.query<T>(toPostgresSql(sql), params);
+    } catch (error) {
+      if (this.clientFactory && isConnectionLost(error)) await this.discardClient(client);
+      throw error;
+    }
+  }
+
+  /**
+   * When the cached connection was last used; null while there is none, or while an operation or
+   * transaction holds or waits for it.
+   */
+  idleSince(): number | null {
+    return this.client && !this.ordinaryAdmission ? this.lastUsedAt : null;
+  }
+
+  /** Close the cached connection if it is idle; the next operation opens a new one. */
+  async dropIdleConnection(): Promise<boolean> {
+    if (!this.client || this.ordinaryAdmission) return false;
+    await this.discardClient(this.client);
+    return true;
+  }
+
   /** The cached connection belongs to one operation, or one whole transaction, at a time. */
   private async withOrdinaryAdmission<T>(operation: () => Promise<T>): Promise<T> {
     const previous = this.ordinaryAdmission;
@@ -159,17 +273,16 @@ export class PostgresAdapter implements DatabaseAdapter {
     try {
       return await operation();
     } finally {
-      if (this.ordinaryAdmission === admission) this.ordinaryAdmission = undefined;
+      this.lastUsedAt = this.now();
+      const last = this.ordinaryAdmission === admission;
+      if (last) this.ordinaryAdmission = undefined;
       release();
+      if (last) this.onIdle?.();
     }
   }
 
   async query<T>(sql: string, params?: unknown[], _options?: QueryOptions): Promise<T[]> {
-    return this.withOrdinaryAdmission(async () => {
-      const client = await this.getClient();
-      const result = await client.query<T>(toPostgresSql(sql), params);
-      return result.rows;
-    });
+    return this.withOrdinaryAdmission(async () => (await this.queryOnClient<T>(sql, params)).rows);
   }
 
   async queryOne<T>(sql: string, params?: unknown[], _options?: QueryOptions): Promise<T | null> {
@@ -179,10 +292,7 @@ export class PostgresAdapter implements DatabaseAdapter {
 
   async execute(sql: string, params?: unknown[]): Promise<ExecuteResult> {
     const startTime = Date.now();
-    const result = await this.withOrdinaryAdmission(async () => {
-      const client = await this.getClient();
-      return client.query(toPostgresSql(sql), params);
-    });
+    const result = await this.withOrdinaryAdmission(() => this.queryOnClient(sql, params));
     return {
       rowsAffected: result.rowCount,
       success: true,

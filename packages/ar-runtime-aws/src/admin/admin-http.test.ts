@@ -433,6 +433,14 @@ describe('admin request failure diagnostics', () => {
       });
 
       write.mockClear();
+      vi.mocked(tenant.admin.assertReady).mockRejectedValueOnce(
+        Object.assign(new Error('sorry, too many clients already'), { code: '53300' })
+      );
+      await call('/api/admin/users', {}, tenant);
+      expect(logged(write)[0]).toMatchObject({ stage: 'ready', sqlState: '53300' });
+      expect(String(write.mock.calls[0][0])).not.toContain('too many clients');
+
+      write.mockClear();
       vi.mocked(tenant.admin.env).mockImplementation(() => adminEnv);
       vi.mocked(fetchAwsAdminApi).mockRejectedValueOnce(
         new TypeError('Cannot read x of undefined')

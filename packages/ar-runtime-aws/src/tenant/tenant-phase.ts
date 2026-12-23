@@ -14,6 +14,7 @@ import {
   type TenantRuntimeBootstrapPhase,
 } from '@authrim/ar-lib-core/services/tenant-runtime-bootstrap';
 import { CONFIG_KV_CACHE_TTL_MS } from '../config-kv';
+import { keepSqlState } from '../logging/diagnostics';
 
 export type TenantPhase = TenantRuntimeBootstrapPhase;
 
@@ -33,8 +34,8 @@ export async function readTenantPhase(db: DatabaseAdapter, tenantId: string): Pr
   try {
     const row = await readTenantRuntimeBootstrapPhase(db, tenantId);
     return row ? row.phase : 'bootstrapping';
-  } catch {
-    throw new Error(TENANT_PHASE_UNAVAILABLE);
+  } catch (error) {
+    throw keepSqlState(new Error(TENANT_PHASE_UNAVAILABLE), error);
   }
 }
 
@@ -65,11 +66,18 @@ export function createTenantPhaseReader(input: {
   };
 }
 
-/** Whether tenant routes may be served: only at `enabled`; an unreadable phase is not enabled. */
-export async function isTenantEnabled(reader: TenantPhaseReader): Promise<boolean> {
+/**
+ * Whether tenant routes may be served: only at `enabled`; an unreadable phase is not enabled, and
+ * `onUnavailable` is told why.
+ */
+export async function isTenantEnabled(
+  reader: TenantPhaseReader,
+  onUnavailable?: (error: unknown) => void
+): Promise<boolean> {
   try {
     return (await reader.read()) === 'enabled';
-  } catch {
+  } catch (error) {
+    onUnavailable?.(error);
     return false;
   }
 }

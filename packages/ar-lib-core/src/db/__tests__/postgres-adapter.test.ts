@@ -305,6 +305,150 @@ describe('PostgresAdapter', () => {
   });
 });
 
+describe('PostgresAdapter connection replacement', () => {
+  type Listener = (error: unknown) => void;
+  /** Connections in the order they were opened, each with its statements and `error` listener. */
+  function connections(run: (sql: string, index: number) => Promise<void> | void = () => {}) {
+    const opened: Array<{ calls: string[]; lose: Listener; ended: number }> = [];
+    let clock = 0;
+    const onIdle = vi.fn();
+    const adapter = new PostgresAdapter({
+      connectionString: 'postgres://synthetic',
+      now: () => clock,
+      maxIdleMs: 60_000,
+      onIdle,
+      clientFactory: () => {
+        const index = opened.length;
+        const connection = {
+          calls: [] as string[],
+          lose: (() => {
+            throw new Error('no listener');
+          }) as Listener,
+          ended: 0,
+        };
+        opened.push(connection);
+        return {
+          async query<T = unknown>(sql: string) {
+            connection.calls.push(sql);
+            await run(sql, index);
+            return { rows: [] as T[], rowCount: 0 };
+          },
+          async end() {
+            connection.ended += 1;
+            throw new Error('synthetic_end_failure');
+          },
+          on(_event: 'error', listener: Listener) {
+            connection.lose = listener;
+          },
+        };
+      },
+    });
+    return { adapter, opened, onIdle, advance: (ms: number) => (clock += ms) };
+  }
+
+  it('drops and ends the cached connection on its error event, and reconnects', async () => {
+    const { adapter, opened } = connections();
+    await adapter.query('SELECT 1');
+    expect(() => opened[0].lose(new Error('Connection terminated unexpectedly'))).not.toThrow();
+    expect(opened[0].ended).toBe(1);
+    expect(adapter.idleSince()).toBeNull();
+    await adapter.query('SELECT 2');
+    expect(opened.map((item) => item.calls)).toEqual([['SELECT 1'], ['SELECT 2']]);
+    // A late event of the old connection leaves the new one alone.
+    opened[0].lose(new Error('read ECONNRESET'));
+    await adapter.query('SELECT 3');
+    expect(opened).toHaveLength(2);
+  });
+
+  it.each([
+    ['a terminated client', new Error('Connection terminated unexpectedly')],
+    [
+      'a client that is not queryable',
+      new Error('Client has encountered a connection error and is not queryable'),
+    ],
+    ['a reset socket', Object.assign(new Error('read'), { code: 'ECONNRESET' })],
+    ['an idle session timeout', Object.assign(new Error('terminating'), { code: '57P05' })],
+    ['an administrator command', Object.assign(new Error('terminating'), { code: '57P01' })],
+  ])('replaces the connection after %s without repeating the statement', async (_name, error) => {
+    const { adapter, opened } = connections((sql) => {
+      if (sql === 'LOST') throw error;
+    });
+    await expect(adapter.execute('LOST')).rejects.toBe(error);
+    expect(opened.map((item) => item.calls)).toEqual([['LOST']]);
+    expect(opened[0].ended).toBe(1);
+    await adapter.queryOne('SELECT 1');
+    expect(opened.map((item) => item.calls)).toEqual([['LOST'], ['SELECT 1']]);
+  });
+
+  it.each(['23505', '42P01', '40001', '57014', '53300', '08P01'])(
+    'keeps the connection after the statement error %s',
+    async (code) => {
+      const { adapter, opened } = connections((sql) => {
+        if (sql === 'BAD') throw Object.assign(new Error('Connection terminated'), { code });
+      });
+      await expect(adapter.query('BAD')).rejects.toMatchObject({ code });
+      await adapter.query('SELECT 1');
+      expect(opened).toHaveLength(1);
+      expect(opened[0].ended).toBe(0);
+    }
+  );
+
+  it('replaces a connection idle for longer than the limit, and no other', async () => {
+    const { adapter, opened, advance } = connections();
+    await adapter.query('SELECT 1');
+    advance(60_000);
+    await adapter.query('SELECT 2');
+    advance(60_001);
+    await adapter.query('SELECT 3');
+    expect(opened.map((item) => item.calls)).toEqual([['SELECT 1', 'SELECT 2'], ['SELECT 3']]);
+    expect(opened[0].ended).toBe(1);
+    // Time spent inside a transaction is not idle time.
+    await adapter.transaction(async (tx) => {
+      await tx.query('SELECT 4');
+      advance(120_000);
+      await tx.query('SELECT 5');
+    });
+    await adapter.query('SELECT 6');
+    expect(opened).toHaveLength(2);
+  });
+
+  it('has no idle limit unless one is given', async () => {
+    const factory = vi.fn(() => ({
+      query: async <T = unknown>() => ({ rows: [] as T[], rowCount: 0 }),
+      end: async () => undefined,
+    }));
+    let clock = 0;
+    const adapter = new PostgresAdapter({
+      connectionString: 'postgres://synthetic',
+      clientFactory: factory,
+      now: () => clock,
+    });
+    await adapter.query('SELECT 1');
+    clock = Number.MAX_SAFE_INTEGER;
+    await adapter.query('SELECT 1');
+    expect(factory).toHaveBeenCalledTimes(1);
+  });
+
+  it('is idle, and lets its connection go, only between operations', async () => {
+    const { adapter, opened, onIdle, advance } = connections();
+    expect(adapter.idleSince()).toBeNull();
+    expect(await adapter.dropIdleConnection()).toBe(false);
+    advance(5);
+    await adapter.transaction(async (tx) => {
+      await tx.query('SELECT 1');
+      expect(adapter.idleSince()).toBeNull();
+      expect(await adapter.dropIdleConnection()).toBe(false);
+      expect(onIdle).not.toHaveBeenCalled();
+    });
+    expect(onIdle).toHaveBeenCalledTimes(1);
+    expect(adapter.idleSince()).toBe(5);
+    expect(await adapter.dropIdleConnection()).toBe(true);
+    expect(opened[0].ended).toBe(1);
+    await adapter.query('SELECT 2');
+    expect(opened).toHaveLength(2);
+  });
+});
+
 describe('createPostgresSafeInt8TypeParsers & D1 non-retrying batch', () => {
   it('normalizes BIGINT 0/1 flags, timestamps, and nested int8[] arrays to safe JS numbers without mutating pg.types', () => {
     const parsers = createPostgresSafeInt8TypeParsers(pgTypes);

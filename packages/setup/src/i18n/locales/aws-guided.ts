@@ -49,6 +49,12 @@ export const awsGuidedEn = {
   'awsGuided.q.email': 'E-mail address of the first administrator',
   'awsGuided.database.rds': 'RDS PostgreSQL (default)',
   'awsGuided.database.aurora': 'Aurora PostgreSQL Serverless v2',
+  'awsGuided.q.databaseClass': 'Database size',
+  'awsGuided.databaseClass.option': '{{databaseClass}}: {{n}} requests served at the same time',
+  'awsGuided.databaseClass.default':
+    '{{databaseClass}} (default): {{n}} requests served at the same time',
+  'awsGuided.summary.capacity':
+    'Database size: {{databaseClass}} ({{n}} requests at once; API rate {{rate}}/s, burst {{burst}}; console and login screen {{ui}} each)',
   'awsGuided.invalid.name':
     'Use 1 to 28 characters: lowercase letters, digits and hyphens, starting with a letter. The name must not end in -bootstrap, -access, -db, -workload, -console or a similar stack suffix.',
   'awsGuided.invalid.region': 'Enter a Region such as ap-northeast-1.',
@@ -476,6 +482,9 @@ export const awsGuidedEn = {
   'awsWeb.summary.stacks': 'CloudFormation stacks',
   'awsWeb.summary.stacksGeneric': 'For the roles, network, database, API and console',
   'awsWeb.summary.database': 'Database engine',
+  'awsWeb.summary.capacity': 'Database size',
+  'awsWeb.summary.capacityValue':
+    '{{databaseClass}} ({{n}} requests at once; API rate {{rate}}/s, burst {{burst}}; console and login screen {{ui}} each)',
   'awsWeb.summary.console': 'Console',
   'awsWeb.summary.issuer': 'Issuer',
   'awsWeb.summary.login': 'Login screen',
@@ -581,6 +590,11 @@ export const awsGuidedJa: Record<AwsGuidedKey, string> = {
   'awsGuided.q.email': '最初の管理者のメールアドレス',
   'awsGuided.database.rds': 'RDS PostgreSQL（標準）',
   'awsGuided.database.aurora': 'Aurora PostgreSQL Serverless v2',
+  'awsGuided.q.databaseClass': 'データベースのサイズ',
+  'awsGuided.databaseClass.option': '{{databaseClass}}: 同時に{{n}}件のリクエストを処理',
+  'awsGuided.databaseClass.default': '{{databaseClass}}（標準）: 同時に{{n}}件のリクエストを処理',
+  'awsGuided.summary.capacity':
+    'データベースのサイズ: {{databaseClass}}（同時{{n}}件、APIは毎秒{{rate}}件・瞬間最大{{burst}}件、コンソールとログイン画面は各{{ui}}）',
   'awsGuided.invalid.name':
     '1〜28文字で、小文字の英字・数字・ハイフンのみ。先頭は英字にしてください。末尾を -bootstrap、-access、-db、-workload、-console などのスタック用の語にすることはできません。',
   'awsGuided.invalid.region': 'ap-northeast-1 のようなリージョン名を入力してください。',
@@ -1011,6 +1025,9 @@ export const awsGuidedJa: Record<AwsGuidedKey, string> = {
   'awsWeb.summary.stacks': 'CloudFormationのスタック',
   'awsWeb.summary.stacksGeneric': 'ロール・ネットワーク・データベース・API・コンソール用',
   'awsWeb.summary.database': 'データベース',
+  'awsWeb.summary.capacity': 'データベースのサイズ',
+  'awsWeb.summary.capacityValue':
+    '{{databaseClass}}（同時{{n}}件、APIは毎秒{{rate}}件・瞬間最大{{burst}}件、コンソールとログイン画面は各{{ui}}）',
   'awsWeb.summary.console': 'コンソール',
   'awsWeb.summary.issuer': 'Issuer',
   'awsWeb.summary.login': 'ログイン画面',

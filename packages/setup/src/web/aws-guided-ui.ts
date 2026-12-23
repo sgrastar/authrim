@@ -9,6 +9,8 @@
  */
 import { awsGuidedEn } from '../i18n/locales/aws-guided.js';
 import {
+  AWS_GUIDED_DATABASE_CLASSES,
+  DEFAULT_GUIDED_DATABASE_CLASS,
   GUIDED_CONSOLE_READY_STAGE,
   GUIDED_EMAIL,
   GUIDED_ENVIRONMENT_NAME,
@@ -52,6 +54,27 @@ const notices = (prefix: string) =>
 
 const progress = (step: number) =>
   `<span class="progress"><span ${i18n('awsWeb.stepKicker')}</span> <b>0${step}</b> / 09</span>`;
+
+/** One radio card per database class, with what it means for the operator. */
+const databaseClassCards = () =>
+  Object.entries(AWS_GUIDED_DATABASE_CLASSES)
+    .map(([databaseClass, n]) => {
+      const isDefault = databaseClass === DEFAULT_GUIDED_DATABASE_CLASS;
+      const key: Key = isDefault
+        ? 'awsGuided.databaseClass.default'
+        : 'awsGuided.databaseClass.option';
+      const text = awsGuidedEn[key]
+        .replace('{{databaseClass}}', databaseClass)
+        .replace('{{n}}', String(n));
+      const params = html(JSON.stringify({ databaseClass, n }));
+      return `<label class="radiocard">
+              <input type="radio" name="aws-database-class" value="${databaseClass}"${isDefault ? ' checked' : ''}>
+              <span class="dot" aria-hidden="true"></span>
+              <span class="nm"><span data-i18n="${key}" data-i18n-params="${params}">${html(text)}</span></span>
+              <span class="st"></span>
+            </label>`;
+    })
+    .join('\n            ');
 
 const field = (
   id: string,
@@ -182,7 +205,7 @@ export function getAwsGuidedMarkup(): string {
       `<section class="row">
         <div class="rowlabel"><h2 id="aws-database-label" ${i18n('awsGuided.q.database')}</h2></div>
         <div class="rowbody">
-          <div class="radiocards" role="radiogroup" aria-labelledby="aws-database-label">
+          <div class="radiocards" id="aws-database-engine" role="radiogroup" aria-labelledby="aws-database-label">
             <label class="radiocard">
               <input type="radio" name="aws-database" value="postgresql" checked>
               <span class="dot" aria-hidden="true"></span>
@@ -195,6 +218,14 @@ export function getAwsGuidedMarkup(): string {
               <span class="nm"><span ${i18n('awsGuided.database.aurora')}</span></span>
               <span class="st"></span>
             </label>
+          </div>
+        </div>
+      </section>
+      <section class="row" id="aws-database-class">
+        <div class="rowlabel"><h2 id="aws-database-class-label" ${i18n('awsGuided.q.databaseClass')}</h2></div>
+        <div class="rowbody">
+          <div class="radiocards" role="radiogroup" aria-labelledby="aws-database-class-label">
+            ${databaseClassCards()}
           </div>
         </div>
       </section>`,
@@ -318,6 +349,7 @@ export const AWS_GUIDED_SCRIPT = String.raw`
     const AWS_RUN_STAGES = ${JSON.stringify(GUIDED_RUN_STAGES)};
     // The first stage of the sign-in side, run after the console and its administrator.
     const AWS_TENANT_FROM = AWS_RUN_STAGES.indexOf(${JSON.stringify(GUIDED_CONSOLE_READY_STAGE)}) + 1;
+    const AWS_DATABASE_CLASSES = ${JSON.stringify(Object.keys(AWS_GUIDED_DATABASE_CLASSES))};
     const AWS_LOG_LINES = 2000;
     // Sentinel for the manual-entry option; ':' is outside GUIDED_PROFILE so it cannot collide.
     const AWS_CUSTOM_PROFILE = ':custom';
@@ -750,6 +782,15 @@ export const AWS_GUIDED_SCRIPT = String.raw`
       if (awsHostsKey(hosts) !== awsGuided.checkedHost) { awsNotice('aws-domain', 'error', () => t('awsWeb.domain.checkFirst')); return; }
       awsGoTo(5);
     }
+    /** Only RDS PostgreSQL is sized by a class. */
+    function awsShowDatabaseClass() {
+      awsShow('aws-database-class', document.querySelector('input[name="aws-database"]:checked')?.value !== 'aurora-postgresql');
+    }
+    function awsReadDatabase() {
+      if (document.querySelector('input[name="aws-database"]:checked')?.value === 'aurora-postgresql') return { database: 'aurora-postgresql' };
+      const databaseClass = document.querySelector('input[name="aws-database-class"]:checked')?.value;
+      return { database: 'postgresql', ...(AWS_DATABASE_CLASSES.includes(databaseClass) ? { databaseClass } : {}) };
+    }
     function awsEmailNext() {
       const email = awsEl('aws-email').value.trim();
       if (!awsFieldError('aws-email', !(awsRule('email', email) && email.length <= 254))) return;
@@ -757,7 +798,7 @@ export const AWS_GUIDED_SCRIPT = String.raw`
       awsGuided.inputs = {
         name: awsGuided.name, profile: awsGuided.profile, region: awsGuided.region,
         ...awsHostFields(awsGuided),
-        database: document.querySelector('input[name="aws-database"]:checked')?.value === 'aurora-postgresql' ? 'aurora-postgresql' : 'postgresql',
+        ...awsReadDatabase(),
         email,
         writes: awsGuided.writes === 'clients' ? 'clients' : awsGuided.writes === 'users' ? 'users' : 'tenants',
       };
@@ -1166,12 +1207,14 @@ export const AWS_GUIDED_SCRIPT = String.raw`
         awsRule('region', inputs.region) && awsRule('host', inputs.host) &&
         [inputs.issuerHost, inputs.loginHost].every((host) => host === undefined || awsRule('host', host)) &&
         awsRule('email', inputs.email) && ['postgresql', 'aurora-postgresql'].includes(inputs.database) &&
+        (inputs.databaseClass === undefined || AWS_DATABASE_CLASSES.includes(inputs.databaseClass)) &&
         (inputs.writes === undefined || ['tenants', 'users', 'clients'].includes(inputs.writes));
       return valid ? {
         name: inputs.name, profile: inputs.profile, region: inputs.region, host: inputs.host,
         ...(inputs.issuerHost ? { issuerHost: inputs.issuerHost } : {}),
         ...(inputs.loginHost ? { loginHost: inputs.loginHost } : {}),
         database: inputs.database, email: inputs.email,
+        ...(inputs.databaseClass ? { databaseClass: inputs.databaseClass } : {}),
         ...(inputs.writes ? { writes: inputs.writes } : {}),
       } : null;
     }
@@ -1206,6 +1249,9 @@ export const AWS_GUIDED_SCRIPT = String.raw`
         awsSetProfileValue(inputs.profile);
         const databaseInput = document.querySelector('input[name="aws-database"][value="' + inputs.database + '"]');
         if (databaseInput) databaseInput.checked = true;
+        const classInput = document.querySelector('input[name="aws-database-class"][value="' + inputs.databaseClass + '"]');
+        if (classInput) classInput.checked = true;
+        awsShowDatabaseClass();
         awsGuided.confirmed = false;
         stopAwsGuidedPolling();
         awsGoTo(7);
@@ -1357,6 +1403,7 @@ export const AWS_GUIDED_SCRIPT = String.raw`
         on('btn-aws-domain-back', () => awsGoTo(3));
         on('btn-aws-check-host', awsCheckHost);
         on('btn-aws-domain-next', awsDomainNext);
+        awsEl('aws-database-engine')?.addEventListener('change', awsShowDatabaseClass);
         on('btn-aws-database-back', () => awsGoTo(4));
         on('btn-aws-database-next', () => awsGoTo(6));
         on('btn-aws-email-back', () => awsGoTo(5));
