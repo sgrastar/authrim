@@ -74,6 +74,8 @@ interface Steps {
 
 interface Setup {
   principal?: string;
+  /** answers.json of an environment that is not configured yet. */
+  savedAnswers?: Record<string, unknown>;
   dns?: 'route53' | 'manual';
   steps?: Partial<Steps>;
   /** Results returned (in order) for a subcommand before its normal behaviour. */
@@ -131,6 +133,7 @@ function harness(root: string, setup: Setup = {}) {
     'Issuer host name': 'console.example.com',
     'Login screen host name': 'console.example.com',
     'Database engine': 'postgresql',
+    'Database size': 'db.t4g.small',
     'E-mail address of the first administrator': 'admin@example.com',
     'Create these resources now': true,
     'MFA code': [...MFA_CODES],
@@ -367,7 +370,9 @@ function harness(root: string, setup: Setup = {}) {
                 console: { name: 'prod-console' },
               },
             }
-        : undefined,
+        : file === 'answers.json'
+          ? setup.savedAnswers
+          : undefined,
     sleep: async (ms) => {
       clock += ms;
     },
@@ -469,6 +474,7 @@ describe('aws init', () => {
       loginUiOrigin: 'https://console.example.com',
       webAdapterLayerVersion: DEFAULT_WEB_ADAPTER_LAYER_VERSION,
       database: 'postgresql',
+      databaseClass: 'db.t4g.small',
       caBundlePath: join(root, '.authrim/aws/prod/rds-ca.pem'),
     });
     // The host choice is said to be permanent before the confirmation that creates anything.
@@ -513,6 +519,25 @@ describe('aws init', () => {
     for (const name of leftovers.filter((entry) => entry.endsWith('.json')))
       expect(await readFile(join(root, name), 'utf8')).not.toContain(TOKEN);
     expect(await readFile(join(root, '.authrim/aws/prod/rds-ca.pem'), 'utf8')).not.toContain(TOKEN);
+  });
+
+  it('asks for the database size only for RDS PostgreSQL', async () => {
+    const rds = harness(root, { answers: { 'Database size': 'db.t4g.medium' } });
+    expect(await rds.execute()).toBe(0);
+    expect(JSON.parse(rds.answersContent())).toMatchObject({ databaseClass: 'db.t4g.medium' });
+    expect(rds.text()).toContain('db.t4g.medium (26 requests at once');
+
+    const aurora = harness(root, { answers: { 'Database engine': 'aurora-postgresql' } });
+    expect(await aurora.execute()).toBe(0);
+    expect(aurora.asked.some((message) => message.includes('Database size'))).toBe(false);
+    expect(JSON.parse(aurora.answersContent())).not.toHaveProperty('databaseClass');
+  });
+
+  it('asks no size for an environment saved without one, and sends none', async () => {
+    const h = harness(root, { savedAnswers: { database: 'postgresql' } });
+    expect(await h.execute()).toBe(0);
+    expect(h.asked.some((message) => message.includes('Database size'))).toBe(false);
+    expect(JSON.parse(h.answersContent())).not.toHaveProperty('databaseClass');
   });
 
   it('prints the records to create in manual DNS mode and polls until the certificates are issued', async () => {

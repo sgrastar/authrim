@@ -20,7 +20,11 @@ import {
 } from '../web/aws-guided-ui.js';
 import { getHtmlTemplate } from '../web/ui.js';
 import { STAGE_LIST_SCRIPT } from '../web/stage-list-ui.js';
-import { GUIDED_RUN_STAGES, GUIDED_WEB_BLOCKED_GROUPS } from '../core/aws-guided-steps.js';
+import {
+  AWS_GUIDED_DATABASE_CLASSES,
+  GUIDED_RUN_STAGES,
+  GUIDED_WEB_BLOCKED_GROUPS,
+} from '../core/aws-guided-steps.js';
 import { awsGuidedEn } from '../i18n/locales/aws-guided.js';
 
 const LOCALES = { de, en, es, fr, id, ja, ko, pt, ru, 'zh-CN': zhCN, 'zh-TW': zhTW };
@@ -110,6 +114,14 @@ describe('web wizard AWS path markup', () => {
     // The browser keeps nothing of the setup URL: no storage, no URL change.
     expect(AWS_GUIDED_SCRIPT).not.toMatch(/localStorage|sessionStorage|history\.|location\./u);
     expect(AWS_GUIDED_SCRIPT).not.toMatch(/mfaCode|mfaSerial|--mfa/u);
+  });
+
+  it('offers the database classes with the default checked', () => {
+    const markup = getAwsGuidedMarkup();
+    const offered = [...markup.matchAll(/name="aws-database-class" value="([^"]+)"( checked)?>/gu)];
+    expect(offered.map((match) => match[1])).toEqual(Object.keys(AWS_GUIDED_DATABASE_CLASSES));
+    expect(offered.filter((match) => match[2]).map((match) => match[1])).toEqual(['db.t4g.small']);
+    expect(markup).toContain('db.t4g.small (default): 11 requests served at the same time');
   });
 
   it('labels every input and translates every text in all locales', () => {

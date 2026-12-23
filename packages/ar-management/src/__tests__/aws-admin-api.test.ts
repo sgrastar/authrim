@@ -14,6 +14,10 @@ void declared;
 
 const env = {} as Env;
 const execution = {} as ExecutionContext;
+/** What the app is given: a copy of the Env that also names the profile's routes. */
+const appEnv: unknown = expect.objectContaining({
+  ADMIN_API_SURFACE: expect.anything() as unknown,
+});
 
 function request(method: string, path: string): Request {
   return new Request(`https://admin.example.test${path}`, { method });
@@ -28,6 +32,7 @@ async function expectRefused(method: string, path: string): Promise<void> {
 
 const M0_ROUTES: ReadonlyArray<[string, string]> = [
   ['GET', '/api/admin/me/session'],
+  ['GET', '/api/admin/me/api-surface'],
   ['GET', '/api/admin/me/onboarding'],
   ['POST', '/api/admin/logout'],
   ['GET', '/api/admin/tenants'],
@@ -54,13 +59,13 @@ describe('AWS Admin API M0 surface', () => {
     expect(isAwsAdminApiRoute(method, path)).toBe(true);
     const sent = request(method, path);
     await fetchAwsAdminApi(sent, env, execution);
-    expect(worker.fetch).toHaveBeenCalledWith(sent, env, execution);
+    expect(worker.fetch).toHaveBeenCalledWith(sent, appEnv, execution);
   });
 
   it('keeps the query string out of the match', async () => {
     const sent = request('GET', '/api/admin/sessions?user_id=user-1&status=active');
     await fetchAwsAdminApi(sent, env, execution);
-    expect(worker.fetch).toHaveBeenCalledWith(sent, env, execution);
+    expect(worker.fetch).toHaveBeenCalledWith(sent, appEnv, execution);
   });
 
   it.each([
@@ -154,7 +159,7 @@ describe('AWS Admin API M0 surface', () => {
     const sent = request('GET', '/api/admin/clients/../users');
     expect(new URL(sent.url).pathname).toBe('/api/admin/users');
     await fetchAwsAdminApi(sent, env, execution);
-    expect(worker.fetch).toHaveBeenCalledWith(sent, env, execution);
+    expect(worker.fetch).toHaveBeenCalledWith(sent, appEnv, execution);
   });
 
   it('refuses a POST to the logout path in another case', async () => {
@@ -187,7 +192,7 @@ describe('AWS Admin API M0 preflight', () => {
     });
     expect(isAwsAdminApiRoute('OPTIONS', path)).toBe(true);
     await fetchAwsAdminApi(sent, env, execution);
-    expect(worker.fetch).toHaveBeenCalledWith(sent, env, execution);
+    expect(worker.fetch).toHaveBeenCalledWith(sent, appEnv, execution);
   });
 
   it.each([
@@ -240,7 +245,7 @@ describe('AWS Admin API M1 (settings) surface', () => {
       expect(isAwsAdminApiRoute(method, path, 'm1_settings')).toBe(true);
       const sent = request(method, path);
       await fetchAwsAdminApi(sent, env, execution, 'm1_settings');
-      expect(worker.fetch).toHaveBeenCalledWith(sent, env, execution);
+      expect(worker.fetch).toHaveBeenCalledWith(sent, appEnv, execution);
     }
   );
 
@@ -518,7 +523,7 @@ describe('AWS Admin API M5 requests', () => {
     expect(response.status).toBe(404);
     const read = request('GET', '/api/admin/users');
     await fetchAwsAdminApi(read, env, execution, 'm4_clients');
-    expect(worker.fetch).toHaveBeenCalledWith(read, env, execution);
+    expect(worker.fetch).toHaveBeenCalledWith(read, appEnv, execution);
   });
 });
 
@@ -658,5 +663,80 @@ describe('AWS Admin API M6 tenant creation and provisioning surface', () => {
       accountDirectoryEnv: directoryEnv,
     });
     expect(worker.fetch).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('AWS Admin API served-route list', () => {
+  const profiles = Object.keys(
+    implementation.AWS_ADMIN_API_PROFILES
+  ) as implementation.AwsAdminApiProfileName[];
+  const options = { accountDirectoryEnv: { ACCOUNT_STORES: {} } as unknown as Env };
+
+  beforeEach(() => vi.mocked(worker.fetch).mockReset());
+
+  async function surfaceGivenToApp(
+    profile: implementation.AwsAdminApiProfileName,
+    shared: Env
+  ): Promise<NonNullable<Env['ADMIN_API_SURFACE']>> {
+    await fetchAwsAdminApi(
+      request('GET', '/api/admin/me/api-surface'),
+      shared,
+      execution,
+      profile,
+      options
+    );
+    const given = vi.mocked(worker.fetch).mock.lastCall?.[1] as Env;
+    expect(given).not.toBe(shared);
+    return given.ADMIN_API_SURFACE as NonNullable<Env['ADMIN_API_SURFACE']>;
+  }
+
+  it.each(profiles)('serves the list wherever %s serves the session', (profile) => {
+    expect(isAwsAdminApiRoute('GET', '/api/admin/me/session', profile)).toBe(true);
+    expect(isAwsAdminApiRoute('GET', '/api/admin/me/api-surface', profile)).toBe(true);
+  });
+
+  it('gives the app the same Env object on every request of a read profile', async () => {
+    // The app keeps caches keyed on the Env object; a new one per request would empty them.
+    const shared = {} as Env;
+    const given: unknown[] = [];
+    for (let turn = 0; turn < 2; turn += 1) {
+      await fetchAwsAdminApi(request('GET', '/api/admin/me/session'), shared, execution, 'm0');
+      given.push(vi.mocked(worker.fetch).mock.lastCall?.[1]);
+    }
+    expect(given[0]).toBe(given[1]);
+    expect(given[0]).not.toBe(shared);
+  });
+
+  it.each(profiles)("gives the app %s's own list and leaves the shared Env", async (profile) => {
+    const shared = Object.freeze({}) as Env;
+    const surface = await surfaceGivenToApp(profile, shared);
+    const own = implementation.AWS_ADMIN_API_PROFILES[profile];
+    expect(surface.exact).toEqual([...own.exact]);
+    expect(surface.patterns).toEqual(
+      own.patterns.map((route) => ({ methods: [route.method], path: route.path.source }))
+    );
+    expect(shared).toEqual({});
+    // Derived once per profile.
+    expect(await surfaceGivenToApp(profile, shared)).toBe(surface);
+  });
+
+  it.each(profiles)('lists only routes %s exposes', async (profile) => {
+    const surface = await surfaceGivenToApp(profile, {} as Env);
+    for (const entry of surface.exact) {
+      const [method, path] = entry.split(' ');
+      expect(isAwsAdminApiRoute(method, path, profile), entry).toBe(true);
+    }
+    for (const route of surface.patterns) {
+      // A path of the pattern's shape: every parameter filled with one value.
+      const path = route.path
+        .replace(/^\^|\$$/gu, '')
+        .replace(/\(\?![^()]*(?:\([^()]*\))?[^()]*\)/gu, '')
+        .replaceAll('[A-Za-z0-9._~-]+', 'id-1')
+        .replaceAll('\\/', '/');
+      expect(path).toMatch(new RegExp(route.path, 'u'));
+      for (const method of route.methods) {
+        expect(isAwsAdminApiRoute(method, path, profile), `${method} ${path}`).toBe(true);
+      }
+    }
   });
 });

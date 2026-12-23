@@ -63,6 +63,7 @@ const M0: AwsAdminApiProfile = {
   exact: new Set([
     // Console shell and overview
     'GET /api/admin/me/session',
+    'GET /api/admin/me/api-surface',
     'GET /api/admin/me/onboarding',
     'POST /api/admin/logout',
     'GET /api/admin/tenants',
@@ -367,6 +368,48 @@ function allows(profile: AwsAdminApiProfile, method: string, pathname: string): 
   return profile.patterns.some((route) => route.method === method && route.path.test(pathname));
 }
 
+type AdminApiSurface = NonNullable<Env['ADMIN_API_SURFACE']>;
+
+const surfaces = new Map<AwsAdminApiProfileName, AdminApiSurface>();
+
+/** A profile's list as the app reports it (`GET /api/admin/me/api-surface`). */
+function adminApiSurfaceOf(profileName: AwsAdminApiProfileName): AdminApiSurface {
+  let surface = surfaces.get(profileName);
+  if (!surface) {
+    const profile: AwsAdminApiProfile = AWS_ADMIN_API_PROFILES[profileName];
+    surface = {
+      exact: [...profile.exact],
+      patterns: profile.patterns.map((route) => ({
+        methods: [route.method],
+        path: route.path.source,
+      })),
+    };
+    surfaces.set(profileName, surface);
+  }
+  return surface;
+}
+
+const surfaceEnvs = new WeakMap<Env, Map<AwsAdminApiProfileName, Env>>();
+
+/**
+ * `env` with the profile's list, the shared Env left as it is. One copy per Env and profile, not
+ * per request: the app keeps caches keyed on the Env object it is given (settings, tenant
+ * existence, logging policy), and a new object each time would empty them on every request.
+ */
+function envWithSurface(env: Env, profileName: AwsAdminApiProfileName): Env {
+  let byProfile = surfaceEnvs.get(env);
+  if (!byProfile) {
+    byProfile = new Map();
+    surfaceEnvs.set(env, byProfile);
+  }
+  let copy = byProfile.get(profileName);
+  if (!copy) {
+    copy = { ...env, ADMIN_API_SURFACE: adminApiSurfaceOf(profileName) };
+    byProfile.set(profileName, copy);
+  }
+  return copy;
+}
+
 /**
  * Whether the AWS ingress exposes this request. OPTIONS (a browser preflight) is exposed only
  * for a path the profile exposes with some method.
@@ -556,8 +599,9 @@ export function fetchAwsAdminApi(
   if (!isAwsAdminApiRoute(request.method, pathname, profileName)) {
     return Response.json({ error: 'not_found' }, { status: 404 });
   }
-  if (!USER_WRITE_PROFILES.has(profileName)) return worker.fetch(request, env, context);
-  return fetchWithAccountDirectory(request, env, context, pathname, startedAt, options);
+  const profileEnv = envWithSurface(env, profileName);
+  if (!USER_WRITE_PROFILES.has(profileName)) return worker.fetch(request, profileEnv, context);
+  return fetchWithAccountDirectory(request, profileEnv, context, pathname, startedAt, options);
 }
 
 async function fetchWithAccountDirectory(

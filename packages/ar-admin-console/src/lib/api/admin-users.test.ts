@@ -20,8 +20,12 @@ import { UserAuditIncompleteError } from './user-audit';
 
 afterEach(() => vi.unstubAllGlobals());
 
+// A refused read is tried again; `Retry-After: 0` keeps those tries from waiting.
 const json = (body: unknown, status = 200) =>
-	new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+	new Response(JSON.stringify(body), {
+		status,
+		headers: { 'Content-Type': 'application/json', 'Retry-After': '0' }
+	});
 
 function stubFetch(response: Response) {
 	const fetchMock = vi.fn().mockResolvedValue(response);

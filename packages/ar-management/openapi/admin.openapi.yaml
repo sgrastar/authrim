@@ -659,6 +659,59 @@ paths:
       security:
         - adminBearer: []
         - adminSessionCookie: []
+  /api/admin/me/api-surface:
+    get:
+      tags:
+        - Admin Session
+      operationId: getApiAdminMeApiSurface
+      summary: Say which Admin API routes this deployment serves.
+      description: >-
+        `full` when every route of the Admin API is served. `listed` when an ingress in front of
+        the API serves only some of them: any request matching neither `exact` nor `patterns` is
+        answered `404 {"error":"not_found"}`. The path is compared as received (no decoding and no
+        folding). Any signed-in administrator may read it; it grants nothing.
+      x-authrim-route-coverage: inferred-from-source
+      responses:
+        '200':
+          description: The served routes.
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - surface
+                properties:
+                  surface:
+                    type: string
+                    enum:
+                      - full
+                      - listed
+                  exact:
+                    type: array
+                    description: With `listed`, `METHOD /path` entries without path parameters.
+                    items:
+                      type: string
+                  patterns:
+                    type: array
+                    description: With `listed`, the routes with path parameters.
+                    items:
+                      type: object
+                      required:
+                        - methods
+                        - path
+                      properties:
+                        methods:
+                          type: array
+                          items:
+                            type: string
+                        path:
+                          type: string
+                          description: Anchored ECMAScript regular expression source (flag `u`).
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+        - adminBearer: []
+        - adminSessionCookie: []
   /api/admin/assets/login-ui:
     post:
       tags:

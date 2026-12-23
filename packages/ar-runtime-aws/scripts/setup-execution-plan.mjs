@@ -151,15 +151,15 @@ const PARAMETERS = {
   ],
   access: ['InputSecretName', 'SpSecretName'],
   database: [],
-  workload: ['ReservedConcurrency', 'ApiRateLimit', 'ApiBurstLimit'],
+  workload: ['ReservedConcurrency', 'ApiRateLimit', 'ApiBurstLimit', 'AlarmTopicArn'],
   [AURORA_ROLES_STACK]: [],
   [ADMIN_TASK_ROLES_STACK]: [],
   [SIGNING_KEY_STACK]: [],
-  [CONSOLE_STACK]: [],
+  [CONSOLE_STACK]: ['ReservedConcurrency'],
   [CONSOLE_ROLES_STACK]: [],
   [EDGE_STACK]: [],
   [TENANT_EDGE_STACK]: [],
-  [LOGIN_UI_STACK]: [],
+  [LOGIN_UI_STACK]: ['ReservedConcurrency'],
   [LOGIN_UI_ROLES_STACK]: [],
 };
 

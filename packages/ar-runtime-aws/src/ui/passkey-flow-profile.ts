@@ -1,4 +1,5 @@
 import type { DatabaseAdapter } from '@authrim/ar-lib-core/db/adapter';
+import { resolveRuntimeScreenRow } from '@authrim/ar-lib-core/services/runtime-screen-resolution';
 
 type RecordValue = Record<string, unknown>;
 
@@ -25,6 +26,11 @@ function record(value: unknown): RecordValue | null {
     ? (value as RecordValue)
     : null;
 }
+
+/** The screen an OpenID Connect login Flow's sign-in step names: the built-in sign-in screen. */
+const LOGIN_SCREEN_REF = 'login';
+/** The step component that screen is resolved for (runtime-screen-resolution.ts). */
+const LOGIN_SCREEN_COMPONENT = 'authentication_method_selector';
 
 function unsupported(): never {
   throw new Error('aws_login_flow_profile_unsupported');
@@ -97,9 +103,12 @@ export function assertPasskeyOnlyLoginRuntimeProfile(
   // The OpenID Connect completion is served by the login UI, which also reads the selector's method
   // profile; only the tenant's own (`default`: its methods as they are) is accepted. The SAML page
   // reads none.
+  // It also draws the step from a screen and shows nothing to sign in with when the step names
+  // none, so the step must name the built-in sign-in screen (`login`); the SAML page has its own
+  // form and takes no screen.
   const configKeys =
     options.completion === 'oidc'
-      ? ['output_handles', 'on_cancel', 'authentication_profile_ref']
+      ? ['output_handles', 'on_cancel', 'authentication_profile_ref', 'screen_ref']
       : ['output_handles', 'on_cancel'];
   const allowedHandles =
     options.completion === 'oidc' ? new Set(['passkey', 'email_otp']) : new Set(['passkey']);
@@ -108,6 +117,7 @@ export function assertPasskeyOnlyLoginRuntimeProfile(
     Object.keys(authConfig).some((key) => !configKeys.includes(key)) ||
     (authConfig.authentication_profile_ref !== undefined &&
       authConfig.authentication_profile_ref !== 'default') ||
+    (options.completion === 'oidc' && authConfig.screen_ref !== LOGIN_SCREEN_REF) ||
     // "Back to the app" (the embedded page offers it when the interaction says it is available).
     (authConfig.on_cancel !== undefined &&
       authConfig.on_cancel !== 'stay' &&
@@ -340,9 +350,9 @@ export async function assertPasskeyOnlySamlFlowReady(
 /**
  * Assert the tenant's default login Flow (the tenant-wide assignment) is published and passkey
  * only, with no completion block or an OpenID Connect one, and that the login client and its
- * approved origin are usable (assertLoginClientAndOrigin). Reads `flow_assignments`, `flows`,
- * `flow_versions`, `oauth_clients` and `web_origin_registry` only, so a SELECT-only connection
- * on the Core database is enough.
+ * approved origin are usable (assertLoginClientAndOrigin), and that the sign-in screen the Flow
+ * names resolves. Reads `flow_assignments`, `flows`, `flow_versions`, `screens`, `oauth_clients`
+ * and `web_origin_registry` only, so a SELECT-only connection on the Core database is enough.
  */
 export async function assertPasskeyOnlyOidcFlowReady(
   db: QueryOne,
@@ -354,5 +364,10 @@ export async function assertPasskeyOnlyOidcFlowReady(
     throw new Error('aws_login_flow_inventory_invalid');
   }
   await assertPublishedProfile(db, tenantId, await tenantDefaultAssignment(db, tenantId), 'oidc');
+  // The profile makes the sign-in step name the built-in screen; without an active row behind it
+  // the login UI has nothing to draw.
+  if (!(await resolveRuntimeScreenRow(db, tenantId, LOGIN_SCREEN_REF, LOGIN_SCREEN_COMPONENT))) {
+    throw new Error('aws_login_screen_missing');
+  }
   await assertLoginClientAndOrigin(db, tenantId, origin, clientId);
 }

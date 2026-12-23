@@ -11,6 +11,8 @@ import {
   type AwsFreshReadiness,
   type AwsTenantRuntime,
 } from './http-runtime';
+import { keepSqlState } from './logging/diagnostics';
+import { withAwsRequestLog } from './logging/request-log';
 import type { AwsHostLayout } from './ingress/host-map';
 import type { AwsAdminRuntime } from './admin/admin-env';
 
@@ -744,6 +746,90 @@ describe('AWS fresh environment ingress', () => {
     const response = await separate.app.request(`${ISSUER}/health/ready`, { headers: HOP });
     expect(response.status).toBe(503);
     expect(response.headers.get('cache-control')).toBe('no-store');
+  });
+
+  it('logs one line for each way a tenant request fails, with the SQLSTATE and no driver text', async () => {
+    const write = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      const refused = Object.assign(new Error('too many clients at db.internal'), {
+        code: '53300',
+      });
+      const tenant = freshTenant();
+      tenant.phase = { read: vi.fn(async () => 'enabled' as const) };
+      const { app } = runtime(SEPARATE, { tenant });
+      const get = () => app.request(`${ISSUER}/.well-known/jwks.json`, { headers: HOP });
+
+      vi.mocked(tenant.phase.read).mockRejectedValueOnce(refused);
+      expect((await get()).status).toBe(503);
+      vi.mocked(tenant.assertReady).mockRejectedValueOnce(
+        keepSqlState(new Error('aws_tenant_settings_unavailable'), refused)
+      );
+      expect((await get()).status).toBe(503);
+      vi.mocked(fetchAwsDiscovery).mockImplementationOnce(() => {
+        throw refused;
+      });
+      expect((await get()).status).toBe(503);
+
+      const text = write.mock.calls.map(([line]) => String(line));
+      expect(text.join('')).not.toContain('db.internal');
+      const lines = text.map((line) => JSON.parse(line) as Record<string, unknown>);
+      expect(lines.map((line) => [line.event, line.stage, line.tenantId, line.sqlState])).toEqual(
+        ['phase', 'ready', 'handler'].map((stage) => [
+          'authrim.aws_tenant_request_failure',
+          stage,
+          'default',
+          '53300',
+        ])
+      );
+      expect(lines[1].errorCode).toBe('aws_tenant_settings_unavailable');
+      write.mockClear();
+      expect((await get()).status).toBe(200);
+      expect(write).not.toHaveBeenCalled();
+    } finally {
+      write.mockRestore();
+    }
+  });
+
+  it('writes one request line naming the side that answered, refusals included', async () => {
+    const write = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+    try {
+      const handler = withAwsRequestLog(runtime().handler);
+      const send = (host: string, rawPath: string, headers: Record<string, string> = HOP) =>
+        handler({
+          version: '2.0',
+          routeKey: '$default',
+          rawPath,
+          rawQueryString: '',
+          headers: { host, ...headers },
+          body: null,
+          isBase64Encoded: false,
+          requestContext: {
+            requestId: 'request-1',
+            domainName: host,
+            http: { method: 'GET', sourceIp: '203.0.113.8' },
+          },
+        } as unknown as LambdaEvent);
+      await send('id.example.test', '/.well-known/jwks.json');
+      await send('id.example.test', '/api/auth/tenant-status');
+      await send('admin.example.test', '/api/admin/users');
+      await send('id.example.test', '/alice');
+      await send('id.example.test', '/.well-known/jwks.json', {});
+      const lines = write.mock.calls
+        .map(([line]) => String(line))
+        .filter((line) => line.includes('authrim.aws_request'))
+        .map((line) => JSON.parse(line) as Record<string, unknown>);
+      expect(lines.map((line) => [line.side, line.route, line.status])).toEqual([
+        ['tenant', '/.well-known/jwks.json', 200],
+        ['ui-public', '/api/auth/tenant-status', expect.any(Number)],
+        // The faked Admin API has no route list, so its paths stay masked.
+        ['admin', '/api/admin/:id', 200],
+        ['none', '/:id', 404],
+        ['none', '/.well-known/jwks.json', 403],
+      ]);
+      expect(lines.every((line) => line.requestId === 'request-1')).toBe(true);
+    } finally {
+      write.mockRestore();
+    }
   });
 
   it('keeps every failure out of caches, delegated ones included, and leaves successes alone', async () => {

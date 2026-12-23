@@ -480,6 +480,7 @@ import {
   adminExternalTokenRefreshRunHandler,
 } from './external-providers';
 import { adminSessionStatusHandler, adminLogoutHandler } from './admin-session';
+import { adminApiSurfaceHandler } from './admin-api-surface';
 import {
   adminRolesListHandler,
   adminRoleGetHandler,
@@ -1791,6 +1792,7 @@ app.delete('/api/admin/clients/:id', adminClientDeleteHandler);
 // - POST /api/admin/logout - Admin logout with Origin check (CSRF protection)
 // Note: me/session must be registered BEFORE sessions/:id to avoid route conflict
 app.get('/api/admin/me/session', adminSessionStatusHandler);
+app.get('/api/admin/me/api-surface', adminApiSurfaceHandler);
 app.post('/api/admin/logout', adminLogoutHandler);
 
 // Admin Session Management endpoints (RESTful naming)

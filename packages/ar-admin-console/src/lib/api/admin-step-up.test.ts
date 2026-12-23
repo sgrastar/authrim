@@ -628,8 +628,13 @@ describe('fetchStepUpRequirements', () => {
 		const fetchMock = vi
 			.fn()
 			.mockResolvedValueOnce(new Response(JSON.stringify(body), { status: 200 }))
-			.mockResolvedValueOnce(
-				new Response(JSON.stringify({ error: 'step_up_unavailable' }), { status: 503 })
+			.mockImplementation(
+				// A refused read is tried again; `Retry-After: 0` keeps those tries from waiting.
+				async () =>
+					new Response(JSON.stringify({ error: 'step_up_unavailable' }), {
+						status: 503,
+						headers: { 'Retry-After': '0' }
+					})
 			);
 		vi.stubGlobal('fetch', fetchMock);
 		try {

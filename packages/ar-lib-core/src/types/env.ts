@@ -963,6 +963,16 @@ export interface Env extends LogIcebergSettingsEnv {
    */
   REQUEST_BACKGROUND_DEADLINE_MS?: number;
   /**
+   * Deployment composition only (never KV; set per request by an ingress that serves a subset of
+   * the Admin API): the routes it serves, as `METHOD /path` entries and, for paths with
+   * parameters, RegExp sources. The Admin console reads it so as not to send requests the ingress
+   * would refuse; it grants nothing. Unset where the whole API is served.
+   */
+  ADMIN_API_SURFACE?: {
+    exact: readonly string[];
+    patterns: ReadonlyArray<{ methods: readonly string[]; path: string }>;
+  };
+  /**
    * Deployment composition only (never KV): exactly `enabled` lets a read-only Admin API also take
    * the three setup-token enrolment requests (see middleware/admin-api-read-only.ts).
    */

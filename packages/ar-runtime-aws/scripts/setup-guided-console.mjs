@@ -713,6 +713,7 @@ async function runStage(stage, context) {
     return stack(
       CONSOLE_STACK,
       {
+        ...(config.stacks[CONSOLE_STACK].parameters ?? {}),
         AssetsBucketName: foundation('AssetsBucketName'),
         ConsoleArtifactKey: artifact.key,
         ConsoleArtifactObjectVersion: artifact.versionId,
@@ -810,6 +811,7 @@ async function runStage(stage, context) {
     return stack(
       LOGIN_UI_STACK,
       {
+        ...(config.stacks[LOGIN_UI_STACK].parameters ?? {}),
         AssetsBucketName: foundation('AssetsBucketName'),
         LoginUiArtifactKey: artifact.key,
         LoginUiArtifactObjectVersion: artifact.versionId,

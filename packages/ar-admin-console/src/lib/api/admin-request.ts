@@ -7,8 +7,10 @@
  * the environment is being updated, so the shell can say so on every page (`releasePause`).
  */
 import { isReleasePause } from './api-error';
+import { loadApiSurface } from './api-surface';
 import { releasePause } from './release-pause.svelte';
 import { noteUnavailableAnswer } from './request-notices';
+import { abortable, scheduledFetch } from './request-schedule';
 import { tenantScope } from '#lib/auth/tenant-scope.svelte.js';
 
 export const API_BASE_URL = import.meta.env.PUBLIC_API_BASE_URL || '';
@@ -62,18 +64,66 @@ export function buildAdminHeaders(
 	return resolvedHeaders;
 }
 
+const ADMIN_API_PREFIX = '/api/admin/';
+const API_SURFACE_PATH = '/api/admin/me/api-surface';
+/**
+ * Sent without asking which routes are served: the requests that come before or end a session
+ * (nobody can read the list signed out), and the sign-in routes, which another service answers
+ * and the list therefore does not name.
+ */
+const UNLISTED_PATHS: ReadonlySet<string> = new Set([
+	API_SURFACE_PATH,
+	'/api/admin/me/session',
+	'/api/admin/logout'
+]);
+const UNLISTED_PREFIXES = [
+	'/api/admin/auth/',
+	'/api/admin/setup-token/',
+	'/api/admin/invitations/'
+] as const;
+
+/** False only when the deployment says it does not serve this request. */
+async function isServed(input: string, request: RequestInit): Promise<boolean> {
+	const { pathname } = new URL(input, globalThis.location?.href ?? 'http://localhost');
+	if (
+		!pathname.startsWith(ADMIN_API_PREFIX) ||
+		UNLISTED_PATHS.has(pathname) ||
+		UNLISTED_PREFIXES.some((prefix) => pathname.startsWith(prefix))
+	) {
+		return true;
+	}
+	// The read is shared by every request waiting on it, so no one request's signal cancels it;
+	// an aborted request only stops waiting.
+	const surface = await abortable<Awaited<ReturnType<typeof loadApiSurface>>>(
+		request.signal,
+		(resolve, reject) => {
+			loadApiSurface((signal) =>
+				scheduledFetch(`${API_BASE_URL}${API_SURFACE_PATH}`, { credentials: 'include', signal })
+			).then(resolve, reject);
+			return () => {};
+		}
+	);
+	return surface.serves((request.method ?? 'GET').toUpperCase(), pathname);
+}
+
 export async function adminFetch(
 	input: string,
 	options: RequestInit & {
 		tenantId?: string;
 		includeJsonContentType?: boolean;
 		skipTenantHeader?: boolean;
+		/**
+		 * Send a read once only, whatever the answer. For the few reads the server acts on (it
+		 * consumes a result the first time), where a second attempt would get a different answer.
+		 */
+		once?: boolean;
 	} = {}
 ): Promise<Response> {
 	const {
 		tenantId,
 		includeJsonContentType = false,
 		skipTenantHeader = false,
+		once = false,
 		headers,
 		...rest
 	} = options;
@@ -88,12 +138,19 @@ export async function adminFetch(
 			method: rest.method
 		})
 	};
+	// The same answer the server gives for a route it does not serve, so callers cannot tell.
+	if (!(await isServed(input, request))) {
+		return new Response(JSON.stringify({ error: 'not_found' }), {
+			status: 404,
+			headers: { 'content-type': 'application/json' }
+		});
+	}
 	const deadline = Date.now() + MAX_TENANT_PLACEMENT_WRITE_FENCE_WAIT_MS;
 	const replayable =
 		typeof ReadableStream === 'undefined' || !(request.body instanceof ReadableStream);
 	let response: Response;
 	while (true) {
-		response = await fetch(input, request);
+		response = await scheduledFetch(input, request, { once });
 		if (response.status !== 503 || !replayable) break;
 		const body = (await response
 			.clone()

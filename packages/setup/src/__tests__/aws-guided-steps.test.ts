@@ -3,6 +3,10 @@ import { describe, expect, it } from 'vitest';
 import en from '../i18n/locales/en.js';
 import ja from '../i18n/locales/ja.js';
 import {
+  AWS_GUIDED_DATABASE_CLASSES,
+  DEFAULT_GUIDED_DATABASE_CLASS,
+  guidedCapacity,
+  type AwsGuidedDatabaseClass,
   AWS_GUIDED_WRITES,
   buildGuidedAnswers,
   DEFAULT_GUIDED_WRITES,
@@ -51,6 +55,79 @@ describe('guided AWS setup: shared steps', () => {
       '../../../ar-runtime-aws/scripts/setup-execution-plan.mjs'
     )) as { ENVIRONMENT_NAME: RegExp };
     expect(GUIDED_ENVIRONMENT_NAME.source).toBe(engine.ENVIRONMENT_NAME.source);
+  });
+
+  it('offers the database classes and numbers the engine derives', async () => {
+    const engine = (await import(
+      // @ts-expect-error plain script of another package, no types
+      '../../../ar-runtime-aws/scripts/setup-capacity.mjs'
+    )) as {
+      DATABASE_CLASS_MEMORY: Record<string, number>;
+      DEFAULT_DATABASE_CLASS: string;
+      capacityFor: (name: string) => Record<string, number | string>;
+    };
+    expect(Object.keys(AWS_GUIDED_DATABASE_CLASSES)).toEqual(
+      Object.keys(engine.DATABASE_CLASS_MEMORY)
+    );
+    expect(DEFAULT_GUIDED_DATABASE_CLASS).toBe(engine.DEFAULT_DATABASE_CLASS);
+    for (const name of Object.keys(AWS_GUIDED_DATABASE_CLASSES))
+      expect(engine.capacityFor(name)).toMatchObject(
+        guidedCapacity(name as AwsGuidedDatabaseClass)
+      );
+  });
+
+  it('writes the database class into the answers for RDS PostgreSQL only', () => {
+    const input = {
+      name: 'prod',
+      region: 'ap-northeast-1',
+      profile: 'admin',
+      host: 'console.example.com',
+      layer: 30,
+      caPath: '/x/rds-ca.pem',
+      databaseClass: 'db.t4g.medium' as const,
+    };
+    expect(buildGuidedAnswers({ ...input, database: 'postgresql' })).toMatchObject({
+      databaseClass: 'db.t4g.medium',
+    });
+    expect(buildGuidedAnswers({ ...input, database: 'aurora-postgresql' })).not.toHaveProperty(
+      'databaseClass'
+    );
+  });
+
+  it('shows the sizing of a configured environment in one line, and none without a class', () => {
+    const facts = (parameters: Record<string, string>) =>
+      savedGuidedFacts(
+        { consoleOrigin: 'https://console.example.com', database: 'postgresql' },
+        { stacks: { foundation: { name: 'prod', parameters } } },
+        progress()
+      );
+    const line = (parameters: Record<string, string>) =>
+      guidedSummaryItems({ ...facts(parameters), caDigest: 'abc' }, 'prod').find(
+        (item) => item.key === 'awsGuided.summary.capacity'
+      );
+    expect(line({ DatabaseInstanceClass: 'db.t4g.small' })?.params).toEqual({
+      databaseClass: 'db.t4g.small',
+      n: 11,
+      rate: 22,
+      burst: 22,
+      ui: 20,
+    });
+    expect(line({})).toBeUndefined();
+    expect(
+      guidedSummaryTable(
+        { ...facts({ DatabaseInstanceClass: 'db.t4g.micro' }), caDigest: 'abc' },
+        'prod'
+      ).rows
+    ).toContainEqual(expect.objectContaining({ label: 'awsWeb.summary.capacity' }));
+  });
+
+  it('reads the sizing from status only when every value is well formed', () => {
+    const capacity = guidedCapacity('db.t4g.small');
+    expect(readGuidedProgress({ capacity }).capacity).toEqual(capacity);
+    expect(
+      readGuidedProgress({ capacity: { ...capacity, apiRateLimit: 'x' } }).capacity
+    ).toBeUndefined();
+    expect(readGuidedProgress({}).capacity).toBeUndefined();
   });
 
   it('accepts profile names but never an option-like value', () => {

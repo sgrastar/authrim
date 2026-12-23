@@ -3,6 +3,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const created = vi.hoisted(() => [] as Array<Record<string, unknown>>);
 const queries = vi.hoisted(() => [] as string[]);
+/** A connection whose peer never answers: it ends only once its socket is destroyed. */
+const peer = vi.hoisted(() => ({ silent: false, destroyed: 0 }));
 
 vi.mock('pg', async (importOriginal) => {
   const actual = await importOriginal<typeof import('pg')>();
@@ -15,17 +17,37 @@ vi.mock('pg', async (importOriginal) => {
       queries.push(sql);
       return { rows: [{ n: 1 }], rowCount: 1 };
     }
-    async end() {}
+    on() {
+      return this;
+    }
+    private closed: (() => void) | undefined;
+    readonly connection = {
+      stream: {
+        destroy: () => {
+          peer.destroyed += 1;
+          this.closed?.();
+        },
+      },
+    };
+    async end() {
+      if (peer.silent)
+        await new Promise<void>((resolve) => {
+          this.closed = resolve;
+        });
+    }
   }
   return { ...actual, Client: FakeClient, Pool: actual.Pool };
 });
 
+import { createServingConnectionBudget } from '../startup/connection-budget';
 import { boundedClient } from '../startup/load-activated-tenant';
 import {
+  AWS_ADMIN_IDLE_SESSION_TIMEOUT_SQL,
   AWS_ADMIN_TRANSACTION_TIMEOUT_SQL,
   AWS_ADMIN_USERS_STATEMENT_TIMEOUT_MS,
   createAwsAdminDatabaseAdapter,
   createAwsAdminTypeParsers,
+  ROLE_CONNECTION_MAX_IDLE_MS,
 } from './admin-database';
 
 describe('createAwsAdminTypeParsers', () => {
@@ -87,8 +109,17 @@ describe('connections', () => {
     expect(AWS_ADMIN_TRANSACTION_TIMEOUT_SQL).toBe('SET transaction_timeout = 60000');
     const adapter = createAwsAdminDatabaseAdapter('postgres://u:p@h/db?sslmode=verify-full');
     await adapter.queryOne('SELECT 1');
-    expect(queries).toEqual([AWS_ADMIN_TRANSACTION_TIMEOUT_SQL, 'SELECT 1']);
+    expect(queries).toEqual([
+      AWS_ADMIN_TRANSACTION_TIMEOUT_SQL,
+      AWS_ADMIN_IDLE_SESSION_TIMEOUT_SQL,
+      'SELECT 1',
+    ]);
     await adapter.close();
+  });
+
+  it('lets the server close a session only long after a running instance would replace it', () => {
+    expect(AWS_ADMIN_IDLE_SESSION_TIMEOUT_SQL).toBe('SET idle_session_timeout = 300000');
+    expect(ROLE_CONNECTION_MAX_IDLE_MS).toBe(60_000);
   });
 
   it('bounds each statement too when asked (the m5_users writer connections), after the transaction bound', async () => {
@@ -99,6 +130,7 @@ describe('connections', () => {
     await adapter.queryOne('SELECT 1');
     expect(queries).toEqual([
       AWS_ADMIN_TRANSACTION_TIMEOUT_SQL,
+      AWS_ADMIN_IDLE_SESSION_TIMEOUT_SQL,
       'SET statement_timeout = 6875',
       'SELECT 1',
     ]);
@@ -109,6 +141,30 @@ describe('connections', () => {
           statementTimeoutMs,
         })
       ).toThrow('admin_database_statement_timeout_invalid');
+  });
+
+  it('within a budget, frees the slot of a connection whose peer never answers its close', async () => {
+    vi.useFakeTimers();
+    try {
+      const budget = createServingConnectionBudget({ reserved: 1, limit: 2 });
+      const open = (role: string) =>
+        createAwsAdminDatabaseAdapter(`postgres://${role}:p@h/db?sslmode=verify-full`, { budget });
+      await open('a').query('SELECT 1');
+      peer.silent = true;
+      const next = open('b').query('SELECT 2');
+      await vi.advanceTimersByTimeAsync(1_999);
+      expect(created).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(1);
+      await next;
+      expect(peer.destroyed).toBe(1);
+      expect(created.map((config) => config.connectionString)).toEqual([
+        'postgres://a:p@h/db?sslmode=verify-full',
+        'postgres://b:p@h/db?sslmode=verify-full',
+      ]);
+    } finally {
+      peer.silent = false;
+      vi.useRealTimers();
+    }
   });
 
   it('only the admin factory gets its own type parsers; the existing path keeps strings', async () => {

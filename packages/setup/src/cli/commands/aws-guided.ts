@@ -33,7 +33,12 @@ import { createGuidedIo, type GuidedIo, type GuidedSpinner } from './aws-guided-
 import { blockedMessage, box, phaseName, recordsTable } from './aws-guided-messages.js';
 import {
   afterInfrastructure,
+  AWS_GUIDED_DATABASE_CLASSES,
   buildGuidedAnswers,
+  DEFAULT_GUIDED_DATABASE_CLASS,
+  guidedCapacityParams,
+  isGuidedDatabaseClass,
+  type AwsGuidedDatabaseClass,
   certificatesIssued,
   DEFAULT_WEB_ADAPTER_LAYER_VERSION,
   deriveArguments,
@@ -488,6 +493,9 @@ class Flow {
                 : mark(progress.tenant === 'complete', progress.tenant === 'inProgress')
             }`,
           ]),
+      ...(progress.capacity
+        ? [`  ${t('awsGuided.summary.capacity', guidedCapacityParams(progress.capacity))}`]
+        : []),
       ...(progress.writes
         ? [`  ${t('awsGuided.existing.writes')}: ${t(`awsGuided.final.writes.${progress.writes}`)}`]
         : []),
@@ -618,6 +626,27 @@ class Flow {
         { value: 'aurora-postgresql', name: t('awsGuided.database.aurora') },
       ],
     });
+    // Saved answers without a class are an environment on the template defaults: the engine
+    // refuses one added now.
+    const unsized = saved.database === 'postgresql' && saved.databaseClass === undefined;
+    const databaseClass =
+      database === 'postgresql' && !unsized
+        ? await this.io.prompts.select<AwsGuidedDatabaseClass>({
+            message: t('awsGuided.q.databaseClass'),
+            default: isGuidedDatabaseClass(saved.databaseClass)
+              ? saved.databaseClass
+              : DEFAULT_GUIDED_DATABASE_CLASS,
+            choices: Object.entries(AWS_GUIDED_DATABASE_CLASSES).map(([name, n]) => ({
+              value: name as AwsGuidedDatabaseClass,
+              name: t(
+                name === DEFAULT_GUIDED_DATABASE_CLASS
+                  ? 'awsGuided.databaseClass.default'
+                  : 'awsGuided.databaseClass.option',
+                { databaseClass: name, n }
+              ),
+            })),
+          })
+        : undefined;
     this.email = (
       await this.io.prompts.input({
         message: t('awsGuided.q.email'),
@@ -642,6 +671,7 @@ class Flow {
       loginHost: layout.loginHost,
       layer,
       database,
+      ...(databaseClass ? { databaseClass } : {}),
       caPath: ca.path,
       ...(sesFromAddress ? { sesFromAddress } : {}),
       ...(sesFromName ? { sesFromName } : {}),
@@ -655,6 +685,7 @@ class Flow {
         host,
         ...factHosts(layout),
         database,
+        ...(databaseClass ? { databaseClass } : {}),
         layer,
         caPath: ca.path,
         caDigest: ca.sha256,

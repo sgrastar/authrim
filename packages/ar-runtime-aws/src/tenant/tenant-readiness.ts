@@ -36,6 +36,7 @@ import {
 import { OIDC_PROTOCOL_SURFACE_INVALID } from './oidc-surface';
 import type { AwsTenantRoleConnections } from './tenant-connections';
 import { TENANT_PHASE_UNAVAILABLE } from './tenant-phase';
+import { keepSqlState } from '../logging/diagnostics';
 
 export const DEFAULT_TENANT_READINESS_CACHE_TTL_MS = 5_000;
 /** The longest a failed readiness is ever remembered. */
@@ -132,7 +133,10 @@ async function step(
     await check();
   } catch (error) {
     const message = error instanceof Error ? error.message : '';
-    throw new TenantReadinessError(codes.includes(message) ? message : fallback);
+    throw keepSqlState(
+      new TenantReadinessError(codes.includes(message) ? message : fallback),
+      error
+    );
   }
 }
 
@@ -238,8 +242,8 @@ export async function assertAwsFreshTenantReady(input: AwsTenantReadinessInput):
     try {
       recorded = (await readTenantRuntimeBootstrapPhase(input.settingsReaderDb, tenantId))?.value
         .deployment;
-    } catch {
-      throw new Error(TENANT_PHASE_UNAVAILABLE);
+    } catch (error) {
+      throw keepSqlState(new Error(TENANT_PHASE_UNAVAILABLE), error);
     }
     const served = env as { ISSUER_URL?: unknown; AUTHRIM_TOKEN_FAMILY_ID?: unknown };
     if (
@@ -387,7 +391,7 @@ export function createAwsTenantReadiness(
           const failure =
             error instanceof TenantReadinessError
               ? error
-              : new TenantReadinessError('aws_tenant_readiness_failed');
+              : keepSqlState(new TenantReadinessError('aws_tenant_readiness_failed'), error);
           known = { failure, until: now() + failureTtl };
           throw failure;
         }

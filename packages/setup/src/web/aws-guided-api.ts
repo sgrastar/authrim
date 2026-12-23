@@ -10,6 +10,9 @@ import { timingSafeEqual } from 'node:crypto';
 import { Hono, type Context } from 'hono';
 import {
   AWS_GUIDED_DATABASES,
+  DEFAULT_GUIDED_DATABASE_CLASS,
+  isGuidedDatabaseClass,
+  type AwsGuidedDatabaseClass,
   AWS_WEB_GUIDED_WRITES,
   GUIDED_EMAIL,
   GUIDED_ENVIRONMENT_NAME,
@@ -145,6 +148,19 @@ function database(input: Record<string, unknown>): AwsGuidedDatabase {
   return input.database as AwsGuidedDatabase;
 }
 
+/** The RDS class (absent: the default); Aurora has none. */
+function databaseClass(input: Record<string, unknown>): {
+  databaseClass?: AwsGuidedDatabaseClass;
+} {
+  if (database(input) !== 'postgresql') {
+    if (input.databaseClass !== undefined) fail('aws_web_input_invalid', 'databaseClass');
+    return {};
+  }
+  const value = input.databaseClass ?? DEFAULT_GUIDED_DATABASE_CLASS;
+  if (!isGuidedDatabaseClass(value)) fail('aws_web_input_invalid', 'databaseClass');
+  return { databaseClass: value as AwsGuidedDatabaseClass };
+}
+
 /** The write set finalize enables (absent: the default); the wizard offers only these. */
 function writes(input: Record<string, unknown>): { writes?: AwsGuidedWrites } {
   if (input.writes === undefined) return {};
@@ -178,6 +194,7 @@ function hosts(
 
 const NEW_ENVIRONMENT_FIELDS = ['name', 'profile', 'region', 'host', 'database', 'email'];
 const NEW_ENVIRONMENT_OPTIONAL = [
+  'databaseClass',
   'writes',
   'issuerHost',
   'loginHost',
@@ -215,6 +232,7 @@ const newEnvironment = (input: Record<string, unknown>): NewEnvironmentInput => 
     host: consoleHost,
     ...hosts(input, consoleHost),
     database: database(input),
+    ...databaseClass(input),
     email: email(input),
     ...writes(input),
     ...sesEmail(input),

@@ -266,6 +266,15 @@ test('the whole guided sequence, phase two on the same stacks, and nothing secre
   );
   assert.equal(JSON.parse(manifest).adminApi.profile, 'm6_tenants');
   assert.equal(fake.parameters(`${NAME}-workload`).ManifestSha256, setupDigest(manifest));
+  // Phase two keeps the sizing phase one deployed.
+  const [plan1, plan2] = await Promise.all(
+    ['plan.json', 'plan-2.json'].map((file) =>
+      readSetupJson(join(directory, file), { privateFile: true })
+    )
+  );
+  assert.deepEqual(plan2.config.stacks, plan1.config.stacks);
+  assert.equal(fake.parameters(`${NAME}-workload`).ReservedConcurrency, '11');
+  assert.equal(fake.parameters(NAME).DatabaseInstanceClass, 'db.t4g.small');
   // Phase one's state is left as it was.
   assert.equal(state1.status, 'complete');
   assert.equal((await command(['finalize', '--name', NAME])).status, 'finalized');
@@ -278,6 +287,14 @@ test('the whole guided sequence, phase two on the same stacks, and nothing secre
   assert.deepEqual(await command(['status', '--name', NAME]), {
     status: 'status',
     name: NAME,
+    // The default class and what follows from it, as the saved configuration holds it.
+    capacity: {
+      databaseClass: 'db.t4g.small',
+      servingConcurrency: 11,
+      apiRateLimit: 22,
+      apiBurstLimit: 22,
+      uiConcurrency: 20,
+    },
     steps: {
       configure: true,
       run: 'complete',
@@ -515,6 +532,43 @@ test('a saved write set that is not one of the finalize choices makes the record
   // Without a saved choice finalize takes the default, as before.
   await writeGuidedFile(path, record);
   assert.equal((await command(['finalize', '--name', NAME])).writes, 'tenants');
+});
+
+test('an environment whose saved answers have no database class stays on the template defaults', async (t) => {
+  const { command, refused, fake, directory, answersPath, answers } = await environment(t);
+  await command(['configure', '--answers', answersPath]);
+  // What an environment configured before the class existed holds on disk.
+  const answersFile = join(directory, 'answers.json');
+  const saved = await readSetupJson(answersFile, { privateFile: true });
+  const { databaseClass: _class, ...savedWithout } = saved;
+  await writeGuidedFile(answersFile, savedWithout);
+  const configPath = join(directory, 'config.json');
+  const config = await readSetupJson(configPath, { privateFile: true });
+  for (const name of ['foundation', 'workload', 'console', 'loginUi'])
+    for (const key of [
+      'DatabaseInstanceClass',
+      'ReservedConcurrency',
+      'ApiRateLimit',
+      'ApiBurstLimit',
+    ])
+      delete config.stacks[name].parameters?.[key];
+  for (const name of ['workload', 'console', 'loginUi'])
+    if (Object.keys(config.stacks[name].parameters ?? {}).length === 0)
+      delete config.stacks[name].parameters;
+  await writeGuidedFile(configPath, config);
+
+  // The same answers again: accepted, nothing sized, and asking for a class now is a change.
+  await command(['configure', '--answers', answersPath]);
+  assert.deepEqual(await readSetupJson(configPath, { privateFile: true }), config);
+  assert.equal(Object.hasOwn(await command(['status', '--name', NAME]), 'capacity'), false);
+  const sizedPath = `${answersPath}.sized`;
+  await writeFile(sizedPath, JSON.stringify({ ...answers, databaseClass: 'db.t4g.small' }));
+  await refused(['configure', '--answers', sizedPath], 'aws_setup_guided_answers_changed');
+
+  await command(['run', '--name', NAME]);
+  for (const stack of [NAME, `${NAME}-workload`, `${NAME}-console`, `${NAME}-login`])
+    for (const key of ['DatabaseInstanceClass', 'ReservedConcurrency', 'ApiRateLimit'])
+      assert.equal(Object.hasOwn(fake.parameters(stack), key), false, `${stack} ${key}`);
 });
 
 test('public hosts without the admin task roles stack are refused before any AWS change', async (t) => {
