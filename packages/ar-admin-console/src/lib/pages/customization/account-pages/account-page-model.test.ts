@@ -15,6 +15,12 @@ import {
 	layoutToPlacements,
 	placementsToLayout,
 	pageState,
+	pageStateIn,
+	shownPageId,
+	shownToUsers,
+	unpublishedPage,
+	builtInShown,
+	PRESET_PAGE_ID,
 	previewBlocks,
 	settingsKey,
 	parsePagesDocument,
@@ -515,6 +521,118 @@ describe('publishing', () => {
 			}
 		};
 		expect(pageState(changed)).toBe('changed');
+	});
+});
+
+describe('the page users see before any is published', () => {
+	const now = '2026-11-01T00:00:00.000Z';
+	const fresh = () => parsePagesDocument({ pages: undefined, legacy: undefined }, 'Standard', 1000);
+
+	it('reads the preset page as published and shown while the built-in page is shown', () => {
+		const { document } = fresh();
+		const preset = document.pages[0];
+		expect(builtInShown({ document })).toBe(true);
+		expect(shownToUsers({ document }, preset)).toBe(true);
+		expect(pageState(preset)).toBe('unpublished');
+		expect(pageStateIn({ document }, preset)).toBe('published');
+	});
+
+	it('says changed once the stored preset page differs from the built-in page', () => {
+		const { document } = fresh();
+		const preset = document.pages[0];
+		expect(pageStateIn({ document }, preset)).toBe('published');
+		const edited = {
+			...preset,
+			draft: {
+				...preset.draft,
+				screens: preset.draft.screens.map((p, i) => (i === 0 ? { ...p, enabled: false } : p))
+			}
+		};
+		const next = { ...document, pages: [edited] };
+		expect(pageStateIn({ document: next }, edited)).toBe('changed');
+		expect(shownToUsers({ document: next }, edited)).toBe(true);
+	});
+
+	it('leaves another unpublished page unpublished, and the preset too once a page is chosen', () => {
+		const { document } = fresh();
+		const preset = document.pages[0];
+		const other = newPage([PRESET_PAGE_ID], 'Other', 2000);
+		const both = { ...document, pages: [preset, other] };
+		expect(pageStateIn({ document: both }, other)).toBe('unpublished');
+		expect(shownToUsers({ document: both }, other)).toBe(false);
+
+		const built = buildPublication(other.draft, ALL, now);
+		if (!built.ok) throw new Error('built');
+		const live = publishedPage(other, other.draft, built.published, 3000);
+		const chosen = { ...both, default_page_id: live.id, pages: [preset, live] };
+		expect(builtInShown({ document: chosen })).toBe(false);
+		expect(shownToUsers({ document: chosen }, live)).toBe(true);
+		expect(shownToUsers({ document: chosen }, preset)).toBe(false);
+		expect(pageStateIn({ document: chosen }, preset)).toBe('unpublished');
+	});
+
+	it('follows the applied theme’s page while it is published, as the server does', () => {
+		const publish = (page: PageRecord) => {
+			const built = buildPublication(page.draft, ALL, now);
+			if (!built.ok) throw new Error('built');
+			return publishedPage(page, page.draft, built.published, 3000);
+		};
+		const a = publish({ ...newPage([], 'A', 1000), id: 'a' });
+		const b = publish({ ...newPage([], 'B', 1000), id: 'b' });
+		const document = { ...fresh().document, default_page_id: 'a', pages: [a, b] };
+		// The theme's page replaces the default.
+		expect(shownPageId({ document, themePageId: 'b' })).toBe('b');
+		expect(shownToUsers({ document, themePageId: 'b' }, b)).toBe(true);
+		expect(shownToUsers({ document, themePageId: 'b' }, a)).toBe(false);
+		// A theme's page that is not published (or gone) leaves the default.
+		const draftOnly = { ...document, pages: [a, unpublishedPage(b, 4000)] };
+		expect(shownPageId({ document: draftOnly, themePageId: 'b' })).toBe('a');
+		expect(shownPageId({ document, themePageId: 'gone' })).toBe('a');
+		// A default that is not published shows no page of the document.
+		const none = { ...document, pages: [unpublishedPage(a, 4000), unpublishedPage(b, 4000)] };
+		expect(shownPageId({ document: none, themePageId: 'b' })).toBeNull();
+	});
+
+	it('compares the carried-over page with what the older console published', () => {
+		const preset = fresh().document.pages[0];
+		const off = {
+			...preset.draft,
+			screens: preset.draft.screens.map((p, i) => (i === 0 ? { ...p, enabled: false } : p))
+		};
+		// An older draft that differs from the older published page: users do not see it yet.
+		const carried = parsePagesDocument(
+			{ pages: undefined, legacy: JSON.stringify(off) },
+			'Standard',
+			1000
+		).document;
+		expect(
+			pageStateIn(
+				{ document: carried, legacyPublished: JSON.stringify(preset.draft) },
+				carried.pages[0]
+			)
+		).toBe('changed');
+		// The same as what was published: it is what users see.
+		expect(
+			pageStateIn({ document: carried, legacyPublished: JSON.stringify(off) }, carried.pages[0])
+		).toBe('published');
+		// Unreadable: the server shows the built-in page.
+		expect(pageStateIn({ document: carried, legacyPublished: '{' }, carried.pages[0])).toBe(
+			'changed'
+		);
+	});
+
+	it('takes a page back from publication and keeps its draft', () => {
+		const page = newPage([], 'A page', 1000);
+		const built = buildPublication(page.draft, ALL, now);
+		if (!built.ok) throw new Error('built');
+		const live = publishedPage(page, page.draft, built.published, 2000);
+		const back = unpublishedPage(live, 3000);
+		expect(back.published).toBeUndefined();
+		expect('published' in back).toBe(false);
+		expect(back.published_at).toBe('');
+		expect(back.published_version).toBe(1);
+		expect(back.draft).toEqual(live.draft);
+		expect(pageState(back)).toBe('unpublished');
 	});
 });
 

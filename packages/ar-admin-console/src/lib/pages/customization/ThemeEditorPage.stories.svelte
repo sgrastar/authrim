@@ -16,7 +16,7 @@
 			docs: {
 				description: {
 					component:
-						'A theme’s page (`…/branding/new`, `…/branding/<id>`). The console’s header carries the way back to the list, an editable theme name, whether it is applied, and Save and Apply. The name is edited in place with Done and Cancel; the theme editor fills the rest. Images chosen in the editor are uploaded on Save. A theme with unsaved changes is not applied: save first, so that what is applied is what was saved.'
+						'A theme’s page (`…/branding/new`, `…/branding/<id>`). The console’s header carries the way back to the list, an editable theme name, and whether it is applied with the switch that applies it (after a confirmation). The name is edited in place with Done and Cancel; the theme editor fills the rest. Changes are confirmed with the save bar, which a new theme shows from the start; images chosen in the editor are uploaded on Save. A theme with unsaved changes is not applied: save first, so that what is applied is what was saved. An applied theme’s switch is locked on (applying another theme replaces it); once it is saved again, “Apply the changes” puts the new version on the screens.'
 				}
 			}
 		}
@@ -34,6 +34,9 @@
 		updated_at: Date.UTC(2026, 10, 5)
 	};
 	const colorClient = createFakeLoginUiThemes({ themes: [saved] });
+	/** The save bar while there is something to save; null once it has sunk back. */
+	const saveBar = (canvas: ReturnType<typeof within>) =>
+		canvas.queryByRole('region', { name: t('common.unsaved') });
 </script>
 
 <Story
@@ -73,10 +76,9 @@
 		await userEvent.type(name, ' sale');
 		await waitFor(() => expect(oncreated).toHaveBeenCalled());
 		await expect(name).toHaveValue('Autumn sale');
-		// Still unsaved: Save asks for attention (it does only while there are changes).
-		await waitFor(() =>
-			expect(canvas.getByRole('button', { name: t('th.page.save') })).toHaveClass('btn--attention')
-		);
+		// Still unsaved: the save bar stays up.
+		await waitFor(() => expect(saveBar(canvas)).not.toBeNull());
+		await expect(canvas.getByRole('button', { name: t('th.page.save') })).toBeEnabled();
 	}}
 >
 	{#snippet template()}
@@ -106,7 +108,7 @@
 		await userEvent.click(canvas.getByRole('button', { name: t('common.cancel') }));
 		await expect(canvas.getByRole('heading', { name: 'Spring campaign' })).toBeVisible();
 		await expect(canvas.getByRole('button', { name: t('th.page.editName') })).toHaveFocus();
-		await expect(canvas.getByRole('button', { name: t('th.page.save') })).toBeDisabled();
+		await expect(saveBar(canvas)).toBeNull();
 		await userEvent.click(canvas.getByRole('button', { name: t('th.page.editName') }));
 		await userEvent.clear(canvas.getByRole('textbox', { name: t('th.page.name') }));
 		await userEvent.click(canvas.getByRole('button', { name: t('th.page.nameDone') }));
@@ -116,9 +118,7 @@
 		await expect(canvas.getByRole('heading', { name: 'Late spring' })).toBeVisible();
 		await expect(canvas.queryByRole('textbox', { name: t('th.page.name') })).toBeNull();
 		await userEvent.click(canvas.getByRole('button', { name: t('th.page.save') }));
-		await waitFor(() =>
-			expect(canvas.getByRole('button', { name: t('th.page.save') })).toBeDisabled()
-		);
+		await waitFor(() => expect(saveBar(canvas)).toBeNull());
 	}}
 >
 	{#snippet template()}
@@ -157,10 +157,8 @@
 			}),
 			{ target: { value: '38' } }
 		);
-		const save = canvas.getByRole('button', { name: t('th.page.save') });
-		await expect(save).toBeEnabled();
-		await userEvent.click(save);
-		await waitFor(() => expect(save).toBeDisabled());
+		await userEvent.click(canvas.getByRole('button', { name: t('th.page.save') }));
+		await waitFor(() => expect(saveBar(canvas)).toBeNull());
 		const light = (await colorClient.get('thm_1')).theme.values;
 		await expect(light).toMatchObject({
 			'login-ui.brand_panel_background_color': '#090d1e61',
@@ -198,8 +196,8 @@
 			}),
 			{ target: { value: '50' } }
 		);
-		await userEvent.click(save);
-		await waitFor(() => expect(save).toBeDisabled());
+		await userEvent.click(canvas.getByRole('button', { name: t('th.page.save') }));
+		await waitFor(() => expect(saveBar(canvas)).toBeNull());
 		const dark = (await colorClient.get('thm_1')).theme.values;
 		await expect(JSON.parse(dark['login-ui.dark_colors'] as string)).toMatchObject({
 			brand_panel_background: '#01020380',
@@ -231,7 +229,17 @@
 		await canvas.findByRole('heading', { name: 'Spring campaign' });
 		await waitFor(() => expect(canvas.getByText(t('th.list.pending'))).toBeVisible());
 		// Nothing changed yet: nothing to save.
-		await expect(canvas.getByRole('button', { name: t('th.page.save') })).toBeDisabled();
+		await expect(saveBar(canvas)).toBeNull();
+		// Applied already: the switch is on and locked, and the newer version is applied by its button.
+		const apply = canvas.getByRole('switch', { name: t('th.action.apply') });
+		await expect(apply).toBeChecked();
+		await expect(apply).toBeDisabled();
+		await expect(apply).toHaveAccessibleDescription(t('th.page.appliedNote'));
+		await userEvent.click(canvas.getByRole('button', { name: t('th.page.applyChanges') }));
+		const dialog = within(await within(canvasElement.ownerDocument.body).findByRole('dialog'));
+		await userEvent.click(dialog.getByRole('button', { name: t('th.apply.confirm') }));
+		await waitFor(() => expect(canvas.queryByText(t('th.list.pending'))).toBeNull());
+		await expect(canvas.queryByRole('button', { name: t('th.page.applyChanges') })).toBeNull();
 	}}
 >
 	{#snippet template()}
@@ -240,6 +248,74 @@
 				themes: [saved],
 				active: { theme_id: 'thm_1', version: 1 }
 			})}
+			id="thm_1"
+			canWrite
+			{upload}
+			listHref="/admin/customization/branding"
+			{oncreated}
+		/>
+	{/snippet}
+</Story>
+
+<!-- A saved theme that is not applied: the switch asks, then applies it. -->
+<Story
+	name="Apply with the switch"
+	play={async ({ canvasElement }) => {
+		const canvas = within(canvasElement);
+		const body = within(canvasElement.ownerDocument.body);
+		await canvas.findByRole('heading', { name: 'Spring campaign' });
+		await canvas.findByText(t('th.page.notApplied'));
+		const apply = canvas.getByRole('switch', { name: t('th.action.apply') });
+		await expect(apply).not.toBeChecked();
+		// Cancelled: nothing is applied.
+		await userEvent.click(apply);
+		await userEvent.click(
+			within(await body.findByRole('dialog')).getByRole('button', { name: t('common.cancel') })
+		);
+		await expect(apply).not.toBeChecked();
+		await userEvent.click(apply);
+		await userEvent.click(
+			within(await body.findByRole('dialog')).getByRole('button', { name: t('th.apply.confirm') })
+		);
+		await waitFor(() => expect(apply).toBeChecked());
+		await canvas.findByText(t('th.list.active'));
+		await expect(apply).toBeDisabled();
+	}}
+>
+	{#snippet template()}
+		<ThemeEditorPage
+			client={createFakeLoginUiThemes({ themes: [saved] })}
+			id="thm_1"
+			canWrite
+			{upload}
+			listHref="/admin/customization/branding"
+			{oncreated}
+		/>
+	{/snippet}
+</Story>
+
+<!-- Unsaved changes: the save bar is up, the switch waits, and Discard puts the saved theme back. -->
+<Story
+	name="Unsaved changes"
+	play={async ({ canvasElement }) => {
+		const canvas = within(canvasElement);
+		await canvas.findByRole('heading', { name: 'Spring campaign' });
+		await expect(saveBar(canvas)).toBeNull();
+		await userEvent.click(canvas.getByRole('button', { name: t('th.page.editName') }));
+		await userEvent.type(canvas.getByRole('textbox', { name: t('th.page.name') }), ' 2');
+		await userEvent.click(canvas.getByRole('button', { name: t('th.page.nameDone') }));
+		await waitFor(() => expect(saveBar(canvas)).not.toBeNull());
+		const apply = canvas.getByRole('switch', { name: t('th.action.apply') });
+		await expect(apply).toBeDisabled();
+		await expect(apply).toHaveAccessibleDescription(t('th.page.applyUnsaved'));
+		await userEvent.click(canvas.getByRole('button', { name: t('common.discard') }));
+		await canvas.findByRole('heading', { name: 'Spring campaign' });
+		await waitFor(() => expect(saveBar(canvas)).toBeNull());
+	}}
+>
+	{#snippet template()}
+		<ThemeEditorPage
+			client={createFakeLoginUiThemes({ themes: [saved] })}
 			id="thm_1"
 			canWrite
 			{upload}

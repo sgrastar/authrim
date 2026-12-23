@@ -19,6 +19,7 @@
 	import BackLink from '#lib/ui/primitives/BackLink.svelte';
 	import Badge from '#lib/ui/primitives/Badge.svelte';
 	import Button from '#lib/ui/primitives/Button.svelte';
+	import Toggle from '#lib/ui/primitives/Toggle.svelte';
 	import Checkbox from '#lib/ui/primitives/Checkbox.svelte';
 	import TextField from '#lib/ui/primitives/TextField.svelte';
 	import { Draft } from '#lib/ui/save/draft.svelte.js';
@@ -53,7 +54,8 @@
 	 * A consent statement's page. Its kind and details are saved with the save bar; the draft
 	 * version's texts are edited in the content card and saved with it. Making a draft, publishing
 	 * it (with the choice to ask people who agreed before again) and deleting a draft act at once
-	 * and wait while there is unsaved work. A statement can be turned off, and deleted: one never
+	 * and wait while there is unsaved work. A statement with a published version is turned off and
+	 * on with the switch beside its status (at once; off asks first), and it can be deleted: one never
 	 * used is deleted, any other is retired and its records kept.
 	 */
 	interface Props {
@@ -500,21 +502,21 @@
 						>
 							{t(`cs.status.${status}` as MessageKey)}
 						</Badge>
+						{#if statement && canWrite && statement.retired_at === null && currentVersion}
+							<!-- Takes effect at once; switching off asks first. -->
+							<Toggle
+								label={t('cs.status.active')}
+								disabled={controls.saving || busy}
+								bind:checked={
+									() => statement?.is_active ?? false,
+									(next) => (next ? void setActive(true) : (deactivating = true))
+								}
+							/>
+						{/if}
 					{/if}
 				{/snippet}
 				{#snippet actions()}
 					{#if phase === 'ready' && statement && canWrite}
-						{#if statement.retired_at === null && currentVersion}
-							{#if statement.is_active}
-								<Button disabled={controls.saving || busy} onclick={() => (deactivating = true)}>
-									{t('cs.editor.turnOff')}
-								</Button>
-							{:else}
-								<Button disabled={controls.saving || busy} onclick={() => void setActive(true)}>
-									{t('cs.editor.turnOn')}
-								</Button>
-							{/if}
-						{/if}
 						<Button
 							variant="danger"
 							icon="trash"

@@ -108,6 +108,13 @@ export interface AccountPagesState {
 	stored: boolean;
 	/** The tenant's active account screens, to place and to snapshot at publish. */
 	screens: Screen[];
+	/** The page the applied theme asks for; users see it instead of the default while it is published. */
+	themePageId?: string | null;
+	/**
+	 * The single page an older console published, as stored: what users see while no page of the
+	 * document is shown (the built-in page when there is none).
+	 */
+	legacyPublished?: unknown;
 }
 
 export interface AccountPagesClient {
@@ -160,6 +167,21 @@ export function themesWithoutPage(raw: unknown, pageId: string): string | null {
 	}
 }
 
+/** The page the applied theme asks for (`account_page_id` of the active theme); null when none. */
+export function themePageIdOf(raw: unknown): string | null {
+	if (typeof raw !== 'string' || !raw.trim()) return null;
+	try {
+		const document = JSON.parse(raw) as { active?: unknown; themes?: unknown };
+		if (typeof document.active !== 'string' || !Array.isArray(document.themes)) return null;
+		const theme = (document.themes as Array<Record<string, unknown> | null>).find(
+			(entry) => entry !== null && typeof entry === 'object' && entry.id === document.active
+		);
+		return theme && typeof theme.account_page_id === 'string' ? theme.account_page_id : null;
+	} catch {
+		return null;
+	}
+}
+
 export type PagesParser = (raw: AccountPagesRaw) => { document: PagesDocument; stored: boolean };
 
 /** The Admin API, through the settings and the screens. `parse` is the model's reading of the raw values. */
@@ -175,6 +197,8 @@ export function httpAccountPages(parse: PagesParser): AccountPagesClient {
 			return {
 				document,
 				stored,
+				themePageId: themePageIdOf(settings.values[THEMES_KEY]),
+				legacyPublished: settings.values[PUBLISHED_KEY],
 				version: settings.version,
 				screens: screens.screens.filter(
 					(screen) => screen.screen_kind === 'account' && screen.is_active

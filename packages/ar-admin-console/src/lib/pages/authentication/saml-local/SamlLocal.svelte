@@ -8,6 +8,7 @@
 	import Card from '#lib/ui/patterns/Card.svelte';
 	import DangerZone from '#lib/ui/patterns/DangerZone.svelte';
 	import LoadingState from '#lib/ui/patterns/LoadingState.svelte';
+	import SaveBar from '#lib/ui/patterns/SaveBar.svelte';
 	import Button from '#lib/ui/primitives/Button.svelte';
 	import { toast } from '#lib/ui/toast/toast.svelte.js';
 	import { SAML_ROLES } from './local-signing-model';
@@ -46,6 +47,9 @@
 	let settings = $state<SamlSettings | null>(null);
 	let error = $state('');
 	let busy = $state(false);
+	/** The publication choices: the one part of this page confirmed with the save bar. */
+	let publication = $state<SamlPublicationCard>();
+	let unsaved = $state({ dirty: false, saving: false });
 
 	async function load() {
 		phase = 'loading';
@@ -136,7 +140,11 @@
 				error = '';
 			}}
 			onerror={(message) => (error = message)}
-			{onstate}
+			onstate={(state) => {
+				unsaved = state;
+				onstate?.({ dirty: state.dirty });
+			}}
+			bind:this={publication}
 		/>
 
 		{#if canEdit}
@@ -171,6 +179,12 @@
 		{/if}
 	{/if}
 </section>
+<SaveBar
+	dirty={unsaved.dirty}
+	saving={unsaved.saving}
+	onsave={() => void publication?.save()}
+	ondiscard={() => publication?.discard()}
+/>
 
 <style>
 	.local {

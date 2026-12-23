@@ -52,7 +52,6 @@ export const deStatements: Record<keyof typeof jaStatements, string> = {
 		'Dieser Einwilligungstext wurde stillgelegt. Er kann nicht wieder aktiviert werden; die Nachweise bleiben erhalten.',
 	'cs.editor.saved': 'Gespeichert.',
 	'cs.editor.turnOff': 'Deaktivieren',
-	'cs.editor.turnOn': 'Aktivieren',
 	'cs.editor.turnOffTitle': 'Diesen Einwilligungstext deaktivieren?',
 	'cs.editor.turnOffBody':
 		'Personen werden nicht mehr um Zustimmung gebeten. Nachweise früherer Zustimmungen bleiben erhalten, und Sie können ihn wieder aktivieren.',

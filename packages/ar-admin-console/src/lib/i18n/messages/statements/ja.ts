@@ -50,7 +50,6 @@ export const jaStatements = {
 		'この同意文は廃止されています。再び有効にはできません。記録は残っています。',
 	'cs.editor.saved': '保存しました。',
 	'cs.editor.turnOff': '無効にする',
-	'cs.editor.turnOn': '有効にする',
 	'cs.editor.turnOffTitle': 'この同意文を無効にしますか？',
 	'cs.editor.turnOffBody':
 		'無効にすると、新しく同意をたずねなくなります。これまでの同意の記録は残り、あとで有効に戻せます。',

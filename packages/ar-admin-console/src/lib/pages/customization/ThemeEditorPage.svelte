@@ -9,10 +9,12 @@
 	import EmptyState from '#lib/ui/patterns/EmptyState.svelte';
 	import LoadingState from '#lib/ui/patterns/LoadingState.svelte';
 	import PageHeader from '#lib/ui/patterns/PageHeader.svelte';
+	import SaveBar from '#lib/ui/patterns/SaveBar.svelte';
 	import BackLink from '#lib/ui/primitives/BackLink.svelte';
 	import Badge from '#lib/ui/primitives/Badge.svelte';
 	import Button from '#lib/ui/primitives/Button.svelte';
 	import IconButton from '#lib/ui/primitives/IconButton.svelte';
+	import Toggle from '#lib/ui/primitives/Toggle.svelte';
 	import Page from '#lib/ui/templates/Page.svelte';
 	import { guideSignal } from '#lib/onboarding/signals.js';
 	import { toast } from '#lib/ui/toast/toast.svelte.js';
@@ -32,10 +34,12 @@
 
 	/**
 	 * A theme's page: a new one (`id` "new") or a saved one. The console's header carries the way
-	 * back to the list, the theme's name, whether it is applied, and Save and Apply; the theme's
-	 * name is edited in place there, and the editor fills the rest. Images chosen in the editor are
-	 * uploaded when the theme is saved. A theme with unsaved changes is not applied (save first),
-	 * so that what is applied is what was saved.
+	 * back to the list, the theme's name, and whether it is applied with the switch that applies it;
+	 * the theme's name is edited in place there, and the editor fills the rest. Changes are
+	 * confirmed with the save bar (a new theme shows it from the start: it is not stored yet).
+	 * Images chosen in the editor are uploaded when the theme is saved. A theme with unsaved
+	 * changes is not applied (save first), so that what is applied is what was saved. An applied
+	 * theme is not switched off here: applying another theme replaces it.
 	 */
 	interface Props {
 		client: LoginUiThemesClient;
@@ -79,6 +83,8 @@
 	let appliedVersion = $state<number | null>(null);
 	let saved = $state('');
 	let busy = $state(false);
+	/** A save is under way (`busy` is also an apply): what the save bar shows. */
+	let savingNow = $state(false);
 	let nameError = $state<string>();
 	let editingName = $state(false);
 	let nameBeforeEdit = '';
@@ -220,6 +226,7 @@
 		}
 		nameError = undefined;
 		busy = true;
+		savingNow = true;
 		saving = { id, visit: loads };
 		// The theme as it was when the save started: what it is saved over, and its version.
 		const over = stored;
@@ -279,6 +286,7 @@
 			} else toast.error(t(key));
 		} finally {
 			busy = false;
+			savingNow = false;
 		}
 	}
 
@@ -303,6 +311,10 @@
 	const applied = $derived(appliedVersion !== null);
 	/** Applied, and saved again since: the screens still show the version applied. */
 	const pending = $derived(appliedVersion !== null && appliedVersion < version);
+	/** Why the switch cannot be pressed, said with it. */
+	const applyNote = $derived(
+		applied ? t('th.page.appliedNote') : dirty ? t('th.page.applyUnsaved') : undefined
+	);
 	const loadMessage: Record<'missing' | 'failed', MessageKey> = {
 		missing: 'th.page.notFound',
 		failed: 'th.page.loadFailed'
@@ -368,32 +380,32 @@
 			<BackLink href={listHref}>{t('th.page.back')}</BackLink>
 		{/snippet}
 		{#snippet badges()}
-			{#if applied}
-				<Badge tone="success" dot>{t('th.list.active')}</Badge>
+			{#if phase === 'ready' && !isNew}
+				<Badge tone={applied ? 'success' : 'neutral'} dot={applied}
+					>{t(applied ? 'th.list.active' : 'th.page.notApplied')}</Badge
+				>
 				{#if pending}<Badge tone="warning">{t('th.list.pending')}</Badge>{/if}
+				{#if canWrite}
+					<span class="apply" data-guide="theme-apply" title={applyNote}>
+						<Toggle
+							label={t('th.action.apply')}
+							describedBy={applyNote ? 'theme-apply-note' : undefined}
+							disabled={busy || dirty || applied}
+							bind:checked={() => applied, (next) => (confirming = next)}
+						/>
+						{#if applyNote}<span class="sr-only" id="theme-apply-note">{applyNote}</span>{/if}
+					</span>
+				{/if}
 			{/if}
 		{/snippet}
 		{#snippet actions()}
-			{#if canWrite && phase === 'ready'}
-				{#if !isNew}
-					<Button
-						variant="secondary"
-						disabled={busy || dirty}
-						title={dirty ? t('th.page.applyUnsaved') : undefined}
-						data-guide="theme-apply"
-						onclick={() => (confirming = true)}>{t('th.action.apply')}</Button
-					>
-				{/if}
+			{#if canWrite && phase === 'ready' && pending}
 				<Button
-					variant="primary"
-					loading={busy}
-					disabled={!dirty && !isNew}
-					attention={dirty}
-					data-guide="theme-save"
-					onclick={save}
+					variant="secondary"
+					disabled={busy || dirty}
+					title={dirty ? t('th.page.applyUnsaved') : undefined}
+					onclick={() => (confirming = true)}>{t('th.page.applyChanges')}</Button
 				>
-					{t('th.page.save')}
-				</Button>
 			{/if}
 		{/snippet}
 	</PageHeader>
@@ -413,6 +425,17 @@
 	{:else}
 		<ThemeEditor bind:draft {stored} {screensClient} {choices} />
 	{/if}
+	{#if canWrite && phase === 'ready'}
+		<!-- A new theme is not stored yet: the bar is there from the start. -->
+		<SaveBar
+			dirty={dirty || isNew}
+			saving={savingNow}
+			saveLabel={t('th.page.save')}
+			saveGuide="theme-save"
+			onsave={save}
+			ondiscard={() => void load()}
+		/>
+	{/if}
 </Page>
 
 <ConfirmDialog
@@ -426,6 +449,11 @@
 />
 
 <style>
+	.apply {
+		display: inline-flex;
+		align-items: center;
+	}
+
 	.name-editor {
 		display: grid;
 		gap: 4px;

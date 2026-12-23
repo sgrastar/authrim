@@ -39,6 +39,7 @@ export const enAccountPages: Record<keyof typeof jaAccountPages, string> = {
 	'ap.toast.default': 'This page is now shown to users.',
 	'ap.toast.saved': 'Saved.',
 	'ap.toast.published': 'Published.',
+	'ap.toast.unpublished': 'Unpublished.',
 
 	'ap.err.limit': 'There can be at most 24 pages.',
 	'ap.err.conflict': 'Another administrator changed it first. Load it again and try once more.',
@@ -63,6 +64,8 @@ export const enAccountPages: Record<keyof typeof jaAccountPages, string> = {
 	'ap.editor.unstored': 'This page comes from the preset. Saving stores it for this tenant.',
 	'ap.publish': 'Publish',
 	'ap.publish.nothing': 'Published, and nothing has changed.',
+	'ap.publish.changes': 'Publish the changes',
+	'ap.publish.inUse': 'The page users see cannot be unpublished.',
 	'ap.tab.builder': 'Layout',
 	'ap.tab.preview': 'Preview',
 	'ap.tab.localize': 'Localization',

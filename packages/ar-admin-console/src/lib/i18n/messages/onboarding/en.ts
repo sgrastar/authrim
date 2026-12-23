@@ -78,7 +78,7 @@ export const enOnboarding: Record<keyof typeof jaOnboarding, string> = {
 	'ob.theme.apply.title': 'Apply it to the sign-in screen',
 	'ob.theme.apply.body':
 		'Saving alone does not change the sign-in screen. Applying makes this theme the look of this tenant’s sign-in screen.',
-	'ob.theme.apply.action': 'Press Apply and confirm. The guide ends there.',
+	'ob.theme.apply.action': 'Turn on the Apply switch and confirm. The guide ends there.',
 
 	'ob.schema.title': 'Add or change the schema',
 	'ob.schema.desc': 'Add or change the attributes kept about each person.',

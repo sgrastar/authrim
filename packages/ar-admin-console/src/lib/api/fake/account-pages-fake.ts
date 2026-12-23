@@ -63,6 +63,8 @@ export interface FakeAccountPagesOptions {
 	/** What is stored (default: nothing, so the preset is shown). */
 	document?: PagesDocument;
 	screens?: Screen[];
+	/** The page the applied theme asks for. */
+	themePageId?: string;
 	presetName?: string;
 	delay?: number;
 	failOn?: Partial<Record<FakeAccountPagesCall, 403 | 409 | 500>>;
@@ -133,6 +135,7 @@ export function fakeAccountPages(options: FakeAccountPagesOptions = {}): FakeAcc
 			return {
 				document: copy(document),
 				stored: stored !== null,
+				themePageId: options.themePageId ?? null,
 				version: String(version),
 				screens: copy(screens)
 			};

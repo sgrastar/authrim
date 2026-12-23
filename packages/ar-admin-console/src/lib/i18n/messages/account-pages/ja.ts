@@ -41,6 +41,7 @@ export const jaAccountPages = {
 	'ap.toast.default': 'ユーザーに表示するページにしました。',
 	'ap.toast.saved': '保存しました。',
 	'ap.toast.published': '公開しました。',
+	'ap.toast.unpublished': '非公開にしました。',
 
 	'ap.err.limit': 'ページは 24 件までです。',
 	'ap.err.conflict': 'ほかの管理者が先に変更しました。読み込み直してから、もう一度お試しください。',
@@ -65,6 +66,8 @@ export const jaAccountPages = {
 	'ap.editor.unstored': 'プリセットから作ったページです。保存すると、このテナントに登録されます。',
 	'ap.publish': '公開',
 	'ap.publish.nothing': '公開済みで、変更はありません。',
+	'ap.publish.changes': '変更を公開',
+	'ap.publish.inUse': 'ユーザーに表示中のページは、非公開にできません。',
 	'ap.tab.builder': '構成',
 	'ap.tab.preview': 'プレビュー',
 	'ap.tab.localize': 'ローカライズ',

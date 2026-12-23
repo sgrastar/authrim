@@ -39,6 +39,7 @@ export const arAccountPages: Record<keyof typeof jaAccountPages, string> = {
 	'ap.toast.default': 'أصبحت هذه الصفحة معروضة للمستخدمين.',
 	'ap.toast.saved': 'تم الحفظ.',
 	'ap.toast.published': 'تم النشر.',
+	'ap.toast.unpublished': 'تم إلغاء النشر.',
 
 	'ap.err.limit': 'الحد الأقصى 24 صفحة.',
 	'ap.err.conflict': 'غيّر مسؤول آخر ذلك قبلك. أعد التحميل وحاول مرة أخرى.',
@@ -63,6 +64,8 @@ export const arAccountPages: Record<keyof typeof jaAccountPages, string> = {
 	'ap.editor.unstored': 'هذه الصفحة مأخوذة من القالب الجاهز. سيحفظها الحفظ لهذا المستأجر.',
 	'ap.publish': 'نشر',
 	'ap.publish.nothing': 'منشورة ولم يتغير شيء.',
+	'ap.publish.changes': 'نشر التغييرات',
+	'ap.publish.inUse': 'لا يمكن إلغاء نشر الصفحة التي يراها المستخدمون.',
 	'ap.tab.builder': 'التخطيط',
 	'ap.tab.preview': 'معاينة',
 	'ap.tab.localize': 'الترجمة',

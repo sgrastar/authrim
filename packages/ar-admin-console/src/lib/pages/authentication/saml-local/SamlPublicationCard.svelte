@@ -12,7 +12,6 @@
 	import DetailList from '#lib/ui/patterns/DetailList.svelte';
 	import FieldRow from '#lib/ui/patterns/FieldRow.svelte';
 	import Badge from '#lib/ui/primitives/Badge.svelte';
-	import Button from '#lib/ui/primitives/Button.svelte';
 	import RadioGroup from '#lib/ui/primitives/RadioGroup.svelte';
 	import { formatTime } from '#lib/ui/time/format-time.js';
 	import { timePreference } from '#lib/ui/time/time-preference.svelte.js';
@@ -22,7 +21,8 @@
 	/**
 	 * How the tenant's SAML identity is published: the form of its entity IDs (with the IDs the
 	 * other form would give, before saving), where an interactive sign-in goes, and the
-	 * environment's metadata publication settings as they stand (read-only here).
+	 * environment's metadata publication settings as they stand (read-only here). The two choices
+	 * are confirmed with the save bar of the page that holds the card (`onstate`, `save`, `discard`).
 	 */
 	interface Props {
 		settings: SamlSettings;
@@ -32,8 +32,8 @@
 		onbusy: (busy: boolean) => void;
 		onchanged: (settings: SamlSettings) => void;
 		onerror: (message: string) => void;
-		/** Whether a choice is unsaved, for the page's leave guard. */
-		onstate?: (state: { dirty: boolean }) => void;
+		/** Whether a choice is unsaved or being saved, for the page's save bar and leave guard. */
+		onstate?: (state: { dirty: boolean; saving: boolean }) => void;
 	}
 
 	let { settings, client, canEdit, busy, onbusy, onchanged, onerror, onstate }: Props = $props();
@@ -62,7 +62,7 @@
 	);
 
 	$effect(() => {
-		onstate?.({ dirty });
+		onstate?.({ dirty, saving });
 	});
 
 	const STYLES = $derived([
@@ -93,7 +93,15 @@
 	const when = (value: string) =>
 		formatTime(value, { locale: i18n.locale, zone: timePreference.zone })?.text ?? value;
 
-	async function save() {
+	/** Back to the saved choices. */
+	export function discard() {
+		style = settings.entityIdStyle;
+		login = settings.interactiveLoginUrlPolicy;
+	}
+
+	/** Stores the two choices. */
+	export async function save() {
+		if (saving || busy) return;
 		saving = true;
 		onbusy(true);
 		try {
@@ -186,11 +194,6 @@
 
 	{#if canEdit}
 		<Callout tone="warning">{t('sl.pub.warning')}</Callout>
-		<div class="save">
-			<Button variant="primary" disabled={!dirty || busy} loading={saving} onclick={save}
-				>{t('sl.pub.save')}</Button
-			>
-		</div>
 	{/if}
 </Card>
 
@@ -227,11 +230,5 @@
 		margin: var(--space-related) 0 0;
 		color: var(--text-muted);
 		font-size: var(--fs-small);
-	}
-
-	.save {
-		display: flex;
-		justify-content: flex-end;
-		margin-top: var(--space-related);
 	}
 </style>

@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { tick, untrack } from 'svelte';
+	import { onDestroy, tick, untrack } from 'svelte';
 	import {
 		LOGIN_UI_LOCALES,
 		getLoginUILanguageDisplayName
@@ -34,6 +34,7 @@
 	import Badge from '#lib/ui/primitives/Badge.svelte';
 	import Button from '#lib/ui/primitives/Button.svelte';
 	import IconButton from '#lib/ui/primitives/IconButton.svelte';
+	import Toggle from '#lib/ui/primitives/Toggle.svelte';
 	import TextArea from '#lib/ui/primitives/TextArea.svelte';
 	import TextField from '#lib/ui/primitives/TextField.svelte';
 	import { Draft } from '#lib/ui/save/draft.svelte.js';
@@ -52,15 +53,17 @@
 		defaultPlaceSettings,
 		definitionToTranslations,
 		layoutToPlacements,
-		pageState,
+		pageStateIn,
 		partFor,
 		placementIdFor,
 		placementsToLayout,
 		publishedPage,
 		screenOf,
 		settingsKey,
+		shownToUsers,
 		translationsTooLong,
 		translationsToLocalizations,
+		unpublishedPage,
 		type PlaceSettings
 	} from './account-page-model';
 
@@ -68,9 +71,11 @@
 	 * One account page: its layout in rows (the screens to place on the left, the page in the
 	 * middle, the selected place's settings on the right), a preview, and the page's text in each
 	 * language. The layout is arranged as the screen builder's is, in rows of one or two columns:
-	 * a screen in a row of two is half width. Save keeps the draft; Publish saves what is on
-	 * screen and makes it the live page (a snapshot of every screen it places). There is no
-	 * rollback: a published page is changed by changing the draft and publishing again.
+	 * a screen in a row of two is half width. Save keeps the draft; the Published switch saves
+	 * what is on screen and makes it the live page (a snapshot of every screen it places), and
+	 * takes a page that users do not see back from publication. There is no rollback: a published
+	 * page is changed by changing the draft and publishing the changes. The page users see stays
+	 * published (the preset's page too, while the built-in page is what they see).
 	 */
 	interface Props {
 		client: AccountPagesClient;
@@ -123,7 +128,11 @@
 	const page = $derived(loaded?.document.pages.find((item) => item.id === id));
 	const value = $derived(draft.value);
 	const readonly = $derived(!canWrite);
-	const stateOfPage = $derived(page ? pageState(page, loaded?.screens) : 'unpublished');
+	const stateOfPage = $derived(page && loaded ? pageStateIn(loaded, page) : 'unpublished');
+	/** What users see: it cannot be taken back from publication. */
+	const inUse = $derived(page && loaded ? shownToUsers(loaded, page) : false);
+	/** Live for users, published from here or as the built-in page. */
+	const live = $derived(stateOfPage !== 'unpublished');
 	const screens = $derived(loaded?.screens ?? []);
 
 	let rowCounter = 0;
@@ -196,6 +205,11 @@
 	}
 
 	async function save(from: EditorValue) {
+		// One write of the document at a time: a save waits for an unpublish under way.
+		const target = id;
+		await unpublishing;
+		// The page moved on while it waited (another page, another tenant): nothing is sent.
+		if (gone || id !== target) throw new SaveStopped();
 		if (!page || readonly) throw new SaveStopped();
 		if (!from.name.trim()) {
 			nameError = t('ap.editor.nameRequired');
@@ -255,6 +269,27 @@
 		} finally {
 			publishing = false;
 		}
+	}
+
+	/** Takes the page back from publication; its draft stays. Not for the page users see. */
+	let unpublishing: Promise<void> | undefined;
+	let gone = false;
+	onDestroy(() => (gone = true));
+	function unpublish() {
+		const current = page;
+		if (!current?.published || inUse || publishing) return;
+		publishing = true;
+		unpublishing = (async () => {
+			try {
+				await store(unpublishedPage(current, Date.now()));
+				toast.success(t('ap.toast.unpublished'));
+			} catch (failure) {
+				toast.error(t(pagesErrorKey(failure)));
+			} finally {
+				publishing = false;
+				unpublishing = undefined;
+			}
+		})();
 	}
 
 	// ---- Layout ----
@@ -424,13 +459,26 @@
 						>
 							{t(`ap.state.${stateOfPage}`)}
 						</Badge>
-						{#if loaded?.document.default_page_id === id}
+						{#if inUse}
 							<Badge tone="success" dot>{t('ap.inUse')}</Badge>
+						{/if}
+						{#if canWrite}
+							<span class="publish" title={inUse ? t('ap.publish.inUse') : undefined}>
+								<Toggle
+									label={t('ap.publish')}
+									describedBy={inUse ? 'account-page-publish-note' : undefined}
+									disabled={publishing || controls.saving || inUse}
+									bind:checked={() => live, (next) => (next ? void publish(controls) : unpublish())}
+								/>
+								{#if inUse}<span class="sr-only" id="account-page-publish-note"
+										>{t('ap.publish.inUse')}</span
+									>{/if}
+							</span>
 						{/if}
 					{/if}
 				{/snippet}
 				{#snippet actions()}
-					{#if phase === 'ready' && canWrite}
+					{#if phase === 'ready' && canWrite && live}
 						<Button
 							variant="primary"
 							loading={publishing}
@@ -440,7 +488,7 @@
 								: undefined}
 							onclick={() => void publish(controls)}
 						>
-							{t('ap.publish')}
+							{t('ap.publish.changes')}
 						</Button>
 					{/if}
 				{/snippet}
@@ -567,6 +615,11 @@
 </SaveScope>
 
 <style>
+	.publish {
+		display: inline-flex;
+		align-items: center;
+	}
+
 	.hint {
 		margin: 0 0 14px;
 		color: var(--text-secondary);

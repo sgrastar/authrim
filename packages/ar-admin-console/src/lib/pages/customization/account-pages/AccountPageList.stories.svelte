@@ -32,12 +32,41 @@
 		const canvas = within(canvasElement);
 		await canvas.findByText('Authrim standard');
 		await expect(canvas.getByText(t('ap.preset'))).toBeVisible();
-		await expect(canvas.getByText(t('ap.state.unpublished'))).toBeVisible();
+		// Nothing is published yet, so users see the built-in page: the preset's page says so.
+		await expect(canvas.getByText(t('ap.state.published'))).toBeVisible();
+		await expect(canvas.getByText(t('ap.inUse'))).toBeVisible();
+		await expect(canvas.queryByText(t('ap.state.unpublished'))).toBeNull();
 		await expect(canvas.getByRole('button', { name: t('ap.new') })).toBeVisible();
 	}}
 >
 	{#snippet template()}
 		<AccountPageList client={fakeAccountPages({ delay: 80 })} canWrite {onopen} />
+	{/snippet}
+</Story>
+
+<!-- The applied theme shows another page than the default: both are kept, neither can be deleted. -->
+<Story
+	name="The applied theme shows another page"
+	play={async ({ canvasElement }) => {
+		const canvas = within(canvasElement);
+		const body = within(canvasElement.ownerDocument.body);
+		await canvas.findByText('Partner portal');
+		await expect(canvas.getAllByText(t('ap.inUse'))).toHaveLength(1);
+		for (const name of ['Employee portal', 'Partner portal']) {
+			await userEvent.click(canvas.getByRole('button', { name: t('ap.col.actionsFor', { name }) }));
+			await expect(
+				await body.findByRole('menuitem', { name: t('ap.action.delete') })
+			).toBeDisabled();
+			await userEvent.keyboard('{Escape}');
+		}
+	}}
+>
+	{#snippet template()}
+		<AccountPageList
+			client={fakeAccountPages({ document: sampleDocument(), themePageId: 'partners' })}
+			canWrite
+			{onopen}
+		/>
 	{/snippet}
 </Story>
 

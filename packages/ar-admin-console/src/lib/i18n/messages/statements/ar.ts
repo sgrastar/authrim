@@ -50,7 +50,6 @@ export const arStatements: Record<keyof typeof jaStatements, string> = {
 		'تم إيقاف نص الموافقة هذا نهائيًا. لا يمكن تفعيله مجددًا، وسجلاته محفوظة.',
 	'cs.editor.saved': 'تم الحفظ.',
 	'cs.editor.turnOff': 'تعطيل',
-	'cs.editor.turnOn': 'تفعيل',
 	'cs.editor.turnOffTitle': 'هل تريد تعطيل نص الموافقة هذا؟',
 	'cs.editor.turnOffBody':
 		'لن يُطلب من الأشخاص الموافقة عليه بعد الآن. تبقى سجلات الموافقات السابقة محفوظة، ويمكنك تفعيله مجددًا.',

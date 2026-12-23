@@ -19,7 +19,7 @@
 			docs: {
 				description: {
 					component:
-						'A consent statement’s page (`…/statements/<id>`). Basics: the key and kind (`PUT /api/admin/consent-statements/:id`). Content: per language, a name, a description and the text or a link, with a preview beside it; only the draft version can be edited (`PUT …/versions/:vid/localizations/:lang`), a published one is shown read-only. Versions: the history with the current version marked; "Create a new version" makes a draft (`POST …/versions`, dated today by default, starting from the current texts), a draft is published with `POST …/versions/:vid/activate` where "Ask people who already agreed again" sets `reconsent`, or deleted. Details (closed): legal basis, withdrawal, retention, re-ask interval. Where it is used comes from `GET …/consent-statements/usage`. A statement can be turned off, and deleted (never used: deleted; otherwise retired with its records kept). Changes to the kind, details and draft texts wait for the save bar; version actions wait while there is unsaved work.'
+						'A consent statement’s page (`…/statements/<id>`). Basics: the key and kind (`PUT /api/admin/consent-statements/:id`). Content: per language, a name, a description and the text or a link, with a preview beside it; only the draft version can be edited (`PUT …/versions/:vid/localizations/:lang`), a published one is shown read-only. Versions: the history with the current version marked; "Create a new version" makes a draft (`POST …/versions`, dated today by default, starting from the current texts), a draft is published with `POST …/versions/:vid/activate` where "Ask people who already agreed again" sets `reconsent`, or deleted. Details (closed): legal basis, withdrawal, retention, re-ask interval. Where it is used comes from `GET …/consent-statements/usage`. A statement with a published version is turned off and on with the switch beside its status (it acts at once; turning off asks first), and can be deleted (never used: deleted; otherwise retired with its records kept). Changes to the kind, details and draft texts wait for the save bar; version actions wait while there is unsaved work.'
 				}
 			}
 		}
@@ -131,7 +131,15 @@
 </Story>
 
 <!-- A link instead of a text: the content type of the draft. -->
-<Story name="Draft only, text">
+<!-- Nothing published yet: there is nothing to turn on, so no switch. -->
+<Story
+	name="Draft only, text"
+	play={async ({ canvasElement }) => {
+		const canvas = within(canvasElement);
+		await canvas.findByText(t('cs.status.draftOnly'));
+		await expect(canvas.queryByRole('switch', { name: t('cs.status.active') })).toBeNull();
+	}}
+>
 	{#snippet template()}
 		<StatementEditorPage client={fake()} id="stmt_marketing" {...common} />
 		<Toaster />
@@ -172,6 +180,40 @@
 >
 	{#snippet template()}
 		<StatementEditorPage client={fake()} id="stmt_terms" {...common} />
+	{/snippet}
+</Story>
+
+<!-- In use or not is a switch beside the status: it acts at once, and turning off asks first. -->
+<Story
+	name="Turn off and on with the switch"
+	play={async ({ canvasElement }) => {
+		const canvas = within(canvasElement);
+		const body = within(canvasElement.ownerDocument.body);
+		const active = await canvas.findByRole('switch', { name: t('cs.status.active') });
+		await expect(active).toBeChecked();
+		// Cancelled: it stays on.
+		await userEvent.click(active);
+		await userEvent.click(
+			within(await body.findByRole('dialog')).getByRole('button', { name: t('common.cancel') })
+		);
+		await expect(active).toBeChecked();
+		await userEvent.click(active);
+		await userEvent.click(
+			within(await body.findByRole('dialog')).getByRole('button', {
+				name: t('cs.editor.turnOff')
+			})
+		);
+		await waitFor(() => expect(active).not.toBeChecked());
+		await canvas.findByText(t('cs.status.inactive'));
+		// Back on at once, without a question.
+		await userEvent.click(active);
+		await waitFor(() => expect(active).toBeChecked());
+		await waitForSettledToasts();
+	}}
+>
+	{#snippet template()}
+		<StatementEditorPage client={fake()} id="stmt_privacy" {...common} />
+		<Toaster />
 	{/snippet}
 </Story>
 
