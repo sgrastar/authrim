@@ -368,7 +368,7 @@ Resources:
           NODE_EXTRA_CA_CERTS: /var/task/certs/rds-ca.pem
       LoggingConfig:
         LogFormat: JSON
-        ApplicationLogLevel: WARN
+        ApplicationLogLevel: INFO
         SystemLogLevel: WARN
         LogGroup:
           Ref: ServingLogs

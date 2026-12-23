@@ -464,7 +464,8 @@ type Reply = { status: number; body: Record<string, unknown>; cookie: string | n
       expect(verified).toMatchObject({ status: 200, body: { verified: true, userId: FIRST } });
       cookie = /authrim_admin_session=[^;]+/u.exec(verified.cookie ?? '')?.[0];
       expect(cookie).toBeDefined();
-      expect(await auditCounts()).toEqual([0, 0, 0]);
+      // The sign-in's own record.
+      expect(await auditCounts()).toEqual([1, 1, 1]);
     }, 60_000);
 
     it('is ready with exactly the administration grants, and not over the settings grants', async () => {

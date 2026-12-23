@@ -323,6 +323,13 @@ function redactLogString(value: string): string {
     .replace(/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g, '[JWT_REDACTED]');
 }
 
+/** A caught value's text, masked as a string field is; a value with no text gets a fixed code. */
+function loggedErrorMessage(error: unknown): string {
+  if (typeof error === 'string') return redactLogString(error);
+  const message = (error as { message?: unknown } | null | undefined)?.message;
+  return typeof message === 'string' ? redactLogString(message) : 'unknown_error';
+}
+
 function sanitizeLogValue(
   value: unknown,
   key?: string,
@@ -440,8 +447,13 @@ export function createLogger(
 
     const errorPayload = error
       ? {
-          message: error.message,
-          ...(effectiveConfig.includeErrorStack === true ? { stack: error.stack } : {}),
+          // An error's text gets the masking a string field gets: a driver or upstream message
+          // can quote an address or a credential.
+          // Callers pass whatever they caught, so neither field is trusted to be a string.
+          message: loggedErrorMessage(error),
+          ...(effectiveConfig.includeErrorStack === true && typeof error.stack === 'string'
+            ? { stack: redactLogString(error.stack) }
+            : {}),
         }
       : undefined;
 

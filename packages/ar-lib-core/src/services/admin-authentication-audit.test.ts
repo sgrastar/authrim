@@ -4,12 +4,31 @@ import type { Env } from '../types/env';
 
 const state = vi.hoisted(() => ({
   createAuditLog: vi.fn<(entry: Record<string, unknown>) => Promise<unknown>>(),
+  commitAuditLogWithReceipt: vi.fn<(entry: Record<string, unknown>) => Promise<string>>(),
   requireAdapter: vi.fn(),
+  logError: vi.fn(),
 }));
+
+vi.mock('../utils/logger', async (importOriginal) => {
+  const original = await importOriginal<typeof import('../utils/logger')>();
+  return {
+    ...original,
+    createLogger: (...args: Parameters<typeof original.createLogger>) => {
+      const logger = original.createLogger(...args);
+      const module = logger.module.bind(logger);
+      logger.module = (name) =>
+        name === 'ADMIN-AUTH-AUDIT'
+          ? Object.assign(module(name), { error: state.logError })
+          : module(name);
+      return logger;
+    },
+  };
+});
 
 vi.mock('../repositories/admin/admin-audit-log', () => ({
   AdminAuditLogRepository: class {
     createAuditLog = state.createAuditLog;
+    commitAuditLogWithReceipt = state.commitAuditLogWithReceipt;
   },
 }));
 vi.mock('./admin-database-adapter', () => ({
@@ -36,7 +55,9 @@ const request = { header: (name: string) => headers[name] };
 describe('Admin authentication audit', () => {
   beforeEach(() => {
     state.createAuditLog.mockReset().mockResolvedValue({});
+    state.commitAuditLogWithReceipt.mockReset().mockResolvedValue('audit-1');
     state.requireAdapter.mockReset().mockReturnValue({});
+    state.logError.mockReset();
   });
 
   it('records a sign-in with the session and the request context', async () => {
@@ -162,6 +183,60 @@ describe('Admin authentication audit', () => {
     expect(entry.resource_id).toBeUndefined();
     expect(entry.session_id).toBeUndefined();
   });
+
+  it('writes to the log store when the co-commit switch is unset', async () => {
+    await expect(
+      writeAdminAuthenticationAudit(env, request, { tenantId: 'tenant-a', action: 'admin.login' })
+    ).resolves.toBe(true);
+
+    expect(state.createAuditLog).toHaveBeenCalledTimes(1);
+    expect(state.commitAuditLogWithReceipt).not.toHaveBeenCalled();
+  });
+
+  it.each(['admin.login', 'admin.login_failed', 'admin.logout'] as const)(
+    'commits %s with its receipt, without a Control call, when the co-commit switch is enabled',
+    async (action) => {
+      const control = vi.fn<(target: object, property: string | symbol) => unknown>();
+      const coCommitEnv = {
+        ADMIN_SETTINGS_AUDIT_CO_COMMIT: 'enabled',
+        CONTROL: new Proxy({}, { get: control }),
+      } as unknown as Env;
+      await expect(
+        writeAdminAuthenticationAudit(coCommitEnv, request, {
+          tenantId: 'tenant-a',
+          action,
+          sessionId: 'session-1',
+        })
+      ).resolves.toBe(true);
+
+      expect(state.commitAuditLogWithReceipt).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ tenant_id: 'tenant-a', action, session_id: expectedDigest })
+      );
+      expect(state.createAuditLog).not.toHaveBeenCalled();
+      expect(control).not.toHaveBeenCalled();
+    }
+  );
+
+  it.each(['', 'true', 'ENABLED'])(
+    'writes nothing and reports the failure when the co-commit switch is %j',
+    async (value) => {
+      await expect(
+        writeAdminAuthenticationAudit(
+          { ADMIN_SETTINGS_AUDIT_CO_COMMIT: value } as unknown as Env,
+          request,
+          { tenantId: 'tenant-a', action: 'admin.login' }
+        )
+      ).resolves.toBe(false);
+
+      expect(state.createAuditLog).not.toHaveBeenCalled();
+      expect(state.commitAuditLogWithReceipt).not.toHaveBeenCalled();
+      expect(state.logError).toHaveBeenCalledExactlyOnceWith(
+        'Failed to write Admin authentication audit',
+        { action: 'admin.login' },
+        expect.objectContaining({ message: 'settings_audit_co_commit_invalid' })
+      );
+    }
+  );
 
   it('never rejects when the log store fails', async () => {
     state.createAuditLog.mockRejectedValue(new Error('log store down'));

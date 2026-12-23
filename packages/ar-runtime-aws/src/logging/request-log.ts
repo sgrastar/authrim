@@ -8,6 +8,7 @@
  */
 import type { LambdaEvent } from 'hono/aws-lambda';
 import { AWS_ROUTE_INVENTORY } from '../ingress/route-inventory';
+import { SERVING_LAMBDA_LOG_LEVEL } from './application-log-level';
 
 /** Which side answered; `none`: refused before one was chosen, or the function is not loaded. */
 export type AwsRequestSide = 'admin' | 'tenant' | 'ui-public' | 'none';
@@ -195,7 +196,7 @@ function writeRequestLine(event: LambdaEvent, status: number | undefined, starte
     process.stdout.write(
       JSON.stringify({
         timestamp: new Date().toISOString(),
-        level: 'INFO',
+        level: SERVING_LAMBDA_LOG_LEVEL,
         event: 'authrim.aws_request',
         ...(typeof requestId === 'string' && /^[A-Za-z0-9_=+/-]{1,128}$/u.test(requestId)
           ? { requestId }

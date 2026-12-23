@@ -3,6 +3,7 @@ import type { Env } from '../types/env';
 import { createLookupAliasIndex } from './lookup-directory/blind-index';
 import { LookupRouteResolver } from './lookup-directory/resolver';
 import { loadVerifiedLookupBucketAssignmentProvider } from './lookup-directory/shard-registry';
+import { resolveTenantMetadataContext } from './runtime-data-context';
 import { resolveTenantDatabaseSourceFromRegistry } from './tenant-database-resolver';
 import { createLogger } from '../utils/logger';
 
@@ -121,6 +122,10 @@ function isUsableVanityDomain(row: Pick<TenantVanityDomainRow, 'status' | 'is_ac
   return row.is_active === 1 && row.status === 'active';
 }
 
+function toError(error: unknown): Error {
+  return error instanceof Error ? error : new Error(String(error));
+}
+
 export function tenantVanityDomainCacheKey(hostname: string): string {
   return `v1:tenant-vanity-domain:${hostname}`;
 }
@@ -166,6 +171,34 @@ async function resolveTenantDefaultStore(
   });
 }
 
+/**
+ * The tenant's core database: through the runtime data ports where the runtime provides them (such
+ * a runtime has no signed tenant runtime registry), otherwise through that registry.
+ */
+async function resolveTenantCoreSource(
+  env: Partial<Env>,
+  tenantId: string
+): Promise<DatabaseSource> {
+  if (env.RUNTIME_DATA_PORTS) {
+    return (await resolveTenantMetadataContext(env as Env, tenantId)).coreDb;
+  }
+  return (await resolveTenantDefaultStore(env, tenantId)).source;
+}
+
+/** Best effort: a config store that is read-only or has no `put` never fails the lookup. */
+async function cachePrimaryVanityDomain(
+  kv: KVNamespace | undefined,
+  key: string,
+  value: string,
+  expirationTtl: number
+): Promise<void> {
+  try {
+    await kv?.put(key, value, { expirationTtl });
+  } catch {
+    // The next lookup reads the database again.
+  }
+}
+
 async function queryActiveVanityTenant(
   source: DatabaseSource,
   hostname: string,
@@ -207,6 +240,12 @@ export async function resolveTenantFromVanityHost(
 ): Promise<string | null> {
   const hostname = normalizeHostname(host);
   if (!hostname) return null;
+
+  // A runtime that serves tenants through data ports has no host-to-tenant port: its ingress maps
+  // hosts itself. Without the lookup registry there is nothing to ask, so no custom domain is
+  // resolved here and nothing has failed. The result is the same in strict mode as for any
+  // deployment without the registry.
+  if (env.RUNTIME_DATA_PORTS && !env.TENANT_RUNTIME_REGISTRY_VERIFYING_PUBLIC_JWKS) return null;
 
   const kv = env.AUTHRIM_CONFIG;
   const cacheKey = tenantVanityDomainCacheKey(hostname);
@@ -264,7 +303,7 @@ export async function resolveTenantFromVanityHost(
     }
     return tenantId;
   } catch (error) {
-    log.warn('Failed to resolve tenant from vanity host', { hostname, error: String(error) });
+    log.warn('Failed to resolve tenant from vanity host', { hostname }, toError(error));
     if (
       options.strict &&
       !(error instanceof Error && error.message === 'tenant_vanity_lookup_unavailable')
@@ -311,7 +350,7 @@ export async function getPrimaryTenantVanityDomain(
   }
 
   try {
-    const source = env.tenantCoreDb ?? (await resolveTenantDefaultStore(env, tenantId)).source;
+    const source = env.tenantCoreDb ?? (await resolveTenantCoreSource(env, tenantId));
     const adapter = ensureDatabaseAdapter(source, 'tenant-vanity-domain-resolver');
     const row = await adapter.queryOne<TenantVanityDomainRow>(
       `SELECT *
@@ -325,23 +364,22 @@ export async function getPrimaryTenantVanityDomain(
     );
 
     if (!row) {
-      await kv
-        ?.put(cacheKey, NO_PRIMARY_VANITY_DOMAIN, {
-          expirationTtl: NEGATIVE_CACHE_TTL_SECONDS,
-        })
-        .catch(() => {});
+      await cachePrimaryVanityDomain(
+        kv,
+        cacheKey,
+        NO_PRIMARY_VANITY_DOMAIN,
+        NEGATIVE_CACHE_TTL_SECONDS
+      );
       return null;
     }
     if (!isVanityDomainRow(row)) return null;
 
     const mapped = mapRow(row);
-    await kv
-      ?.put(cacheKey, JSON.stringify(mapped), { expirationTtl: CACHE_TTL_SECONDS })
-      .catch(() => {});
+    await cachePrimaryVanityDomain(kv, cacheKey, JSON.stringify(mapped), CACHE_TTL_SECONDS);
     return mapped;
   } catch (error) {
     if (options.strict) throw error;
-    log.warn('Failed to load primary tenant vanity domain', { tenantId, error: String(error) });
+    log.warn('Failed to load primary tenant vanity domain', { tenantId }, toError(error));
     return null;
   }
 }

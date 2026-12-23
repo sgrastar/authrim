@@ -271,7 +271,11 @@ async function resolveExternalCallbackRelayOrigin(
   if (platformHost !== requestHost) return null;
   const primaryVanity = await timeDiagnosticSpan(timingSpans, 'rc_primary_vanity', () =>
     getPrimaryTenantVanityDomain(
-      { AUTHRIM_CONFIG: c.env.AUTHRIM_CONFIG, tenantCoreDb: coreDb },
+      {
+        AUTHRIM_CONFIG: c.env.AUTHRIM_CONFIG,
+        RUNTIME_DATA_PORTS: c.env.RUNTIME_DATA_PORTS,
+        tenantCoreDb: coreDb,
+      },
       tenantId
     )
   );
@@ -661,6 +665,8 @@ export function requestContextMiddleware(options: RequestContextMiddlewareOption
         getPrimaryTenantVanityDomain(
           {
             AUTHRIM_CONFIG: c.env.AUTHRIM_CONFIG,
+            // Without a resolved context the lookup reads the tenant's core database itself.
+            RUNTIME_DATA_PORTS: c.env.RUNTIME_DATA_PORTS,
             tenantCoreDb: tenantMetadataContext?.coreDb,
           },
           tenantId
@@ -722,6 +728,8 @@ export function requestContextMiddleware(options: RequestContextMiddlewareOption
         getPrimaryTenantVanityDomain(
           {
             AUTHRIM_CONFIG: c.env.AUTHRIM_CONFIG,
+            // Without a resolved context the lookup reads the tenant's core database itself.
+            RUNTIME_DATA_PORTS: c.env.RUNTIME_DATA_PORTS,
             tenantCoreDb: tenantMetadataContext?.coreDb,
           },
           tenantId

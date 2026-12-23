@@ -1,8 +1,10 @@
 import type { Context } from 'hono';
 import { getClientIP, getCloudProvider } from '../middleware/rate-limit';
 import { AdminAuditLogRepository } from '../repositories/admin/admin-audit-log';
+import type { AdminAuditLogCreateInput } from '../types/admin-user';
 import type { Env } from '../types/env';
 import { createLogger } from '../utils/logger';
+import { adminAuditCommitsWithReceipt } from './admin-audit-co-commit';
 import { requireAdminDatabaseAdapter } from './admin-database-adapter';
 
 const log = createLogger().module('ADMIN-AUTH-AUDIT');
@@ -78,7 +80,7 @@ export async function writeAdminAuthenticationAudit(
     );
     const failed = input.action === 'admin.login_failed';
     const session = input.sessionId ? await adminSessionAuditDigest(input.sessionId) : undefined;
-    await repository.createAuditLog({
+    const row: AdminAuditLogCreateInput = {
       tenant_id: input.tenantId,
       admin_user_id: input.adminUserId,
       action: input.action,
@@ -100,7 +102,9 @@ export async function writeAdminAuthenticationAudit(
         ...(input.method ? { method: input.method } : {}),
         ...(input.metadata ?? {}),
       },
-    });
+    };
+    if (adminAuditCommitsWithReceipt(env)) await repository.commitAuditLogWithReceipt(row);
+    else await repository.createAuditLog(row);
     return true;
   } catch (error) {
     log.error(

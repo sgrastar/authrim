@@ -96,6 +96,27 @@ export interface AwsAdminTaskStateSweep {
   transientState(limit: number): Promise<number>;
   rateLimitCounters(limit: number): Promise<number>;
   replayRecords(limit: number): Promise<number>;
+  /** The database's connection limit as the server reports it. Absent where the store cannot say. */
+  connectionLimits?(this: void): Promise<{ maxConnections: number }>;
+}
+
+/**
+ * Engine-specific: PostgreSQL's configured limit. The planned capacity of an environment is derived
+ * from the instance class, so the tick records what the server itself answers beside it. The
+ * connections in use are not read here: a role without statistics rights sees only its own
+ * sessions in full, and the service's own metric counts them all.
+ */
+async function postgresConnectionLimits(
+  db: PostgresQueryClient
+): Promise<{ maxConnections: number }> {
+  const { rows } = await db.query<{ max_connections: unknown }>(
+    `SELECT CAST(current_setting('max_connections') AS BIGINT) AS max_connections`,
+    []
+  );
+  const maxConnections = Number(rows[0]?.max_connections);
+  if (!Number.isSafeInteger(maxConnections) || maxConnections <= 0)
+    throw new Error('aws_admin_task_connection_limits_invalid');
+  return { maxConnections };
 }
 
 /**
@@ -121,6 +142,7 @@ export function createAwsAdminTaskStateSweep(db: PostgresQueryClient): AwsAdminT
     transientState: (limit) => transient.pruneExpired(limit),
     rateLimitCounters: (limit) => counters.pruneExpired(limit),
     replayRecords: (limit) => replays.pruneExpired(limit),
+    connectionLimits: () => postgresConnectionLimits(db),
   };
 }
 
@@ -254,6 +276,25 @@ const defaultSweepTick: AwsAdminTaskStateSweepTick = async (input) => {
   return (await runAwsAdminTaskStateSweepTick(input)) as unknown as Record<string, unknown>;
 };
 
+/** Record the database's own connection limit for this tick; a failure to read it is logged. */
+async function logConnectionLimits(
+  deployment: AwsAdminTaskDeployment,
+  log: AwsAdminTaskLog
+): Promise<void> {
+  const read = deployment.stateSweep?.connectionLimits;
+  if (!read) return;
+  try {
+    const { maxConnections } = await read();
+    log.info('admin_task_database_connections', { maxConnections });
+  } catch (error) {
+    log.warn('admin_task_database_connections_unavailable', {
+      ...(error instanceof Error && /^[a-z0-9_]{1,80}$/u.test(error.message)
+        ? { errorCode: error.message }
+        : {}),
+    });
+  }
+}
+
 /**
  * The task function's handler. A refused event loads nothing. A tick that fails to load or throws
  * is logged and rethrown (the invocation fails; Lambda's own retry runs another tick, which is
@@ -283,6 +324,7 @@ export function createAwsAdminTaskHandler(input: CreateAwsAdminTaskHandlerInput)
       throw new Error('aws_admin_task_load_failed');
     }
     try {
+      await logConnectionLimits(deployment, log);
       const config = deployment.admin.config;
       if (
         config.mode !== 'read_write' ||

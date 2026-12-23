@@ -333,6 +333,55 @@ describe('the admin task handler', () => {
     });
     await expect(handler(TASK_EVENT)).rejects.toThrow('aws_admin_task_load_failed');
   });
+
+  const sweepOf = (connectionLimits: () => Promise<unknown>) => ({
+    expiredCodes: vi.fn(async () => ({
+      attempted: 0,
+      pending: 0,
+      failed: 0,
+      deletedCodes: 0,
+      deletedAdmissions: 0,
+    })),
+    revokedTokens: vi.fn(async () => 0),
+    sessionClients: vi.fn(async () => 0),
+    refreshFamilies: vi.fn(async () => 0),
+    transientState: vi.fn(async () => 0),
+    rateLimitCounters: vi.fn(async () => 0),
+    replayRecords: vi.fn(async () => 0),
+    connectionLimits: vi.fn(connectionLimits),
+  });
+
+  it("records the database's own connection limit before the tick", async () => {
+    const { loaded } = deployment('m0_setup', 'read_only');
+    const stateSweep = sweepOf(async () => ({ maxConnections: 189 }));
+    const log = quietLog();
+    const handler = createAwsAdminTaskHandler({
+      deploymentKind: 'fresh_environment',
+      load: async () => ({ ...loaded, stateSweep }) as never,
+      log,
+    });
+    await expect(handler(TASK_EVENT)).resolves.toMatchObject({ status: 'completed' });
+    expect(log.info).toHaveBeenCalledWith('admin_task_database_connections', {
+      maxConnections: 189,
+    });
+  });
+
+  it('runs the tick when the connection limit cannot be read', async () => {
+    const { loaded } = deployment('m0_setup', 'read_only');
+    const stateSweep = sweepOf(async () => {
+      throw new Error('canceling statement due to statement timeout');
+    });
+    const log = quietLog();
+    const handler = createAwsAdminTaskHandler({
+      deploymentKind: 'fresh_environment',
+      load: async () => ({ ...loaded, stateSweep }) as never,
+      log,
+    });
+    await expect(handler(TASK_EVENT)).resolves.toMatchObject({ status: 'completed' });
+    // The server's own text is not a code, so it stays out of the line.
+    expect(log.warn).toHaveBeenCalledWith('admin_task_database_connections_unavailable', {});
+    expect(stateSweep.expiredCodes).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe('the admin task state store and log', () => {

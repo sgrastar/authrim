@@ -13,6 +13,7 @@ import {
   type AdminAuditLogCreateInput,
 } from '@authrim/ar-lib-core';
 import type { Env } from '@authrim/ar-lib-core';
+import { adminAuditCommitsWithReceipt } from '@authrim/ar-lib-core/services/admin-audit-co-commit';
 import { waitForAdminAuditWrite, type AdminAuditDeliveryWait } from './admin-audit-wait';
 
 export interface ImageTypeInfo {
@@ -349,12 +350,7 @@ export async function writeAdminAuditRowOrThrow(
   // A deployment whose admin audit log store lives in the Admin database (AWS,
   // `ADMIN_SETTINGS_AUDIT_CO_COMMIT=enabled`) commits the record with its receipt in one batch,
   // with no Control call; it has no Control admission permit to take for a log store write.
-  // Read as admin-audited-mutation.ts adminAuditCoCommitEnabled reads it (not imported: that
-  // module imports this one).
-  const coCommit = env.ADMIN_SETTINGS_AUDIT_CO_COMMIT;
-  if (coCommit !== undefined && coCommit !== 'enabled')
-    throw new Error('settings_audit_co_commit_invalid');
-  if (coCommit === 'enabled') return auditRepo.commitAuditLogWithReceipt(row);
+  if (adminAuditCommitsWithReceipt(env)) return auditRepo.commitAuditLogWithReceipt(row);
   const write = auditRepo.createAuditLog(row);
   if (!wait) {
     await write;

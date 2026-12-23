@@ -248,6 +248,23 @@ describe('fresh environment with settings writes: the environment banner and its
     expect(verified).toMatchObject({ status: 200, body: { verified: true, userId: FIRST } });
     cookie = /authrim_admin_session=[^;]+/u.exec(verified.cookie ?? '')?.[0];
     expect(cookie).toBeDefined();
+    // The sign-in stored its own encrypted record and receipt.
+    expect(auditRows()).toEqual([1, 1, 1]);
+    const audited = await send(writing.app, '/api/admin/admin-audit-log', {
+      cookie,
+      tenant: 'default',
+    });
+    expect(audited.body.items).toEqual([
+      expect.objectContaining({
+        action: 'admin.login',
+        resource_type: 'admin_session',
+        admin_user_id: FIRST,
+        result: 'success',
+      }),
+    ]);
+    // Back to an empty log store for the counts below.
+    adminDb.exec('DELETE FROM log_iceberg_records');
+    adminDb.exec('DELETE FROM admin_audit_log');
   }, 60_000);
 
   it('shows the banner of an empty database without storing anything', async () => {
