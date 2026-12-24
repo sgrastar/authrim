@@ -91,7 +91,7 @@ const MAX_ACCOUNT_STORES = 64;
  * runtime's account store port when it sets one (not Cloudflare), else the registry as
  * tenantCoreStores reads it. A port answer that could not be such a set fails closed.
  */
-async function tenantAccountCoreStores(
+export async function tenantAccountCoreStores(
   env: Env,
   tenantId: string
 ): Promise<Array<{ bindingRef: string; adapter: DatabaseAdapter }>> {

@@ -7,6 +7,10 @@ import {
   getConsentItemsForScreen,
   processConsentItemDecisions,
 } from '@authrim/ar-lib-core/utils/consent-statements';
+
+// The audit record of the retirement is another database's.
+vi.mock('../admin-operation-audit', () => ({ recordAdminOperationAudit: vi.fn() }));
+
 import { adminConsentStatementDeleteHandler } from '../admin-consent-statements';
 import { openCoreStore } from './helpers/core-schema-sqlite';
 import type { SQLiteDatabase } from './test-sqlite';
@@ -175,9 +179,11 @@ describe('disabled consent split: preserve the existing delayed-grant safeguard'
       await next();
     });
     app.delete('/api/admin/consent-statements/:id', adminConsentStatementDeleteHandler);
-    const response = await app.request(`/api/admin/consent-statements/${STATEMENT}`, {
-      method: 'DELETE',
-    });
+    const response = await app.request(
+      `/api/admin/consent-statements/${STATEMENT}`,
+      { method: 'DELETE' },
+      {}
+    );
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({ success: true, disposition: 'retired' });
     expect(messages.error).not.toHaveBeenCalled();

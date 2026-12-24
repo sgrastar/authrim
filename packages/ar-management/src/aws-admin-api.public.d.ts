@@ -57,12 +57,14 @@ export declare const AWS_ADMIN_TASK_BOUNDS_MS: Readonly<{
   routingRows: number;
   settlementStart: number;
   settlementItems: number;
+  consentProjectionSlice: number;
+  consentProjectionStart: number;
+  consentProjectionItems: number;
   leftoverRecoveryItems: number;
   leftoverPrunePage: number;
   leftoverPruneRows: number;
   stateSweepStart: number;
   stateSweepPages: number;
-  platformMaintenanceFirstChance: number;
   platformMaintenanceStart: number;
   platformMaintenanceItems: number;
 }>;
@@ -135,6 +137,7 @@ export interface AwsAdminTaskTickResult {
   'credential-publication': AwsAdminTaskStageResult;
   routing: AwsAdminTaskStageResult;
   settlement: AwsAdminTaskStageResult;
+  'consent-projection': AwsAdminTaskStageResult;
   'state-sweep': AwsAdminTaskStageResult;
   'platform-maintenance': AwsAdminTaskStageResult;
   unfinished_repeats: number;
