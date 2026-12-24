@@ -14,6 +14,7 @@
 		SamlIdentityProvider,
 		SamlIdentityProvidersClient
 	} from '#lib/api/saml-providers.js';
+	import { createFakeExternalProviders } from '#lib/api/fake/external-providers-fake.js';
 	import UpstreamConnectionHarness from './UpstreamConnectionHarness.svelte';
 	import type { ConnectionCreationResources } from './connection-creation';
 	import type { ConnectionKind } from './connection-model';
@@ -31,6 +32,11 @@
 	};
 	const provider: ExternalProvider = {
 		id: 'directory/op',
+		slug: '',
+		providerType: 'oidc',
+		attributeMapping: {},
+		quirks: {},
+		hasPrivateKey: false,
 		name: 'Directory',
 		issuer: discovery.issuer,
 		clientId: 'registered-client',
@@ -77,7 +83,7 @@
 				currentProvider = {
 					...currentProvider,
 					name: input.name,
-					issuer: input.issuer,
+					issuer: input.issuer ?? '',
 					clientId: input.client_id,
 					scopes: input.scopes,
 					hasSecret: !!input.client_secret,
@@ -106,6 +112,7 @@
 				}
 				return { ...currentProvider };
 			}),
+			remove: fn(),
 			discover: fn(async (issuer) => ({ ...discovery, issuer }))
 		};
 		const saml: SamlIdentityProvidersClient = {
@@ -165,6 +172,28 @@
 		};
 		return { resources, external, saml, incoming };
 	}
+	/** The tenant's social providers and a company's own, in memory, with every change recorded. */
+	function socialFixture() {
+		const { resources } = fixture();
+		const client = createFakeExternalProviders();
+		const external = { ...client, update: fn(client.update), create: fn(client.create) };
+		return {
+			external,
+			resources: {
+				...resources,
+				externalProviders: external,
+				issuer: async () => 'https://acme.auth.example.com',
+				canList: (kind: ConnectionKind) => kind === 'op'
+			}
+		};
+	}
+	// A field's name may be followed by its required mark.
+	const starts = (name: string) => new RegExp(`^${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`);
+	const github = socialFixture();
+	const apple = socialFixture();
+	const socialList = socialFixture();
+	const socialWizard = socialFixture();
+	const socialNavigate = fn();
 	const lifecycle = fixture();
 	const lifecycleControl: { release?: (provider: SamlIdentityProvider) => void } = {};
 	const lifecycleRead = fn(async (id: string): Promise<SamlIdentityProvider> => {
@@ -750,5 +779,153 @@
 		await userEvent.click(canvas.getByRole('button', { name: t('common.save') }));
 		await canvas.findByText(t('mc.actionFailed'));
 		await expect(canvas.getByRole('button', { name: t('common.save') })).toBeEnabled();
+	}}
+/>
+
+<!-- An OAuth 2.0 provider has no issuer: its own addresses are edited, and which field is what. Only what changed is sent. -->
+<Story
+	name="OAuth 2.0 provider: its addresses and the values taken"
+	args={{ resources: github.resources, initial: { kind: 'op', id: 'github' } }}
+	play={async ({ canvas, userEvent }) => {
+		const token = await canvas.findByRole('textbox', { name: starts(t('cs.row.tokenEndpoint')) });
+		await expect(token).toHaveValue('https://github.com/login/oauth/access_token');
+		await expect(canvas.queryByRole('textbox', { name: starts(t('sf.in.issuer')) })).toBeNull();
+		await expect(
+			canvas.getByText(t('sf.protocol.social', { name: 'GitHub' }), { selector: '.badge' })
+		).toBeVisible();
+		await expect(
+			await canvas.findByText('https://acme.auth.example.com/auth/external/github/callback')
+		).toBeVisible();
+		const save = () => canvas.getByRole('button', { name: t('common.save') });
+		await expect(save()).toBeDisabled();
+		await userEvent.clear(token);
+		await expect(save()).toBeDisabled();
+		await userEvent.type(token, 'https://ghe.example/token');
+		await userEvent.click(
+			canvas.getByRole('button', { name: new RegExp(`^${t('sf.part.mapping-sets')}`) })
+		);
+		const userId = await canvas.findByRole('textbox', { name: starts(t('soc.f.subjectClaim')) });
+		await expect(userId).toHaveValue('id');
+		await userEvent.clear(userId);
+		await expect(save()).toBeDisabled();
+		await userEvent.type(userId, 'node_id');
+		await expect(canvas.getByText(t('sf.oauth.userIdChanged'))).toBeVisible();
+		await userEvent.click(save());
+		await canvas.findByText(t('sf.live.saved'));
+		await expect(github.external.update).toHaveBeenCalledTimes(1);
+		await expect(github.external.update).toHaveBeenCalledWith('github', {
+			token_endpoint: 'https://ghe.example/token',
+			attribute_mapping: {
+				sub: 'node_id',
+				email: 'email',
+				name: 'name',
+				preferred_username: 'login',
+				picture: 'avatar_url',
+				profile: 'html_url'
+			},
+			expected_updated_at: 1
+		});
+	}}
+/>
+
+<!-- Apple proves itself with a signing key. The stored one is never shown, and stays unless another is typed. -->
+<Story
+	name="Apple: the signing key is only ever replaced"
+	args={{ resources: apple.resources, initial: { kind: 'op', id: 'apple' } }}
+	play={async ({ canvas, userEvent }) => {
+		const name = await canvas.findByRole('textbox', { name: t('sf.row.name') });
+		const key = () => canvas.getByRole('textbox', { name: starts(t('soc.f.privateKey')) });
+		await expect(key()).toHaveValue('');
+		await expect(canvas.getByText(t('soc.f.privateKey.stored'))).toBeVisible();
+		await expect(
+			canvas.queryByLabelText(starts(t('sf.in.clientSecret')), { selector: 'input' })
+		).toBeNull();
+		const save = () => canvas.getByRole('button', { name: t('common.save') });
+		await userEvent.type(name, ' ID');
+		await userEvent.click(save());
+		await waitFor(() => expect(apple.external.update).toHaveBeenCalledTimes(1));
+		// Another setting changed: nothing about the key is sent.
+		await expect(apple.external.update).toHaveBeenLastCalledWith('apple', {
+			name: 'Apple ID',
+			expected_updated_at: 1
+		});
+		await waitFor(() => expect(save()).toBeDisabled());
+		const keyId = canvas.getByRole('textbox', { name: starts(t('soc.f.keyId')) });
+		await userEvent.clear(keyId);
+		await userEvent.type(keyId, 'SHORT');
+		await expect(save()).toBeDisabled();
+		await userEvent.type(keyId, '12345');
+		await userEvent.click(save());
+		await waitFor(() =>
+			expect(apple.external.update).toHaveBeenLastCalledWith('apple', {
+				provider_quirks: { teamId: 'ABCDE12345', keyId: 'SHORT12345', useFormPost: true },
+				expected_updated_at: 2
+			})
+		);
+		await waitFor(() => expect(save()).toBeDisabled());
+		await userEvent.type(key(), 'new-key');
+		await userEvent.click(save());
+		await waitFor(() =>
+			expect(apple.external.update).toHaveBeenLastCalledWith('apple', {
+				provider_quirks: {
+					teamId: 'ABCDE12345',
+					keyId: 'SHORT12345',
+					useFormPost: true,
+					privateKeyEncrypted: 'new-key'
+				},
+				expected_updated_at: 3
+			})
+		);
+		await waitFor(() => expect(key()).toHaveValue(''));
+	}}
+/>
+
+<!-- Social providers are rows like the others, told apart from a company's own by the protocol. -->
+<Story
+	name="Live list tells social providers from a company's own"
+	args={{ resources: socialList.resources, list: true }}
+	play={async ({ canvas }) => {
+		const row = async (name: string) => {
+			const button = await canvas.findByRole('button', { name: t('sf.mock.open', { name }) });
+			return within(button.closest('tr') as HTMLElement);
+		};
+		for (const name of ['Google', 'GitHub', 'Apple'])
+			await expect((await row(name)).getByText(t('sf.protocol.social', { name }))).toBeVisible();
+		await expect((await row('Corporate IdP')).getByText('OIDC OP')).toBeVisible();
+	}}
+/>
+
+<!-- "Add service flow" opens the same templates as the social connections page, then the provider's service flow. -->
+<Story
+	name="Wizard adds a social provider from its template and opens it"
+	args={{ resources: socialWizard.resources, onnavigate: socialNavigate }}
+	play={async ({ canvas, canvasElement, userEvent }) => {
+		await userEvent.click(canvas.getByRole('radio', { name: starts(t('sf.wizard.in.label')) }));
+		await userEvent.click(canvas.getByRole('button', { name: t('wizard.next') }));
+		await userEvent.click(canvas.getByRole('button', { name: t('sf.wizard.social') }));
+		const dialog = within(
+			await within(canvasElement.ownerDocument.body).findByRole('dialog', {
+				name: t('soc.new.title')
+			})
+		);
+		// "google" is taken, so the name in the address is not suggested again.
+		await expect(dialog.getByRole('textbox', { name: starts(t('soc.f.slug')) })).toHaveValue(
+			'google-2'
+		);
+		// Other OpenID Connect providers are the choice right behind the dialog.
+		await expect(dialog.queryByRole('option', { name: t('soc.f.template.oidc') })).toBeNull();
+		await userEvent.type(
+			dialog.getByRole('textbox', { name: starts(t('soc.f.clientId')) }),
+			'client-1'
+		);
+		await userEvent.type(
+			dialog.getByLabelText(starts(t('soc.f.secret')), { selector: 'input' }),
+			'demo-secret'
+		);
+		await userEvent.click(dialog.getByRole('button', { name: t('soc.new.submit') }));
+		await waitFor(() =>
+			expect(socialNavigate).toHaveBeenCalledWith('/admin/applications/all/op/new-1')
+		);
+		await canvas.findByRole('heading', { name: 'Google', level: 1 });
 	}}
 />

@@ -24,6 +24,7 @@
 		type AccountFlowId,
 		type AccountFlowState
 	} from './account-flow-model';
+	import { socialKind } from '#lib/pages/authentication/social/social-model.js';
 	import LeaveGuard from './LeaveGuard.svelte';
 	import { onMount } from 'svelte';
 	import { goto } from '$app/navigation';
@@ -121,6 +122,11 @@
 		createdAt?: number;
 		updatedAt?: number;
 	}
+	/** A social provider is told apart from a company's own by the protocol column. */
+	const protocolOf = (provider: ExternalProvider) => {
+		const social = socialKind(provider);
+		return social ? t('sf.protocol.social', { name: social }) : 'OIDC OP';
+	};
 	const connections = $derived<ConnectionRow[]>([
 		...clients.map((client) => ({
 			id: client.id,
@@ -141,7 +147,7 @@
 		...externalProviders.map((provider) => ({
 			id: provider.id,
 			kind: 'op' as const,
-			protocol: 'OIDC OP',
+			protocol: protocolOf(provider),
 			name: provider.name,
 			enabled: provider.enabled,
 			systemManaged: false

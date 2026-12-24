@@ -55,6 +55,7 @@
 		externalProviders={resources.externalProviders}
 		samlProviders={resources.samlIdentityProviders}
 		inboundMapping={inboundMapping ?? (opened.kind === 'op' ? opMapping.client : idpMapping.client)}
+		loadIssuer={resources.issuer}
 		canRead
 		{canEdit}
 		onback={() => (opened = undefined)}

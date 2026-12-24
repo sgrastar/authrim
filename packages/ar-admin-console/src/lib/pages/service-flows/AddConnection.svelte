@@ -62,6 +62,7 @@
 	import RpSteps from './RpSteps.svelte';
 	import SpSteps from './SpSteps.svelte';
 	import OurDetails from './OurDetails.svelte';
+	import AddSocialProviderDialog from '#lib/pages/authentication/social/AddSocialProviderDialog.svelte';
 
 	/**
 	 * "Add service flow": the one place a new app, service or provider, or a sign-up or sign-in
@@ -214,6 +215,25 @@
 		} finally {
 			pending = false;
 		}
+	}
+
+	/** Adding a social provider: what its form is checked and shown with, once it was read. */
+	let social = $state<{ taken: string[]; issuer: string } | null>(null);
+	let openingSocial = $state(false);
+	async function openSocial() {
+		if (!live?.social || openingSocial) return;
+		const { client, issuer } = live.social;
+		openingSocial = true;
+		// Neither is needed to add one: the server still refuses what it cannot take.
+		const [providers, own] = await Promise.all([
+			client.list().catch(() => []),
+			issuer().catch(() => null)
+		]);
+		social = {
+			taken: providers.flatMap((provider) => [provider.id, provider.slug]),
+			issuer: own ?? ''
+		};
+		openingSocial = false;
 	}
 
 	async function finish() {
@@ -512,6 +532,13 @@
 						.filter((kind) => (live ? live.kinds.includes(kind) : kind !== 'federation'))
 						.map((kind) => kinds[kind])}
 				/>
+				{#if live?.social && answers.direction === 'in'}
+					<div>
+						<Button variant="secondary" icon="plus" loading={openingSocial} onclick={openSocial}
+							>{t('sf.wizard.social')}</Button
+						>
+					</div>
+				{/if}
 			{:else if stepInfo.id.startsWith('federation-')}
 				<FederationSteps
 					step={stepInfo.id}
@@ -566,6 +593,22 @@
 			{/if}
 		{/snippet}
 	</Wizard>
+{/if}
+
+<!-- Only with the button that opens it: closed, its fields would still be on the page. -->
+{#if live?.social && stepId === 'kind' && !created}
+	<AddSocialProviderDialog
+		open={social !== null}
+		client={live.social.client}
+		taken={social?.taken ?? []}
+		issuer={social?.issuer ?? ''}
+		onadded={({ id }) => {
+			social = null;
+			created = { kind: 'op', id };
+			void navigateCreated();
+		}}
+		oncancel={() => (social = null)}
+	/>
 {/if}
 
 <ConfirmDialog

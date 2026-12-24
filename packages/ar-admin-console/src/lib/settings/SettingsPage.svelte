@@ -1,5 +1,21 @@
+<script lang="ts" module>
+	/** What `content` draws from: the values on screen and as saved, and the rows to edit them. */
+	export interface SettingsContent {
+		values: Values;
+		saved: Values;
+		loaded: Loaded;
+		/** Why the API refused a value, by setting key, from the last save. */
+		refusals: Readonly<Record<string, string>>;
+		/** Settings whose field holds typed text that does not fit, so it is not in `values`. */
+		invalid: ReadonlySet<string>;
+		/** Settings of a section as rows: fields, or values where the admin may only look. */
+		rows: Snippet<[SettingsSection, PlacedSetting[]]>;
+	}
+</script>
+
 <script lang="ts">
-	import { untrack } from 'svelte';
+	import { untrack, type Snippet } from 'svelte';
+	import { SvelteSet } from 'svelte/reactivity';
 	import { settingsLevel, widest, type AccessLevel, type AdminAccess } from '#lib/access/access.js';
 	import { adminAccess } from '#lib/access/admin-access.svelte.js';
 	import { ApiError, ConflictError, RejectedError } from '#lib/api/api-error.js';
@@ -85,6 +101,8 @@
 		onstate?: (state: { dirty: boolean; saving: boolean }) => void;
 		/** What the save bar says it saves; the page's title unless given. */
 		subject?: SaveSubject | string;
+		/** Draws the settings in place of the page's cards (a long, searchable list of them). */
+		content?: Snippet<[SettingsContent]>;
 	}
 
 	let {
@@ -96,7 +114,8 @@
 		disabled = false,
 		guardNavigation = true,
 		onstate,
-		subject
+		subject,
+		content
 	}: Props = $props();
 
 	const who = $derived(access ?? adminAccess.current);
@@ -124,6 +143,7 @@
 	let draft = $state<Draft<Values>>();
 	/** Why the API refused a value, by setting key, from the last save. */
 	let refusals = $state<Record<string, string>>({});
+	const invalid = new SvelteSet<string>();
 	let conflict = $state<{ changed: string[]; resolve: (choice: ConflictChoice) => void } | null>(
 		null
 	);
@@ -284,47 +304,58 @@
 			>
 		{/if}
 		<SaveScope {draft} subject={subject ?? t(page.title)} onsave={save} {guardNavigation} {onstate}>
-			<div class="settings">
-				{#each page.sections as section (section.id)}
-					{@const view = sectionView(section, draft!.value, levels, draft!.saved)}
-					{#if view.primary.length + view.advanced.length > 0}
-						<Card
-							title={t(section.title)}
-							description={section.description ? t(section.description) : undefined}
-						>
-							{@const notices = sectionNotices(section, draft!.value)}
-							{#if notices.length > 0}
-								<div class="settings__notices">
-									{#each notices as notice (notice.id)}
-										<Callout tone={notice.tone} title={t(`settings.notice.${notice.id}.title`)}
-											>{t(`settings.notice.${notice.id}.body`)}</Callout
-										>
-									{/each}
-								</div>
-							{/if}
-							<div class="settings__fields">
-								{@render rows(section, view.primary)}
-								{#if view.advanced.length > 0}
-									<div class="settings__more">
-										<Disclosure
-											boxed
-											title={t('settings.advanced')}
-											description={section.advanced ? t(section.advanced) : undefined}
-										>
-											{#snippet meta()}
-												{#if view.setHere > 0}
-													<Badge>{t('settings.setHere', { n: view.setHere })}</Badge>
-												{/if}
-											{/snippet}
-											{@render rows(section, view.advanced)}
-										</Disclosure>
+			{#if content}
+				{@render content({
+					values: draft.value,
+					saved: draft.saved,
+					loaded,
+					refusals,
+					invalid,
+					rows
+				})}
+			{:else}
+				<div class="settings">
+					{#each page.sections as section (section.id)}
+						{@const view = sectionView(section, draft!.value, levels, draft!.saved)}
+						{#if view.primary.length + view.advanced.length > 0}
+							<Card
+								title={t(section.title)}
+								description={section.description ? t(section.description) : undefined}
+							>
+								{@const notices = sectionNotices(section, draft!.value)}
+								{#if notices.length > 0}
+									<div class="settings__notices">
+										{#each notices as notice (notice.id)}
+											<Callout tone={notice.tone} title={t(`settings.notice.${notice.id}.title`)}
+												>{t(`settings.notice.${notice.id}.body`)}</Callout
+											>
+										{/each}
 									</div>
 								{/if}
-							</div>
-						</Card>
-					{/if}
-				{/each}
-			</div>
+								<div class="settings__fields">
+									{@render rows(section, view.primary)}
+									{#if view.advanced.length > 0}
+										<div class="settings__more">
+											<Disclosure
+												boxed
+												title={t('settings.advanced')}
+												description={section.advanced ? t(section.advanced) : undefined}
+											>
+												{#snippet meta()}
+													{#if view.setHere > 0}
+														<Badge>{t('settings.setHere', { n: view.setHere })}</Badge>
+													{/if}
+												{/snippet}
+												{@render rows(section, view.advanced)}
+											</Disclosure>
+										</div>
+									{/if}
+								</div>
+							</Card>
+						{/if}
+					{/each}
+				</div>
+			{/if}
 		</SaveScope>
 		<ConflictDialog
 			open={conflict !== null}
@@ -374,6 +405,7 @@
 			fallback={fallbackOf(setting.key, loaded, part.id)}
 			level={partTarget(part).level}
 			decimal={setting.decimal}
+			oninvalid={(bad) => (bad ? invalid.add(setting.key) : invalid.delete(setting.key))}
 			error={refusals[setting.key]
 				? t('settings.rejected', { reason: refusals[setting.key] })
 				: undefined}
