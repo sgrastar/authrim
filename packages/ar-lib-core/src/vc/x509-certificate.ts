@@ -34,10 +34,12 @@ const OID_ECDSA_SHA256 = '1.2.840.10045.4.3.2';
 const OID_ECDSA_SHA384 = '1.2.840.10045.4.3.3';
 const OID_ECDSA_SHA512 = '1.2.840.10045.4.3.4';
 const OID_COMMON_NAME = '2.5.4.3';
+const OID_COUNTRY = '2.5.4.6';
 const OID_ORGANIZATION = '2.5.4.10';
 const OID_SUBJECT_KEY_IDENTIFIER = '2.5.29.14';
 const OID_KEY_USAGE = '2.5.29.15';
 const OID_SUBJECT_ALT_NAME = '2.5.29.17';
+const OID_ISSUER_ALT_NAME = '2.5.29.18';
 const OID_BASIC_CONSTRAINTS = '2.5.29.19';
 const OID_CRL_NUMBER = '2.5.29.20';
 const OID_CRL_DISTRIBUTION_POINTS = '2.5.29.31';
@@ -78,6 +80,7 @@ function tlv(tag: number, ...content: Bytes[]): Bytes {
 const sequence = (...content: Bytes[]): Bytes => tlv(0x30, ...content);
 const set = (...content: Bytes[]): Bytes => tlv(0x31, ...content);
 const octetString = (content: Bytes): Bytes => tlv(0x04, content);
+const printableString = (value: string): Bytes => tlv(0x13, textEncoder.encode(value));
 const utf8String = (value: string): Bytes => tlv(0x0c, textEncoder.encode(value));
 const booleanTrue = (): Bytes => tlv(0x01, Uint8Array.of(0xff));
 const bitString = (content: Bytes, unusedBits = 0): Bytes =>
@@ -133,11 +136,12 @@ function derTime(date: Date): Bytes {
   return tlv(0x18, textEncoder.encode(`${String(year).padStart(4, '0')}${body}`));
 }
 
-function name(commonName: string, organization?: string): Bytes {
-  const rdn = (oid: string, value: string): Bytes => set(sequence(derOid(oid), utf8String(value)));
+function name(commonName: string, organization?: string, countryName?: string): Bytes {
+  const rdn = (oid: string, value: Bytes): Bytes => set(sequence(derOid(oid), value));
   return sequence(
-    ...(organization ? [rdn(OID_ORGANIZATION, organization)] : []),
-    rdn(OID_COMMON_NAME, commonName)
+    ...(countryName ? [rdn(OID_COUNTRY, printableString(countryName))] : []),
+    ...(organization ? [rdn(OID_ORGANIZATION, utf8String(organization))] : []),
+    rdn(OID_COMMON_NAME, utf8String(commonName))
   );
 }
 
@@ -234,6 +238,8 @@ export function ecdsaDerToRaw(der: Bytes, coordSize = 32): Bytes {
 export interface CertificateSubject {
   commonName: string;
   organization?: string;
+  /** Optional ISO 3166-1 alpha-2 country code (`C`, OID 2.5.4.6), e.g. `'JP'` for ISO 18013-5 mDL DS certs. */
+  countryName?: string;
 }
 
 export interface BuildCertificateInput {
@@ -274,6 +280,10 @@ export interface BuildCertificateInput {
   issuerKeyIdentifier?: Bytes;
   /** Optional HTTP/HTTPS CRL Distribution Point URI (RFC 5280 4.2.1.13, ISO 18013-5 Table B.3). */
   crlDistributionPointUri?: string;
+  /** Optional Issuer Alternative Name URI (OID 2.5.29.18, ISO 18013-5 Table B.1 / B.3). */
+  issuerAltNameUri?: string;
+  /** Whether Basic Constraints (2.5.29.19) is marked critical. Defaults to `true`. */
+  basicConstraintsCritical?: boolean;
   /** Optional Extended Key Usage OIDs (RFC 5280 4.2.1.12, ISO 18013-5 Table B.3). */
   extendedKeyUsageOids?: { oids: string[]; critical?: boolean };
 }
@@ -343,7 +353,8 @@ export async function buildCertificate(
 ): Promise<Bytes> {
   if (!input.issuerNameDer && !input.issuer) throw new Error('issuer_required');
   const issuerNameDer =
-    input.issuerNameDer ?? name(input.issuer!.commonName, input.issuer!.organization);
+    input.issuerNameDer ??
+    name(input.issuer!.commonName, input.issuer!.organization, input.issuer!.countryName);
   assertCertificateTime(input.notBefore);
   assertCertificateTime(input.notAfter);
   if (input.notAfter.getTime() <= input.notBefore.getTime()) throw new Error('invalid_validity');
@@ -375,7 +386,7 @@ export async function buildCertificate(
   const keyUsage = tlv(0x03, usage);
 
   const extensions = [
-    extension(OID_BASIC_CONSTRAINTS, true, basicConstraints),
+    extension(OID_BASIC_CONSTRAINTS, input.basicConstraintsCritical ?? true, basicConstraints),
     extension(OID_KEY_USAGE, true, keyUsage),
     ...(dnsNames.length > 0
       ? [
@@ -383,6 +394,15 @@ export async function buildCertificate(
             OID_SUBJECT_ALT_NAME,
             false,
             sequence(...dnsNames.map((host) => tlv(0x82, textEncoder.encode(host))))
+          ),
+        ]
+      : []),
+    ...(input.issuerAltNameUri
+      ? [
+          extension(
+            OID_ISSUER_ALT_NAME,
+            false,
+            sequence(tlv(0x86, textEncoder.encode(input.issuerAltNameUri)))
           ),
         ]
       : []),
@@ -441,7 +461,7 @@ export async function buildCertificate(
     signatureAlgorithm,
     issuerNameDer,
     sequence(derTime(input.notBefore), derTime(input.notAfter)),
-    name(input.subject.commonName, input.subject.organization),
+    name(input.subject.commonName, input.subject.organization, input.subject.countryName),
     spkiFromPoint(subjectPoint),
     explicit(3, sequence(...extensions))
   );
@@ -650,6 +670,7 @@ export interface ParsedCertificate {
   authorityKeyIdentifier?: Bytes;
   authorityKeyIdentifierCritical: boolean;
   hasCrlDistributionPoints: boolean;
+  hasIssuerAltName?: boolean;
   /** Parsed OIDs from Extended Key Usage (2.5.29.37), populated when parsed under `mdoc` profile. */
   extendedKeyUsageOids?: string[];
 }
@@ -680,7 +701,9 @@ function readNameAttributes(buffer: Bytes, name: Tlv): [string, string | null][]
       const parts = readChildren(buffer, expectTag(attribute, 0x30));
       if (parts.length !== 2) throw new Error('invalid_der');
       const oid = decodeOid(content(buffer, expectTag(parts[0], 0x06)));
-      const decodable = oid === OID_COMMON_NAME && [0x0c, 0x13, 0x16].includes(parts[1].tag);
+      const decodable =
+        (oid === OID_COMMON_NAME || oid === OID_COUNTRY) &&
+        [0x0c, 0x13, 0x16].includes(parts[1].tag);
       out.push([oid, decodable ? utf8Text(content(buffer, parts[1])) : null]);
     }
   }
@@ -787,6 +810,7 @@ export function parseCertificate(der: Bytes, options?: ParseCertificateOptions):
   let authorityKeyIdentifier: Bytes | undefined;
   let authorityKeyIdentifierCritical = false;
   let hasCrlDistributionPoints = false;
+  let hasIssuerAltName = false;
   let extendedKeyUsageOids: string[] | undefined;
 
   if (at < fields.length) {
@@ -825,6 +849,7 @@ export function parseCertificate(der: Bytes, options?: ParseCertificateOptions):
         }
       }
       if (oid === OID_CRL_DISTRIBUTION_POINTS) hasCrlDistributionPoints = true;
+      if (oid === OID_ISSUER_ALT_NAME) hasIssuerAltName = true;
       if (!SUPPORTED_EXTENSIONS.has(oid)) {
         if (critical) throw new Error('unsupported_critical_extension');
         continue;
@@ -908,7 +933,9 @@ export function parseCertificate(der: Bytes, options?: ParseCertificateOptions):
     ),
     // A commonName that could not be read as text counts as another attribute.
     subjectHasOtherAttributes: subjectAttributes.some(
-      ([oid, text]) => oid !== OID_COMMON_NAME || text === null
+      ([oid, text]) =>
+        (isMdocProfile ? oid !== OID_COMMON_NAME && oid !== OID_COUNTRY : oid !== OID_COMMON_NAME) ||
+        text === null
     ),
     hasBasicConstraints,
     basicConstraintsCritical,
@@ -935,6 +962,7 @@ export function parseCertificate(der: Bytes, options?: ParseCertificateOptions):
     authorityKeyIdentifier,
     authorityKeyIdentifierCritical,
     hasCrlDistributionPoints,
+    hasIssuerAltName,
     ...(extendedKeyUsageOids ? { extendedKeyUsageOids } : {}),
   };
 }
@@ -1139,7 +1167,10 @@ export async function validateVcSigningChain(
     if (!leaf.hasBasicConstraints || !issuingCa.hasBasicConstraints) {
       throw new Error('basic_constraints_missing');
     }
-    if (!leaf.basicConstraintsCritical || !issuingCa.basicConstraintsCritical) {
+    if (
+      (!check.mdocDocumentSigner && !leaf.basicConstraintsCritical) ||
+      !issuingCa.basicConstraintsCritical
+    ) {
       throw new Error('basic_constraints_not_critical');
     }
     // The leaf signs credentials and nothing else; the issuing CA signs certificates only.

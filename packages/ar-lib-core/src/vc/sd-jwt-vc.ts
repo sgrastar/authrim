@@ -139,6 +139,9 @@ export interface SDJWTVCCreateOptions {
   /** Holder binding key (JWK) */
   holderBinding?: JWK;
 
+  /** Credential issued-at (Unix timestamp). Defaults to current time when omitted. */
+  issuedAt?: number;
+
   /** Credential expiration (Unix timestamp) */
   expiresAt?: number;
 
@@ -283,10 +286,18 @@ export async function createSDJWTVCWithSigner(
   signIssuerJwt: (payload: SDJWTVCPayload) => Promise<string>,
   options: SDJWTVCCreateOptions
 ): Promise<SDJWTVC> {
-  const { vct, selectiveDisclosureClaims, holderBinding, expiresAt, notBefore, status, jti } =
-    options;
+  const {
+    vct,
+    selectiveDisclosureClaims,
+    holderBinding,
+    issuedAt,
+    expiresAt,
+    notBefore,
+    status,
+    jti,
+  } = options;
 
-  const now = Math.floor(Date.now() / 1000);
+  const now = issuedAt ?? Math.floor(Date.now() / 1000);
   const disclosures: SDJWTDisclosure[] = [];
   const sdHashes: string[] = [];
   const remainingClaims: Record<string, unknown> = {};

@@ -2455,9 +2455,13 @@ export class KeyManager extends DurableObject<Env> {
         const mdocLeafBase64 = key.mdocCertificateChain?.[0];
         if (mdocLeafBase64) {
           try {
-            mdocLeafHasCrlDistributionPoints = parseCertificate(base64ToBytes(mdocLeafBase64), {
+            const parsedMdoc = parseCertificate(base64ToBytes(mdocLeafBase64), {
               profile: 'mdoc',
-            }).hasCrlDistributionPoints;
+            });
+            mdocLeafHasCrlDistributionPoints =
+              parsedMdoc.hasCrlDistributionPoints &&
+              parsedMdoc.hasIssuerAltName === true &&
+              !parsedMdoc.basicConstraintsCritical;
           } catch {
             mdocLeafHasCrlDistributionPoints = false;
           }
