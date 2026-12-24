@@ -1,8 +1,6 @@
 import type { jaCredentialIssuance } from './ja';
 
 export const enCredentialIssuance: Record<keyof typeof jaCredentialIssuance, string> = {
-	'ci.page.desc':
-		'Choose whether end users can be issued an identity credential, which roles can, and the weakest key storage a wallet may use. This does not affect issuing the administrator credential.',
 	'ci.noAccess': 'You do not have permission to view the credential issuance settings.',
 	'ci.loadFailed': 'The settings could not be loaded.',
 	'ci.unreadable.title': 'The setting cannot be read',

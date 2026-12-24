@@ -188,7 +188,7 @@
 {/snippet}
 
 <Page>
-	<PageHeader title={t('nav.pt.list')} description={t('tn.list.intro')}>
+	<PageHeader title={t('nav.pt.list')}>
 		{#snippet actions()}
 			{#if access.manage && !singleTenantMode && phase === 'ready'}
 				<Button variant="primary" icon="plus" onclick={openCreate}>{t('tn.create')}</Button>

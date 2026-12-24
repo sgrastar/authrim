@@ -2,7 +2,6 @@ import type { jaLaunchers } from './ja';
 
 export const deLaunchers: { [K in keyof typeof jaLaunchers]: string } = {
 	'ln.list.title': 'Einstiegspunkte',
-	'ln.list.description': 'Verwalten Sie die Zugänge zu Anwendungen, die die Kontoseite auflistet.',
 	'ln.list.create': 'Einstiegspunkt erstellen',
 	'ln.list.info':
 		'Die Kontoseite listet sie in dieser Reihenfolge auf, der oberste zuerst. Wenn Sie einen Einstiegspunkt mit den Pfeilen verschieben, wird die neue Reihenfolge sofort gespeichert.',
@@ -230,8 +229,6 @@ export const deLaunchers: { [K in keyof typeof jaLaunchers]: string } = {
 	'ln.shared.reverted': 'Auf den Launcher der Plattform zurückgesetzt.',
 	'ln.shared.revertFailed': 'Zurücksetzen fehlgeschlagen. Bitte erneut versuchen.',
 	'ln.platform.title': 'Geteilte Launcher',
-	'ln.platform.description':
-		'Launcher auf der Kontoseite aller Mandanten oder der ausgewählten Mandanten.',
 	'ln.platform.info':
 		'Die Reihenfolge der Plattform. Jeder Mandant kann sie zwischen seinen eigenen Launchern neu anordnen.',
 	'ln.platform.intro':

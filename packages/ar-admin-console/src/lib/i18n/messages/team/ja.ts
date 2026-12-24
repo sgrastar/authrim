@@ -2,8 +2,6 @@
  * 設定 → 管理者ユーザー（`pages/team`）の文言：管理者の一覧、招待、サインインの設定のタブ。
  */
 export const jaTeam = {
-	'tm.page.desc':
-		'このテナントの管理者と、送った招待です。管理者は招待で追加します。招待された人がパスキーを登録すると、管理者になります。',
 	'tm.tab.admins': '管理者',
 	'tm.tab.invitations': '招待',
 	'tm.tab.signin': 'サインインの設定',
@@ -85,8 +83,6 @@ export const jaTeam = {
 	'tm.toast.revoked': '{email} への招待を取り消しました',
 
 	'tm.new.title': '管理者を招待',
-	'tm.new.desc':
-		'招待のメールを送ります。受け取った人がコードを入れてパスキーを登録すると、ここで決めたロールを持つ管理者になります。',
 	'tm.new.back': '管理者ユーザーに戻る',
 	'tm.new.who': '招待する人',
 	'tm.new.email': 'メールアドレス',
@@ -236,8 +232,6 @@ export const jaTeam = {
 	'tm.d.delete.confirmBody':
 		'管理者アカウントと、そのアカウントへの直接のロール割り当てを削除します。元に戻せません。自分自身と最後の管理者は削除できません。',
 	'tm.toast.deleted': '{name} を削除しました',
-	'tg.page.desc':
-		'管理者をまとめて、同じロールを与えます。グループに入った管理者は、グループのロールも持ちます。',
 	'tg.create': 'グループを作成',
 	'tg.list.title': '管理者グループ',
 	'tg.list.col.group': 'グループ',
@@ -324,8 +318,6 @@ export const jaTeam = {
 	'tg.d.delete.confirmBody':
 		'メンバー {count} 人が、このグループのロールを失います。元に戻せません。',
 	'tg.toast.deleted': '{name} を削除しました',
-	'tr.page.desc':
-		'管理者が持てるロールです。組み込みのロールは全テナントで共通で、変えられません。このテナントだけのロールを作れます。',
 	'tr.create': 'ロールを作成',
 	'tr.list.title': 'ロール',
 	'tr.list.col.role': 'ロール',

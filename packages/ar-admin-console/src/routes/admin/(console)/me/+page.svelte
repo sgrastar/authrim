@@ -158,7 +158,7 @@
 </svelte:head>
 
 <Page>
-	<PageHeader title={t('me.title')} description={t('me.desc')} />
+	<PageHeader title={t('me.title')} />
 
 	<Card title={t('me.profile')}>
 		<DetailList>

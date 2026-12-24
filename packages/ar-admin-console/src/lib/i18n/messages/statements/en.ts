@@ -2,8 +2,6 @@ import type { jaStatements } from './ja';
 
 export const enStatements: Record<keyof typeof jaStatements, string> = {
 	'cs.list.title': 'Consent statements',
-	'cs.list.intro':
-		'Documents people agree to, such as terms of service or a privacy policy. Each is kept as versions.',
 	'cs.list.create': 'New consent statement',
 	'cs.list.search': 'Search by name or key',
 	'cs.list.open': 'Open {name}',
@@ -154,8 +152,6 @@ export const enStatements: Record<keyof typeof jaStatements, string> = {
 	'cs.details.interval': 'Ask again every',
 	'cs.details.intervalHint': 'Leave empty to ask again only when the version changes.',
 	'cs.details.days': 'days',
-	'cs.create.intro':
-		'Choose a key and a kind, and enter the first version. It is saved as a draft; you look at it and publish it on the statement’s page.',
 	'cs.create.slug': 'Key',
 	'cs.create.slugHint':
 		'An identifier for the statement. Lower-case letters, digits, - and _. It cannot be changed after creation.',

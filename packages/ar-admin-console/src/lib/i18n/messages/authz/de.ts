@@ -35,8 +35,6 @@ export const deAuthz: Record<keyof typeof jaAuthz, string> = {
 	'az.grant.scopeResourceHint': 'Typ und ID, zum Beispiel documents:42, oder nur die ID.',
 
 	// Users → Groups
-	'grp.page.desc':
-		'Gruppen der Benutzer dieses Mandanten. Eine einer Gruppe zugewiesene Rolle wird von allen darin (und in den Gruppen darunter) inne.',
 	'grp.create': 'Gruppe erstellen',
 	'grp.list.title': 'Gruppen',
 	'grp.list.col.group': 'Gruppe',
@@ -240,8 +238,6 @@ export const deAuthz: Record<keyof typeof jaAuthz, string> = {
 		'Das übergeordnete Element wurde nicht gefunden oder würde eine Schleife erzeugen.',
 
 	// Access → Roles
-	'eur.page.desc':
-		'Rollen für die Benutzer dieses Mandanten: Jede Rolle besteht aus Berechtigungen im Format resource:action und wird direkt oder über eine Gruppe zugewiesen.',
 	'eur.create': 'Rolle erstellen',
 	'eur.ceiling': 'Sie können Rollen bis zur Vergabestufe {ceiling} erstellen, ändern und vergeben.',
 	'eur.list.title': 'Rollen',
@@ -331,8 +327,6 @@ export const deAuthz: Record<keyof typeof jaAuthz, string> = {
 	'eur.error.system': 'Eine voreingestellte Rolle kann nicht geändert oder gelöscht werden.',
 
 	// Access → Access check
-	'acc.page.desc':
-		'Ob ein Benutzer etwas tun darf, wird beantwortet, da die Check-API dem Backend eines Dienstes antwortet, mit dem Grund (die Rollen, Gruppen oder Beziehungen, die dies erlaubt haben). Nichts ist geschrieben.',
 	'acc.noAccess': 'Sie dürfen die Zugriffsprüfung nicht durchführen.',
 	'acc.form.title': 'Was zu überprüfen ist',
 	'acc.form.subject': 'Benutzer',
@@ -394,8 +388,6 @@ export const deAuthz: Record<keyof typeof jaAuthz, string> = {
 
 	// Settings → Authorization
 	'set.page.authorization': 'Autorisierung',
-	'set.page.authorization.desc':
-		'Wie die Benutzer des Mandanten autorisiert sind: Was außer Rollen und Gruppen beteiligt ist, die Check-API, dynamische Gruppen und die in Tokens enthaltenen Rolleninformationen.',
 	'set.section.authzEngines': 'Neben Rollen',
 	'set.section.authzEngines.desc':
 		'Ob Berechtigungsprüfungen nach Rollen auch Attributregeln (ABAC) und Beziehungen (ReBAC) verwenden.',
@@ -516,8 +508,6 @@ export const deAuthz: Record<keyof typeof jaAuthz, string> = {
 		'Fügt die ressourcenbezogenen Berechtigungen jedes Benutzers (für eine Ressourcen-ID erteilt) in den authrim_resource_permissions-Claim des Zugriffstokens ein, wenn ein Code ausgetauscht wird. Es ändert nichts an der Check-API, die immer Berechtigungen pro Ressource auswertet.',
 
 	// Access → Policies
-	'pol.page.desc':
-		'Attributbasierte Regeln, die die Check-API nach Rollen, Berechtigungen pro Ressource und Beziehungen auswertet. Jede Regel lässt bestimmte Ressourcentypen und Aktionen zu oder verweigert sie, wenn ihre Bedingungen erfüllt sind.',
 	'pol.additive':
 		'Regeln sind additiv: Eine Verweigerung nimmt niemals eine Berechtigung zurück, die eine Rolle bereits erteilt. Um eine Gruppenmitgliedschaft und ein Attribut zusammen zu erfordern, erteilen Sie der Gruppe diese Berechtigung nicht auch über eine Rolle.',
 	'pol.create': 'Richtlinie erstellen',
@@ -662,8 +652,6 @@ export const deAuthz: Record<keyof typeof jaAuthz, string> = {
 	'pol.sim.groups.partially_unknown':
 		'Einige Gruppen konnten nicht gelesen werden (einige dynamische Gruppen sind unbekannt).',
 	// Relationships (Access → Relationships)
-	'rb.page.desc':
-		'Wer hat welche Beziehung zu welchem ​​Objekt und wie wird eine Beziehung aus anderen berechnet?',
 	'rb.noAccess': 'Sie dürfen die Beziehungen nicht einsehen.',
 	'rb.readOnly': 'Sie können Beziehungen sehen, aber nicht ändern.',
 	'rb.scope.note':

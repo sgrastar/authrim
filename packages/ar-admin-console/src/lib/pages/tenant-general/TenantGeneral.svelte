@@ -30,7 +30,7 @@
 </script>
 
 <Page>
-	<PageHeader title={t('tg.page')} description={t('tg.page.desc')} />
+	<PageHeader title={t('tg.page')} />
 	<TenantInfoPanel client={info} {tenantId} />
 	{#if settings && who.platform}
 		<SettingsPage

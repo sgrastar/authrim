@@ -2,7 +2,6 @@ import type { jaScreens } from './ja';
 
 export const arScreens: Record<keyof typeof jaScreens, string> = {
 	'sc.list.create': 'إنشاء شاشة',
-	'sc.create.intro': 'اختر قالبًا وحدد اسم الشاشة ومفتاحها. يمكنك تعديل أجزائها بعد إنشائها.',
 	'sc.create.choose': 'اختر قالبًا',
 	'sc.create.chooseDesc': 'اختر فئة وعاين قالب الشاشة.',
 	'sc.create.details': 'أدخل التفاصيل',

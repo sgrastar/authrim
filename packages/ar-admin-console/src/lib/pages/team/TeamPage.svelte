@@ -87,7 +87,7 @@
 </script>
 
 <Page>
-	<PageHeader title={t('set.page.team')} description={t('tm.page.desc')}>
+	<PageHeader title={t('set.page.team')}>
 		{#snippet actions()}
 			{#if can.inviteForm}
 				<Button variant="primary" icon="userPlus" href={inviteHref}>{t('tm.invite')}</Button>

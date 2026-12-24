@@ -2,8 +2,6 @@ import type { jaCompliance } from './ja';
 
 export const enCompliance: Record<keyof typeof jaCompliance, string> = {
 	'cmp.page': 'Compliance',
-	'cmp.page.desc':
-		'Checks read from what Authrim enforces, MFA coverage, access reviews, evidence reports and how long data is kept.',
 	'cmp.tab.overview': 'Overview',
 	'cmp.tab.reviews': 'Access reviews',
 	'cmp.tab.reports': 'Reports',

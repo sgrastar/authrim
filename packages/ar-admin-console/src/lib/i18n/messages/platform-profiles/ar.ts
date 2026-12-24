@@ -3,10 +3,6 @@ import type { jaPlatformProfiles } from './ja';
 export const arPlatformProfiles: { [K in keyof typeof jaPlatformProfiles]: string } = {
 	'pp.title.method': 'ملفات طرق تسجيل الدخول للمنصة',
 	'pp.title.session': 'ملفات الجلسات للمنصة',
-	'pp.desc.method':
-		'ملفات طرق تسجيل الدخول التي يمكن لكل مستأجر استخدامها، وDefault المنصة الذي يقع تحت Default كل مستأجر.',
-	'pp.desc.session':
-		'ملفات الجلسات التي يمكن لكل مستأجر استخدامها، وDefault المنصة الذي يقع تحت Default كل مستأجر.',
 	'pp.tab.profiles': 'الملفات',
 	'pp.tab.default': 'Default والأذونات',
 	'pp.list.name': 'اسم الملف',

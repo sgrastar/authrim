@@ -104,7 +104,7 @@
 </script>
 
 <Page>
-	<PageHeader title={t('nav.access.accessCheck')} description={t('acc.page.desc')} />
+	<PageHeader title={t('nav.access.accessCheck')} />
 
 	{#if !access.check}
 		<EmptyState icon="lock" title={t('acc.noAccess')} />

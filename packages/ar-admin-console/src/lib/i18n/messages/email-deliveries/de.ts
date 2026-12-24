@@ -2,8 +2,6 @@ import type { jaEmailDeliveries } from './ja';
 
 /** Monitoring → Email deliveries. Spread into `../de.ts`. */
 export const deEmailDeliveries: Record<keyof typeof jaEmailDeliveries, string> = {
-	'edel.page.desc':
-		'Die E-Mails, deren Versand Authrim beim Anbieter angefordert hat. „Zugestellt“ heißt, der Anbieter hat die Ankunft gemeldet; „Angenommen“ heißt, er hat die Anfrage entgegengenommen. Inhalte und Codes werden nie angezeigt.',
 	'edel.filter.status': 'Status',
 	'edel.filter.status.all': 'Alle Status',
 	'edel.filter.limit': 'Anzeigen',

@@ -107,7 +107,7 @@
 </script>
 
 <Page>
-	<PageHeader title={t('nav.mon.deliveries')} description={t('edel.page.desc')} />
+	<PageHeader title={t('nav.mon.deliveries')} />
 
 	{#if phase === 'forbidden'}
 		<EmptyState icon="lock" title={t('edel.noAccess')} />

@@ -1,8 +1,6 @@
 import type { jaIpAllowlist } from './ja';
 
 export const deIpAllowlist: Record<keyof typeof jaIpAllowlist, string> = {
-	'ip.page.desc':
-		'Beschränkt die IP-Adressen, die die Admin-Konsole und die Admin-API erreichen. Die Einstellung gilt für die Administratoren dieses Tenants und betrifft die Anmeldung von Endnutzern nicht.',
 	'ip.add': 'IP hinzufügen',
 	'ip.check': 'IP prüfen',
 

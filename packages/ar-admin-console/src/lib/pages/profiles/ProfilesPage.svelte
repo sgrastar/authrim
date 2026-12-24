@@ -181,7 +181,7 @@
 
 <LeaveGuard dirty={editor !== null && editorState.dirty} />
 <Page>
-	<PageHeader title={t('pf.title')} description={t('pf.description')}>
+	<PageHeader title={t('pf.title')}>
 		{#snippet actions()}
 			{#if canWrite && editing}
 				<Button

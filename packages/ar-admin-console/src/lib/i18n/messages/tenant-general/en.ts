@@ -77,6 +77,5 @@ export const enTenantGeneral: Record<keyof typeof jaTenantGeneral, string> = {
 	'tg.notFound': 'This tenant was not found.',
 	'tg.unavailable':
 		'The settings could not be read, so the addresses cannot be shown. Try again in a moment.',
-	'tg.page': 'General',
-	'tg.page.desc': 'The name of this tenant and the addresses you give to apps and partners.'
+	'tg.page': 'General'
 };

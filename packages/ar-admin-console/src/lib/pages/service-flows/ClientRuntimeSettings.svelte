@@ -55,7 +55,6 @@
 		id: 'connection-runtime',
 		nav: 'applications/all',
 		title: 'cs.part.rp-tokens',
-		description: 'cs.desc.rp-tokens',
 		sections: [
 			{
 				id: 'tokens',

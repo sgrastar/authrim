@@ -2,7 +2,6 @@ import type { jaStorageTopology } from './ja';
 
 /** Platform → Infrastructure → Storage topology. Spread into `../de.ts`. */
 export const deStorageTopology: Record<keyof typeof jaStorageTopology, string> = {
-	'stor.page.desc': 'Wo die Plattform ihre Daten ablegt. Vorerst nur das Protokollarchiv.',
 	'stor.logArchive.title': 'Protokollarchiv',
 	'stor.logArchive.desc':
 		'Wie lange Audit- und Sicherheitsprotokolle in D1 bleiben und wie die Protokollansichten das Archiv in R2 lesen. Gilt für alle Mandanten.',

@@ -1,8 +1,6 @@
 import type { jaAccountPages } from './ja';
 
 export const enAccountPages: Record<keyof typeof jaAccountPages, string> = {
-	'ap.page.desc':
-		'The account page signed-in users see. Build a page by placing screens, save it, then publish it for users to see.',
 	'ap.new': 'Create page',
 	'ap.list.title': 'Account pages',
 	'ap.col.name': 'Page',

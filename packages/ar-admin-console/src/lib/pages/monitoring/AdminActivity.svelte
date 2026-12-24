@@ -242,7 +242,7 @@
 </script>
 
 <Page>
-	<PageHeader title={t('nav.mon.adminActivity')} description={t('aud.page.desc')} />
+	<PageHeader title={t('nav.mon.adminActivity')} />
 
 	{#if phase === 'forbidden'}
 		<EmptyState icon="lock" title={t('aud.noAccess')} />

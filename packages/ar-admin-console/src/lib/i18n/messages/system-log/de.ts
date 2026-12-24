@@ -2,8 +2,6 @@ import type { jaSystemLog } from './ja';
 
 /** Monitoring → System logs: events of the platform itself. Spread into `../de.ts`. */
 export const deSystemLog: Record<keyof typeof jaSystemLog, string> = {
-	'slog.page.desc':
-		'Was Authrim selbst getan hat: geplante Aufgaben, Warteschlangen, Zustellungen, Metadaten-Aktualisierungen, Connector-Heartbeats. Ereignisse ohne Administrator und ohne Benutzer dahinter, nach Quelle.',
 	'slog.otherLogs':
 		'Was Benutzer getan haben, steht im Audit-Log; was Administratoren getan haben, unter Admin-Aktivität',
 	'slog.filter.range': 'Zeitraum',

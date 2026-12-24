@@ -455,11 +455,7 @@
 {:else if reviewing}
 	<ServiceFlowDetail bind:answers onback={ondone} focusTitle={!review} />
 {:else}
-	<PageHeader
-		title={t('sf.wizard.title')}
-		description={t('sf.wizard.description')}
-		back={oncancel ? backToList : undefined}
-	/>
+	<PageHeader title={t('sf.wizard.title')} back={oncancel ? backToList : undefined} />
 	{#if failure}<Callout tone="danger" live>{failure}</Callout>{/if}
 	<Wizard
 		busy={pending}

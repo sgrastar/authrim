@@ -39,7 +39,7 @@
 			>{sample('transitionNote')}</span
 		>
 	</div>
-	<PageHeader title={sample('authMethodsTitle')} description={sample('authMethodsDesc')} />
+	<PageHeader title={sample('authMethodsTitle')} />
 	<Callout tone="warning" title={sample('requiredTitle')}>{sample('requiredBody')}</Callout>
 	<Card title={sample('state')} flush>
 		<SettingRow icon="plug" title={sample('enableFlow')} description={sample('appliesNow')}>

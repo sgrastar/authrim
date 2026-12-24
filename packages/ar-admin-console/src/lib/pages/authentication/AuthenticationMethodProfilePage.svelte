@@ -327,7 +327,6 @@
 <Page>
 	<PageHeader
 		{title}
-		description={t('am.page.description')}
 		titleAction={canWrite && phase === 'ready' && !isSystem && !isPlatform && !editingName
 			? nameAction
 			: undefined}

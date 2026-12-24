@@ -1,9 +1,6 @@
 import type { jaTenantDiscovery } from './ja';
 
 export const deTenantDiscovery: Record<keyof typeof jaTenantDiscovery, string> = {
-	'td.page.desc':
-		'Wie eine Anfrage einem Mandanten zugeordnet wird, und wie jemand am gemeinsamen Einstieg seinen Mandanten findet, wenn das nicht möglich ist.',
-
 	'td.order.title': 'Reihenfolge der Zuordnung',
 	'td.order.desc':
 		'Der Hostname wird von oben gegen diese Regeln geprüft; die erste passende entscheidet.',

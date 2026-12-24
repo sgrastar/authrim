@@ -437,7 +437,7 @@
 			<AddConnection accountOnly bind:dirty oncancel={leaveWizard} ondone={leaveWizard} />
 		{/if}
 	{:else}
-		<PageHeader title={t('sf.mock.title')} description={t('sf.mock.description')}>
+		<PageHeader title={t('sf.mock.title')}>
 			{#snippet actions()}
 				<Button icon="plus" onclick={() => (adding = true)}>{t('sf.wizard.title')}</Button>
 			{/snippet}

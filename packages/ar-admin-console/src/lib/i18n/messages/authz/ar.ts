@@ -32,8 +32,6 @@ export const arAuthz: Record<keyof typeof jaAuthz, string> = {
 	'az.grant.scopeResourceHint': 'نوع المورد ومعرّفه، مثل documents:42، أو المعرّف وحده.',
 
 	// Users → Groups
-	'grp.page.desc':
-		'مجموعات من مستخدمي هذا المستأجر. الدور الممنوح للمجموعة يشغله كل فرد فيها (وفي المجموعات الموجودة تحتها).',
 	'grp.create': 'إنشاء مجموعة',
 	'grp.list.title': 'المجموعات',
 	'grp.list.col.group': 'المجموعة',
@@ -223,8 +221,6 @@ export const arAuthz: Record<keyof typeof jaAuthz, string> = {
 		'لم تُعثر على المجموعة الأم، أو أن اختيارها سيُنشئ حلقة في تسلسل المجموعات.',
 
 	// Access → Roles
-	'eur.page.desc':
-		'الأدوار التي يمكن منحها لمستخدمي المستأجر. يتكون كل دور من مجموعة صلاحيات بصيغة resource:action، ويُمنح مباشرة أو عبر مجموعة.',
 	'eur.create': 'إنشاء دور',
 	'eur.ceiling': 'يمكنك إنشاء الأدوار وتغييرها ومنحها حتى مستوى منح الأدوار {ceiling}.',
 	'eur.list.title': 'الأدوار',
@@ -310,8 +306,6 @@ export const arAuthz: Record<keyof typeof jaAuthz, string> = {
 	'eur.error.system': 'لا يمكن تغيير الدور المحدد مسبقًا أو حذفه.',
 
 	// Access → Access check
-	'acc.page.desc':
-		'ما إذا كان يمكن للمستخدم أن يفعل شيئًا ما، يتم الرد عليه عندما تجيب Check API على الواجهة الخلفية للخدمة، مع توضيح السبب (الأدوار أو المجموعات أو العلاقات التي سمحت بذلك). لا شيء مكتوب.',
 	'acc.noAccess': 'لا يجوز لك تشغيل فحص الوصول.',
 	'acc.form.title': 'ما يجب التحقق منه',
 	'acc.form.subject': 'المستخدم',
@@ -372,8 +366,6 @@ export const arAuthz: Record<keyof typeof jaAuthz, string> = {
 
 	// Settings → Authorization
 	'set.page.authorization': 'التفويض',
-	'set.page.authorization.desc':
-		'كيف يتم تفويض مستخدمي المستأجر: ما الذي يشارك إلى جانب الأدوار والمجموعات، وCheck API، والمجموعات الديناميكية، ومعلومات الدور الموضوعة في الرموز المميزة.',
 	'set.section.authzEngines': 'إلى جانب الأدوار',
 	'set.section.authzEngines.desc':
 		'ما إذا كانت عمليات التحقق من الأذونات تستخدم أيضًا قواعد السمات (ABAC) والعلاقات (ReBAC)، بعد الأدوار.',
@@ -486,8 +478,6 @@ export const arAuthz: Record<keyof typeof jaAuthz, string> = {
 		'يضع أذونات كل مورد لكل مستخدم (الممنوحة لمعرف مورد واحد) في مطالبة authrim_resource_permissions الخاصة برمز الوصول عند تبادل الرمز. ولا يغير Check API، الذي يقوم دائمًا بتقييم الأذونات لكل مورد.',
 
 	// Access → Policies
-	'pol.page.desc':
-		'القواعد المستندة إلى السمات التي تقوم واجهة برمجة التطبيقات Check API بتقييمها بعد الأدوار والأذونات والعلاقات لكل مورد. تسمح كل قاعدة ببعض أنواع الموارد والإجراءات أو ترفضها عندما تكون شروطها سارية.',
 	'pol.additive':
 		'القواعد إضافية: الرفض لا يستعيد أبدًا الإذن الذي منحه الدور بالفعل. لطلب عضوية المجموعة والسمة معًا، لا تمنح هذا الإذن أيضًا للمجموعة من خلال الدور.',
 	'pol.create': 'إنشاء سياسة',
@@ -624,7 +614,6 @@ export const arAuthz: Record<keyof typeof jaAuthz, string> = {
 	'pol.sim.groups.partially_unknown':
 		'لا يمكن قراءة بعض المجموعات (بعض المجموعات الديناميكية غير معروفة).',
 	// Relationships (Access → Relationships)
-	'rb.page.desc': 'من لديه أي علاقة على أي كائن، وكيف يتم حساب العلاقة من الآخرين.',
 	'rb.noAccess': 'ليس لديك صلاحية عرض العلاقات.',
 	'rb.readOnly': 'يمكنك رؤية العلاقات ولكن لا يمكنك تغييرها.',
 	'rb.scope.note':

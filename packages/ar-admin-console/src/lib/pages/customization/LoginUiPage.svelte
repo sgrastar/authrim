@@ -254,7 +254,7 @@
 </script>
 
 <Page>
-	<PageHeader title={t('lu.page')} description={t('lu.page.desc')} />
+	<PageHeader title={t('lu.page')} />
 	{#if status === 'loading'}
 		<LoadingState label={t('common.loading')} />
 	{:else if status === 'forbidden'}

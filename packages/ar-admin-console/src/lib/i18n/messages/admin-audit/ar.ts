@@ -2,7 +2,6 @@ import type { jaAdminAudit } from './ja';
 
 /** Monitoring → Admin activity: the admin audit log. Spread into `../ar.ts`. */
 export const arAdminAudit: Record<keyof typeof jaAdminAudit, string> = {
-	'aud.page.desc': 'ما فعله المسؤولون في هذا المستأجر.',
 	'aud.filter.range': 'الفترة',
 	'aud.filter.action': 'العملية',
 	'aud.filter.action.all': 'كل العمليات',

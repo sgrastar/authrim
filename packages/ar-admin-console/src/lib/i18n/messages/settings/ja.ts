@@ -4,9 +4,7 @@
  */
 export const jaSettings = {
 	'set.page.team': '管理者ユーザー',
-	'set.page.team.desc': '管理者がこのコンソールにログインする方法を決めます。',
 	'set.page.general': '全般',
-	'set.page.general.desc': 'このテナントの名前と、公開しているアドレスです。',
 	'set.section.environmentBanner': '環境バナー',
 	'set.section.environmentBanner.desc':
 		'ログイン画面と管理コンソールの上部に、この環境についての案内を表示します。全テナントに適用されます。変更できるのはプラットフォーム管理者だけです。',
@@ -110,8 +108,6 @@ export const jaSettings = {
 	'set.section.adminSignIn.desc':
 		'このテナントの管理者が、ログインしたままでいられる時間と、操作の前に求める確認です。',
 	'set.section.adminSecondFactorPlatform': '全テナント共通の管理者の第2要素',
-	'set.section.adminSecondFactorPlatform.desc':
-		'テナントが自分の一覧を持たない場合に、管理者の第2要素として認める種類です。認証アプリ（TOTP）を認めると、全テナントで使えるようになります。',
 	'set.section.adminSignInPlatform': '全テナント共通の管理者ログイン',
 	'set.section.adminSignInPlatform.desc':
 		'すべてのテナントの管理者に適用されます。変更できるのはプラットフォーム管理者だけです。',
@@ -168,13 +164,8 @@ export const jaSettings = {
 		'最終手段の復旧で管理者の第 2 要素を取り消した後、パスキーだけで最初の第 2 要素を登録し直せる期間です。',
 	'settings.json.object': 'JSON のオブジェクト（{ } で囲んだ形）を入力してください。',
 	'set.page.sessionProfiles': 'セッションプロフィール',
-	'set.page.sessionProfiles.desc':
-		'一度ログインした利用者が、どれくらいの間ログインしたままでいられるかと、シングルサインオンを決めます。',
-	'set.page.logout.desc':
-		'利用者がログアウトしたことを、アプリにどう知らせるかを決めます。アプリごとのログアウト先はアプリの設定です。',
 	'set.page.logout': 'ログアウト',
 	'set.page.signingKeys': '署名鍵',
-	'set.page.signingKeys.desc': 'このテナントがトークンに署名する方法。',
 	'set.section.idTokenSigning': 'ID トークンの署名',
 	'set.section.idTokenSigning.desc':
 		'ID トークンを署名するアルゴリズムと、アプリが自分で選べるかどうか。',
@@ -229,8 +220,6 @@ export const jaSettings = {
 	'set.k.security.fapi_enabled.desc':
 		'テナントのすべてのアプリに FAPI 2.0 セキュリティプロファイルを適用します。',
 	'set.page.tokens': 'トークンとプロトコル',
-	'set.page.tokens.desc':
-		'アプリに出すトークンの有効期限と、すべてのアプリに求める要件・プロトコルの既定です。アプリごとに上書きできます（要件は緩められません）。',
 	'set.section.authRequests': '認可リクエスト',
 	'set.section.authRequests.desc': 'アプリがログインを求めるときのリクエストに求めることです。',
 	'set.section.authRequests.advanced': 'request object の署名と暗号化',
@@ -299,8 +288,6 @@ export const jaSettings = {
 	'set.k.tokens.exchange_impersonation_enabled.desc':
 		'アプリが、利用者そのものとして振る舞うトークンを受け取れるようにします。なりすましモードのアプリは、オフの間トークン交換を断られます。安全上の影響が大きいので、必要なときだけオンにしてください。',
 	'set.page.protection': '攻撃対策',
-	'set.page.protection.desc':
-		'ログインや登録のメールと認証アプリのコードが悪用されるのを防ぐ設定です。',
 	'set.section.emailSending': 'メール送信の回数制限',
 	'set.section.emailSending.desc':
 		'ログインコードなどのメールを、同じ宛先へ続けて送れる回数を制限します。迷惑メールの送信に使われるのを防ぎます。',
@@ -352,8 +339,6 @@ export const jaSettings = {
 	'set.page.enterprise': 'SAML',
 	'set.saml.tab.general': 'SAML 全般',
 	'set.saml.tab.tenant': 'このテナントの SAML',
-	'set.page.enterprise.desc':
-		'このテナントが SAML に応じるかどうかと、SAML の有効期間、新しい SAML プロバイダーの既定を決めます。プロバイダー（IdP・SP）の登録は、当面は従来の管理画面の SAML ページで行います。',
 	'set.section.samlService': 'SAML の利用',
 	'set.section.samlService.desc':
 		'オフにすると、このテナントは SAML の要求とメタデータの公開をすべて断ります。登録済みのプロバイダーは消えません。',

@@ -154,7 +154,7 @@
 </script>
 
 <Page>
-	<PageHeader title={t('sc.list.create')} description={t('sc.create.intro')}>
+	<PageHeader title={t('sc.list.create')}>
 		{#snippet back()}
 			<BackLink onclick={oncancel}>{t('sc.editor.back')}</BackLink>
 		{/snippet}

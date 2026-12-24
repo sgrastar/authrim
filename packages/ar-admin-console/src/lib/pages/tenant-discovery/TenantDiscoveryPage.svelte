@@ -192,7 +192,7 @@
 </script>
 
 <Page>
-	<PageHeader title={t('nav.auth.discovery')} description={t('td.page.desc')} />
+	<PageHeader title={t('nav.auth.discovery')} />
 
 	{#if !canPreview}
 		<!-- The tenant list and custom domains need the system administrator's reach; the settings below have their own permissions. -->

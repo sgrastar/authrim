@@ -53,7 +53,6 @@ export interface SettingsPageDef {
 	/** `<area>/<item>` of the page in the navigation. */
 	nav: string;
 	title: MessageKey;
-	description: MessageKey;
 	sections: readonly SettingsSection[];
 }
 
@@ -134,7 +133,6 @@ export const LOGOUT: SettingsPageDef = {
 	id: 'logout',
 	nav: 'authentication/logout',
 	title: 'set.page.logout',
-	description: 'set.page.logout.desc',
 	sections: [
 		{
 			id: 'logout',
@@ -159,7 +157,6 @@ export const SIGNING_KEYS: SettingsPageDef = {
 	id: 'signing-keys',
 	nav: 'authentication/signing-keys',
 	title: 'set.page.signingKeys',
-	description: 'set.page.signingKeys.desc',
 	sections: [
 		{
 			id: 'id-token-signing',
@@ -183,7 +180,6 @@ export const TOKENS: SettingsPageDef = {
 	id: 'tokens',
 	nav: 'authentication/tokens',
 	title: 'set.page.tokens',
-	description: 'set.page.tokens.desc',
 	sections: [
 		{
 			id: 'app-tokens',
@@ -290,7 +286,6 @@ export const PROTECTION: SettingsPageDef = {
 	id: 'protection',
 	nav: 'authentication/protection',
 	title: 'set.page.protection',
-	description: 'set.page.protection.desc',
 	sections: [
 		{
 			id: 'failed-sign-ins',
@@ -330,7 +325,6 @@ export const ENTERPRISE_SAML: SettingsPageDef = {
 	id: 'enterprise',
 	nav: 'authentication/enterprise',
 	title: 'set.page.enterprise',
-	description: 'set.page.enterprise.desc',
 	sections: [
 		{
 			id: 'saml-service',
@@ -380,7 +374,6 @@ export const TEAM: SettingsPageDef = {
 	id: 'team',
 	nav: 'settings/team',
 	title: 'set.page.team',
-	description: 'set.page.team.desc',
 	sections: [
 		{
 			id: 'admin-sign-in',
@@ -433,7 +426,6 @@ export const GENERAL: SettingsPageDef = {
 	id: 'general',
 	nav: 'settings/general',
 	title: 'set.page.general',
-	description: 'set.page.general.desc',
 	sections: [
 		{
 			id: 'environment-banner',
@@ -461,7 +453,6 @@ export const AUTHORIZATION: SettingsPageDef = {
 	id: 'authorization',
 	nav: 'access/authorization',
 	title: 'set.page.authorization',
-	description: 'set.page.authorization.desc',
 	sections: [
 		{
 			id: 'authz-engines',
@@ -519,7 +510,6 @@ export const TENANT_DISCOVERY: SettingsPageDef = {
 	id: 'tenant-discovery',
 	nav: 'plat-tenants/discovery',
 	title: 'nav.auth.discovery',
-	description: 'td.page.desc',
 	sections: [
 		{
 			id: 'login-entry-platform',
@@ -578,7 +568,6 @@ export const PLATFORM_STORAGE_TOPOLOGY: SettingsPageDef = {
 	id: 'platform-storage-topology',
 	nav: 'plat-infra/storage',
 	title: 'nav.pi.storage',
-	description: 'stor.page.desc',
 	sections: [
 		{
 			id: 'log-archive',

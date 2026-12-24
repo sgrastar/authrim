@@ -226,7 +226,7 @@
 </script>
 
 <Page>
-	<PageHeader title={t('nav.mon.system')} description={t('slog.page.desc')} />
+	<PageHeader title={t('nav.mon.system')} />
 
 	{#if phase === 'forbidden'}
 		<EmptyState icon="lock" title={t('slog.noAccess')} />

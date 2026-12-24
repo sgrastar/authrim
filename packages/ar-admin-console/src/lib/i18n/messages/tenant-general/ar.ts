@@ -77,6 +77,5 @@ export const arTenantGeneral: Record<keyof typeof jaTenantGeneral, string> = {
 	'tg.forbidden': 'ليس لديك إذن لعرض معلومات هذا المستأجر.',
 	'tg.notFound': 'لم يتم العثور على هذا المستأجر.',
 	'tg.unavailable': 'لا يمكن قراءة الإعدادات، لذلك لا يمكن إظهار العناوين. حاول مرة أخرى بعد قليل.',
-	'tg.page': 'عام',
-	'tg.page.desc': 'اسم هذا المستأجر والعناوين التي تقدمها للتطبيقات والشركاء.'
+	'tg.page': 'عام'
 };

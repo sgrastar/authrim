@@ -242,12 +242,7 @@
 	bar={!readOnly}
 	onstate={(state) => onDirty?.(state.dirty)}
 >
-	<PageHeader
-		title={name}
-		description={t(def.summary)}
-		back={onback ? backToList : undefined}
-		bind:titleElement
-	>
+	<PageHeader title={name} back={onback ? backToList : undefined} bind:titleElement>
 		{#snippet badges()}
 			<Badge tone="info">{t(def.title)}</Badge>
 			<AccountFlowStatus {ready} />

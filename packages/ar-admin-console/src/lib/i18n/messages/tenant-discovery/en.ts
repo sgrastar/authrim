@@ -1,9 +1,6 @@
 import type { jaTenantDiscovery } from './ja';
 
 export const enTenantDiscovery: Record<keyof typeof jaTenantDiscovery, string> = {
-	'td.page.desc':
-		'How a request is mapped to a tenant, and how a visitor on the common entry finds their tenant when it cannot be.',
-
 	'td.order.title': 'Order of resolution',
 	'td.order.desc':
 		'The hostname is checked against these rules from the top; the first that applies decides.',

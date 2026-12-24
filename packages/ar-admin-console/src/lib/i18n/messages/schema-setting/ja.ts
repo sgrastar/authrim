@@ -3,8 +3,6 @@
  */
 export const jaSchemaSetting = {
 	'ss.title': '属性スキーマ',
-	'ss.description':
-		'利用者が持てる属性の定義です。基本の属性（OIDC の標準）と、このテナント独自の属性を、同じ一覧で扱います。どの属性をトークンや相手に出すかは、マッピングで決めます。',
 	'ss.add': '属性を追加',
 	'ss.presetOpen': 'プリセットから追加',
 	'ss.loadFailed': '属性スキーマを読み込めませんでした。',

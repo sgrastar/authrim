@@ -53,7 +53,7 @@
 </script>
 
 <Page>
-	<PageHeader title={t('nav.data.mappingSets')} description={t('mc.page.setsDesc')}>
+	<PageHeader title={t('nav.data.mappingSets')}>
 		{#snippet actions()}{#if canWrite}<Button variant="primary" icon="plus" href={hrefOf('new')}
 					>{t('ms.create')}</Button
 				>{/if}{/snippet}

@@ -2,7 +2,6 @@ import type { jaUsers } from './ja';
 
 /** Users → All users: the end-user list, "Add user" and one user's page. Spread into `../en.ts`. */
 export const enUsers: Record<keyof typeof jaUsers, string> = {
-	'usr.page.desc': 'The end users of this tenant.',
 	'usr.back': 'Back to users',
 	'usr.add': 'Add user',
 	'usr.search': 'Email address or user ID',
@@ -221,8 +220,6 @@ export const enUsers: Record<keyof typeof jaUsers, string> = {
 	'usr.d.edit.noFields': 'No editable attribute schema is configured.',
 	'usr.d.edit.emailNotice':
 		'A changed email address starts unverified. Replacing an existing address also ends its sign-in sessions.',
-	'sess.page.desc':
-		'The sessions of end users who are signed in to this tenant. End one from the user’s page.',
 	'sess.list.title': 'Sessions',
 	'sess.search': 'User ID',
 	'sess.search.exact': 'Search matches the whole user ID exactly. Type it and press Enter.',

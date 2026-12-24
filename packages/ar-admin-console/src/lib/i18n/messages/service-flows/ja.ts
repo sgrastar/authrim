@@ -275,8 +275,6 @@ export const jaServiceFlows = {
 
 	// The wizard.
 	'sf.wizard.title': 'サービスフローの追加',
-	'sf.wizard.description':
-		'アプリ、サービス、プロバイダーとの接続や、利用者の登録とログインの流れを追加します。',
 	'sf.wizard.stepsNote': '種類を選ぶと、残りの手順が表示されます。',
 	'sf.wizard.finish': '設定に進む',
 	'sf.wizard.whereLabel': '何を追加しますか？',
@@ -538,7 +536,6 @@ export const jaServiceFlows = {
 	'sf.unsaved.confirm': '変更を破棄して戻る',
 	'sf.unsaved.keep': '編集を続ける',
 	'sf.mock.title': 'サービスフロー',
-	'sf.mock.description': 'このテナントのサービスフローの一覧です。',
 	'sf.mock.connections': 'サービスフロー',
 	'sf.mock.empty': 'サービスフローはまだありません。',
 	'sf.mock.col.protocol': 'プロトコル',
@@ -558,7 +555,6 @@ export const jaServiceFlows = {
 	'sf.maps.out.title': 'アプリへの受け渡し',
 	'sf.maps.out.description': 'Authrim の属性から、アプリに渡す属性を作ります。',
 	'sf.mock.users.title': 'すべてのユーザー',
-	'sf.mock.users.description': 'モックアプリのサンプルページです。データは架空のものです。',
 	'sf.mock.users.card': 'ユーザー',
 	'sf.mock.users.email': 'メールアドレス',
 	// SAML federations (aggregate metadata) as connections
@@ -785,8 +781,6 @@ export const jaServiceFlows = {
 	'sf.sp.tpl.scim_enterprise_user':
 		'Core User に、従業員番号、組織、部署、コストセンター、上長の属性を加えたもの。',
 	'pf.title': 'プロファイル（入力ソース・出力ソース）',
-	'pf.description':
-		'アプリやサービスに送る属性（出力ソース）と、取り込む属性（入力ソース）を作成・編集します。保存すると有効になります。',
 	'pf.create.saml': '出力ソース（SAML）を作成',
 	'pf.create.oidc': '出力ソース（OIDC）を作成',
 	'pf.create.scim': '入力ソース（SCIM）を作成',

@@ -200,7 +200,7 @@
 </script>
 
 <Page>
-	<PageHeader title={t('ss.title')} description={t('ss.description')}>
+	<PageHeader title={t('ss.title')}>
 		{#snippet actions()}
 			{#if canWrite && !forbidden}
 				<Button variant="secondary" data-guide="schema-presets" onclick={() => (applying = true)}

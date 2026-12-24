@@ -2,8 +2,6 @@ import type { jaStatements } from './ja';
 
 export const deStatements: Record<keyof typeof jaStatements, string> = {
 	'cs.list.title': 'Einwilligungstexte',
-	'cs.list.intro':
-		'Dokumente, denen Personen zustimmen, etwa Nutzungsbedingungen oder eine Datenschutzerklärung. Jedes wird in Versionen geführt.',
 	'cs.list.create': 'Neuer Einwilligungstext',
 	'cs.list.search': 'Nach Name oder Schlüssel suchen',
 	'cs.list.open': '{name} öffnen',
@@ -160,8 +158,6 @@ export const deStatements: Record<keyof typeof jaStatements, string> = {
 	'cs.details.interval': 'Erneut fragen alle',
 	'cs.details.intervalHint': 'Leer lassen, um nur bei einer neuen Version erneut zu fragen.',
 	'cs.details.days': 'Tage',
-	'cs.create.intro':
-		'Wählen Sie einen Schlüssel und eine Art und geben Sie die erste Version ein. Sie wird als Entwurf gespeichert; auf der Seite des Textes prüfen und veröffentlichen Sie sie.',
 	'cs.create.slug': 'Schlüssel',
 	'cs.create.slugHint':
 		'Eine Kennung für den Text. Kleinbuchstaben, Ziffern, - und _. Sie kann nach dem Erstellen nicht geändert werden.',

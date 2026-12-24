@@ -2,8 +2,6 @@ import type { jaSessionProfiles } from './ja';
 
 export const enSessionProfiles: { [K in keyof typeof jaSessionProfiles]: string } = {
 	'sp.list.title': 'Session profiles',
-	'sp.list.description':
-		'Group how long a session lasts, whether it can be extended and single sign-on into profiles, and choose one in each service flow.',
 	'sp.list.create': 'Create profile',
 	'sp.list.name': 'Profile name',
 	'sp.list.summary': 'Session length · single sign-on',
@@ -28,8 +26,6 @@ export const enSessionProfiles: { [K in keyof typeof jaSessionProfiles]: string 
 	'sp.page.nameTaken': 'A profile with this name already exists.',
 	'sp.page.editName': 'Edit profile name',
 	'sp.page.nameDone': 'Done',
-	'sp.page.description':
-		'Sets how long a session made by a service flow that chooses this profile lasts, whether it can be extended, and single sign-on. Default is the tenant’s own session settings.',
 	'sp.page.saved': 'Profile saved.',
 	'sp.page.loadFailed': 'Could not load the profile.',
 	'sp.page.notFound': 'Profile not found.',

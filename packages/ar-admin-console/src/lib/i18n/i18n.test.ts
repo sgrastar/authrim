@@ -35,14 +35,7 @@ describe('message catalogs', () => {
 	});
 
 	it('localizes the previously untranslated service flow, access, team and notice screens', () => {
-		const keys = [
-			'sf.wizard.title',
-			'sf.wizard.description',
-			'tm.page.desc',
-			'eur.page.desc',
-			'nt.page.desc',
-			'notify.short.critical'
-		] as const;
+		const keys = ['sf.wizard.title', 'notify.short.critical'] as const;
 		for (const key of keys) {
 			expect(ar[key], `ar:${key}`).not.toBe(en[key]);
 			expect(ar[key], `ar:${key}`).toMatch(/[\u0600-\u06ff]/);

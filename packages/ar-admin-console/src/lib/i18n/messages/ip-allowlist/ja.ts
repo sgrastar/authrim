@@ -3,8 +3,6 @@
  * 管理者の IP アドレスを制限する設定で、エンドユーザーのログインには影響しない。
  */
 export const jaIpAllowlist = {
-	'ip.page.desc':
-		'管理画面と Admin API に入れる IP アドレスを制限します。対象はこのテナントの管理者で、エンドユーザーのログインには影響しません。',
 	'ip.add': 'IP を追加',
 	'ip.check': 'IP を確認',
 

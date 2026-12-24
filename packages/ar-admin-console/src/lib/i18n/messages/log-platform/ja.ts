@@ -1,6 +1,5 @@
 /** Monitoring → Log platform: is the log platform healthy. Spread into `../ja.ts`. */
 export const jaLogPlatform = {
-	'lplat.page.desc': 'ログが保存され、読めているかを確認する画面です。',
 	'lplat.asOf': '取得時刻',
 	'lplat.period': '配信の数字は直近 24 時間、アーカイブは全体の現在値です。',
 	'lplat.refresh': '更新',

@@ -22,8 +22,6 @@ export const jaTenants = {
 	'tn.advanced': '詳細設定',
 	'tn.default': '既定',
 
-	'tn.list.intro':
-		'このインストールにあるすべてのテナントです。行を開くと、テナントの詳細の確認・複製・削除ができます。',
 	'tn.list.title': 'テナント',
 	'tn.list.noAccess': 'テナントを見る権限がありません',
 	'tn.list.loadFailed': 'テナントの一覧を読み込めませんでした',

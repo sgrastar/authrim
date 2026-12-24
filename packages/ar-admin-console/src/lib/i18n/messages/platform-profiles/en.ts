@@ -3,10 +3,6 @@ import type { jaPlatformProfiles } from './ja';
 export const enPlatformProfiles: { [K in keyof typeof jaPlatformProfiles]: string } = {
 	'pp.title.method': 'Platform method profiles',
 	'pp.title.session': 'Platform session profiles',
-	'pp.desc.method':
-		"Sign-in method profiles every tenant can use, and the platform's Default that sits under each tenant's Default.",
-	'pp.desc.session':
-		"Session profiles every tenant can use, and the platform's Default that sits under each tenant's Default.",
 	'pp.tab.profiles': 'Profiles',
 	'pp.tab.default': 'Default and permissions',
 	'pp.list.name': 'Profile name',

@@ -327,7 +327,7 @@
 		mappingPending}
 />
 <Page withFlow>
-	<PageHeader title={name} description={kindProtocol(kind)}>
+	<PageHeader title={name}>
 		{#snippet back()}<BackLink onclick={onback}>{t('sf.detail.back')}</BackLink>{/snippet}
 		{#snippet badges()}{#if ready}<Badge tone={persistedEnabled ? 'success' : 'neutral'}
 					>{t(persistedEnabled ? 'sf.live.enabled' : 'sf.live.disabled')}</Badge

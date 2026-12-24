@@ -1,8 +1,6 @@
 /** Customization → Consent statements. */
 export const jaStatements = {
 	'cs.list.title': '同意文',
-	'cs.list.intro':
-		'利用規約やプライバシーポリシーなど、利用者に同意してもらう文書です。版ごとに内容を管理します。',
 	'cs.list.create': '新しい同意文',
 	'cs.list.search': '名前やキーで探す',
 	'cs.list.open': '{name}を開く',
@@ -149,8 +147,6 @@ export const jaStatements = {
 	'cs.details.interval': '一定期間ごとの聞き直し',
 	'cs.details.intervalHint': '空欄のときは、版が変わるまで聞き直しません。',
 	'cs.details.days': '日',
-	'cs.create.intro':
-		'キーと種類を決め、最初の版の内容を入力します。版は下書きとして保存され、同意文のページで確認して公開します。',
 	'cs.create.slug': 'キー',
 	'cs.create.slugHint':
 		'同意文を見分ける識別子です。半角の小文字・数字・ - ・ _ が使え、作成後は変更できません。',

@@ -25,7 +25,7 @@
 
 <Story name="Default">
 	{#snippet template()}
-		<PageHeader title={sample('flowsTitle')} description={sample('flowsDesc')}>
+		<PageHeader title={sample('flowsTitle')}>
 			{#snippet actions()}<Button variant="primary" icon="plus">{sample('newFlow')}</Button
 				>{/snippet}
 		</PageHeader>
@@ -58,7 +58,7 @@
 	}}
 >
 	{#snippet template()}
-		<PageHeader title={sample('flowsTitle')} description={sample('flowsDesc')}>
+		<PageHeader title={sample('flowsTitle')}>
 			{#snippet back()}<BackLink>{sample('allFlows')}</BackLink>{/snippet}
 			{#snippet actions()}<Button variant="primary" icon="plus">{sample('newFlow')}</Button
 				>{/snippet}
@@ -85,7 +85,7 @@
 >
 	{#snippet template()}
 		<div style="max-width: 900px">
-			<PageHeader title={sample('flowLogin')} description={sample('flowsDesc')}>
+			<PageHeader title={sample('flowLogin')}>
 				{#snippet badges()}<Badge>{sample('flowsTitle')}</Badge>{/snippet}
 			</PageHeader>
 		</div>
