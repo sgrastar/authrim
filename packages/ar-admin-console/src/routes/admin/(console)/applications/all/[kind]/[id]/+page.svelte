@@ -162,6 +162,7 @@
 			kind={page.params.kind}
 			id={page.params.id ?? ''}
 			externalProviders={httpExternalProviders}
+			loadIssuer={loadTenantIssuer}
 			samlProviders={httpSamlProviders}
 			metadata={httpSamlMetadata}
 			canPreviewMetadata={hasPermission(adminAccess.current, 'admin:saml_providers:create')}

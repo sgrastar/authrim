@@ -179,6 +179,61 @@ function domainOf(body: Row): TenantDomain {
 	return domain;
 }
 
+/** The listed domains of one tenant. */
+function listOf(body: Row, tenantId: string): TenantDomainList {
+	const rows = Array.isArray(body.domains) ? body.domains : [];
+	return {
+		domains: rows
+			.map(tenantDomainFromRow)
+			.filter((domain): domain is TenantDomain => domain !== null && domain.tenantId === tenantId),
+		cloudflareConfigured: body.cloudflare_configured === true
+	};
+}
+
+/** A tenant's own domains, without the cross-tenant read. */
+export type OwnTenantDomainsClient = Omit<TenantDomainsClient, 'listAll'>;
+
+/**
+ * The open tenant's own domains (`/api/admin/tenant-vanity-domains`), for its administrators
+ * (`admin:tenant_domains:*`): the tenant is the `X-Tenant-Id` header, and only that tenant's
+ * domains can be read or changed.
+ */
+export function httpOwnTenantDomains(tenantId: string): OwnTenantDomainsClient {
+	const base = `${API_BASE_URL}/api/admin/tenant-vanity-domains`;
+	const domainUrl = (id: string) => `${base}/${encodeURIComponent(id)}`;
+	const send = (url: string, method: string, body?: unknown) =>
+		adminFetch(url, {
+			method,
+			tenantId,
+			...(body === undefined ? {} : { includeJsonContentType: true, body: JSON.stringify(body) })
+		});
+
+	return {
+		async list(_tenantId, signal) {
+			const body = await readJson(await adminFetch(base, { signal, tenantId }));
+			return listOf(body, tenantId);
+		},
+		async add(_tenantId, hostname, makePrimary) {
+			const body = await readJson(
+				await send(base, 'POST', {
+					hostname: normalizeHostname(hostname),
+					is_primary: makePrimary
+				})
+			);
+			return { domain: domainOf(body), cloudflareError: textOrNull(body.cloudflare_error) };
+		},
+		async makePrimary(domainId) {
+			return domainOf(await readJson(await send(`${domainUrl(domainId)}/primary`, 'POST')));
+		},
+		async verify(domainId) {
+			return domainOf(await readJson(await send(`${domainUrl(domainId)}/verify`, 'POST')));
+		},
+		async remove(domainId) {
+			await readJson(await send(domainUrl(domainId), 'DELETE'));
+		}
+	};
+}
+
 export function httpTenantDomains(): TenantDomainsClient {
 	const base = `${API_BASE_URL}/api/admin/platform/tenant-vanity-domains`;
 	const domainUrl = (id: string) => `${base}/${encodeURIComponent(id)}`;
@@ -197,15 +252,7 @@ export function httpTenantDomains(): TenantDomainsClient {
 					skipTenantHeader: true
 				})
 			);
-			const rows = Array.isArray(body.domains) ? body.domains : [];
-			return {
-				domains: rows
-					.map(tenantDomainFromRow)
-					.filter(
-						(domain): domain is TenantDomain => domain !== null && domain.tenantId === tenantId
-					),
-				cloudflareConfigured: body.cloudflare_configured === true
-			};
+			return listOf(body, tenantId);
 		},
 		async listAll(signal) {
 			const body = await readJson(await adminFetch(base, { signal, skipTenantHeader: true }));

@@ -29,6 +29,8 @@ import { arCredentialIssuance } from './credential-issuance/ar';
 import { arAccountPages } from './account-pages/ar';
 import { arMachineAccess } from './machine-access/ar';
 import { arTenants } from './tenants/ar';
+import { arPlatformAdmins } from './platform-admins/ar';
+import { arDomains } from './domains/ar';
 import { arTenantDiscovery } from './tenant-discovery/ar';
 import { arAuthMethods } from './auth-methods/ar';
 import { arSessionProfiles } from './session-profiles/ar';
@@ -37,6 +39,9 @@ import { arPlatformProfiles } from './platform-profiles/ar';
 import { arLaunchers } from './launchers/ar';
 import { arUsers } from './users/ar';
 import { arSamlLocal } from './saml-local/ar';
+import { arSocial } from './social/ar';
+import { arRuntime } from './runtime/ar';
+import { arAllSettings } from './all-settings/ar';
 
 export const ar = {
 	'highlight.title': 'تمييز التغييرات',
@@ -82,6 +87,8 @@ export const ar = {
 	...arAccountPages,
 	...arMachineAccess,
 	...arTenants,
+	...arPlatformAdmins,
+	...arDomains,
 	...arTenantDiscovery,
 	...arAuthMethods,
 	...arSessionProfiles,
@@ -90,6 +97,9 @@ export const ar = {
 	...arLaunchers,
 	...arUsers,
 	...arSamlLocal,
+	...arSocial,
+	...arRuntime,
+	...arAllSettings,
 	'app.adminLabel': 'وحدة التحكم الإدارية',
 	'app.env.dev': 'التطوير',
 	'app.env.prod': 'الإنتاج',

@@ -11,11 +11,20 @@ export interface OidcDiscovery {
 	jwks_uri: string;
 	userinfo_endpoint?: string;
 }
+export type ProviderProtocol = 'oidc' | 'oauth2';
+/**
+ * A provider people sign in through: an OpenID Connect one, or an OAuth 2.0 one (GitHub, X…), which
+ * has no issuer. Social (consumer) providers are the same records as a company's own.
+ */
 export interface ExternalProvider {
 	updatedAt?: number;
+	/** What the detailed settings edit, the provider's addresses among them (see `OP_FIELDS`). */
 	advanced?: Record<string, unknown>;
 	id: string;
+	/** The name in the callback address; the ID is used when there is none. */
+	slug: string;
 	name: string;
+	providerType: ProviderProtocol;
 	issuer: string;
 	clientId: string;
 	hasSecret: boolean;
@@ -25,12 +34,19 @@ export interface ExternalProvider {
 	jitProvisioning: boolean;
 	requireEmailVerified: boolean;
 	trustEmail: boolean;
+	/** Profile claim → the field of the provider's answer it is taken from (dots reach inside). */
+	attributeMapping: Record<string, string>;
+	/** The provider's own settings, without any secret (the server removes them). */
+	quirks: Record<string, unknown>;
+	/** A signing key (Apple) is stored; it is never returned. */
+	hasPrivateKey: boolean;
 }
 export interface ExternalProviderWrite {
 	expected_updated_at?: number;
 	advanced?: Record<string, unknown>;
 	name: string;
-	issuer: string;
+	/** Left out for an OAuth 2.0 provider. */
+	issuer?: string;
 	client_id: string;
 	client_secret?: string;
 	scopes: string;
@@ -43,17 +59,31 @@ export interface ExternalProviderWrite {
 	token_endpoint?: string;
 	jwks_uri?: string;
 	userinfo_endpoint?: string;
+	attribute_mapping?: Record<string, string>;
+	/**
+	 * Replaces all the settings, except that the server keeps a stored key that is left out. A
+	 * `privateKeyEncrypted` here is a new key in plain text; an empty one would erase the stored one.
+	 */
+	provider_quirks?: Record<string, unknown>;
 }
 export type ExternalProviderUpdate = Partial<ExternalProviderWrite>;
 export interface ExternalProviderCreate extends ExternalProviderWrite {
-	provider_type: 'oidc';
+	/** Always sent: the server takes `oidc` when it is left out, whatever the template says. */
+	provider_type: ProviderProtocol;
+	/** How the client is named at the token endpoint; `client_secret_post` when left out. */
+	token_endpoint_auth_method?: 'client_secret_basic' | 'client_secret_post';
 	client_secret: string;
+	slug?: string;
+	/** Fills in the addresses and claim names of a known provider; left out for any other. */
+	template?: 'google' | 'microsoft' | 'github' | 'apple' | 'linkedin' | 'facebook' | 'twitter';
 }
 export interface ExternalProvidersClient {
+	/** Every upstream provider of the tenant, OpenID Connect and OAuth 2.0. */
 	list(): Promise<ExternalProvider[]>;
 	get(id: string): Promise<ExternalProvider>;
 	create(input: ExternalProviderCreate): Promise<{ id: string }>;
 	update(id: string, input: ExternalProviderUpdate): Promise<ExternalProvider>;
+	remove(id: string): Promise<void>;
 	discover(issuer: string, signal?: AbortSignal): Promise<OidcDiscovery>;
 }
 
@@ -65,11 +95,21 @@ const string = (value: unknown) => (typeof value === 'string' ? value : '');
 
 function providerFromRow(value: unknown): ExternalProvider {
 	const row = object(value);
-	if (!row.id || typeof row.id !== 'string' || row.providerType !== 'oidc')
-		throw new Error('Invalid OIDC provider response');
+	const providerType = row.providerType;
+	if (
+		!row.id ||
+		typeof row.id !== 'string' ||
+		(providerType !== 'oidc' && providerType !== 'oauth2')
+	)
+		throw new Error('Invalid provider response');
+	const quirks = object(row.providerQuirks);
+	// Never kept, even if a server were to send it.
+	delete quirks.privateKeyEncrypted;
 	// Deliberately copy only public fields. A saved credential is represented only by hasSecret.
 	return {
 		id: row.id,
+		slug: string(row.slug),
+		providerType,
 		updatedAt: typeof row.updatedAt === 'number' ? row.updatedAt : undefined,
 		advanced: Object.fromEntries(OP_FIELDS.map(({ key }) => [key, row[key] ?? null])),
 		name: string(row.name),
@@ -81,7 +121,14 @@ function providerFromRow(value: unknown): ExternalProvider {
 		autoLinkEmail: row.autoLinkEmail === true,
 		jitProvisioning: row.jitProvisioning === true,
 		requireEmailVerified: row.requireEmailVerified !== false,
-		trustEmail: row.trustEmail === true
+		trustEmail: row.trustEmail === true,
+		attributeMapping: Object.fromEntries(
+			Object.entries(object(row.attributeMapping)).filter(
+				(entry): entry is [string, string] => typeof entry[1] === 'string'
+			)
+		),
+		quirks,
+		hasPrivateKey: row.hasPrivateKey === true
 	};
 }
 async function request(path = '', options: RequestInit = {}): Promise<unknown> {
@@ -95,16 +142,16 @@ async function request(path = '', options: RequestInit = {}): Promise<unknown> {
 export const httpExternalProviders: ExternalProvidersClient = {
 	async list() {
 		const body = object(await request());
-		return Array.isArray(body.providers)
-			? body.providers.filter((row) => object(row).providerType === 'oidc').map(providerFromRow)
-			: [];
+		return Array.isArray(body.providers) ? body.providers.map(providerFromRow) : [];
 	},
 	async get(id) {
 		return providerFromRow(await request(`/${encodeURIComponent(id)}`));
 	},
 	async create(input) {
+		const tenantId = tenantScope.tenantId;
 		const body = JSON.stringify(input);
 		return withStepUp(async (receipt) => {
+			if (tenantScope.tenantId !== tenantId) throw new StepUpCancelledError();
 			const provider = providerFromRow(
 				await request('', { method: 'POST', body, headers: stepUpHeaders(receipt) })
 			);
@@ -124,6 +171,16 @@ export const httpExternalProviders: ExternalProvidersClient = {
 					headers: stepUpHeaders(receipt)
 				})
 			);
+		});
+	},
+	async remove(id) {
+		const tenantId = tenantScope.tenantId;
+		await withStepUp(async (receipt) => {
+			if (tenantScope.tenantId !== tenantId) throw new StepUpCancelledError();
+			return request(`/${encodeURIComponent(id)}`, {
+				method: 'DELETE',
+				headers: stepUpHeaders(receipt)
+			});
 		});
 	},
 	async discover(issuer, signal) {

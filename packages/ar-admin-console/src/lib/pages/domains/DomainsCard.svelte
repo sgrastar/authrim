@@ -6,9 +6,11 @@
 		hostnameValid,
 		normalizeHostname,
 		type TenantDomain,
+		type OwnTenantDomainsClient,
 		type TenantDomainStatus,
 		type TenantDomainsClient
 	} from '#lib/api/tenant-domains.js';
+	import type { Tenant, TenantsClient } from '#lib/api/tenants.js';
 	import { t, type MessageKey } from '#lib/i18n/i18n.svelte.js';
 	import Callout from '#lib/ui/patterns/Callout.svelte';
 	import Card from '#lib/ui/patterns/Card.svelte';
@@ -23,23 +25,56 @@
 	import Button from '#lib/ui/primitives/Button.svelte';
 	import Checkbox from '#lib/ui/primitives/Checkbox.svelte';
 	import CopyButton from '#lib/ui/primitives/CopyButton.svelte';
+	import Link from '#lib/ui/primitives/Link.svelte';
+	import Select from '#lib/ui/primitives/Select.svelte';
 	import TextField from '#lib/ui/primitives/TextField.svelte';
 	import { toast } from '#lib/ui/toast/toast.svelte.js';
-	import { domainErrorText } from './tenant-errors';
+	import { domainErrorText } from '../tenants/tenant-errors';
 
 	/**
-	 * A tenant's custom domains, on the tenant's page: each hostname with its state, which one is
-	 * primary (the address tokens carry as `iss`), and for a domain not yet working the records its
-	 * owner has to publish. Adding, making primary, checking and removing happen here.
+	 * Custom domains: each hostname with its state, which one is primary (the address tokens carry
+	 * as `iss`), and for a domain not yet working the records its owner has to publish. Adding,
+	 * making primary, checking and removing happen here. With `tenantId` it is one tenant's list
+	 * (the tenant's page and Settings → Custom domains); without it, every tenant's, with a column
+	 * saying which tenant each hostname goes to (Platform → Tenants → Custom domains).
 	 */
 	interface Props {
-		client: TenantDomainsClient;
-		tenantId: string;
-		/** Domains can be added and changed (platform super admin, an active tenant). */
+		client: OwnTenantDomainsClient & Partial<Pick<TenantDomainsClient, 'listAll'>>;
+		tenantId?: string;
+		/** Without `tenantId`: names the tenants and offers the ones a domain can be added to. */
+		tenants?: Pick<TenantsClient, 'list'>;
+		/** Without `tenantId`: the page of a tenant. */
+		tenantHref?: (tenantId: string) => string;
+		/** Domains can be added and changed. */
 		canEdit: boolean;
+		/** Domains can be removed (its own permission); as `canEdit` unless given. */
+		canRemove?: boolean;
+		/** The card's heading, where the page's own already says "Custom domains". */
+		title?: string;
 	}
 
-	let { client, tenantId, canEdit }: Props = $props();
+	let {
+		client,
+		tenantId,
+		tenants,
+		tenantHref,
+		canEdit,
+		canRemove = canEdit,
+		title
+	}: Props = $props();
+
+	const everyTenant = $derived(tenantId === undefined);
+	const heading = $derived(title ?? t(everyTenant ? 'dom.all.title' : 'tn.dom.title'));
+	/** Null until read, or when it could not be read: ids are shown and nothing can be added. */
+	let directory = $state<Tenant[] | null>(null);
+	const tenantOf = (id: string) => directory?.find((tenant) => tenant.id === id);
+	const activeTenants = $derived(
+		(directory ?? []).filter((tenant) => tenant.lifecycleState === 'active')
+	);
+	/** A tenant that is not running is left as it is (its own page offers no domain actions). */
+	const editable = (domain: TenantDomain) =>
+		(tenantOf(domain.tenantId)?.lifecycleState ?? 'active') === 'active';
+	const canAdd = $derived(canEdit && (!everyTenant || activeTenants.length > 0));
 
 	let domains = $state<TenantDomain[]>([]);
 	let cloudflareConfigured = $state(false);
@@ -49,7 +84,16 @@
 	async function load(quiet = false) {
 		if (!quiet) phase = 'loading';
 		try {
-			const list = await client.list(tenantId);
+			const [list, known] = await Promise.all([
+				tenantId === undefined ? client.listAll!() : client.list(tenantId),
+				tenantId === undefined && tenants
+					? tenants.list().then(
+							(result) => result.tenants,
+							() => null
+						)
+					: null
+			]);
+			directory = known;
 			domains = list.domains;
 			cloudflareConfigured = list.cloudflareConfigured;
 			phase = 'ready';
@@ -82,7 +126,8 @@
 		domain.isActive ? `tn.dom.status.${domain.status}` : 'tn.dom.status.inactive';
 	const statusTone = (domain: TenantDomain) =>
 		domain.isActive ? STATUS_TONE[domain.status] : 'neutral';
-	const hasPrimary = $derived(domains.some((domain) => domain.isPrimary));
+	const hasPrimary = (id: string) =>
+		domains.some((domain) => domain.tenantId === id && domain.isPrimary);
 	/** Refused by Cloudflare when added: removing and adding again is the way back. */
 	const failed = $derived(
 		domains.filter((domain) => domain.isActive && domain.status === 'failed')
@@ -96,6 +141,7 @@
 
 	const columns = $derived<Column[]>([
 		{ key: 'hostname', label: t('tn.dom.col.hostname') },
+		...(everyTenant ? [{ key: 'tenant', label: t('dom.col.tenant'), width: '28%' }] : []),
 		{ key: 'status', label: t('tn.dom.col.status'), width: '22%' },
 		{ key: 'actions', label: t('tn.dom.col.actions'), width: '56px', hideLabel: true }
 	]);
@@ -103,23 +149,26 @@
 	// ---- add
 	let adding = $state(false);
 	let hostname = $state('');
+	/** The tenant a domain is added to (the open one, or picked). */
+	let target = $state('');
+	let targetError = $state('');
 	let makePrimary = $state(false);
 	let addError = $state('');
 	let hostnameError = $state('');
 
 	function openAdd() {
 		hostname = '';
-		makePrimary = !hasPrimary;
-		addError = hostnameError = '';
+		target = tenantId ?? '';
+		makePrimary = target !== '' && !hasPrimary(target);
+		addError = hostnameError = targetError = '';
 		adding = true;
 	}
 
 	async function add() {
-		addError = hostnameError = '';
-		if (!hostnameValid(hostname)) {
-			hostnameError = t('tn.dom.f.hostnameInvalid');
-			return;
-		}
+		addError = hostnameError = targetError = '';
+		if (!target) targetError = t('dom.f.tenantRequired');
+		if (!hostnameValid(hostname)) hostnameError = t('tn.dom.f.hostnameInvalid');
+		if (targetError || hostnameError) return;
 		if (
 			domains.some((domain) => domain.isActive && domain.hostname === normalizeHostname(hostname))
 		) {
@@ -129,7 +178,7 @@
 		if (busy) return;
 		busy = true;
 		try {
-			const { domain, cloudflareError } = await client.add(tenantId, hostname, makePrimary);
+			const { domain, cloudflareError } = await client.add(target, hostname, makePrimary);
 			adding = false;
 			// The domain is kept even when Cloudflare refused it: say why, once (the list does not).
 			if (domain.status === 'failed') {
@@ -195,28 +244,31 @@
 
 	function actionsOf(domain: TenantDomain): MenuAction[] {
 		const actions: MenuAction[] = [];
-		if (!domain.isPrimary && domain.isActive && domain.status === 'active') {
+		if (!editable(domain)) return actions;
+		if (canEdit && !domain.isPrimary && domain.isActive && domain.status === 'active') {
 			actions.push({
 				label: t('tn.dom.makePrimary'),
 				icon: 'star',
 				onselect: () => (confirming = { kind: 'primary', domain })
 			});
 		}
-		if (domain.managedByCloudflare) {
+		if (canEdit && domain.managedByCloudflare) {
 			actions.push({ label: t('tn.dom.check'), icon: 'reset', onselect: () => check(domain) });
-		} else if (domain.status !== 'active') {
+		} else if (canEdit && domain.status !== 'active') {
 			actions.push({
 				label: t('tn.dom.markVerified'),
 				icon: 'check',
 				onselect: () => (confirming = { kind: 'manualVerify', domain })
 			});
 		}
-		actions.push({
-			label: t('tn.dom.remove'),
-			icon: 'trash',
-			danger: true,
-			onselect: () => (confirming = { kind: 'remove', domain })
-		});
+		if (canRemove) {
+			actions.push({
+				label: t('tn.dom.remove'),
+				icon: 'trash',
+				danger: true,
+				onselect: () => (confirming = { kind: 'remove', domain })
+			});
+		}
 		return actions;
 	}
 
@@ -276,9 +328,12 @@
 			<code>{row.hostname}</code>
 			{#if row.isPrimary}<Badge tone="info">{t('tn.dom.primary')}</Badge>{/if}
 		</span>
+	{:else if column.key === 'tenant'}
+		{@const name = tenantOf(row.tenantId)?.name ?? row.tenantId}
+		{#if tenantHref}<Link href={tenantHref(row.tenantId)}>{name}</Link>{:else}{name}{/if}
 	{:else if column.key === 'status'}
 		<Badge tone={statusTone(row)} dot>{t(statusKey(row))}</Badge>
-	{:else if canEdit}
+	{:else if actionsOf(row).length > 0}
 		<ActionMenu
 			size="sm"
 			label={t('tn.dom.actions', { hostname: row.hostname })}
@@ -288,10 +343,10 @@
 	{/if}
 {/snippet}
 
-{#if phase !== 'unavailable'}
-	<Card title={t('tn.dom.title')} description={t('tn.dom.desc')} flush>
+{#if phase !== 'unavailable' || everyTenant}
+	<Card title={heading} description={t(everyTenant ? 'dom.all.desc' : 'tn.dom.desc')} flush>
 		{#snippet actions()}
-			{#if canEdit && phase === 'ready'}
+			{#if canAdd && phase === 'ready'}
 				<Button size="sm" icon="plus" disabled={busy} onclick={openAdd}>{t('tn.dom.add')}</Button>
 			{/if}
 		{/snippet}
@@ -299,6 +354,8 @@
 			<LoadingState label={t('common.loading')} />
 		{:else if phase === 'forbidden'}
 			<EmptyState icon="lock" title={t('tn.dom.noAccess')} />
+		{:else if phase === 'unavailable'}
+			<EmptyState icon="globe" title={t('dom.unavailable')} />
 		{:else if phase === 'failed'}
 			<EmptyState icon="warningCircle" title={t('tn.dom.loadFailed')}>
 				{#snippet action()}
@@ -306,16 +363,13 @@
 				{/snippet}
 			</EmptyState>
 		{:else}
-			<DataTable
-				caption={t('tn.dom.title')}
-				{columns}
-				rows={domains}
-				rowKey={(row) => row.id}
-				{cell}
-				dense
-			>
+			<DataTable caption={heading} {columns} rows={domains} rowKey={(row) => row.id} {cell} dense>
 				{#snippet empty()}
-					<EmptyState icon="globe" title={t('tn.dom.empty')} description={t('tn.dom.emptyBody')} />
+					<EmptyState
+						icon="globe"
+						title={t('tn.dom.empty')}
+						description={t(everyTenant ? 'dom.all.emptyBody' : 'tn.dom.emptyBody')}
+					/>
 				{/snippet}
 			</DataTable>
 
@@ -375,6 +429,20 @@
 		onsubmit={add}
 		oncancel={() => (adding = false)}
 	>
+		{#if everyTenant}
+			<Select
+				label={t('dom.col.tenant')}
+				required
+				placeholder={t('dom.f.tenantPlaceholder')}
+				options={activeTenants.map((tenant) => ({
+					value: tenant.id,
+					label: `${tenant.name} (${tenant.id})`
+				}))}
+				error={targetError}
+				bind:value={target}
+				onchange={(value) => (makePrimary = !hasPrimary(value))}
+			/>
+		{/if}
 		<TextField
 			label={t('tn.dom.f.hostname')}
 			required

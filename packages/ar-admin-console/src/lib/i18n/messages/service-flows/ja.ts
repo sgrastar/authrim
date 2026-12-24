@@ -560,6 +560,22 @@ export const jaServiceFlows = {
 	// SAML federations (aggregate metadata) as connections
 	'sf.part.federation-source': 'フェデレーションの情報',
 	'sf.protocol.federation': 'SAML フェデレーション',
+	'sf.protocol.social': 'ソーシャル（{name}）',
+	'sf.blurb.opOauth2': '利用者がサインインに使うプロバイダー（OAuth 2.0）',
+	'sf.wizard.social': 'ソーシャルプロバイダーを追加（Google、GitHub、Apple など）',
+	'sf.oauth.claims': '受け取る項目',
+	'sf.oauth.claims.desc':
+		'プロバイダーのユーザー情報の応答で、どの項目を使うかを決めます。入れ子は data.id のように点でつなぎます。空欄なら、薄く表示された名前の項目をそのまま使います。',
+	'sf.oauth.userIdChanged':
+		'変えると、このプロバイダーでサインインしていた利用者が別の人として扱われます。',
+	'sf.oauth.claim.email': 'メールアドレス',
+	'sf.oauth.claim.email_verified': 'メールの確認状態',
+	'sf.oauth.claim.name': '氏名',
+	'sf.oauth.claim.given_name': '名',
+	'sf.oauth.claim.family_name': '姓',
+	'sf.oauth.claim.preferred_username': 'ユーザー名',
+	'sf.oauth.claim.picture': '画像の URL',
+	'sf.oauth.claim.locale': '言語と地域',
 	'sf.protocol.federationShort': 'SAML フェデレーション',
 	'sf.role.fed.badge': 'フェデレーション',
 	'sf.name.newFederation': '新しいフェデレーション',

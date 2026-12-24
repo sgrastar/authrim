@@ -48,7 +48,11 @@ export const DRAFT_PAGES: readonly DraftPage[] = [
 		scope: 'tenant',
 		note: 'A built page: these are its settings not yet applied (still read from the older logout settings).'
 	},
-	{ id: 'authentication/social', scope: 'tenant' },
+	{
+		id: 'authentication/social',
+		scope: 'tenant',
+		note: 'A built page: these two are JSON lists (custom providers and where each is offered) that need their own UI.'
+	},
 	{
 		id: 'authentication/enterprise',
 		scope: 'tenant',
@@ -259,22 +263,6 @@ place('authentication/social', 'Providers', {
 		'authentication-methods.external_provider_usage'
 	]
 });
-place('authentication/social', 'Creating users on first sign-in', {
-	primary: ['external_idp.jit_provisioning_enabled', 'external_idp.jit_update_on_login'],
-	advanced: [
-		'external_idp.jit_update_fields',
-		'external_idp.jit_require_verified_email',
-		'external_idp.jit_allowed_provider_ids',
-		'external_idp.jit_default_role_id'
-	]
-});
-place('authentication/social', 'Provider callbacks', {
-	advanced: ['external_idp.signed_request_max_age_seconds']
-});
-place('authentication/social', 'Token revocation', {
-	advanced: ['external_idp.token_revocation_timeout_ms']
-});
-
 place('authentication/enterprise', 'SAML', {
 	advanced: ['tenant.saml_attribute_release_failure_message_mode'],
 	search: ['federation.saml_artifact_ttl', 'federation.saml_artifact_resolution_timeout']
@@ -825,14 +813,6 @@ place(
 // ---------------------------------------------------------------------------------------------
 // Tenant settings
 
-place('settings/domains', 'Domains and origins', {
-	primary: ['tenant.allowed_domains'],
-	advanced: [
-		'tenant.allowed_identifiers',
-		'tenant.allowed_origins',
-		'service-site.fallback_enabled'
-	]
-});
 place('settings/compliance', 'Audit and data residency', {
 	primary: [
 		'tenant.audit_profile_id',
@@ -841,15 +821,6 @@ place('settings/compliance', 'Audit and data residency', {
 		'infra.default_residency_profile_id'
 	]
 });
-place(
-	'monitoring/runtime',
-	'Conformance testing',
-	{ advanced: ['feature.conformance_enabled'] },
-	{
-		'feature.conformance_enabled':
-			'OpenID certification runs only; should it be a platform-only switch?'
-	}
-);
 place('authentication/logout', 'Logout channels and webhook', {
 	advanced: [
 		'session.backchannel_enabled',

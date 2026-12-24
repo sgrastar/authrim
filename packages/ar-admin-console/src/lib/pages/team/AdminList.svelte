@@ -19,7 +19,7 @@
 	import Select from '#lib/ui/primitives/Select.svelte';
 	import DateTime from '#lib/ui/time/DateTime.svelte';
 	import { toast } from '#lib/ui/toast/toast.svelte.js';
-	import { adminLabel, isLocked } from './team-model';
+	import { adminLabel, isLocked, roleLabel } from './team-model';
 	import { teamErrorKey } from './team-errors';
 
 	/**
@@ -34,9 +34,11 @@
 		pageSize?: number;
 		/** Opens an administrator's page. */
 		onopen?: (admin: TeamAdmin) => void;
+		/** Platform → Administrators: says so, and shows the roles held for every tenant. */
+		platform?: boolean;
 	}
 
-	let { client, access, pageSize: initialSize = 20, onopen }: Props = $props();
+	let { client, access, pageSize: initialSize = 20, onopen, platform = false }: Props = $props();
 
 	type Change = 'suspend' | 'activate' | 'unlock';
 
@@ -134,7 +136,7 @@
 				icon: 'checkCircle',
 				onselect: ask('activate')
 			});
-		} else {
+		} else if (!admin.last_platform_admin) {
 			actions.push({
 				label: t('tm.action.suspend'),
 				icon: 'close',
@@ -159,6 +161,7 @@
 
 	const columns = $derived([
 		{ key: 'admin', label: t('tm.admins.col.admin') },
+		...(platform ? [{ key: 'roles', label: t('pa.col.roles'), width: '22%' }] : []),
 		{ key: 'status', label: t('tm.admins.col.status'), width: '16%' },
 		{ key: 'mfa', label: t('tm.admins.col.mfa'), width: '16%' },
 		{ key: 'lastLogin', label: t('tm.admins.col.lastLogin'), width: '22%' },
@@ -216,7 +219,7 @@
 
 	<Card
 		title={t('tm.admins.title')}
-		description={t('tm.admins.homeNote')}
+		description={t(platform ? 'pa.list.desc' : 'tm.admins.homeNote')}
 		flush
 		footer={phase === 'ready' && total > pageSize ? pager : undefined}
 	>
@@ -243,6 +246,8 @@
 							title={row.name ?? row.email}
 							description={row.name ? row.email : undefined}
 						/>
+					{:else if column.key === 'roles'}
+						{(row.global_roles ?? []).map(roleLabel).join(', ')}
 					{:else if column.key === 'status'}
 						{#if isLocked(row)}
 							<Badge tone="danger" dot>{t('tm.status.locked')}</Badge>
@@ -259,7 +264,7 @@
 						{:else}
 							{t('tm.admins.never')}
 						{/if}
-					{:else}
+					{:else if actionsOf(row).length > 0}
 						<ActionMenu
 							size="sm"
 							label={t('tm.admins.col.actions', { name: adminLabel(row) })}

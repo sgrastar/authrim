@@ -116,9 +116,17 @@ describe('upstream provider HTTP contracts', () => {
 			autoLinkEmail: false,
 			requireEmailVerified: true,
 			trustEmail: false,
-			jitProvisioning: false
+			jitProvisioning: false,
+			slug: '',
+			providerType: 'oidc',
+			attributeMapping: {},
+			quirks: {},
+			hasPrivateKey: false
 		});
-		expect(await httpExternalProviders.list()).toEqual([reopened]);
+		expect(await httpExternalProviders.list()).toEqual([
+			reopened,
+			{ ...reopened, id: 'oauth2', providerType: 'oauth2' }
+		]);
 		expect(fetcher.mock.calls.map(([url]) => url)).toEqual([
 			'/api/admin/external-providers/discover-oidc',
 			'/api/admin/external-providers',

@@ -542,6 +542,22 @@ export const enServiceFlows: Record<keyof typeof jaServiceFlows, string> = {
 	// SAML federations (aggregate metadata) as connections
 	'sf.part.federation-source': 'Federation details',
 	'sf.protocol.federation': 'SAML federation',
+	'sf.protocol.social': 'Social ({name})',
+	'sf.blurb.opOauth2': 'A provider people sign in through (OAuth 2.0)',
+	'sf.wizard.social': 'Add a social provider (Google, GitHub, Apple and others)',
+	'sf.oauth.claims': 'Values taken',
+	'sf.oauth.claims.desc':
+		'Which fields of the provider’s user info answer to use. Join nested names with a dot, as in data.id. Left empty, the field with the name shown in grey is used.',
+	'sf.oauth.userIdChanged':
+		'Changing this makes everyone who has signed in with this provider count as a different person.',
+	'sf.oauth.claim.email': 'Email address',
+	'sf.oauth.claim.email_verified': 'Email verified',
+	'sf.oauth.claim.name': 'Full name',
+	'sf.oauth.claim.given_name': 'Given name',
+	'sf.oauth.claim.family_name': 'Family name',
+	'sf.oauth.claim.preferred_username': 'Username',
+	'sf.oauth.claim.picture': 'Picture URL',
+	'sf.oauth.claim.locale': 'Language and region',
 	'sf.protocol.federationShort': 'SAML federation',
 	'sf.role.fed.badge': 'Federation',
 	'sf.name.newFederation': 'New federation',
