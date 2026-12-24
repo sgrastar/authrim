@@ -1,6 +1,6 @@
 /**
  * One Core batch of the Admin API and its audit record, for the writes that are a single batch
- * (service flows, their assignments, screens).
+ * (service flows, their assignments, screens, consent statements).
  *
  * Where the deployment records such writes between an intent and an outcome
  * (admin-directory-audited-mutation.ts), the batch commits with that protocol's marker and the

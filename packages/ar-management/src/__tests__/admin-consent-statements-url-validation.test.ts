@@ -16,6 +16,8 @@ vi.mock('@authrim/ar-lib-core', async () => {
   };
 });
 
+vi.mock('../admin-operation-audit', () => ({ recordAdminOperationAudit: vi.fn() }));
+
 import { adminConsentLocalizationUpsertHandler } from '../admin-consent-statements';
 
 function createMockAdapter(

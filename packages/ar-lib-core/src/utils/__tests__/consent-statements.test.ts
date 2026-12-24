@@ -1,7 +1,7 @@
 import { sqliteAdapter } from '../../repositories/__tests__/sqlite-core-schema';
 import { singleDatabaseStatementConsent } from '../../services/statement-consent-stores';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import type { DatabaseAdapter } from '../../db';
+import type { DatabaseAdapter, PreparedStatement } from '../../db';
 import {
   validateVersionFormat,
   getActiveConsentStatements,
@@ -883,6 +883,27 @@ describe('Consent Statements Utility', () => {
         ['ver-1', 'default']
       );
       expect(statements[5].params).toEqual(expect.arrayContaining(['ver-1', 'stmt-1', 'default']));
+      expect(statements.filter((item) => 'expectedRowsAffected' in item)).toEqual([]);
+
+      // A caller that commits the batch itself gets the same statements, the two that decide
+      // whether it applied with the row count they must have.
+      const commit = vi.fn(async (_statements: PreparedStatement[]) => true);
+      await activateVersion(adapter, 'default', 'stmt-1', 'ver-1', { commit });
+      expect(adapter.batch).toHaveBeenCalledTimes(1);
+      const [committed] = commit.mock.calls[0];
+      expect(committed.map((item) => item.sql)).toEqual(statements.map((item) => item.sql));
+      expect(committed.map((item) => item.expectedRowsAffected)).toEqual([
+        undefined,
+        1,
+        undefined,
+        undefined,
+        undefined,
+        1,
+      ]);
+      commit.mockResolvedValue(false);
+      await expect(
+        activateVersion(adapter, 'default', 'stmt-1', 'ver-1', { commit })
+      ).rejects.toThrow('document_changed');
     });
   });
 

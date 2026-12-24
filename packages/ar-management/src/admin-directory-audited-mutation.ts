@@ -1,7 +1,7 @@
 /**
- * Tenant, client, service flow and screen writes of the Admin API with an audit record that cannot silently diverge from
- * the change, where the deployment asks for it (`ADMIN_DIRECTORY_AUDIT_CO_COMMIT=enabled`, the AWS
- * runtime's `m3_directory` profile).
+ * Tenant, client, service flow, screen and consent statement writes of the Admin API with an audit
+ * record that cannot silently diverge from the change, where the deployment asks for it
+ * (`ADMIN_DIRECTORY_AUDIT_CO_COMMIT=enabled`, the AWS runtime's `m3_directory` profile).
  *
  * The change is in the Core database and its audit record in the Admin database: two databases, so
  * no transaction covers both. The protocol is "intent first, marker with the change, outcome after":
@@ -91,6 +91,47 @@ export const ADMIN_DIRECTORY_ACTIONS = {
   'screen.deleted': { code: 'screen-deleted', resourceType: 'screen' },
   // A tenant's built-in screens, made or brought up to date by a request that reads them.
   'screen.defaults_updated': { code: 'screen-defaults-updated', resourceType: 'screen' },
+  // Consent statements, their versions, and a version's texts (kept in the version's row).
+  'consent_statement.created': {
+    code: 'consent-statement-created',
+    resourceType: 'consent_statement',
+  },
+  'consent_statement.updated': {
+    code: 'consent-statement-updated',
+    resourceType: 'consent_statement',
+  },
+  'consent_statement.retired': {
+    code: 'consent-statement-retired',
+    resourceType: 'consent_statement',
+  },
+  'consent_statement.deleted': {
+    code: 'consent-statement-deleted',
+    resourceType: 'consent_statement',
+  },
+  'consent_statement_version.created': {
+    code: 'consent-statement-version-created',
+    resourceType: 'consent_statement_version',
+  },
+  'consent_statement_version.updated': {
+    code: 'consent-statement-version-updated',
+    resourceType: 'consent_statement_version',
+  },
+  'consent_statement_version.activated': {
+    code: 'consent-statement-version-activated',
+    resourceType: 'consent_statement_version',
+  },
+  'consent_statement_version.deleted': {
+    code: 'consent-statement-version-deleted',
+    resourceType: 'consent_statement_version',
+  },
+  'consent_statement_localization.saved': {
+    code: 'consent-statement-localization-saved',
+    resourceType: 'consent_statement_version',
+  },
+  'consent_statement_localization.deleted': {
+    code: 'consent-statement-localization-deleted',
+    resourceType: 'consent_statement_version',
+  },
 } as const;
 export type AdminDirectoryAction = keyof typeof ADMIN_DIRECTORY_ACTIONS;
 

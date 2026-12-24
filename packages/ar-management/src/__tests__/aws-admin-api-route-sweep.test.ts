@@ -225,20 +225,26 @@ describe('the AWS Admin API profiles against every registered route', () => {
     expect(reachable(reads, 'm5_users')).toEqual(expect.arrayContaining([...before]));
   });
 
-  // `m6_tenants` is `m5_users` plus tenant creation, the service flow and screen pages, settings and
-  // profiles. Settings are saved by category name, so the sweep's stand-in category shows none.
-  it('reaches under m6_tenants the writes of m5_users plus tenant creation, service flow, screen and profile writes', () => {
+  // `m6_tenants` is `m5_users` plus tenant creation, the service flow and screen pages, consent
+  // statements, settings and profiles. Settings are saved by category name, so the sweep's stand-in category shows none.
+  it('reaches under m6_tenants the writes of m5_users plus tenant creation, service flow, screen, consent statement and profile writes', () => {
     expect(
       reachable(writes, 'm6_tenants').filter(
         (entry) => !reachable(writes, 'm5_users').includes(entry)
       )
     ).toEqual([
       'DELETE /api/admin/authentication-method-profiles/id-1',
+      'DELETE /api/admin/consent-statements/id-1',
+      'DELETE /api/admin/consent-statements/sid-1/versions/vid-1',
+      'DELETE /api/admin/consent-statements/sid-1/versions/vid-1/localizations/lang-1',
       'DELETE /api/admin/screens/id-1',
       'DELETE /api/admin/session-profiles/id-1',
       'PATCH /api/admin/flows/id-1',
       'PATCH /api/admin/flows/id-1/protection',
       'POST /api/admin/authentication-method-profiles',
+      'POST /api/admin/consent-statements',
+      'POST /api/admin/consent-statements/sid-1/versions',
+      'POST /api/admin/consent-statements/sid-1/versions/vid-1/activate',
       'POST /api/admin/flows',
       'POST /api/admin/flows/id-1/publish',
       'POST /api/admin/screens',
@@ -247,6 +253,9 @@ describe('the AWS Admin API profiles against every registered route', () => {
       'POST /api/admin/tenants/id-1/provisioning/retry',
       'PUT /api/admin/authentication-method-profiles/id-1',
       'PUT /api/admin/clients/id-1/service-flow',
+      'PUT /api/admin/consent-statements/id-1',
+      'PUT /api/admin/consent-statements/sid-1/versions/vid-1',
+      'PUT /api/admin/consent-statements/sid-1/versions/vid-1/localizations/lang-1',
       'PUT /api/admin/flow-assignments',
       'PUT /api/admin/screens/id-1',
       'PUT /api/admin/session-profiles/id-1',
