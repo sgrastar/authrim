@@ -58,6 +58,8 @@ export const arRoleRules: Record<keyof typeof jaRoleRules, string> = {
 	'rr.condition.none': 'لا يوجد شرط بعد',
 	'rr.condition.empty': 'أضف شرطًا واحدًا على الأقل.',
 	'rr.condition.tooLong': 'النطاقات أو النمط أطول من اللازم.',
+	'rr.condition.listContains':
+		'إذا أرسل المزوّد هذه المطالبة نصًا واحدًا بدل قائمة، فستتطابق القيمة أيضًا مع جزء من ذلك النص (مثلًا «admin» تطابق «not-admin»). تأكد من أن المزوّد يرسل قائمة.',
 	'rr.condition.notDrawable':
 		'لا يمكن تعديل هذا الشرط هنا (أُنشئ عبر واجهة البرمجة). سيبقى كما هو.',
 	'rr.field.emailDomain': 'نطاق البريد الإلكتروني',

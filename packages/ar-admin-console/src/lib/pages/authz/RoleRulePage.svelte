@@ -51,6 +51,7 @@
 		ruleFields,
 		ruleRefusal,
 		splitActions,
+		usesListContains,
 		type ClaimField,
 		type RoleRuleDraft,
 		type RoleRuleProblems
@@ -382,6 +383,9 @@
 								emptyText={t('rr.condition.none')}
 								field="condition"
 							/>
+							{#if usesListContains(draft.condition, draft.claims)}
+								<Callout tone="warning" live>{t('rr.condition.listContains')}</Callout>
+							{/if}
 							{#if problems.condition}
 								<Callout tone="danger" live>{t(problems.condition)}</Callout>
 							{/if}

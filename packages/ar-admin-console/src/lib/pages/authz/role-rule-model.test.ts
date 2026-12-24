@@ -1,7 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import { ApiError, ConflictError } from '#lib/api/api-error.js';
 import { sampleRule } from '#lib/api/fake/role-assignment-rules-fake.js';
-import { ruleProblem } from '#lib/ui/patterns/condition-model.js';
+import {
+	ruleProblem,
+	type ConditionGroup,
+	type ConditionNode
+} from '#lib/ui/patterns/condition-model.js';
 import {
 	changesOf,
 	claimPathProblem,
@@ -18,7 +22,8 @@ import {
 	ruleChanged,
 	ruleFields,
 	ruleRefusal,
-	splitActions
+	splitActions,
+	usesListContains
 } from './role-rule-model';
 
 const names = { role: (id: string) => id, group: (id: string) => id };
@@ -161,6 +166,36 @@ describe('conditions', () => {
 				value: domains
 			})
 		).toBe('rr.condition.tooLong');
+	});
+
+	it('tells when a list claim is compared with "contains"', () => {
+		const node = (path: string, operator: 'contains' | 'eq' | 'exists') => ({
+			id: path,
+			kind: 'rule' as const,
+			field: `claim:${path}`,
+			operator,
+			value: 'admin'
+		});
+		const group = (...children: ConditionNode[]): ConditionGroup => ({
+			id: 'g',
+			kind: 'group',
+			match: 'all',
+			children
+		});
+		// `groups` is a list without the admin adding it.
+		expect(usesListContains(group(node('groups', 'contains')), [])).toBe(true);
+		expect(usesListContains(group(group(node('groups', 'contains'))), [])).toBe(true);
+		expect(
+			usesListContains(group(node('teams', 'contains')), [{ path: 'teams', kind: 'list' }])
+		).toBe(true);
+
+		expect(usesListContains(group(), [])).toBe(false);
+		expect(usesListContains(group(node('groups', 'exists')), [])).toBe(false);
+		expect(usesListContains(group(node('email', 'eq'), node('email', 'contains')), [])).toBe(false);
+		// The admin gave the preset another shape.
+		expect(
+			usesListContains(group(node('groups', 'contains')), [{ path: 'groups', kind: 'text' }])
+		).toBe(false);
 	});
 
 	it('takes claim paths without spaces or URLs', () => {

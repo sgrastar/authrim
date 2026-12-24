@@ -112,6 +112,26 @@ function usedFields(node: ConditionNode, found = new Set<string>()): Set<string>
 	return found;
 }
 
+/** The presets and the admin's own claims; the admin's shape of a preset wins. */
+const claimsByPath = (claims: readonly ClaimField[]) =>
+	new Map([...PRESET_CLAIMS, ...claims].map((claim) => [claim.path, claim]));
+
+/**
+ * Whether a list claim is compared with "contains". The server looks for the exact member only
+ * when the provider sends a list; in a single text it looks for a part of it ("admin" is in
+ * "not-admin"). No operator means "member, or equal", so the page can only warn.
+ */
+export function usesListContains(group: ConditionGroup, claims: readonly ClaimField[]): boolean {
+	const known = claimsByPath(claims);
+	const holds = (node: ConditionNode): boolean =>
+		node.kind === 'group'
+			? node.children.some(holds)
+			: node.operator === 'contains' &&
+				node.field.startsWith(CLAIM) &&
+				known.get(node.field.slice(CLAIM.length))?.kind === 'list';
+	return holds(group);
+}
+
 /** What the builder compares: the fixed fields, then the claims (presets and the admin's own). */
 export function ruleFields(
 	claims: readonly ClaimField[],
@@ -132,8 +152,7 @@ export function ruleFields(
 	if (condition) walk(condition);
 	for (const id of usedProviders) if (!known.has(id)) known.set(id, id);
 
-	const all = new Map<string, ClaimField>();
-	for (const claim of [...PRESET_CLAIMS, ...claims]) all.set(claim.path, claim);
+	const all = claimsByPath(claims);
 
 	return [
 		{
