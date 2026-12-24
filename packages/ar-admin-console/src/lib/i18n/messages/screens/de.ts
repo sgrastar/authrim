@@ -2,8 +2,6 @@ import type { jaScreens } from './ja';
 
 export const deScreens: Record<keyof typeof jaScreens, string> = {
 	'sc.list.create': 'Seite erstellen',
-	'sc.create.intro':
-		'Wählen Sie eine Vorlage und legen Sie Name und Schlüssel fest. Danach können Sie die Bausteine bearbeiten.',
 	'sc.create.choose': 'Vorlage auswählen',
 	'sc.create.chooseDesc': 'Wählen Sie eine Kategorie und sehen Sie sich eine Vorlage an.',
 	'sc.create.details': 'Angaben eingeben',

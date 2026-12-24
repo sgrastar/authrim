@@ -2,8 +2,6 @@ import type { jaCompliance } from './ja';
 
 export const deCompliance: Record<keyof typeof jaCompliance, string> = {
 	'cmp.page': 'Compliance',
-	'cmp.page.desc':
-		'Prüfungen aus dem, was Authrim durchsetzt, MFA-Abdeckung, Zugriffsprüfungen, Nachweisberichte und wie lange Daten aufbewahrt werden.',
 	'cmp.tab.overview': 'Überblick',
 	'cmp.tab.reviews': 'Zugriffsprüfungen',
 	'cmp.tab.reports': 'Berichte',

@@ -147,7 +147,7 @@
 {/snippet}
 
 <Page>
-	<PageHeader title={t('nav.custom.statements')} description={t('cs.list.intro')}>
+	<PageHeader title={t('nav.custom.statements')}>
 		{#snippet actions()}
 			{#if canWrite}
 				<Button variant="primary" icon="plus" href={hrefOf('new')}>{t('cs.list.create')}</Button>

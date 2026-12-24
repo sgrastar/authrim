@@ -36,10 +36,6 @@ export const arMappingConsole: Record<keyof typeof jaMappingConsole, string> = {
 	'ms.savedReadFailed': 'تم حفظ التعيين، لكن تعذّر تحميل أحدث تفاصيله. حاول التحميل مجددًا.',
 	'mc.page.appTitle': 'معلومات المستخدم المرسلة إلى هذا التطبيق',
 	'mc.page.setTitle': 'تعديل قواعد ربط معلومات المستخدم',
-	'mc.page.setsDesc':
-		'إدارة القواعد التي تربط سمات المستخدم بالحقول التي يستقبلها التطبيق. مثلاً يمكن إرسال القسم باسم department. تُسمى مجموعة هذه القواعد مجموعة ربط.',
-	'mc.hist.appDesc':
-		'راجع من غيّر اختيار الربط لهذا التطبيق والإعدادات قبل التغيير وبعده. تحقق من التأثير قبل استعادة الإعداد السابق لتغيير محدد. لا يشمل السجل تعديلات القواعد داخل المجموعة.',
 	'mc.nav.back': 'رجوع',
 	'mc.nav.editSet': 'تعديل المجموعة',
 	'mc.nav.tenants': 'المستأجرون',
@@ -51,8 +47,6 @@ export const arMappingConsole: Record<keyof typeof jaMappingConsole, string> = {
 	'mc.nav.searchTenants': 'البحث عن مستأجر',
 	'mc.nav.searchSets': 'البحث عن مجموعة',
 	'mc.nav.changeDefault': 'تغيير التعيين الافتراضي',
-	'mc.nav.tenantsDescription':
-		'راجع قواعد معلومات المستخدم الافتراضية لتطبيقات كل مستأجر. حدد المستأجرين لتغيير القواعد الافتراضية معاً. لا تتغير الخيارات الخاصة بكل تطبيق.',
 
 	'mc.loading': 'جارٍ التحميل',
 	'mc.loadFailed': 'تعذّر التحميل. يُرجى المحاولة مرة أخرى.',
@@ -158,8 +152,6 @@ export const arMappingConsole: Record<keyof typeof jaMappingConsole, string> = {
 	'mc.ro.next': 'منح مجموعة أخرى',
 
 	'mc.ex.title': 'فحص السمات',
-	'mc.ex.desc':
-		'استخدم مستخدماً تجريبياً للتحقق من الحقول التي يستقبلها التطبيق وأسباب استبعاد غيرها. قارن وجهات الإرسال وشروط الموافقة. لا تُعرض القيم ولا تتغير الإعدادات.',
 	'mc.ex.form': 'شروط الاختبار',
 	'mc.ex.app': 'التطبيق',
 	'mc.ex.user': 'المستخدم التجريبي',
@@ -230,8 +222,6 @@ export const arMappingConsole: Record<keyof typeof jaMappingConsole, string> = {
 	'mc.ex.fix.issuance_stopped': 'موضع الإصلاح: سبب عدم إصدار الرمز المعروض أعلاه',
 
 	'mc.ch.title': 'تعديل الربط',
-	'mc.ch.desc':
-		'عدّل سمات المستخدم التي تُرسل إلى التطبيقات وأسماء حقولها، مثل القسم → department. يؤثر الحفظ في التطبيقات التي تستخدم هذه المجموعة. يمكنك التحقق من التأثير قبل الحفظ.',
 	'mc.ch.usedBy': 'التطبيقات التي تستخدم هذه المجموعة: {count}',
 	'mc.ch.mapping': 'ربط السمات',
 	'mc.ch.claim': 'السمة المرسلة',
@@ -286,8 +276,6 @@ export const arMappingConsole: Record<keyof typeof jaMappingConsole, string> = {
 	'mc.ch.saved': 'تم الحفظ.',
 
 	'mc.app.title': 'ربط الهوية للتطبيق {app}',
-	'mc.app.desc':
-		'اختر قواعد إرسال معلومات المستخدم، مثل الانتماء والقسم، إلى هذا التطبيق: اتباع الإعداد الافتراضي للمستأجر، أو مجموعة خاصة بالتطبيق، أو عدم استخدام ربط إضافي.',
 	'mc.app.current': 'القواعد المستخدمة في الإعدادات المحفوظة',
 	'mc.app.choice': 'اختيار هذا التطبيق',
 	'mc.app.follow': 'اتباع الافتراضي للمستأجر',
@@ -304,8 +292,6 @@ export const arMappingConsole: Record<keyof typeof jaMappingConsole, string> = {
 	'mc.app.saved': 'تم الحفظ.',
 
 	'mc.hist.title': 'سجل تغييرات إعدادات الربط',
-	'mc.hist.desc':
-		'راجع تغييرات الإعداد الافتراضي لهذا المستأجر وخيارات تطبيقاته. تحقق من الإعدادات السابقة والحالية وتأثيرها قبل استعادة الإعداد السابق لتغيير محدد. لا يشمل السجل تعديلات القواعد داخل المجموعة.',
 	'mc.hist.col.when': 'الوقت',
 	'mc.hist.col.who': 'غيّره',
 	'mc.hist.col.level': 'المستوى المتغيّر',

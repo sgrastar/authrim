@@ -2,7 +2,6 @@ import type { jaAuthMethods } from './ja';
 
 export const arAuthMethods: { [K in keyof typeof jaAuthMethods]: string } = {
 	'am.list.title': 'ملفات تعريف طرق تسجيل الدخول',
-	'am.list.description': 'إدارة ملفات طرق تسجيل الدخول.',
 	'am.list.create': 'إنشاء ملف تعريف',
 	'am.list.name': 'اسم الملف',
 	'am.list.methods': 'الطرق المتاحة',
@@ -25,7 +24,6 @@ export const arAuthMethods: { [K in keyof typeof jaAuthMethods]: string } = {
 	'am.page.nameTaken': 'يوجد ملف تعريف بهذا الاسم بالفعل.',
 	'am.page.editName': 'تعديل اسم الملف',
 	'am.page.nameDone': 'تم',
-	'am.page.description': 'اختر طرق تسجيل الدخول المتاحة في هذا الملف.',
 	'am.page.saved': 'تم حفظ ملف التعريف.',
 	'am.page.loadFailed': 'تعذر تحميل ملف التعريف.',
 	'am.page.notFound': 'لم يُعثر على ملف التعريف.',

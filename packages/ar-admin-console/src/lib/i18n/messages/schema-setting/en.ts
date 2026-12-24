@@ -2,8 +2,6 @@ import type { jaSchemaSetting } from './ja';
 
 export const enSchemaSetting: Record<keyof typeof jaSchemaSetting, string> = {
 	'ss.title': 'Attribute schema',
-	'ss.description':
-		'The definitions of the attributes a person can have: the base attributes (the OIDC standard ones) and the tenant’s own, in one list. Which attributes go into tokens or to a partner is decided in mapping.',
 	'ss.add': 'Add attribute',
 	'ss.presetOpen': 'Add from a preset',
 	'ss.loadFailed': 'Could not load the attribute schema.',

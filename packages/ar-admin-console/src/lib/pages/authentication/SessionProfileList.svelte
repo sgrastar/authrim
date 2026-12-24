@@ -150,7 +150,7 @@
 </script>
 
 <Page>
-	<PageHeader title={t('sp.list.title')} description={t('sp.list.description')}>
+	<PageHeader title={t('sp.list.title')}>
 		{#snippet actions()}
 			{#if canWrite}<Button variant="primary" icon="plus" href={hrefOf('new')}
 					>{t('sp.list.create')}</Button

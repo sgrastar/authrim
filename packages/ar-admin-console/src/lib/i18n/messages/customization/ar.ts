@@ -4,8 +4,6 @@ import type { jaCustomization } from './ja';
 export const arCustomization: Record<keyof typeof jaCustomization, string> = {
 	'th.desc': 'قرر كيف تبدو شاشات تسجيل الدخول. يظهر ما تختاره في المعاينة أثناء التنقل.',
 	'th.status.published': 'تم النشر',
-	'th.list.desc':
-		'احفظ مظهر شاشات تسجيل الدخول كسمات. السمة التي تطبّقها هي التي تعرضها شاشات تسجيل الدخول.',
 	'th.list.create': 'إنشاء سمة',
 	'th.list.title': 'السمات المحفوظة',
 	'th.list.col.name': 'الاسم',
@@ -334,8 +332,6 @@ export const arCustomization: Record<keyof typeof jaCustomization, string> = {
 	'th.bg.img.library-walnut-desk-evening-wide': 'مكتب من الجوز في مكتبة، مساءً (عريض)',
 	'th.bg.img.sunlit-library-desk': 'مكتب مكتبة مشمس',
 	'lu.page': 'واجهة تسجيل الدخول',
-	'lu.page.desc':
-		'اللغات التي تعرضها شاشات تسجيل الدخول. أما المظهر (القالب والألوان والصور والنصوص) فيخص التصميم ويُحرَّر في «العلامة التجارية».',
 	'lu.shown': 'اللغات المعروضة',
 	'lu.shown.desc':
 		'اللغات المتاحة في مبدّل اللغة في شاشات تسجيل الدخول. المتصفح الذي لغته من بينها يرى الشاشات بها.',

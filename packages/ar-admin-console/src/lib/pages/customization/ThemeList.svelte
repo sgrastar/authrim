@@ -128,7 +128,7 @@
 </script>
 
 <Page>
-	<PageHeader title={t('nav.custom.branding')} description={t('th.list.desc')}>
+	<PageHeader title={t('nav.custom.branding')}>
 		{#snippet actions()}
 			{#if canWrite}
 				<span class="guide-anchor" data-guide="theme-create">

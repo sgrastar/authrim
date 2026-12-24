@@ -946,7 +946,6 @@ export const ja = {
 	'me.keyring.issue': '管理者資格情報を発行',
 	'me.keyringDesc': '管理者資格情報です。ログインなどに使用できます。',
 	'keyring.page.title': '管理者資格情報を発行する',
-	'keyring.page.desc': '管理者資格情報をウォレットアプリに発行します。',
 	'keyring.back': '個人設定に戻る',
 	'keyring.creating': 'QRコードを作成しています…',
 	'keyring.reauth.button': 'もう一度ログインする',

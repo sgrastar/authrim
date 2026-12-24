@@ -267,7 +267,7 @@
 </script>
 
 <Page>
-	<PageHeader {title} description={t(`pp.desc.${kind}`)}>
+	<PageHeader {title}>
 		{#snippet back()}<BackLink href={listHref}>{t('pp.page.back')}</BackLink>{/snippet}
 		{#snippet badges()}
 			<Badge tone="info">{t('pl.platform')}</Badge>

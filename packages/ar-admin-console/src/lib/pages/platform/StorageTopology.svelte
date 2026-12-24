@@ -82,7 +82,7 @@
 </script>
 
 <Page>
-	<PageHeader title={t(PLATFORM_STORAGE_TOPOLOGY.title)} description={t('stor.page.desc')} />
+	<PageHeader title={t(PLATFORM_STORAGE_TOPOLOGY.title)} />
 
 	{#if phase === 'ready' && archive?.query_engine}
 		{@const engine = archive.query_engine}

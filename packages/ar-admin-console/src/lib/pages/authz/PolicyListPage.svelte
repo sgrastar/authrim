@@ -100,7 +100,7 @@
 </script>
 
 <Page>
-	<PageHeader title={t('nav.access.policies')} description={t('pol.page.desc')}>
+	<PageHeader title={t('nav.access.policies')}>
 		{#snippet actions()}
 			{#if access.rolesWrite}
 				<Button variant="primary" icon="plus" href={newHref}>{t('pol.create')}</Button>

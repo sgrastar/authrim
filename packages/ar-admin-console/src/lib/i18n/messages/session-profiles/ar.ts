@@ -2,8 +2,6 @@ import type { jaSessionProfiles } from './ja';
 
 export const arSessionProfiles: { [K in keyof typeof jaSessionProfiles]: string } = {
 	'sp.list.title': 'ملفات تعريف الجلسة',
-	'sp.list.description':
-		'اجمع مدة الجلسة وإمكانية تمديدها وتسجيل الدخول الموحد في ملفات تعريف، واختر واحدًا منها في كل تدفق خدمة.',
 	'sp.list.create': 'إنشاء ملف تعريف',
 	'sp.list.name': 'اسم ملف التعريف',
 	'sp.list.summary': 'مدة الجلسة · تسجيل الدخول الموحد',
@@ -28,8 +26,6 @@ export const arSessionProfiles: { [K in keyof typeof jaSessionProfiles]: string 
 	'sp.page.nameTaken': 'يوجد ملف تعريف بهذا الاسم بالفعل.',
 	'sp.page.editName': 'تعديل اسم ملف التعريف',
 	'sp.page.nameDone': 'تم',
-	'sp.page.description':
-		'يحدد مدة الجلسة التي ينشئها تدفق خدمة يختار ملف التعريف هذا، وإمكانية تمديدها، وتسجيل الدخول الموحد. Default هو إعدادات الجلسة الخاصة بالمستأجر نفسه.',
 	'sp.page.saved': 'تم حفظ ملف التعريف.',
 	'sp.page.loadFailed': 'تعذّر تحميل ملف التعريف.',
 	'sp.page.notFound': 'لم يُعثر على ملف التعريف.',

@@ -57,7 +57,7 @@
 </script>
 
 <Page>
-	<PageHeader title={t('nav.set.teamRoles')} description={t('tr.page.desc')}>
+	<PageHeader title={t('nav.set.teamRoles')}>
 		{#snippet actions()}
 			{#if access.rolesEdit}
 				<Button variant="primary" icon="plus" href={newHref}>{t('tr.create')}</Button>

@@ -173,10 +173,7 @@
 </script>
 
 <Page>
-	<PageHeader
-		{title}
-		description={platform ? t('ln.platform.description') : t('ln.list.description')}
-	>
+	<PageHeader {title}>
 		{#snippet actions()}
 			{#if canWrite && phase === 'ready'}
 				<Button variant="primary" icon="plus" href={hrefOf('new')}>{t('ln.list.create')}</Button>

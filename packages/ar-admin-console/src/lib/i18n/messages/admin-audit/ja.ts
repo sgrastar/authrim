@@ -1,6 +1,5 @@
 /** Monitoring → Admin activity: the admin audit log. Spread into `../ja.ts`. */
 export const jaAdminAudit = {
-	'aud.page.desc': '管理者がこのテナントで行った操作の記録です。',
 	'aud.filter.range': '期間',
 	'aud.filter.action': '操作',
 	'aud.filter.action.all': 'すべての操作',

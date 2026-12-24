@@ -3,8 +3,6 @@ import type { jaSchemaSetting } from './ja';
 
 export const arSchemaSetting: Record<keyof typeof jaSchemaSetting, string> = {
 	'ss.title': 'مخطط السمة',
-	'ss.description':
-		'تعريفات السمات التي يمكن أن يمتلكها الشخص: السمات الأساسية (السمات القياسية لـ OIDC) والسمات الخاصة بالمستأجر، في قائمة واحدة. يتم تحديد السمات التي تدخل في الرموز المميزة أو إلى الشريك في التعيين.',
 	'ss.add': 'إضافة سمة',
 	'ss.presetOpen': 'إضافة من إعداد مسبق',
 	'ss.loadFailed': 'تعذر تحميل مخطط السمة.',

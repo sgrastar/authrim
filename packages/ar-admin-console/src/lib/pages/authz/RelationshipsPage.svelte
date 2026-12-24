@@ -66,7 +66,7 @@
 </script>
 
 <Page>
-	<PageHeader title={t('nav.access.relationships')} description={t('rb.page.desc')} />
+	<PageHeader title={t('nav.access.relationships')} />
 
 	{#if !access.rebacRead}
 		<EmptyState icon="lock" title={t('rb.noAccess')} />

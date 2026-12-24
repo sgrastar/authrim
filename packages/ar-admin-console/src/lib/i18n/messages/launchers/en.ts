@@ -2,7 +2,6 @@ import type { jaLaunchers } from './ja';
 
 export const enLaunchers: { [K in keyof typeof jaLaunchers]: string } = {
 	'ln.list.title': 'Launchers',
-	'ln.list.description': 'Manage the ways into your applications that the account page lists.',
 	'ln.list.create': 'Create launcher',
 	'ln.list.info':
 		'The account page lists them in this order, top first. Moving one with the arrows saves the new order immediately.',
@@ -222,8 +221,6 @@ export const enLaunchers: { [K in keyof typeof jaLaunchers]: string } = {
 	'ln.shared.reverted': 'Reverted to the platform’s launcher.',
 	'ln.shared.revertFailed': 'Could not revert. Try again.',
 	'ln.platform.title': 'Shared launchers',
-	'ln.platform.description':
-		'Launchers shown on the account page of every tenant, or of the tenants you choose.',
 	'ln.platform.info': 'The platform’s order. Each tenant can reorder them among its own launchers.',
 	'ln.platform.intro':
 		'Platform launchers are URL links shown to every user, on the account page of the tenants they are shared with.'

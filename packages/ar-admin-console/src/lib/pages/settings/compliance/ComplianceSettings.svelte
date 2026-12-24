@@ -31,7 +31,7 @@
 </script>
 
 <Page>
-	<PageHeader title={t('cmp.page')} description={t('cmp.page.desc')} />
+	<PageHeader title={t('cmp.page')} />
 	<Tabs label={t('cmp.page')} items={tabs} bind:value={tab}>
 		{#snippet panel(id)}
 			{#if id === 'overview'}

@@ -162,7 +162,7 @@
 </script>
 
 <Page>
-	<PageHeader title={t('nav.pa.machine')} description={t('mc.page.desc')}>
+	<PageHeader title={t('nav.pa.machine')}>
 		{#snippet actions()}
 			{#if access.write}
 				<Button variant="primary" icon="plus" onclick={openCreate}>{t('mc.create')}</Button>

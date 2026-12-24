@@ -100,7 +100,7 @@
 </script>
 
 <Page>
-	<PageHeader title={t('cs.list.create')} description={t('cs.create.intro')}>
+	<PageHeader title={t('cs.list.create')}>
 		{#snippet back()}<BackLink href={listHref}>{t('cs.editor.back')}</BackLink>{/snippet}
 	</PageHeader>
 

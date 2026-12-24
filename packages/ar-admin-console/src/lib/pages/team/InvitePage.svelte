@@ -181,7 +181,7 @@
 </script>
 
 <Page>
-	<PageHeader title={t('tm.new.title')} description={t('tm.new.desc')}>
+	<PageHeader title={t('tm.new.title')}>
 		{#snippet back()}
 			<BackLink href={listHref}>{t('tm.new.back')}</BackLink>
 		{/snippet}

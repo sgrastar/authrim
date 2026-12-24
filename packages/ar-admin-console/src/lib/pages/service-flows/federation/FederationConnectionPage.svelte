@@ -340,7 +340,7 @@
 		<Button size="sm" onclick={load}>{t('common.retry')}</Button>
 	</Callout>
 {:else}
-	<PageHeader title={source.name} description={t('sf.protocol.federation')} {back}>
+	<PageHeader title={source.name} {back}>
 		{#snippet badges()}<FederationStatusBadge status={federationStatus(source!)} />{/snippet}
 	</PageHeader>
 	{#if failure}

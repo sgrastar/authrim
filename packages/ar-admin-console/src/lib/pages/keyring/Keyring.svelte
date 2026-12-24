@@ -119,7 +119,7 @@
 </svelte:head>
 
 <Page>
-	<PageHeader title={t('keyring.page.title')} description={t('keyring.page.desc')}>
+	<PageHeader title={t('keyring.page.title')}>
 		{#snippet back()}
 			<BackLink href="/admin/me">{t('keyring.back')}</BackLink>
 		{/snippet}

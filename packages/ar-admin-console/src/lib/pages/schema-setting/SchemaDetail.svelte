@@ -202,7 +202,7 @@
 		</Callout>
 	{:else}
 		{@const badge = statusBadge(schema)}
-		<PageHeader title={schema.label} description={schema.description ?? undefined}>
+		<PageHeader title={schema.label}>
 			{#snippet back()}
 				<BackLink onclick={goBack}>{t('ss.detail.back')}</BackLink>
 			{/snippet}

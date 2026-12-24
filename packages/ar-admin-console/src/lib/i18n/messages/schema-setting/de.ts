@@ -3,8 +3,6 @@ import type { jaSchemaSetting } from './ja';
 
 export const deSchemaSetting: Record<keyof typeof jaSchemaSetting, string> = {
 	'ss.title': 'Attributschema',
-	'ss.description':
-		'Die Definitionen der Attribute, die ein Benutzer haben kann: die Basisattribute (die OIDC-Standardattribute) und die eigenen Attribute des Mandanten in einer Liste. Welche Attribute in Token oder an einen Partner gehen, wird in der Zuordnung festgelegt.',
 	'ss.add': 'Attribut hinzufügen',
 	'ss.presetOpen': 'Aus einer Vorlage hinzufügen',
 	'ss.loadFailed': 'Das Attributschema konnte nicht geladen werden.',

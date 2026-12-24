@@ -1,7 +1,6 @@
 /** Customization → Screens. */
 export const jaScreens = {
 	'sc.list.create': 'スクリーンを作成',
-	'sc.create.intro': 'ひな形を選び、名前とキーを決めて作成します。作成後に部品を編集できます。',
 	'sc.create.choose': 'ひな形を選ぶ',
 	'sc.create.chooseDesc': '種類を選び、スクリーンのひな形を確認してください。',
 	'sc.create.details': '基本情報を入力',

@@ -3,10 +3,6 @@ import type { jaPlatformProfiles } from './ja';
 export const dePlatformProfiles: { [K in keyof typeof jaPlatformProfiles]: string } = {
 	'pp.title.method': 'Methodenprofile der Plattform',
 	'pp.title.session': 'Sitzungsprofile der Plattform',
-	'pp.desc.method':
-		'Anmeldemethodenprofile, die jeder Mandant verwenden kann, und das Default der Plattform unter dem Default jedes Mandanten.',
-	'pp.desc.session':
-		'Sitzungsprofile, die jeder Mandant verwenden kann, und das Default der Plattform unter dem Default jedes Mandanten.',
 	'pp.tab.profiles': 'Profile',
 	'pp.tab.default': 'Default und Berechtigungen',
 	'pp.list.name': 'Profilname',

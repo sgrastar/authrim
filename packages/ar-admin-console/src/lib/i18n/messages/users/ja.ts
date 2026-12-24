@@ -1,6 +1,5 @@
 /** Users → All users: the end-user list, "Add user" and one user's page. Spread into `../ja.ts`. */
 export const jaUsers = {
-	'usr.page.desc': 'このテナントのエンドユーザーです。',
 	'usr.back': 'ユーザー一覧に戻る',
 	'usr.add': 'ユーザーを追加',
 	'usr.search': 'メールアドレスまたはユーザー ID',
@@ -220,8 +219,6 @@ export const jaUsers = {
 	'usr.d.edit.noFields': '編集可能な属性スキーマがありません。',
 	'usr.d.edit.emailNotice':
 		'メールアドレスを変更すると、新しいアドレスは未確認になります。既存のアドレスを置き換える場合は、ログインセッションも終了します。',
-	'sess.page.desc':
-		'このテナントでサインインしているエンドユーザーのセッションです。終了はユーザーのページで行います。',
 	'sess.list.title': 'セッション',
 	'sess.search': 'ユーザー ID',
 	'sess.search.exact': '検索はユーザー ID の完全一致です。入力して Enter を押してください。',

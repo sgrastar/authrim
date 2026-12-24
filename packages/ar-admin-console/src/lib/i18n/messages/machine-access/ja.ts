@@ -2,8 +2,6 @@
  * プラットフォーム → 管理者 → マシン間アクセス（`pages/machine-access`）の文言。
  */
 export const jaMachineAccess = {
-	'mc.page.desc':
-		'Authrim の管理 API を、人ではなく自動化ツールやシステムから使うための登録です。マシンは自分の秘密鍵で署名してサインインし（private_key_jwt）、Authrim には公開鍵だけを預けます。',
 	'mc.create': '新規作成',
 	'mc.advanced': '詳細設定',
 

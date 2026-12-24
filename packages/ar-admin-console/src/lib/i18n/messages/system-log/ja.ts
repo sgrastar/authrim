@@ -1,7 +1,5 @@
 /** Monitoring → System logs: events of the platform itself. Spread into `../ja.ts`. */
 export const jaSystemLog = {
-	'slog.page.desc':
-		'Authrim 自身の動作の記録です。定期処理、送信待ちキュー、配信、外部メタデータの取得、コネクタの心拍など、管理者でもユーザーでもないものが起点の出来事を、発生源ごとに表示します。',
 	'slog.otherLogs': 'ユーザーの出来事は監査ログに、管理者の操作は管理操作ログにあります',
 	'slog.filter.range': '期間',
 	'slog.filter.source': '発生源',

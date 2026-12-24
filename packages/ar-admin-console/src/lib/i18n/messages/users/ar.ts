@@ -2,7 +2,6 @@ import type { jaUsers } from './ja';
 
 /** Users → All users: the end-user list, "Add user" and one user's page. Spread into `../ar.ts`. */
 export const arUsers: Record<keyof typeof jaUsers, string> = {
-	'usr.page.desc': 'المستخدمون النهائيون لهذا المستأجر.',
 	'usr.back': 'العودة إلى المستخدمين',
 	'usr.add': 'إضافة مستخدم',
 	'usr.search': 'البريد الإلكتروني أو معرّف المستخدم',
@@ -218,8 +217,6 @@ export const arUsers: Record<keyof typeof jaUsers, string> = {
 	'usr.d.edit.noFields': 'لم يتم إعداد مخطط سمات قابل للتحرير.',
 	'usr.d.edit.emailNotice':
 		'يصبح البريد الإلكتروني الجديد غير موثّق، وتُنهى جلسات تسجيل الدخول عند استبدال عنوان موجود.',
-	'sess.page.desc':
-		'جلسات المستخدمين النهائيين المسجَّلين دخولهم في هذا المستأجر. يمكن إنهاء الجلسة من صفحة المستخدم.',
 	'sess.list.title': 'الجلسات',
 	'sess.search': 'معرّف المستخدم',
 	'sess.search.exact': 'يطابق البحث معرّف المستخدم كاملًا تمامًا. اكتبه ثم اضغط Enter.',

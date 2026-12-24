@@ -278,7 +278,7 @@
 </script>
 
 <Page>
-	<PageHeader title={t('nav.set.teamIpAllowlist')} description={t('ip.page.desc')}>
+	<PageHeader title={t('nav.set.teamIpAllowlist')}>
 		{#snippet actions()}
 			{#if phase === 'ready'}
 				<Button variant="secondary" icon="shield" onclick={() => (checking = true)}>

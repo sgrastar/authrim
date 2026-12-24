@@ -4,8 +4,6 @@
 export const jaCustomization = {
 	'th.desc': 'ログイン画面の見た目を決めます。選んだ内容が、そのままプレビューに映ります。',
 	'th.status.published': '公開中',
-	'th.list.desc':
-		'ログイン画面の見た目を、テーマとして保存しておけます。適用したテーマが、ログイン画面に表示されます。',
 	'th.list.create': 'テーマを作成',
 	'th.list.title': '保存済みのテーマ',
 	'th.list.col.name': 'テーマ名',
@@ -337,8 +335,6 @@ export const jaCustomization = {
 	'th.bg.img.library-walnut-desk-evening-wide': '夕暮れの書斎（ワイド）',
 	'th.bg.img.sunlit-library-desk': '陽の差す書斎の机',
 	'lu.page': 'ログイン UI',
-	'lu.page.desc':
-		'ログイン画面で選べる言語を決めます。見た目（テンプレート、色、画像、文言）はテーマのもので、「ブランディング」で編集します。',
 	'lu.shown': '表示する言語',
 	'lu.shown.desc':
 		'ログイン画面の言語切り替えに出す言語です。ブラウザの言語がここにあれば、その言語で表示します。',

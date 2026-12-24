@@ -22,8 +22,6 @@ export const deTenants: Record<keyof typeof jaTenants, string> = {
 	'tn.advanced': 'Erweiterte Einstellungen',
 	'tn.default': 'Standard',
 
-	'tn.list.intro':
-		'Alle Mandanten dieser Installation. Öffnen Sie eine Zeile, um den Mandanten anzusehen, zu kopieren oder zu löschen.',
 	'tn.list.title': 'Mandanten',
 	'tn.list.noAccess': 'Sie haben keinen Zugriff auf Mandanten',
 	'tn.list.loadFailed': 'Die Mandanten konnten nicht geladen werden',

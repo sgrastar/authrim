@@ -1,8 +1,6 @@
 import type { jaIpAllowlist } from './ja';
 
 export const enIpAllowlist: Record<keyof typeof jaIpAllowlist, string> = {
-	'ip.page.desc':
-		'Limit the IP addresses that can reach the admin console and the Admin API. It applies to this tenant’s administrators and does not affect end users’ sign-in.',
 	'ip.add': 'Add IP',
 	'ip.check': 'Check an IP',
 

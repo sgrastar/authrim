@@ -1,8 +1,6 @@
 import type { jaAccountPages } from './ja';
 
 export const arAccountPages: Record<keyof typeof jaAccountPages, string> = {
-	'ap.page.desc':
-		'صفحة الحساب التي يراها المستخدمون بعد تسجيل الدخول. ابنِ الصفحة بترتيب الشاشات، واحفظها، ثم انشرها ليراها المستخدمون.',
 	'ap.new': 'إنشاء صفحة',
 	'ap.list.title': 'صفحات الحساب',
 	'ap.col.name': 'الصفحة',

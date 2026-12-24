@@ -101,7 +101,7 @@
 </script>
 
 <Page>
-	<PageHeader title={t('nav.users.groups')} description={t('grp.page.desc')}>
+	<PageHeader title={t('nav.users.groups')}>
 		{#snippet actions()}
 			{#if creatableKinds(access).length > 0}
 				<Button variant="primary" icon="plus" onclick={() => (creating = true)}>

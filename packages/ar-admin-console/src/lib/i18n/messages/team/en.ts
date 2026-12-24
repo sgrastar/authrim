@@ -1,8 +1,6 @@
 import type { jaTeam } from './ja';
 
 export const enTeam: Record<keyof typeof jaTeam, string> = {
-	'tm.page.desc':
-		'The administrators of this tenant and the invitations sent. Administrators are added by invitation: the person invited becomes one once they register a passkey.',
 	'tm.tab.admins': 'Administrators',
 	'tm.tab.invitations': 'Invitations',
 	'tm.tab.signin': 'Sign-in settings',
@@ -85,8 +83,6 @@ export const enTeam: Record<keyof typeof jaTeam, string> = {
 	'tm.toast.revoked': 'The invitation to {email} is revoked',
 
 	'tm.new.title': 'Invite administrator',
-	'tm.new.desc':
-		'Sends an invitation by email. The person enters the code and registers a passkey, and becomes an administrator with the role chosen here.',
 	'tm.new.back': 'Back to administrators',
 	'tm.new.who': 'Who to invite',
 	'tm.new.email': 'Email address',
@@ -236,8 +232,6 @@ export const enTeam: Record<keyof typeof jaTeam, string> = {
 	'tm.d.delete.confirmBody':
 		'The account and the roles given to it directly are removed. This cannot be undone. You cannot delete yourself or the last administrator.',
 	'tm.toast.deleted': '{name} is deleted',
-	'tg.page.desc':
-		'Gather administrators and give them the same roles. An administrator in a group holds the group’s roles too.',
 	'tg.create': 'Create group',
 	'tg.list.title': 'Administrator groups',
 	'tg.list.col.group': 'Group',
@@ -323,8 +317,6 @@ export const enTeam: Record<keyof typeof jaTeam, string> = {
 	'tg.d.delete.confirmTitle': 'Delete {name}?',
 	'tg.d.delete.confirmBody': '{count} members lose this group’s roles. This cannot be undone.',
 	'tg.toast.deleted': '{name} is deleted',
-	'tr.page.desc':
-		'The roles administrators can hold. Built-in roles are shared by every tenant and cannot be changed; this tenant can have roles of its own.',
 	'tr.create': 'Create role',
 	'tr.list.title': 'Roles',
 	'tr.list.col.role': 'Role',

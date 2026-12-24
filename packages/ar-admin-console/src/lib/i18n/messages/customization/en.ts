@@ -3,8 +3,6 @@ import type { jaCustomization } from './ja';
 export const enCustomization: Record<keyof typeof jaCustomization, string> = {
 	'th.desc': 'Decide how the sign-in screens look. What you choose shows in the preview as you go.',
 	'th.status.published': 'Published',
-	'th.list.desc':
-		'Keep the look of the sign-in screens as themes. The theme you apply is the one the sign-in screens show.',
 	'th.list.create': 'Create theme',
 	'th.list.title': 'Saved themes',
 	'th.list.col.name': 'Name',
@@ -337,8 +335,6 @@ export const enCustomization: Record<keyof typeof jaCustomization, string> = {
 	'th.bg.img.library-walnut-desk-evening-wide': 'Library walnut desk, evening (wide)',
 	'th.bg.img.sunlit-library-desk': 'Sunlit library desk',
 	'lu.page': 'Login UI',
-	'lu.page.desc':
-		'The languages the sign-in screens offer. The look (template, colors, images, texts) is a theme’s, edited under Branding.',
 	'lu.shown': 'Languages shown',
 	'lu.shown.desc':
 		'The languages offered in the language switch on the sign-in screens. A browser whose language is among them sees the screens in it.',

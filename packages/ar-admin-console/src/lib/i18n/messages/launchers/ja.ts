@@ -1,6 +1,5 @@
 export const jaLaunchers = {
 	'ln.list.title': 'ランチャー',
-	'ln.list.description': 'アカウントページに並べる、アプリケーションの入口を管理します。',
 	'ln.list.create': 'ランチャーを作成',
 	'ln.list.info':
 		'上から順にアカウントページに並びます。矢印で並び順を変えると、その場で保存されます。',
@@ -224,8 +223,6 @@ export const jaLaunchers = {
 	'ln.shared.reverted': 'プラットフォームの設定に戻しました。',
 	'ln.shared.revertFailed': '元に戻せませんでした。もう一度お試しください。',
 	'ln.platform.title': '共有ランチャー',
-	'ln.platform.description':
-		'すべてのテナント、または指定したテナントのアカウントページに並べるランチャーを管理します。',
 	'ln.platform.info':
 		'プラットフォームでの並び順です。各テナントは自分のランチャーとあわせて並べ替えられます。',
 	'ln.platform.intro':

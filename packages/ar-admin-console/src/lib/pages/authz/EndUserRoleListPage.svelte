@@ -57,7 +57,7 @@
 </script>
 
 <Page>
-	<PageHeader title={t('nav.access.roles')} description={t('eur.page.desc')}>
+	<PageHeader title={t('nav.access.roles')}>
 		{#snippet actions()}
 			{#if access.rolesWrite && access.grantCeiling > 0}
 				<Button variant="primary" icon="plus" href={newHref}>{t('eur.create')}</Button>

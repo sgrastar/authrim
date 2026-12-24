@@ -2,8 +2,6 @@ import type { jaStatements } from './ja';
 
 export const arStatements: Record<keyof typeof jaStatements, string> = {
 	'cs.list.title': 'نصوص الموافقة',
-	'cs.list.intro':
-		'مستندات يوافق عليها الأشخاص، مثل شروط الخدمة أو سياسة الخصوصية. يُحفظ كل منها في إصدارات.',
 	'cs.list.create': 'نص موافقة جديد',
 	'cs.list.search': 'ابحث بالاسم أو المفتاح',
 	'cs.list.open': 'فتح {name}',
@@ -148,8 +146,6 @@ export const arStatements: Record<keyof typeof jaStatements, string> = {
 	'cs.details.interval': 'السؤال مجددًا كل',
 	'cs.details.intervalHint': 'اتركه فارغًا ليُسأل الأشخاص مجددًا فقط عند تغيّر الإصدار.',
 	'cs.details.days': 'يومًا',
-	'cs.create.intro':
-		'اختر مفتاحًا ونوعًا وأدخل الإصدار الأول. يُحفظ كمسودة، وتراجعه وتنشره من صفحة النص.',
 	'cs.create.slug': 'المفتاح',
 	'cs.create.slugHint':
 		'معرّف للنص. أحرف إنجليزية صغيرة وأرقام و - و _. لا يمكن تغييره بعد الإنشاء.',
