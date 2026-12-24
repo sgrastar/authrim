@@ -408,8 +408,12 @@ const CONSENT_STATEMENTS_STATIC = ['usage', 'reference-audit'] as const;
  *   `aws_admin_change_would_stop_sign_in` with its `reason` (aws-admin-settings-save-guard.ts).
  * - A screen's response records, read from the tenant's PII stores as the runtime's account
  *   directory lists them.
- * - What those two pages choose from, read only: consent statements (with their usage, versions
- *   and localizations) and custom claims.
+ * - Consent statements: list, usage, create, read, update, and delete or retire; their versions:
+ *   list, create, update a draft, publish, delete a draft; a draft version's texts: list, save,
+ *   delete. Each write changes the Core database and is then recorded in the admin audit log. A
+ *   change of what people are asked reaches the tenant's account stores with the scheduled task
+ *   (aws-admin-task-consent-projection.ts).
+ * - What those pages choose from, read only: custom claims.
  * - Settings: any category's read at the tenant, client and platform level. Saves (PATCH) by
  *   category name: TENANT_SETTINGS_SAVES, CLIENT_SETTINGS_SAVES, PLATFORM_SETTINGS_SAVES (and M1's
  *   `environment-banner`). A save and its audit record commit together. A save that would change a
@@ -428,7 +432,8 @@ const CONSENT_STATEMENTS_STATIC = ['usage', 'reference-audit'] as const;
  *
  * Not here, each for a named reason: the flow list, delete, copy, validate, compile, versions,
  * export, import and node types, removing an assignment, and a client's usage (no served page
- * calls them); every write of a consent statement or a custom claim, and of the platform's own
+ * calls them); reading one consent statement version by itself and the audit of consent references
+ * (neither has been checked on AWS); every write of a custom claim, and of the platform's own
  * profiles (none has been checked on AWS); the settings saves that reach what this runtime does
  * not have or has not been checked with (`plugin`, `dcr`, `ciba`, `device-flow`, `log-storage`,
  * `dr-backup`, `tenant-backup`, `tenant-capabilities`, `cache`, `bulk-apply`, `identity-mapping`,
@@ -449,9 +454,11 @@ const M6_TENANTS: AwsAdminApiProfile = {
     // Screens
     `GET ${SCREENS}`,
     `POST ${SCREENS}`,
-    // What the two pages choose from
+    // Consent statements
     `GET ${CONSENT_STATEMENTS}`,
+    `POST ${CONSENT_STATEMENTS}`,
     `GET ${CONSENT_STATEMENTS}/usage`,
+    // What the pages choose from
     'GET /api/admin/custom-claims',
     // Settings
     ...PLATFORM_SETTINGS_SAVES.map((category) => `PATCH /api/admin/platform/settings/${category}`),
@@ -478,13 +485,21 @@ const M6_TENANTS: AwsAdminApiProfile = {
     shape('PUT', `${SCREENS}/:id`),
     shape('DELETE', `${SCREENS}/:id`),
     shape('GET', `${SCREENS}/:id/responses`),
-    // What the two pages choose from
-    shapeExcept('GET', CONSENT_STATEMENTS, CONSENT_STATEMENTS_STATIC),
-    shape('GET', `${CONSENT_STATEMENTS}/:id/versions`, CONSENT_STATEMENTS_STATIC),
-    shape(
-      'GET',
-      `${CONSENT_STATEMENTS}/:id/versions/:version/localizations`,
-      CONSENT_STATEMENTS_STATIC
+    // Consent statements (`usage` and `reference-audit` are registered beside `:id`)
+    ...['GET', 'PUT', 'DELETE'].map((method) =>
+      shapeExcept(method, CONSENT_STATEMENTS, CONSENT_STATEMENTS_STATIC)
+    ),
+    ...[
+      ['GET', '/versions'],
+      ['POST', '/versions'],
+      ['PUT', '/versions/:version'],
+      ['DELETE', '/versions/:version'],
+      ['POST', '/versions/:version/activate'],
+      ['GET', '/versions/:version/localizations'],
+      ['PUT', '/versions/:version/localizations/:lang'],
+      ['DELETE', '/versions/:version/localizations/:lang'],
+    ].map(([method, path]) =>
+      shape(method, `${CONSENT_STATEMENTS}/:id${path}`, CONSENT_STATEMENTS_STATIC)
     ),
     // Settings
     shape('GET', '/api/admin/tenants/:id/settings/:category'),

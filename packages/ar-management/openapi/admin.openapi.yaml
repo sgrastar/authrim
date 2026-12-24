@@ -11288,6 +11288,8 @@ paths:
         projection. Records, history, versions and bodies are retained. Replaces the former evidence
         cascade deletion. Physical deletion is limited to provably never-active drafts with zero
         record/history references across every account shard; unreadable shards abort deletion.
+        On AWS (`m6_tenants`) the closed projection reaches the account store at the next run of the
+        scheduled task (every 15 minutes).
       responses:
         '200':
           description: Retirement or removal of an unreferenced never-active draft.
@@ -11357,7 +11359,10 @@ paths:
         - Consent
       operationId: putApiAdminConsentStatementsById
       summary: Update a consent statement.
-      description: Updates mutable consent statement metadata. At least one field must be supplied. Retired statements cannot be reactivated (409).
+      description: >-
+        Updates mutable consent statement metadata. At least one field must be supplied. Retired
+        statements cannot be reactivated (409). On AWS (`m6_tenants`) the change reaches the account
+        store at the next run of the scheduled task (every 15 minutes).
       responses:
         '200':
           $ref: '#/components/responses/ConsentStatement'
@@ -11433,6 +11438,12 @@ paths:
           $ref: '#/components/responses/Error'
         '403':
           $ref: '#/components/responses/Error'
+        '404':
+          description: The tenant has no such consent statement.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '500':
           $ref: '#/components/responses/Error'
       parameters:
@@ -11570,7 +11581,8 @@ paths:
         version on (`required_consent_version`). With `reconsent: false` (a change that does not
         alter what people agreed to) they are not; the first version activated always becomes
         where agreement starts. A version older than the one agreement is required from can be activated
-        only with `reconsent: true` (400 otherwise).
+        only with `reconsent: true` (400 otherwise). On AWS (`m6_tenants`) the change reaches the
+        account store at the next run of the scheduled task (every 15 minutes).
       requestBody:
         required: false
         content:

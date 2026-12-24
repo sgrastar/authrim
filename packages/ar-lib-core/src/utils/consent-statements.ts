@@ -11,7 +11,7 @@
  * @packageDocumentation
  */
 
-import type { DatabaseAdapter } from '../db';
+import type { DatabaseAdapter, PreparedStatement } from '../db';
 import type { Env } from '../types/env';
 import type { KeyRuntimePorts } from '../types/key-runtime-ports';
 import { readSamlDrConsentIpSalt } from '../services/tenant-portability/saml-dr-runtime-settings';
@@ -752,6 +752,13 @@ export async function activateVersion(
      * and this succeeds. A draft published meanwhile stops this with `document_changed`.
      */
     onlyDraft?: boolean;
+    /**
+     * Commits the activation's one batch in the caller's own way (with an audit record) and
+     * answers whether it applied. The two statements that decide it then carry the row count they
+     * must have; when one does not, none of the batch's statements writes anything, and this stops
+     * with `document_changed`. Without it the batch goes to `adapter` as it is.
+     */
+    commit?: (statements: PreparedStatement[]) => Promise<boolean>;
   } = {}
 ): Promise<void> {
   const reconsent = options.reconsent !== false;
@@ -811,7 +818,7 @@ export async function activateVersion(
   // Reserve the version row before touching the old current. Draft edits co-commit a monotone
   // updated_at revision, so a hash read before such an edit cannot activate afterwards. The
   // transient token is visible only inside this batch and also serializes PostgreSQL writers.
-  const result = await adapter.batch([
+  const statements: PreparedStatement[] = [
     {
       // The statement row first: publishes of one statement's versions are serialized on it, so
       // what is judged below (its required version) is not moved by another publish meanwhile.
@@ -864,7 +871,18 @@ export async function activateVersion(
       WHERE tenant_id=? AND statement_id=? AND id=? AND current_statement_guard=?`,
       params: [contentHash, now, ...proof],
     },
-  ]);
+  ];
+  if (options.commit) {
+    const deciding = new Set([1, 5]);
+    const applied = await options.commit(
+      statements.map((statement, index) =>
+        deciding.has(index) ? { ...statement, expectedRowsAffected: 1 } : statement
+      )
+    );
+    if (!applied) throw new Error('document_changed');
+    return;
+  }
+  const result = await adapter.batch(statements);
   if (result.length !== 6 || result.some((entry) => !entry.success))
     throw new Error('statement_consent_activation_result_unknown');
   if (result[1].rowsAffected !== 1 || result[5].rowsAffected !== 1)

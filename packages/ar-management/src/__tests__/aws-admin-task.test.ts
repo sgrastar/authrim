@@ -10,17 +10,22 @@ import { createLookupBlindIndexes, type Env } from '@authrim/ar-lib-core';
 import type { AccountLifecycleAuditStore } from '@authrim/ar-lib-core';
 import {
   AWS_ADMIN_TASK_BOUNDS_MS,
+  AWS_ADMIN_TASK_CONSENT_JOB_STATEMENTS,
   AWS_ADMIN_TASK_PRUNE_TENANT_CURSOR_KEY,
   AWS_ADMIN_TASK_SETTLEMENT_CURSOR_KEY,
   AWS_ADMIN_TASK_STATE_SWEEP_CODE_LIMIT,
   AWS_ADMIN_TASK_STATE_SWEEP_ROW_LIMIT,
   AWS_ADMIN_TASK_UNIT_KEY,
+  AWS_ADMIN_TASK_FIRST_PLACE_MS,
+  AWS_ADMIN_TASK_WAITING_KEY,
+  AWS_ADMIN_TASK_STATEMENT_CAP_MS,
   createAwsAdminTaskStages,
   isAwsAdminTaskEvent,
   runAwsAdminTaskTick,
   settleAccountLifecycleIntentsUntil,
   sweepExpiredStateUntil,
   type AwsAdminTaskStages,
+  type AwsAdminTaskStateStore,
   type AwsAdminTaskStateSweep,
 } from '../aws-admin-task';
 
@@ -39,6 +44,37 @@ function memoryState() {
 }
 
 const log = () => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn() });
+
+/**
+ * The state reads of one position, as createAwsAdminTaskStages makes them (a stage that is not here
+ * has none); compared with the real ones in 'the position reads of the simulated stages'.
+ */
+const POSITION_READS: Partial<Record<string, number>> = {
+  // The tenant cursor and, within a tenant, the row cursor of its PII store.
+  prune: 2,
+  recovery: 2,
+  settlement: 1,
+  'consent-projection': 1,
+  'platform-maintenance': 2,
+};
+/** The same without tenants: prune reads the row cursor alone. */
+const SINGLE_TENANT_POSITION_READS: typeof POSITION_READS = { ...POSITION_READS, prune: 1 };
+
+/** A state store whose every read and write is one statement. */
+function chargedState(statement: () => void) {
+  const state = memoryState();
+  return {
+    values: state.values,
+    get: async (key: string) => {
+      statement();
+      return state.get(key);
+    },
+    put: async (key: string, value: string) => {
+      statement();
+      return state.put(key, value);
+    },
+  };
+}
 
 /** A simulated clock and backlog; each unit advances the clock by its worst-case cost. */
 function simulation(input: {
@@ -72,7 +108,7 @@ function simulation(input: {
   const stages: AwsAdminTaskStages = {
     async prune({ deadlineMs }) {
       calls.push({ stage: 'prune', startedAt: now - START, deadlineMs: deadlineMs - START });
-      now += s; // the page SELECT
+      now += 2 * s; // the row cursor, the page SELECT
       let units = 0;
       let stopped = false;
       for (let row = 0; row < Math.min(100, backlog.pruneRows); row += 1) {
@@ -141,6 +177,7 @@ function simulation(input: {
     },
     async settlement({ deadlineMs }) {
       calls.push({ stage: 'settlement', startedAt: now - START, deadlineMs: deadlineMs - START });
+      now += s; // the cursor
       let units = 0;
       while (backlog.settlementIntents > 0 && now < deadlineMs) {
         now += 13 * s; // ≈ 13 statements of one intent, the cursor write included
@@ -151,12 +188,22 @@ function simulation(input: {
       done.settlement += units;
       return { units, failed: 0, more: now >= deadlineMs && backlog.settlementIntents > 0 };
     },
-    position: async (stage) => `${stage}:${String((done as Record<string, number>)[stage] ?? 0)}`,
+    position: async (stage) => {
+      now += s * (SINGLE_TENANT_POSITION_READS[stage] ?? 0);
+      return `${stage}:${String((done as Record<string, number>)[stage] ?? 0)}`;
+    },
   };
-  return { stages, clock, done, calls, now: () => now - START };
+  const state = chargedState(() => {
+    now += s;
+  });
+  return { stages, clock, done, calls, state, now: () => now - START };
 }
 
-function tick(stages: AwsAdminTaskStages, clock: () => number, state = memoryState()) {
+function tick(
+  stages: AwsAdminTaskStages,
+  clock: () => number,
+  state: AwsAdminTaskStateStore = memoryState()
+) {
   return runAwsAdminTaskTick({
     env: {} as Env,
     tenantId: 'default',
@@ -167,6 +214,443 @@ function tick(stages: AwsAdminTaskStages, clock: () => number, state = memorySta
     stages,
   });
 }
+
+describe('the consent projection of a tick', () => {
+  function stages(more = false) {
+    const ran: Array<[string, number]> = [];
+    let now = START;
+    const stage =
+      (name: string, takes = 0) =>
+      async ({ deadlineMs }: { deadlineMs: number }) => {
+        ran.push([name, deadlineMs - START]);
+        now += takes;
+        return { units: 1, failed: 0, more: name === 'consent-projection' && more };
+      };
+    return {
+      ran,
+      clock: () => now,
+      build: (settlementTakes: number, projectionTakes = 0): AwsAdminTaskStages => ({
+        settlement: stage('settlement', settlementTakes),
+        'consent-projection': stage('consent-projection', projectionTakes),
+        'state-sweep': stage('state-sweep'),
+        position: async () => '',
+      }),
+    };
+  }
+
+  it('gets one slice after settlement and the state sweep', async () => {
+    const sim = stages();
+    const result = await tick(sim.build(1_000), sim.clock);
+    expect(sim.ran).toEqual([
+      ['settlement', AWS_ADMIN_TASK_BOUNDS_MS.settlementItems],
+      ['state-sweep', AWS_ADMIN_TASK_BOUNDS_MS.stateSweepPages],
+      ['consent-projection', 1_000 + AWS_ADMIN_TASK_BOUNDS_MS.consentProjectionSlice],
+    ]);
+    expect(result['consent-projection']).toEqual({ units: 1, failed: 0, skipped_for_time: false });
+  });
+
+  it('is cut by its slice, and says that work is left', async () => {
+    const sim = stages(true);
+    const result = await tick(sim.build(0, 61_000), sim.clock);
+    expect(result['consent-projection'].skipped_for_time).toBe(true);
+    expect(sim.ran.map(([name]) => name)).toEqual([
+      'settlement',
+      'state-sweep',
+      'consent-projection',
+    ]);
+  });
+
+  it('starts no job a tick could not finish', async () => {
+    const late = stages();
+    await tick(late.build(AWS_ADMIN_TASK_BOUNDS_MS.consentProjectionStart - 1), late.clock);
+    expect(late.ran.at(-1)).toEqual([
+      'consent-projection',
+      AWS_ADMIN_TASK_BOUNDS_MS.consentProjectionItems,
+    ]);
+    const tooLate = stages();
+    const result = await tick(
+      tooLate.build(AWS_ADMIN_TASK_BOUNDS_MS.consentProjectionStart),
+      tooLate.clock
+    );
+    expect(tooLate.ran.map(([name]) => name)).not.toContain('consent-projection');
+    expect(result['consent-projection'].skipped_for_time).toBe(true);
+  });
+
+  it('ends its last job and the bookkeeping after it within the tick, every statement at the cap', async () => {
+    let now = START;
+    const statement = (count = 1) => {
+      now += count * AWS_ADMIN_TASK_STATEMENT_CAP_MS;
+    };
+    let jobs = 0;
+    await tick(
+      {
+        'consent-projection': async ({ deadlineMs }) => {
+          now = deadlineMs - 1;
+          statement(AWS_ADMIN_TASK_CONSENT_JOB_STATEMENTS);
+          jobs += 1;
+          statement(2); // a state connection, the cursor
+          return { units: 1, failed: 0, more: true };
+        },
+        settlement: async () => {
+          // The unit record cleared, then the projection's position and unit record: just in time.
+          now = START + AWS_ADMIN_TASK_BOUNDS_MS.consentProjectionStart - 1;
+          statement(-3);
+          return { units: 1, failed: 0, more: false };
+        },
+        position: async (stage) => {
+          statement(POSITION_READS[stage] ?? 0);
+          return '';
+        },
+      },
+      () => now,
+      chargedState(statement)
+    );
+    expect(jobs).toBe(1);
+    expect(now - START).toBeLessThanOrEqual(AWS_ADMIN_TASK_BOUNDS_MS.tick);
+    // A tick may start 45 s after the function did, which has 900 s.
+    expect(45_000 + now - START).toBeLessThan(900_000);
+  });
+
+  const waiting = (state: { values: Map<string, string> }) =>
+    (state.values.get(AWS_ADMIN_TASK_WAITING_KEY) ?? '').split(',').filter(Boolean);
+
+  /**
+   * Ticks over one state store in which every statement takes `statementMs`, those of the tick's
+   * own bookkeeping included, and every stage has work that never runs out. Each stage counts the
+   * statements before its first unit as the real one runs them where tenants are served.
+   */
+  function backlogged(
+    statementMs: number,
+    options: {
+      /** Statements of one routing row. */
+      publication?: number;
+      /** Routing starts its last row 1 ms before its bound. */
+      lastRowLate?: boolean;
+      failingIntents?: boolean;
+      /** Stages that are not there. */
+      without?: readonly string[];
+    } = {}
+  ) {
+    let now = START;
+    let ran: string[] = [];
+    const statement = (count = 1) => {
+      now += count * statementMs;
+    };
+    const units = (deadlineMs: number, statements: number) => {
+      let done = 0;
+      while (now < deadlineMs) {
+        statement(statements);
+        done += 1;
+      }
+      return done;
+    };
+    const all: AwsAdminTaskStages = {
+      async prune({ deadlineMs }) {
+        ran.push('prune');
+        statement(4); // the tenant cursor, the tenants, the row cursor, the rows
+        const done = units(deadlineMs, 1);
+        statement(2); // the row cursor and the tenant cursor
+        return { units: done, failed: 0, more: true };
+      },
+      async recovery({ deadlineMs }) {
+        ran.push('recovery');
+        statement(2); // the cursor, the page
+        return { units: units(deadlineMs, 51), failed: 0, more: true };
+      },
+      async 'credential-publication'({ deadlineMs }) {
+        ran.push('credential-publication');
+        statement(); // the page
+        return { units: units(deadlineMs, 9), failed: 0, more: true };
+      },
+      async routing({ deadlineMs }) {
+        ran.push('routing');
+        statement(); // the check for waiting rows
+        if (options.lastRowLate) now = Math.max(now, deadlineMs - 1);
+        const done = units(deadlineMs, options.publication ?? 35);
+        statement(); // the closing check
+        return { units: done, failed: 0, more: true };
+      },
+      async settlement({ deadlineMs }) {
+        ran.push('settlement');
+        statement(); // the cursor
+        const done = units(deadlineMs, 13);
+        return options.failingIntents
+          ? { units: 0, failed: done, more: true }
+          : { units: done, failed: 0, more: true };
+      },
+      async 'consent-projection'({ deadlineMs, firstJobDeadlineMs = deadlineMs }) {
+        ran.push('consent-projection');
+        statement(7); // past its last tenant, from the first again
+        let done = 0;
+        while (now < (done === 0 ? firstJobDeadlineMs : deadlineMs)) {
+          statement(AWS_ADMIN_TASK_CONSENT_JOB_STATEMENTS);
+          done += 1;
+        }
+        statement(2); // a state connection, the cursor
+        return { units: done, failed: 0, more: true };
+      },
+      async 'state-sweep'({ deadlineMs, clock, firstJobDeadlineMs }) {
+        ran.push('state-sweep');
+        const page = (kind: string, removed: number) => async () => {
+          statement();
+          swept.add(kind);
+          return removed;
+        };
+        return sweepExpiredStateUntil({
+          sweep: {
+            expiredCodes: async () => {
+              statement(13);
+              now += Math.min(10_000, 10 * statementMs);
+              return { attempted: 5, pending: 0, failed: 0, deletedCodes: 5, deletedAdmissions: 5 };
+            },
+            revokedTokens: page('revokedTokens', AWS_ADMIN_TASK_STATE_SWEEP_ROW_LIMIT),
+            sessionClients: page('sessionClients', AWS_ADMIN_TASK_STATE_SWEEP_ROW_LIMIT),
+            refreshFamilies: page('refreshFamilies', AWS_ADMIN_TASK_STATE_SWEEP_ROW_LIMIT),
+            transientState: page('transientState', AWS_ADMIN_TASK_STATE_SWEEP_ROW_LIMIT),
+            rateLimitCounters: page('rateLimitCounters', AWS_ADMIN_TASK_STATE_SWEEP_ROW_LIMIT),
+            replayRecords: page('replayRecords', AWS_ADMIN_TASK_STATE_SWEEP_ROW_LIMIT),
+          },
+          deadlineMs,
+          firstRoundDeadlineMs: firstJobDeadlineMs,
+          clock,
+        });
+      },
+      async 'platform-maintenance'({ deadlineMs }) {
+        ran.push('platform-maintenance');
+        const keptFree = deadlineMs - now >= 20_000 ? 7_000 : 0;
+        statement(); // where its rotation stands
+        return { units: units(deadlineMs - keptFree, 1), failed: 0, more: true };
+      },
+      position: async (stage) => {
+        statement(POSITION_READS[stage] ?? 0);
+        return '';
+      },
+    };
+    const swept = new Set<string>();
+    const stages = Object.fromEntries(
+      Object.entries(all).filter(([name]) => !options.without?.includes(name))
+    ) as unknown as AwsAdminTaskStages;
+    const state = chargedState(statement);
+    return {
+      values: state.values,
+      swept,
+      run: async () => {
+        now = START;
+        ran = [];
+        const result = await tick(stages, () => now, state);
+        return { ran, result, tookMs: now - START };
+      },
+    };
+  }
+
+  const NAMES = [
+    'prune',
+    'recovery',
+    'credential-publication',
+    'routing',
+    'settlement',
+    'consent-projection',
+    'state-sweep',
+    'platform-maintenance',
+  ] as const;
+
+  /** The most ticks in a row that each stage was without a turn, over `count` ticks. */
+  async function longestWaits(ticks: ReturnType<typeof backlogged>, count: number) {
+    const idle: Record<string, number> = {};
+    const longest: Record<string, number> = {};
+    let tookMs = 0;
+    for (let index = 0; index < count; index += 1) {
+      const run = await ticks.run();
+      tookMs = Math.max(tookMs, run.tookMs);
+      for (const name of NAMES) {
+        const { units, failed } = run.result[name];
+        idle[name] = units + failed > 0 ? 0 : (idle[name] ?? 0) + 1;
+        longest[name] = Math.max(longest[name] ?? 0, idle[name] ?? 0);
+      }
+    }
+    return { longest, tookMs };
+  }
+
+  // Every statement at the cap, intents that never run out, consent jobs, platform maintenance and
+  // expired snapshots all waiting: maintenance's statements alone take prune's start past 60 s.
+  it('keeps pruning while the projection and platform maintenance wait for the start of ticks', async () => {
+    const ticks = backlogged(AWS_ADMIN_TASK_STATEMENT_CAP_MS, {
+      without: ['credential-publication', 'state-sweep'],
+    });
+    const { longest, tookMs } = await longestWaits(ticks, 16);
+    // Settlement has a turn in every tick; the other five share the first place.
+    expect(longest.settlement).toBe(0);
+    for (const name of [
+      'prune',
+      'recovery',
+      'routing',
+      'consent-projection',
+      'platform-maintenance',
+    ])
+      expect(longest[name], name).toBeLessThanOrEqual(5);
+    // The plan's end and the last bookkeeping: well before the function's timeout.
+    expect(tookMs).toBeLessThanOrEqual(
+      AWS_ADMIN_TASK_BOUNDS_MS.tick + 2 * AWS_ADMIN_TASK_STATEMENT_CAP_MS
+    );
+  });
+
+  it.each([
+    ['every statement at the cap', AWS_ADMIN_TASK_STATEMENT_CAP_MS, {}, 7],
+    ['at the cap, intents that keep failing', 6_875, { failingIntents: true }, 7],
+    // Each publication ends after settlement's start: it waits for the first place as well.
+    [
+      'at the cap, publications longer than planned',
+      6_875,
+      { publication: 57, lastRowLate: true },
+      8,
+    ],
+    ['statements of a second', 1_000, {}, 4],
+    ['fast statements', 10, {}, 4],
+  ])('gives every stage a turn with a backlog in each: %s', async (_name, ms, options, most) => {
+    const ticks = backlogged(ms, options);
+    const { longest } = await longestWaits(ticks, 24);
+    for (const name of NAMES) expect(longest[name], name).toBeLessThanOrEqual(most);
+    expect(ticks.swept.size).toBe(6);
+  });
+
+  it.each([
+    ['a publication of six index entries', 44 + 4 * 13],
+    ['a removal of 64', 64 * 13],
+  ])(
+    'runs a job in the first place after ticks with %s, at the cap',
+    async (_name, publication) => {
+      const ticks = backlogged(AWS_ADMIN_TASK_STATEMENT_CAP_MS, { publication, lastRowLate: true });
+      const before = await ticks.run();
+      expect(before.result['consent-projection'].units).toBe(0);
+      expect(waiting(ticks)).toContain('consent-projection');
+      for (let index = 0; index < 8; index += 1) {
+        const next = waiting(ticks)[0];
+        const { ran, result } = await ticks.run();
+        expect(ran[0]).toBe(next);
+        if (next !== 'consent-projection') continue;
+        expect(result['consent-projection'].units).toBe(1);
+        expect(result.routing.units).toBeGreaterThan(0);
+        return;
+      }
+      expect.unreachable();
+    }
+  );
+
+  it('takes the first place once, whatever came of it, and nothing waits after a tick with time', async () => {
+    for (const fail of [true, false]) {
+      const state = memoryState();
+      state.values.set(AWS_ADMIN_TASK_WAITING_KEY, 'consent-projection');
+      const ran: string[] = [];
+      await tick(
+        {
+          settlement: async () => {
+            ran.push('settlement');
+            return { units: 1, failed: 0, more: false };
+          },
+          'consent-projection': async () => {
+            ran.push('consent-projection');
+            if (fail) throw new Error('unavailable');
+            return { units: 0, failed: 0, more: false };
+          },
+          position: async () => '',
+        },
+        () => START,
+        state
+      );
+      expect(ran).toEqual(['consent-projection', 'settlement']);
+      expect(waiting(state)).toEqual([]);
+    }
+  });
+
+  it('goes on with what its first slice left where the tick has time', async () => {
+    const sim = stages(true);
+    const state = memoryState();
+    state.values.set(AWS_ADMIN_TASK_WAITING_KEY, 'consent-projection');
+    await tick(sim.build(1_000), sim.clock, state);
+    expect(sim.ran.map(([name]) => name)).toEqual([
+      'consent-projection',
+      'settlement',
+      'state-sweep',
+      'consent-projection',
+    ]);
+    expect(sim.ran[0]?.[1]).toBe(AWS_ADMIN_TASK_FIRST_PLACE_MS['consent-projection'].slice);
+  });
+
+  it('ignores a name it does not know among the waiting stages', async () => {
+    const sim = stages();
+    const state = memoryState();
+    state.values.set(AWS_ADMIN_TASK_WAITING_KEY, 'other,prune,consent-projection');
+    await tick(sim.build(1_000), sim.clock, state);
+    expect(sim.ran[0]?.[0]).toBe('consent-projection');
+  });
+
+  it('gives every stage the first place in turn when each tick is cut inside the same stage', async () => {
+    const state = memoryState();
+    const names = ['prune', 'recovery', 'routing', 'settlement', 'consent-projection'] as const;
+    const firsts: Array<string | undefined> = [];
+    for (let index = 0; index < 6; index += 1) {
+      const ran: string[] = [];
+      // The function's timeout inside recovery: this tick's promise never settles.
+      await new Promise<void>((cut) => {
+        const turn = (name: string) => async () => {
+          ran.push(name);
+          if (name === 'recovery') {
+            cut();
+            return new Promise<never>(() => undefined);
+          }
+          return { units: 1, failed: 0, more: false };
+        };
+        void tick(
+          {
+            ...Object.fromEntries(names.map((name) => [name, turn(name)])),
+            position: async () => '',
+          },
+          () => START,
+          state
+        );
+      });
+      firsts.push(ran[0]);
+    }
+    // The first tick has no stage waiting; then each has the first place once.
+    expect(firsts[0]).toBe('prune');
+    expect([...firsts.slice(1)].sort()).toEqual([...names].sort());
+  });
+
+  it.each([
+    ['tenants', { BASE_DOMAIN: 'id.example.test', DB: {} }, POSITION_READS],
+    ['a single tenant', {}, SINGLE_TENANT_POSITION_READS],
+  ])('has the position reads of the simulated stages, with %s', async (_name, env, reads) => {
+    const state = memoryState();
+    state.values.set(AWS_ADMIN_TASK_PRUNE_TENANT_CURSOR_KEY, 'tenant-a');
+    const built = createAwsAdminTaskStages({
+      env: {
+        ...env,
+        ACCOUNT_STORES: { activeSources: async () => [{ bindingRef: 'PII', store: {} }] },
+      } as unknown as Env,
+      tenantId: 'default',
+      state,
+      log: log(),
+    });
+    for (const name of NAMES) {
+      state.get.mockClear();
+      await built.position(name);
+      expect(state.get.mock.calls.length, name).toBe(reads[name] ?? 0);
+    }
+  });
+
+  it.each([
+    ['a runtime that serves tenants', { BASE_DOMAIN: 'id.example.test' }, 'function'],
+    ['one that serves a single tenant', {}, 'undefined'],
+  ])('is there for %s', (_name, env, type) => {
+    const built = createAwsAdminTaskStages({
+      env: env as unknown as Env,
+      tenantId: 'default',
+      state: memoryState(),
+      log: log(),
+    });
+    expect(typeof built['consent-projection']).toBe(type);
+  });
+});
 
 describe('the AWS admin task event', () => {
   it('accepts exactly {"authrimTask":"admin-recovery","version":1}', () => {
@@ -200,7 +684,7 @@ describe('one AWS admin task tick', () => {
       routingRows: 2,
       settlementIntents: 2,
     });
-    const result = await tick(sim.stages, sim.clock);
+    const result = await tick(sim.stages, sim.clock, sim.state);
     expect(sim.calls.map((call) => [call.stage, call.deadlineMs])).toEqual([
       ['prune', AWS_ADMIN_TASK_BOUNDS_MS.pruneRows],
       ['recovery', AWS_ADMIN_TASK_BOUNDS_MS.recoveryItems],
@@ -235,7 +719,7 @@ describe('one AWS admin task tick', () => {
     ['every statement at the 6.875 s bound', 6_875],
     ['every statement at 6.5 s', 6_500],
   ])(
-    'with a backlog in every stage and %s, completes at least one unit of each and ends by 840 s',
+    'with a backlog in every stage and %s, each stage completes a unit or waits, and the tick ends by its plan',
     async (_name, statementMs) => {
       // Test (d)/(g): 1,000 expired snapshots, 50 deletions, 500 publication rows, and 200
       // lifecycle intents without an outcome.
@@ -246,12 +730,15 @@ describe('one AWS admin task tick', () => {
         routingRows: 500,
         settlementIntents: 200,
       });
-      const result = await tick(sim.stages, sim.clock);
+      const result = await tick(sim.stages, sim.clock, sim.state);
       expect(sim.done.prune).toBeGreaterThanOrEqual(1);
       expect(sim.done.recovery).toBeGreaterThanOrEqual(1);
-      expect(sim.done.routing).toBeGreaterThanOrEqual(1);
       expect(sim.done.settlement).toBeGreaterThanOrEqual(1);
-      expect(sim.now()).toBeLessThanOrEqual(AWS_ADMIN_TASK_BOUNDS_MS.tick);
+      // Recovery's last item may end just before routing's start: routing then waits.
+      const waits = sim.state.values.get(AWS_ADMIN_TASK_WAITING_KEY)?.split(',') ?? [];
+      expect(waits.includes('routing')).toBe(sim.done.routing === 0);
+      // The clearing of the unit record and the saving of the waiting stages come after the plan.
+      expect(sim.now()).toBeLessThanOrEqual(AWS_ADMIN_TASK_BOUNDS_MS.tick + 2 * statementMs);
       // Every stage was cut short with work left.
       expect(result.prune.skipped_for_time).toBe(true);
       expect(result.recovery.skipped_for_time).toBe(true);
@@ -259,9 +746,9 @@ describe('one AWS admin task tick', () => {
       expect(result.settlement.skipped_for_time).toBe(true);
       // Each stage started its first call before its bound.
       const first = (stage: string) => sim.calls.find((call) => call.stage === stage);
-      expect(first('prune')?.startedAt).toBeLessThan(7 * S);
+      expect(first('prune')?.startedAt).toBeLessThan(AWS_ADMIN_TASK_BOUNDS_MS.pruneRows);
       expect(first('recovery')?.startedAt).toBeLessThan(AWS_ADMIN_TASK_BOUNDS_MS.recoveryItems);
-      expect(first('routing')?.startedAt).toBeLessThan(AWS_ADMIN_TASK_BOUNDS_MS.routingStart);
+      expect(first('routing')?.startedAt ?? 0).toBeLessThan(AWS_ADMIN_TASK_BOUNDS_MS.routingStart);
       expect(first('settlement')?.startedAt).toBeLessThan(AWS_ADMIN_TASK_BOUNDS_MS.settlementStart);
     }
   );
@@ -270,7 +757,7 @@ describe('one AWS admin task tick', () => {
     // Fast statements: every stage's first call ends early, with work left only in prune (one page
     // of 100 rows per call).
     const sim = simulation({ statementMs: 1, pruneRows: 250, recoveryItems: 0, routingRows: 0 });
-    await tick(sim.stages, sim.clock);
+    await tick(sim.stages, sim.clock, sim.state);
     expect(sim.calls.map((call) => call.stage)).toEqual([
       'prune',
       'recovery',
@@ -292,7 +779,7 @@ describe('one AWS admin task tick', () => {
 
   it('gives recovery the time routing and settlement left, up to 489 s', async () => {
     const sim = simulation({ statementMs: 1_000, pruneRows: 0, recoveryItems: 50, routingRows: 0 });
-    const result = await tick(sim.stages, sim.clock);
+    const result = await tick(sim.stages, sim.clock, sim.state);
     expect(sim.calls.map((call) => [call.stage, call.deadlineMs])).toEqual([
       ['prune', AWS_ADMIN_TASK_BOUNDS_MS.pruneRows],
       ['recovery', AWS_ADMIN_TASK_BOUNDS_MS.recoveryItems],
@@ -317,7 +804,7 @@ describe('one AWS admin task tick', () => {
       routingRows: 0,
       credentialRows: 3,
     });
-    const result = await tick(sim.stages, sim.clock);
+    const result = await tick(sim.stages, sim.clock, sim.state);
     expect(sim.done['credential-publication']).toBe(3);
     expect(sim.done.routing).toBe(3);
     const stages = sim.calls.map((call) => call.stage);
@@ -334,7 +821,7 @@ describe('one AWS admin task tick', () => {
         routingRows: 500,
         credentialRows: 500,
       });
-      await tick(sim.stages, sim.clock);
+      await tick(sim.stages, sim.clock, sim.state);
       const routing = sim.calls.find((call) => call.stage === 'routing');
       expect(routing?.startedAt).toBeLessThan(AWS_ADMIN_TASK_BOUNDS_MS.routingStart);
       const credential = sim.calls.find((call) => call.stage === 'credential-publication');
@@ -611,7 +1098,10 @@ describe('one AWS admin task tick', () => {
         order.push('prune');
         return { units: 0, failed: 0, more: false };
       },
-      recovery: async () => ({ units: 0, failed: 0, more: false }),
+      recovery: async () => {
+        order.push('recovery');
+        return { units: 0, failed: 0, more: false };
+      },
       'credential-publication': async () => ({ units: 0, failed: 0, more: false }),
       routing: async () => ({ units: 0, failed: 0, more: false }),
       settlement: async () => ({ units: 0, failed: 0, more: false }),
@@ -621,7 +1111,7 @@ describe('one AWS admin task tick', () => {
       },
     };
     const state = memoryState();
-    const result = await runAwsAdminTaskTick({
+    await runAwsAdminTaskTick({
       env: {} as Env,
       tenantId: 'default',
       state,
@@ -630,8 +1120,8 @@ describe('one AWS admin task tick', () => {
       nowMs: () => now,
       stages,
     });
-    expect(order).toEqual([]);
-    expect(result.prune.skipped_for_time).toBe(true);
+    // Not at its usual place; in the time left at the end of the tick instead.
+    expect(order).toEqual(['recovery', 'prune']);
     expect(state.values.get(AWS_ADMIN_TASK_UNIT_KEY)).toBe('');
   });
 });
@@ -954,7 +1444,7 @@ describe('the state sweep', () => {
         return sweepExpiredStateUntil({ sweep: state.sweep, deadlineMs, clock: tickClock });
       },
     };
-    const result = await tick(stages, sim.clock);
+    const result = await tick(stages, sim.clock, sim.state);
     expect(sim.calls.map((call) => call.stage)).toEqual([
       'prune',
       'recovery',
@@ -974,15 +1464,16 @@ describe('the state sweep', () => {
   });
 
   it('is skipped for time when leftover time ran out, and a failing sweep is that stage’s error only', async () => {
-    // Recovery takes every second up to the end.
+    // Settlement takes the time up to its last item's end.
     const late = simulation({
       statementMs: 6_875,
       pruneRows: 0,
       recoveryItems: 50,
       routingRows: 0,
+      settlementIntents: 200,
     });
     const sweep = vi.fn();
-    const lateResult = await tick({ ...late.stages, 'state-sweep': sweep }, late.clock);
+    const lateResult = await tick({ ...late.stages, 'state-sweep': sweep }, late.clock, late.state);
     expect(sweep).not.toHaveBeenCalled();
     expect(lateResult['state-sweep'].skipped_for_time).toBe(true);
 
@@ -994,7 +1485,8 @@ describe('the state sweep', () => {
           throw new Error('aws_state_sweep_unavailable');
         },
       },
-      sim.clock
+      sim.clock,
+      sim.state
     );
     expect(result['state-sweep'].error).toBe('aws_state_sweep_unavailable');
     expect(result.settlement.error).toBeUndefined();
@@ -1012,7 +1504,8 @@ describe('the state sweep', () => {
           error: 'authorization_code_sweep_failed',
         }),
       },
-      sim.clock
+      sim.clock,
+      sim.state
     );
     expect(result['state-sweep']).toEqual({
       units: 4,
@@ -1557,11 +2050,9 @@ describe('platform-maintenance backup permit fencing, invitation constraint, cur
     expect(executedSql.some((s) => s.includes('DELETE FROM admin_sessions'))).toBe(true);
   });
 
-  it('promotes platform-maintenance to a bounded 60 s first-chance slice on the next tick when front stages starve it past 790 s', async () => {
-    const { AWS_ADMIN_TASK_PLATFORM_MAINTENANCE_PRIORITY_KEY } = await import('../aws-admin-task');
-    const state = memoryState();
+  it('gives platform-maintenance the first place of the next tick when front stages starve it past 790 s', async () => {
     const sim1 = simulation({
-      statementMs: 6_875,
+      statementMs: 6_500,
       pruneRows: 1_000,
       recoveryItems: 50,
       routingRows: 500,
@@ -1576,42 +2067,40 @@ describe('platform-maintenance backup permit fencing, invitation constraint, cur
         return { units: 1, failed: 0, more: false };
       },
     };
-    const tick1 = await tick(stages1, sim1.clock, state);
-    // Tick 1: front stages finished at ~839 s (> 790 s), so platform-maintenance was skipped and flagged priority-due.
+    const tick1 = await tick(stages1, sim1.clock, sim1.state);
+    // Tick 1: front stages finished at ~839 s (> 790 s), so platform-maintenance was skipped and waits.
     expect(platformCalls).toBe(0);
     expect(tick1['platform-maintenance'].skipped_for_time).toBe(true);
-    expect(state.values.get(AWS_ADMIN_TASK_PLATFORM_MAINTENANCE_PRIORITY_KEY)).toBe('1');
+    expect(sim1.state.values.get(AWS_ADMIN_TASK_WAITING_KEY)).toContain('platform-maintenance');
 
-    // Tick 2: continuous backlog in every front stage again, yet platform-maintenance runs FIRST (0..60 s)
-    // and recovery/routing/settlement still complete at least 1 unit within the 840 s tick!
+    // Tick 2: continuous backlog in every front stage again, yet platform-maintenance runs FIRST
+    // and each front stage still completes at least 1 unit or waits for a later tick.
     const sim2 = simulation({
-      statementMs: 6_875,
+      statementMs: 6_500,
       pruneRows: 1_000,
       recoveryItems: 50,
       routingRows: 500,
       settlementIntents: 200,
     });
-    let earlyDeadlineOffset = 0;
+    sim2.state.values.set(AWS_ADMIN_TASK_WAITING_KEY, 'platform-maintenance');
+    let earlySlice = 0;
     const stages2: AwsAdminTaskStages = {
       ...sim2.stages,
       'platform-maintenance': async ({ deadlineMs, clock }) => {
         platformCalls += 1;
-        earlyDeadlineOffset = deadlineMs - START;
-        expect(clock() - START).toBeLessThan(
-          AWS_ADMIN_TASK_BOUNDS_MS.platformMaintenanceFirstChance
-        );
+        earlySlice = deadlineMs - clock();
         return { units: 3, failed: 0, more: false };
       },
     };
-    const tick2 = await tick(stages2, sim2.clock, state);
+    const tick2 = await tick(stages2, sim2.clock, sim2.state);
     expect(platformCalls).toBe(1);
-    expect(earlyDeadlineOffset).toBe(AWS_ADMIN_TASK_BOUNDS_MS.platformMaintenanceFirstChance);
+    expect(earlySlice).toBe(AWS_ADMIN_TASK_FIRST_PLACE_MS['platform-maintenance'].slice);
     expect(tick2['platform-maintenance']).toMatchObject({ units: 3, failed: 0 });
-    expect(state.values.get(AWS_ADMIN_TASK_PLATFORM_MAINTENANCE_PRIORITY_KEY)).toBe('');
-    expect(tick2.prune.units).toBeGreaterThanOrEqual(1);
-    expect(sim2.done.prune).toBeGreaterThanOrEqual(1);
-    expect(sim2.done.recovery).toBeGreaterThanOrEqual(1);
-    expect(sim2.done.routing).toBeGreaterThanOrEqual(1);
+    const waits = sim2.state.values.get(AWS_ADMIN_TASK_WAITING_KEY)?.split(',') ?? [];
+    expect(waits).not.toContain('platform-maintenance');
+    expect(waits.includes('prune')).toBe(tick2.prune.units === 0);
+    expect(waits.includes('recovery')).toBe(sim2.done.recovery === 0);
+    expect(waits.includes('routing')).toBe(sim2.done.routing === 0);
     expect(sim2.done.settlement).toBeGreaterThanOrEqual(1);
   });
 
@@ -1670,7 +2159,7 @@ describe('platform-maintenance backup permit fencing, invitation constraint, cur
       }),
     };
 
-    const sliceBudget = AWS_ADMIN_TASK_BOUNDS_MS.platformMaintenanceFirstChance;
+    const sliceBudget = AWS_ADMIN_TASK_FIRST_PLACE_MS['platform-maintenance'].slice;
 
     // Slice 1 (25 s budget, 18 s effective statement boundary): sub-stage 0 (12 s) + sub-stage 1 (10 s = 22 s < 25 s).
     nowMs = START;

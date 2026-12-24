@@ -10,6 +10,7 @@ import {
   buildPostgresRuntimeGrantStatements,
   runtimeRolePrivileges,
 } from '../runtime-role-permissions';
+import { enqueueStatementConsentProjection } from '../../services/statement-consent-generations';
 
 const ADMIN_ROLE = 'p_admin_runtime';
 const CORE_WRITER = 'p_core_admin_writer';
@@ -138,6 +139,50 @@ describe('the Admin tenants grant profile and writer level', () => {
       'UPDATE updated_at',
     ]);
     expect(held('screens')).toEqual(expect.arrayContaining(['DELETE', 'INSERT']));
+    // A consent statement and its versions: written, and removed while they are drafts.
+    expect(held('consent_statements')).toEqual(
+      [
+        'INSERT',
+        'DELETE',
+        ...[
+          'slug',
+          'category',
+          'legal_basis',
+          'processing_purpose',
+          'display_order',
+          'is_active',
+          'record_retention_days',
+          'withdrawal_allowed',
+          'withdrawal_impact',
+          'reconsent_interval_days',
+          'definition_generation',
+          'closed_generation',
+          'required_consent_version',
+          'retired_at',
+          'updated_at',
+        ].map((column) => `UPDATE ${column}`),
+      ].sort()
+    );
+    expect(held('consent_statement_versions')).toEqual(
+      [
+        'INSERT',
+        'DELETE',
+        ...[
+          'version',
+          'content_type',
+          'effective_at',
+          'effective_until',
+          'content_hash',
+          'is_current',
+          'current_statement_guard',
+          'status',
+          'localizations_json',
+          'updated_at',
+        ].map((column) => `UPDATE ${column}`),
+      ].sort()
+    );
+    // Consent guards and enrolment links share this table with the projection jobs: no DELETE.
+    expect(held('core_coordination_state')).not.toContain('DELETE');
 
     expect(
       buildPostgresAdminDirectoryWriterGrantStatements(
@@ -172,5 +217,19 @@ describe('the Admin tenants grant profile and writer level', () => {
     expect(adminWriterReadTablesFor(LOOKUP_RUNTIME_PERMISSION_MANIFEST, 'tenants')).toEqual(
       adminWriterReadTablesFor(LOOKUP_RUNTIME_PERMISSION_MANIFEST, 'users')
     );
+  });
+
+  it('may write every column of the consent projection job it upserts, at the tenants level only', () => {
+    const { sql } = enqueueStatementConsentProjection('tenant-a', 'terms', 1);
+    const assigned = [...(sql.split('DO UPDATE SET')[1] ?? '').matchAll(/^\s*(\w+)\s*=/gmu)].map(
+      (match) => match[1]
+    );
+    expect(assigned).toContain('lease_owner');
+    const columns = (level: 'users' | 'tenants') =>
+      adminDirectoryWriterPrivileges(CORE_RUNTIME_PERMISSION_MANIFEST, level)
+        .filter((item) => item.table === 'core_coordination_state' && item.privilege === 'UPDATE')
+        .map((item) => item.column);
+    expect(columns('tenants')).toEqual(expect.arrayContaining(assigned));
+    expect(columns('users')).not.toContain('lease_owner');
   });
 });

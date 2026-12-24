@@ -2078,14 +2078,40 @@ export const CORE_RUNTIME_PERMISSION_MANIFEST = {
       updatableColumns: ['flow_id', 'enabled', 'updated_at'],
     },
     {
+      // The admin consent statement handlers (admin-consent-statements.ts) and the statements a new
+      // tenant is seeded with. The definition's fields and `is_active`: the update. The two
+      // generations and `retired_at`: the retirement. DELETE: a draft that was never active and
+      // that nothing refers to.
       table: 'consent_statements',
-      tablePrivileges: ['INSERT'],
-      updatableColumns: ['definition_generation', 'required_consent_version', 'updated_at'],
+      tablePrivileges: ['INSERT', 'DELETE'],
+      updatableColumns: [
+        'slug',
+        'category',
+        'legal_basis',
+        'processing_purpose',
+        'display_order',
+        'is_active',
+        'record_retention_days',
+        'withdrawal_allowed',
+        'withdrawal_impact',
+        'reconsent_interval_days',
+        'definition_generation',
+        'closed_generation',
+        'required_consent_version',
+        'retired_at',
+        'updated_at',
+      ],
     },
     {
+      // The version, its content type and its period: the update of a draft. DELETE: a draft
+      // version, alone or with its statement.
       table: 'consent_statement_versions',
-      tablePrivileges: ['INSERT'],
+      tablePrivileges: ['INSERT', 'DELETE'],
       updatableColumns: [
+        'version',
+        'content_type',
+        'effective_at',
+        'effective_until',
         'content_hash',
         'is_current',
         'current_statement_guard',
@@ -2093,6 +2119,15 @@ export const CORE_RUNTIME_PERMISSION_MANIFEST = {
         'localizations_json',
         'updated_at',
       ],
+    },
+    {
+      // A statement's projection job (enqueueStatementConsentProjection) names its statement in
+      // `lease_owner`: PostgreSQL asks for this right on every such upsert, whether or not the row
+      // exists, so seeding a new tenant needs it too. The scheduled task clears the column when the
+      // job is done. No DELETE: the table also holds the consent guards and the passkey enrolment
+      // links, and a grant cannot tell the rows apart.
+      table: 'core_coordination_state',
+      updatableColumns: ['lease_owner'],
     },
   ],
   // The tenant runtime's end-user role (`<core database>_end_user`): SELECT on every table, and

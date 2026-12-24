@@ -71,6 +71,12 @@ describe('durable statement consent generation fan-out (real SQLite databases)',
     expect(await guard(f.second)).toMatchObject({ definition_generation: 1 });
     expect(await projectionJob(f.metadata)).toBeNull();
     expect(await guard(f.outsider)).toBeNull();
+    // The finished job's row is removed unless the caller asks for it to be cleared.
+    expect(
+      await f.metadata.adapter.queryOne(
+        "SELECT state_key FROM core_coordination_state WHERE state_key = 'consent_projection:terms'"
+      )
+    ).toBeNull();
   });
 
   it('keeps failed shard work durable and retries it without moving generations backwards', async () => {

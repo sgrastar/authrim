@@ -14,6 +14,9 @@
  *    suspend, lock, activate or delete whose request ended before its outcome record), each
  *    settled against its account's Core as the Cloudflare five-minute admin job settles them
  *    (sweepAccountLifecycleIntents), one intent per unit, from a cursor in the cursor store;
+ * 4b. consent-projection (where the Admin API creates tenants and writes consent statements): the
+ *    generations of changed statements into the tenants' account stores
+ *    (projectConsentStatementsUntil), in a slice of its own after the state sweep;
  * 5. state-sweep (where the runtime hands the tick its state database's sweep): the sign-in
  *    state that has expired, in small pages: authorization codes (the revocations a replayed
  *    code still owes are settled first; a code row is removed only once it owes nothing), the
@@ -25,13 +28,16 @@
  *    API does not write users still signs end users in, so its tick runs this stage alone
  *    (runAwsAdminTaskStateSweepTick).
  *
+ * A stage a tick had no time for waits, in the order the stages began to wait, and the one that has
+ * waited longest runs before all others in the next tick (AWS_ADMIN_TASK_FIRST_PLACE_MS).
+ *
  * Time: each stage gets an absolute deadline measured from the tick's start (AWS_ADMIN_TASK_BOUNDS_MS)
  * that keeps one planned unit of every later stage in reserve; after each stage has had its first
  * chance, the time left goes to routing (before settlement's first chance), then recovery, then
- * prune. Settlement's first chance runs until its own deadline or until no intent is left (its
- * units are short; a backlog of intents is drained before the leftover recovery). A stage's
- * deadline check runs before each unit (one deletion, one outbox row, one lifecycle event, one
- * prune row, one intent); a unit is never stopped part way.
+ * prune. Settlement's first chance runs until its own deadline
+ * or until no intent is left (its units are short; a backlog of intents is drained before the
+ * leftover recovery). A stage's deadline check runs before each unit (one deletion, one outbox row,
+ * one lifecycle event, one prune row, one intent); a unit is never stopped part way.
  *
  * What the bounds are and are not: they are a plan, not a proof. The planned unit times (W_*) are
  * the spec's statement counts at the 6.875 s statement cap; a real deletion or publication runs
@@ -89,6 +95,10 @@ import {
   processAccountDeletionRecovery,
 } from './account-deletion-recovery';
 import { accountStoreResolverFromEnv } from './account-store-resolver';
+import {
+  AWS_ADMIN_TASK_CONSENT_PROJECTION_CURSOR_KEY,
+  projectConsentStatementsUntil,
+} from './aws-admin-task-consent-projection';
 import { createRoutingOutboxProcessor } from './directory-scheduled';
 import { sweepExpiredMappingSetSaveRecords } from './identity-mapping-set-facade';
 import { runLogIcebergScheduledMaintenance } from './log-iceberg-maintenance';
@@ -122,6 +132,155 @@ export function isAwsAdminTaskEvent(event: unknown): boolean {
   );
 }
 
+/** The most one PostgreSQL statement of a tick takes (the statement timeout of its connections). */
+export const AWS_ADMIN_TASK_STATEMENT_CAP_MS = 6_875;
+
+/** The time of `count` statements at the cap, in whole seconds. */
+const statementsMs = (count: number): number =>
+  Math.ceil((count * AWS_ADMIN_TASK_STATEMENT_CAP_MS) / 1_000) * 1_000;
+
+/** The sum of a list of statements. */
+const total = (statements: Readonly<Record<string, number>>): number =>
+  Object.values(statements).reduce((sum, count) => sum + count, 0);
+
+/**
+ * A lost connection opened again before the next statement (createAwsAdminDatabaseAdapter):
+ * connecting, which has a limit of 5 s of its own and counts as one, and the three SETs of the
+ * session (transaction, idle session and statement timeout). The statement timeout holds only once
+ * the last of them ran; they read and write no table and are counted at the cap all the same.
+ */
+const RECONNECT_STATEMENTS = 4;
+
+/**
+ * One job of the consent projection at its longest, as the PostgreSQL adapter runs it: the first
+ * write to a store that has no guard yet, where the answers of both writes that can go on without
+ * one are lost. A connection lost at any other statement ends the job there. The metadata and the
+ * account store are one database on AWS, over one connection.
+ */
+const CONSENT_JOB: Readonly<Record<string, number>> = Object.freeze({
+  /** projectStatementConsentJobPage: the job taken, its targets set. */
+  taken: 1,
+  targets: 1,
+  /** ensureStatementConsentTenantGuard: is the store being restored, its guard read, */
+  restoreCheck: 1,
+  guardRead: 1,
+  /** none there: may one be made, it is made, */
+  guardAllowed: 1,
+  guardMade: 1,
+  /** (its answer lost: the connection opened again) */
+  reconnectAfterGuard: RECONNECT_STATEMENTS,
+  /** and read back. */
+  guardReadBack: 1,
+  /** projectStatementConsentGeneration: the statement's guard read, */
+  statementGuardRead: 1,
+  /** the batch of its two writes, */
+  begin: 1,
+  update: 1,
+  insert: 1,
+  commit: 1,
+  /** (the answer of COMMIT lost: ROLLBACK tried, the connection opened again) */
+  rollback: 1,
+  reconnectAfterCommit: RECONNECT_STATEMENTS,
+  /** and the guard read back. */
+  statementGuardReadBack: 1,
+  /** projectStatementConsentJobPage: the store acknowledged, the job cleared. */
+  acknowledged: 1,
+  cleared: 1,
+});
+/** The statements of CONSENT_JOB: 24. */
+export const AWS_ADMIN_TASK_CONSENT_JOB_STATEMENTS = total(CONSENT_JOB);
+
+/**
+ * From the start of the projection's call to its first job, at its longest: the cursor for the
+ * round and for its first page, the tenants after it, none there: the cursor put back and read
+ * again, the first tenants; the tenant's jobs.
+ */
+const STATEMENTS_BEFORE_CONSENT_JOB = 7;
+
+/**
+ * After the last job of a tick. The state database's pool closes a connection that was idle for
+ * 10 s, so one is opened first (at most 5 s, counted as one; it runs no SET).
+ */
+const AFTER_CONSENT_JOB: Readonly<Record<string, number>> = Object.freeze({
+  stateConnection: 1,
+  cursor: 1,
+  unitRecordCleared: 1,
+  waitingStagesSaved: 1,
+});
+
+/** No consent job starts later: 840 − (24 + 4) statements = 840 − 193. */
+const CONSENT_ITEMS_MS =
+  840_000 - statementsMs(AWS_ADMIN_TASK_CONSENT_JOB_STATEMENTS + total(AFTER_CONSENT_JOB));
+
+/**
+ * After the start of leftover prune's last row, the row itself: its update, a state connection
+ * (as in AFTER_CONSENT_JOB), the row cursor, the tenant cursor, the unit record cleared and the
+ * waiting stages saved.
+ */
+const LEFTOVER_PRUNE_ROWS_MS = 840_000 - statementsMs(6);
+
+/**
+ * The first place of a tick: what the stage that has waited longest gets before every other stage.
+ *
+ * No order of fixed bounds serves every stage when statements are slow and work waits everywhere,
+ * so the claim does not rest on the bounds. The state store holds the stages that wait, the
+ * longest first (AWS_ADMIN_TASK_WAITING_KEY). A stage waits when a tick ended without a turn for
+ * it: it did not start, or its time ran out before one unit. Each tick
+ *
+ * 1. takes the first of them and saves the others, then every remaining stage, then the taken one,
+ *    before any stage runs: a tick that is cut leaves this, so the same stage is not first again
+ *    and none is forgotten;
+ * 2. runs the taken stage. Its time counts from the start of its call, so neither the statements
+ *    before it nor any other stage can use it up;
+ * 3. runs all stages in their usual order and bounds;
+ * 4. saves the stages that still wait, in the same order.
+ *
+ * How long a stage can wait: a stage that begins to wait goes behind those already waiting, and
+ * nothing ever goes in front of it. There are eight stages, so at most seven are ahead of it, each
+ * tick takes one, and it is first at the latest in the eighth tick after: no stage is without a turn
+ * for more than eight ticks in a row, whatever the backlogs, the statement times or the units that
+ * are cut. That holds for each of prune, recovery, credential publication, routing, settlement, the
+ * consent projection, the state sweep and platform maintenance.
+ *
+ * In practice fewer share it. With every statement at the cap and a backlog in every stage,
+ * settlement has its turn at its usual place in every tick (while a publication is no longer than
+ * planned) and routing in most (not after a deletion that ends just before 467). With statements
+ * that are not slow, prune, recovery, routing and settlement have theirs in every tick, and the
+ * other four share the first place.
+ *
+ * What it costs, at the cap: before the call at most 6 statements, 42 s (the unit record and the
+ * waiting stages read, the waiting stages saved, a position of up to two reads, the unit record).
+ * The call then starts no unit after its time below, and one unit and up to 4 statements follow (a
+ * state connection, its cursor, a closing check, the clearing of the unit record). That ends before recovery's
+ * planned end (467) for every stage, so routing and settlement keep the time of any other tick;
+ * prune and recovery may lose theirs in that tick, and then wait. A tick writes the waiting stages twice.
+ *
+ * `slice`: no unit starts later. `firstJob`: until one unit was started, no unit starts later than
+ * this instead (at least `slice`). Each holds the statements between the start of the call and its
+ * first unit:
+ * - prune 4: the tenant cursor, the tenants, the tenant's row cursor, its rows (28 s);
+ * - recovery 2: the cursor, the page (14 s); with no deletion there, one more and the clean-up's 2;
+ * - credential publication 1: the page (7 s);
+ * - routing 4: the check for waiting rows and one lifecycle event (28 s);
+ * - settlement 1: the cursor (7 s);
+ * - consent projection 7: see STATEMENTS_BEFORE_CONSENT_JOB (49 s);
+ * - state sweep: a unit is one page of every kind, so its last page: the page of codes (13 statements
+ *   and the 10 s of its settlement) and five kinds before the last (18 statements and 10 s: 134 s);
+ * - platform maintenance 1: where its rotation stands (7 s, with 7 s kept free at the end).
+ */
+export const AWS_ADMIN_TASK_FIRST_PLACE_MS: Readonly<
+  Record<AwsAdminTaskStage, Readonly<{ slice: number; firstJob?: number }>>
+> = Object.freeze({
+  prune: { slice: 60_000 },
+  recovery: { slice: 50_000 },
+  'credential-publication': { slice: 25_000 },
+  routing: { slice: 60_000 },
+  settlement: { slice: 25_000 },
+  'consent-projection': { slice: 25_000, firstJob: statementsMs(STATEMENTS_BEFORE_CONSENT_JOB) },
+  'state-sweep': { slice: 25_000, firstJob: statementsMs(18) + 10_000 },
+  'platform-maintenance': { slice: 25_000 },
+});
+
 /**
  * Milliseconds after the tick's start (spec 7.3). Planned unit times at the 6.875 s statement cap:
  * W_prune_row 7 s, W_recovery 351 s, W_life 21 s, W_pub 241 s, W_routing_first 269 s, W_settle
@@ -139,7 +298,13 @@ export function isAwsAdminTaskEvent(event: unknown): boolean {
  * item starts by 88 (< 116), its last before 116, so it ends before 467; routing starts before
  * 467, its runnable check and one lifecycle event end before 495, so a publication row starts
  * before 495 and ends before 736; settlement starts before 736, its first intent before 750, and
- * it ends before 840. Each stage completes at least one unit per tick.
+ * it ends before 840. Where a stage is left without a turn all the same, it waits for the first
+ * place of a later tick (AWS_ADMIN_TASK_FIRST_PLACE_MS); these bounds alone promise none.
+ *
+ * W_pub is the plan, not the count: a publication of a new account with one identifier is 44
+ * statements (BEGIN and COMMIT included), and each further identifier adds 13. With every statement
+ * at the cap a publication started just before 495 can therefore end after 736; settlement then has
+ * no turn in that tick, and waits for the first place.
  */
 export const AWS_ADMIN_TASK_BOUNDS_MS = Object.freeze({
   /** The tick's end (the function's timeout is 900 s). */
@@ -166,14 +331,26 @@ export const AWS_ADMIN_TASK_BOUNDS_MS = Object.freeze({
   settlementStart: 736_000,
   /** Settlement: no intent starts after 840 − W_settle. */
   settlementItems: 750_000,
+  /**
+   * Consent projection has no reserved time: it runs in what the state sweep leaves, for at most
+   * its slice, and waits for the first place of a later tick when that left it no time for a job.
+   *
+   * No job of the slice starts after 840 less one job (CONSENT_JOB, 24 statements) and what follows
+   * it (AFTER_CONSENT_JOB, 4): 28 × 6.875 = 192.5, rounded up to 193 s. The slice starts only before
+   * that less the statements before its first job (7, 49 s). With the tick starting 45 s late behind
+   * tenant provisioning, the last job and its bookkeeping end by 885, before the function's 900 s.
+   */
+  consentProjectionSlice: 60_000,
+  consentProjectionStart: CONSENT_ITEMS_MS - statementsMs(STATEMENTS_BEFORE_CONSENT_JOB),
+  consentProjectionItems: CONSENT_ITEMS_MS,
   /** Leftover recovery: no item starts after 840 − W_recovery. */
   leftoverRecoveryItems: 489_000,
   /**
-   * Leftover prune: no row starts after 840 − 21 s (the row, the cursor write, the clearing of
-   * the unit record), no page after 840 − 35 s (the cursor read and the page read before them).
+   * Leftover prune: no row starts after 840 − 42 s (6 statements, see LEFTOVER_PRUNE_ROWS_MS), no
+   * page after that less 28 s (the tenant cursor, the tenants, the row cursor, the rows).
    */
-  leftoverPrunePage: 805_000,
-  leftoverPruneRows: 819_000,
+  leftoverPrunePage: LEFTOVER_PRUNE_ROWS_MS - statementsMs(4),
+  leftoverPruneRows: LEFTOVER_PRUNE_ROWS_MS,
   /**
    * State sweep: no page starts after 840 − W_sweep_page − 7 s (the clearing of the unit record),
    * and the stage starts only before that less its bookkeeping (14 s). W_sweep_page at the cap:
@@ -187,12 +364,10 @@ export const AWS_ADMIN_TASK_BOUNDS_MS = Object.freeze({
   /**
    * Platform maintenance: audit log drain, S3 Iceberg export + hot DB delete, cold TTL retention,
    * snapshot GC, subject erasure, admin notice delivery/retention, and expired Admin/Core/PII/Control
-   * row sweeps. Runs after state-sweep in leftover time before the 840 s tick end, and rotates to a
-   * bounded 25 s first-chance slice at the start of the next tick whenever earlier backlogs prevent
-   * it from starting before `platformMaintenanceStart` — leaving `prune`'s 60 s first chance intact
-   * even when every PostgreSQL statement hits its 6.875 s statement timeout cap.
+   * row sweeps. Runs after state-sweep in leftover time before the 840 s tick end, and waits for the
+   * first place of a later tick whenever earlier backlogs prevent it from starting before
+   * `platformMaintenanceStart`.
    */
-  platformMaintenanceFirstChance: 25_000,
   platformMaintenanceStart: 790_000,
   platformMaintenanceItems: 825_000,
 } as const);
@@ -224,8 +399,8 @@ export const AWS_ADMIN_TASK_PLATFORM_MAINTENANCE_TENANT_CURSOR_KEY =
 /** Sub-stage rotation cursor within platform-maintenance so 60 s priority windows reach every sub-stage. */
 export const AWS_ADMIN_TASK_PLATFORM_MAINTENANCE_SUBSTAGE_KEY =
   'platform-maintenance:substage-rotation';
-/** Persisted flag promoting platform-maintenance to a bounded 60 s first-chance slice after starvation. */
-export const AWS_ADMIN_TASK_PLATFORM_MAINTENANCE_PRIORITY_KEY = 'platform-maintenance:priority-due';
+/** The stages that wait for a turn, the longest first, comma-separated (empty: none waits). */
+export const AWS_ADMIN_TASK_WAITING_KEY = 'admin_task_waiting';
 const PRUNE_TENANT_PAGE_LIMIT = 25;
 const PROVISIONING_FIRST_CHANCE_BUDGET_MS = 30_000;
 const ADMIN_SWEEP_BATCH_LIMIT = 200;
@@ -240,6 +415,7 @@ export type AwsAdminTaskStage =
   | 'credential-publication'
   | 'routing'
   | 'settlement'
+  | 'consent-projection'
   | 'state-sweep'
   | 'platform-maintenance';
 
@@ -346,8 +522,20 @@ export interface AwsAdminTaskStages {
   }): Promise<AwsAdminTaskStageRun>;
   routing?(input: { deadlineMs: number; clock: () => number }): Promise<AwsAdminTaskStageRun>;
   settlement?(input: { deadlineMs: number; clock: () => number }): Promise<AwsAdminTaskStageRun>;
+  /** Absent where the Admin API does not write consent statements: the stage is then not run. */
+  'consent-projection'?(input: {
+    deadlineMs: number;
+    clock: () => number;
+    /** The deadline until a job was tried (`deadlineMs` when not given). */
+    firstJobDeadlineMs?: number;
+  }): Promise<AwsAdminTaskStageRun>;
   /** Absent where the tick has no state sweep: the stage is then not run. */
-  'state-sweep'?(input: { deadlineMs: number; clock: () => number }): Promise<AwsAdminTaskStageRun>;
+  'state-sweep'?(input: {
+    deadlineMs: number;
+    clock: () => number;
+    /** The deadline of the first page of every kind (`deadlineMs` when not given). */
+    firstJobDeadlineMs?: number;
+  }): Promise<AwsAdminTaskStageRun>;
   /** Absent unless platform maintenance hooks are configured: runs shared scheduled maintenance. */
   'platform-maintenance'?(input: {
     deadlineMs: number;
@@ -399,11 +587,24 @@ export interface AwsAdminTaskTickResult {
   'credential-publication': AwsAdminTaskStageResult;
   routing: AwsAdminTaskStageResult;
   settlement: AwsAdminTaskStageResult;
+  'consent-projection': AwsAdminTaskStageResult;
   'state-sweep': AwsAdminTaskStageResult;
   'platform-maintenance': AwsAdminTaskStageResult;
   /** Units found again where the previous tick had left them unfinished. */
   unfinished_repeats: number;
 }
+
+/** The stages in the order of a tick. */
+const TICK_ORDER = [
+  'prune',
+  'recovery',
+  'credential-publication',
+  'routing',
+  'settlement',
+  'state-sweep',
+  'consent-projection',
+  'platform-maintenance',
+] as const satisfies readonly AwsAdminTaskStage[];
 
 const SAFE_ERROR = /^[a-z][a-z0-9_]{0,100}$/u;
 
@@ -472,8 +673,11 @@ export async function settleAccountLifecycleIntentsUntil(input: {
 export async function sweepExpiredStateUntil(input: {
   sweep: AwsAdminTaskStateSweep;
   deadlineMs: number;
+  /** The deadline of the first page of every kind (`deadlineMs` when not given). */
+  firstRoundDeadlineMs?: number;
   clock: () => number;
 }): Promise<AwsAdminTaskStageRun> {
+  let deadlineMs = input.firstRoundDeadlineMs ?? input.deadlineMs;
   let units = 0;
   let failed = 0;
   let error: string | undefined;
@@ -493,13 +697,13 @@ export async function sweepExpiredStateUntil(input: {
   };
   while (codes || [...rows.values()].some(Boolean)) {
     if (codes) {
-      if (input.clock() >= input.deadlineMs) return finish(true);
+      if (input.clock() >= deadlineMs) return finish(true);
       try {
         const swept = await input.sweep.expiredCodes({
           limit: AWS_ADMIN_TASK_STATE_SWEEP_CODE_LIMIT,
           budgetMs: Math.max(
             0,
-            Math.min(STATE_SWEEP_SETTLEMENT_BUDGET_MS, input.deadlineMs - input.clock())
+            Math.min(STATE_SWEEP_SETTLEMENT_BUDGET_MS, deadlineMs - input.clock())
           ),
         });
         units += swept.attempted + swept.deletedCodes + swept.deletedAdmissions;
@@ -519,7 +723,7 @@ export async function sweepExpiredStateUntil(input: {
     }
     for (const [kind, failure] of STATE_SWEEP_ROW_KINDS) {
       if (!rows.get(kind)) continue;
-      if (input.clock() >= input.deadlineMs) return finish(true);
+      if (input.clock() >= deadlineMs) return finish(true);
       try {
         const removed = await input.sweep[kind](AWS_ADMIN_TASK_STATE_SWEEP_ROW_LIMIT);
         units += removed;
@@ -529,6 +733,7 @@ export async function sweepExpiredStateUntil(input: {
         rows.set(kind, false);
       }
     }
+    deadlineMs = input.deadlineMs;
   }
   return finish(false);
 }
@@ -1360,10 +1565,46 @@ export function createAwsAdminTaskStages(input: {
         clock,
       });
     },
+    // Only the profile that serves tenants writes consent statements and holds the rights for it.
+    ...(multiTenant
+      ? {
+          async 'consent-projection'({
+            deadlineMs,
+            clock,
+            firstJobDeadlineMs,
+          }: {
+            deadlineMs: number;
+            clock: () => number;
+            firstJobDeadlineMs?: number;
+          }) {
+            return projectConsentStatementsUntil({
+              env: taskEnv,
+              state,
+              log,
+              deadlineMs,
+              firstJobDeadlineMs,
+              clock,
+            });
+          },
+        }
+      : {}),
     ...(stateSweep
       ? {
-          async 'state-sweep'({ deadlineMs, clock }: { deadlineMs: number; clock: () => number }) {
-            return sweepExpiredStateUntil({ sweep: stateSweep, deadlineMs, clock });
+          async 'state-sweep'({
+            deadlineMs,
+            clock,
+            firstJobDeadlineMs,
+          }: {
+            deadlineMs: number;
+            clock: () => number;
+            firstJobDeadlineMs?: number;
+          }) {
+            return sweepExpiredStateUntil({
+              sweep: stateSweep,
+              deadlineMs,
+              firstRoundDeadlineMs: firstJobDeadlineMs,
+              clock,
+            });
           },
         }
       : {}),
@@ -1405,6 +1646,8 @@ export function createAwsAdminTaskStages(input: {
       }
       if (stage === 'settlement')
         return (await state.get(AWS_ADMIN_TASK_SETTLEMENT_CURSOR_KEY)) ?? '';
+      if (stage === 'consent-projection')
+        return (await state.get(AWS_ADMIN_TASK_CONSENT_PROJECTION_CURSOR_KEY)) ?? '';
       if (stage === 'prune') {
         if (!multiTenant || !taskEnv.DB) {
           const positions: string[] = [];
@@ -1502,8 +1745,13 @@ export function createAwsAdminTaskStateSweepStages(
   }
 ): AwsAdminTaskStages {
   return {
-    'state-sweep': ({ deadlineMs, clock }) =>
-      sweepExpiredStateUntil({ sweep: stateSweep, deadlineMs, clock }),
+    'state-sweep': ({ deadlineMs, clock, firstJobDeadlineMs }) =>
+      sweepExpiredStateUntil({
+        sweep: stateSweep,
+        deadlineMs,
+        firstRoundDeadlineMs: firstJobDeadlineMs,
+        clock,
+      }),
     ...(platform
       ? {
           'platform-maintenance': ({
@@ -1579,13 +1827,21 @@ async function runTick(
     'credential-publication': { units: 0, failed: 0, skipped_for_time: false },
     routing: { units: 0, failed: 0, skipped_for_time: false },
     settlement: { units: 0, failed: 0, skipped_for_time: false },
+    'consent-projection': { units: 0, failed: 0, skipped_for_time: false },
     'state-sweep': { units: 0, failed: 0, skipped_for_time: false },
     'platform-maintenance': { units: 0, failed: 0, skipped_for_time: false },
     unfinished_repeats: 0,
   };
   // The unit the previous tick left unfinished, if it was killed inside one. Matched at most
   // once per tick: a stage called again in the same tick is this tick's own progress.
-  let left = await input.state.get(AWS_ADMIN_TASK_UNIT_KEY).catch(() => null);
+  const [unfinished, waitingValue] = await Promise.all(
+    [AWS_ADMIN_TASK_UNIT_KEY, AWS_ADMIN_TASK_WAITING_KEY].map((key) =>
+      input.state.get(key).catch(() => null)
+    )
+  );
+  let left = unfinished ?? null;
+  /** The stages that had their turn in this tick: one unit at least, or nothing to do, or failed. */
+  const hadTurn = new Set<AwsAdminTaskStage>();
 
   /**
    * Runs one call of a stage; null when it did not start or failed. The bookkeeping (position
@@ -1597,7 +1853,8 @@ async function runTick(
   async function run(
     stage: AwsAdminTaskStage,
     deadlineMs: number,
-    startBeforeMs = deadlineMs
+    startBeforeMs = deadlineMs,
+    firstPlace?: Readonly<{ slice: number; firstJob?: number }>
   ): Promise<AwsAdminTaskStageRun | null> {
     const stageResult = result[stage];
     const call = stages[stage]?.bind(stages);
@@ -1623,7 +1880,14 @@ async function runTick(
         stageResult.skipped_for_time = true;
         return null;
       }
-      const run = await call({ deadlineMs, clock });
+      // In the first place the time counts from here, not from the tick's start.
+      const callAt = clock();
+      const untilMs = firstPlace ? callAt + firstPlace.slice : deadlineMs;
+      const run = await call({
+        deadlineMs: untilMs,
+        clock,
+        ...(firstPlace?.firstJob ? { firstJobDeadlineMs: callAt + firstPlace.firstJob } : {}),
+      });
       stageResult.units += run.units;
       stageResult.failed += run.failed;
       if (run.error !== undefined) {
@@ -1632,9 +1896,11 @@ async function runTick(
         input.log.error('admin_task_stage_failed', { stage, code: run.error });
       }
       // Work left when the time is up: the stage was cut short for time.
-      stageResult.skipped_for_time = run.more && clock() >= deadlineMs;
+      stageResult.skipped_for_time = run.more && clock() >= untilMs;
+      if (!stageResult.skipped_for_time || run.units + run.failed > 0) hadTurn.add(stage);
       return run;
     } catch (error) {
+      hadTurn.add(stage);
       stageResult.error = errorCode(error);
       input.log.error('admin_task_stage_failed', { stage, code: stageResult.error });
       return null;
@@ -1648,70 +1914,76 @@ async function runTick(
   }
 
   const bounds = AWS_ADMIN_TASK_BOUNDS_MS;
-  const hasPlatformMaintenance = typeof stages['platform-maintenance'] === 'function';
-  const platformPriorityDue =
-    hasPlatformMaintenance &&
-    (await input.state.get(AWS_ADMIN_TASK_PLATFORM_MAINTENANCE_PRIORITY_KEY).catch(() => null)) ===
-      '1';
-  let platformRanEarly = false;
-  let earlyPlatformMore = false;
-  if (platformPriorityDue) {
-    const earlyPlatform = await run(
-      'platform-maintenance',
-      at(bounds.platformMaintenanceFirstChance)
-    );
-    platformRanEarly = true;
-    earlyPlatformMore = earlyPlatform?.more ?? false;
-    await input.state.put(AWS_ADMIN_TASK_PLATFORM_MAINTENANCE_PRIORITY_KEY, '').catch(() => {
-      input.log.warn('admin_task_platform_priority_not_cleared', {});
+  const served = TICK_ORDER.filter((stage) => typeof stages[stage] === 'function');
+  // The stage that has waited longest goes first; see AWS_ADMIN_TASK_FIRST_PLACE_MS. What is saved
+  // before it runs holds for a tick that is cut: every stage waits, the one taken here last.
+  const waiting = (waitingValue ?? '')
+    .split(',')
+    .flatMap((name) => served.filter((stage) => stage === name));
+  const first = waiting[0];
+  const turns = [
+    ...new Set([...waiting, ...served].filter((stage) => stage !== first)),
+    ...(first ? [first] : []),
+  ];
+  const saveWaiting = (value: readonly AwsAdminTaskStage[]) =>
+    input.state.put(AWS_ADMIN_TASK_WAITING_KEY, value.join(',')).catch(() => {
+      input.log.warn('admin_task_waiting_stages_not_saved', {});
     });
-  }
+  await saveWaiting(turns);
+  const firstRun = first
+    ? await run(first, Infinity, Infinity, AWS_ADMIN_TASK_FIRST_PLACE_MS[first])
+    : null;
+  /** Whether a stage runs at its usual place: not when its first place left nothing, or failed. */
+  const usual = (stage: AwsAdminTaskStage) => stage !== first || (firstRun?.more ?? false);
+
   // First chance of each stage, in order.
-  const pruned = await run('prune', at(bounds.pruneRows));
-  const recovered = await run('recovery', at(bounds.recoveryItems));
+  const pruned = usual('prune') ? await run('prune', at(bounds.pruneRows)) : null;
+  const recovered = usual('recovery') ? await run('recovery', at(bounds.recoveryItems)) : null;
   // Only in the time recovery left before routing's start (no reserved time of its own).
-  await run(
-    'credential-publication',
-    at(bounds.credentialPublicationRows),
-    at(bounds.credentialPublicationStart)
-  );
-  let routed = await run('routing', at(bounds.routingRows), at(bounds.routingStart));
+  if (usual('credential-publication'))
+    await run(
+      'credential-publication',
+      at(bounds.credentialPublicationRows),
+      at(bounds.credentialPublicationStart)
+    );
+  let routed = usual('routing')
+    ? await run('routing', at(bounds.routingRows), at(bounds.routingStart))
+    : null;
   // Leftover time: routing (while its last call found work), within settlement's reservation.
   while (routed?.more && clock() < at(bounds.routingStart))
     routed = await run('routing', at(bounds.routingRows), at(bounds.routingStart));
   // Settlement's first chance: until no intent is left or its deadline.
-  await run('settlement', at(bounds.settlementItems), at(bounds.settlementStart));
-  // Leftover time: recovery, then prune.
-  if (recovered?.more && clock() < at(bounds.leftoverRecoveryItems))
+  if (usual('settlement'))
+    await run('settlement', at(bounds.settlementItems), at(bounds.settlementStart));
+  // Leftover time: recovery, then prune, each also where it had no time at its usual place.
+  if (
+    (recovered?.more ?? result.recovery.skipped_for_time) &&
+    clock() < at(bounds.leftoverRecoveryItems)
+  )
     await run('recovery', at(bounds.leftoverRecoveryItems));
   // The expired sign-in state, where the tick has the sweep.
-  await run('state-sweep', at(bounds.stateSweepPages), at(bounds.stateSweepStart));
+  if (usual('state-sweep'))
+    await run('state-sweep', at(bounds.stateSweepPages), at(bounds.stateSweepStart));
+  // Changed consent statements, where the tick has them.
+  if (usual('consent-projection'))
+    await run(
+      'consent-projection',
+      Math.min(at(bounds.consentProjectionItems), clock() + bounds.consentProjectionSlice),
+      at(bounds.consentProjectionStart)
+    );
   // Shared platform maintenance (audit drain, S3 Iceberg offload/retention, notice delivery, expired row sweeps).
-  if (hasPlatformMaintenance) {
-    if (!platformRanEarly) {
-      const ranPlatform = await run(
-        'platform-maintenance',
-        at(bounds.platformMaintenanceItems),
-        at(bounds.platformMaintenanceStart)
-      );
-      if (ranPlatform === null && result['platform-maintenance'].skipped_for_time) {
-        await input.state.put(AWS_ADMIN_TASK_PLATFORM_MAINTENANCE_PRIORITY_KEY, '1').catch(() => {
-          input.log.warn('admin_task_platform_priority_not_saved', {});
-        });
-      }
-    } else if (earlyPlatformMore && clock() < at(bounds.platformMaintenanceStart)) {
-      await run(
-        'platform-maintenance',
-        at(bounds.platformMaintenanceItems),
-        at(bounds.platformMaintenanceStart)
-      );
-    }
-  }
-  let prunedMore = pruned?.more ?? false;
+  if (usual('platform-maintenance'))
+    await run(
+      'platform-maintenance',
+      at(bounds.platformMaintenanceItems),
+      at(bounds.platformMaintenanceStart)
+    );
+  let prunedMore = pruned?.more ?? result.prune.skipped_for_time;
   while (prunedMore && clock() < at(bounds.leftoverPrunePage)) {
     const page = await run('prune', at(bounds.leftoverPruneRows), at(bounds.leftoverPrunePage));
     prunedMore = (page?.more ?? false) && (page?.units ?? 0) > 0;
   }
+  await saveWaiting(turns.filter((stage) => !hadTurn.has(stage)));
   input.log.info('admin_task_tick_completed', { ...result });
   return result;
 }
