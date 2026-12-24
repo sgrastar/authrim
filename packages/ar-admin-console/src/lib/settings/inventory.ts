@@ -755,16 +755,6 @@ place(
 	}
 );
 place(
-	'integrations/plugins',
-	'Plugins',
-	{ primary: ['plugin.enabled'] },
-	{
-		'plugin.enabled':
-			'Allows the code of external (custom) plugins to run. It does not switch the built-in email providers, CAPTCHA providers or TOTP: those are chosen under Email and under Sign-in methods.'
-	}
-);
-
-place(
 	'access/mapping-sets',
 	'Default Mapping',
 	{ primary: ['identity_mapping.oidc_default_set_id'] },

@@ -44,9 +44,12 @@ import { arUsers } from './users/ar';
 import { arSamlLocal } from './saml-local/ar';
 import { arSocial } from './social/ar';
 import { arRuntime } from './runtime/ar';
+import { arPlatformInfra } from './platform-infra/ar';
 import { arAllSettings } from './all-settings/ar';
 import { arLifecycle } from './lifecycle/ar';
+import { arPlugins } from './plugins/ar';
 import { arSupport } from './support/ar';
+import { arApprovals } from './approvals/ar';
 
 export const ar = {
 	'highlight.title': 'تمييز التغييرات',
@@ -107,9 +110,12 @@ export const ar = {
 	...arSamlLocal,
 	...arSocial,
 	...arRuntime,
+	...arPlatformInfra,
 	...arAllSettings,
 	...arLifecycle,
+	...arPlugins,
 	...arSupport,
+	...arApprovals,
 	'app.adminLabel': 'وحدة التحكم الإدارية',
 	'app.env.dev': 'التطوير',
 	'app.env.prod': 'الإنتاج',

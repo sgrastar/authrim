@@ -347,7 +347,8 @@ export const TENANT_AREAS: readonly NavArea[] = [
 		children: [
 			{
 				id: 'plugins',
-				label: 'nav.int.plugins'
+				label: 'nav.int.plugins',
+				details: true
 			},
 			{
 				id: 'notifications',
@@ -534,11 +535,13 @@ export const PLATFORM_AREAS: readonly NavArea[] = [
 			},
 			{
 				id: 'backup',
-				label: 'nav.pi.backup'
+				label: 'nav.pi.backup',
+				details: true
 			},
 			{
 				id: 'jobs',
-				label: 'nav.pi.jobs'
+				label: 'nav.pi.jobs',
+				details: true
 			}
 		]
 	},
@@ -547,12 +550,11 @@ export const PLATFORM_AREAS: readonly NavArea[] = [
 		label: 'nav.platArea.approvals',
 		icon: 'check',
 		scope: 'platform',
-		badge: '3',
 		children: [
 			{
 				id: 'queue',
 				label: 'nav.pv.queue',
-				badge: '3'
+				details: true
 			},
 			{
 				id: 'elevations',
