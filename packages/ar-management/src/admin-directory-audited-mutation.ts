@@ -1,5 +1,5 @@
 /**
- * Tenant and client writes of the Admin API with an audit record that cannot silently diverge from
+ * Tenant, client, service flow and screen writes of the Admin API with an audit record that cannot silently diverge from
  * the change, where the deployment asks for it (`ADMIN_DIRECTORY_AUDIT_CO_COMMIT=enabled`, the AWS
  * runtime's `m3_directory` profile).
  *
@@ -21,7 +21,7 @@
  *
  * No table is added, no trigger, no SERIALIZABLE and no SELECT ... FOR UPDATE here. With the switch
  * unset (Cloudflare) none of this runs: the handlers write their audit after the change, as before.
- * The switch governs tenant and client writes only. End-user lifecycle changes (`user.*`) always
+ * The switch governs these writes only. End-user lifecycle changes (`user.*`) always
  * co-commit their audit, on both runtimes, through their own protocol and prefixes (ar-lib-core
  * `account-lifecycle/audit.ts`), settled against each account's own Core.
  *
@@ -67,6 +67,20 @@ export const ADMIN_DIRECTORY_ACTIONS = {
   // The created client's ID is the intent's UUID (see runAdminDirectoryAuditedWrite's intentUuid).
   'client.created': { code: 'client-created', resourceType: 'client' },
   'client.deleted': { code: 'client-deleted', resourceType: 'client' },
+  // Service flows, their assignments and screens: what a sign-in runs through.
+  flow_create: { code: 'flow-create', resourceType: 'flow' },
+  flow_update: { code: 'flow-update', resourceType: 'flow' },
+  flow_delete: { code: 'flow-delete', resourceType: 'flow' },
+  flow_publish: { code: 'flow-publish', resourceType: 'flow' },
+  flow_import: { code: 'flow-import', resourceType: 'flow' },
+  flow_copy: { code: 'flow-copy', resourceType: 'flow' },
+  flow_protection_change: { code: 'flow-protection-change', resourceType: 'flow' },
+  rp_service_flow_save: { code: 'rp-service-flow-save', resourceType: 'oauth_client' },
+  flow_assignment_upsert: { code: 'flow-assignment-upsert', resourceType: 'flow' },
+  flow_assignment_delete: { code: 'flow-assignment-delete', resourceType: 'flow_assignment' },
+  'screen.created': { code: 'screen-created', resourceType: 'screen' },
+  'screen.updated': { code: 'screen-updated', resourceType: 'screen' },
+  'screen.deleted': { code: 'screen-deleted', resourceType: 'screen' },
 } as const;
 export type AdminDirectoryAction = keyof typeof ADMIN_DIRECTORY_ACTIONS;
 
@@ -274,7 +288,12 @@ async function digest(body: string): Promise<string> {
 const MARKER_COLUMNS = `(id, tenant_id, scope, actor_id, method, path, resource_id, idempotency_key,
   body_hash, status, response_status, response_body, created_at, updated_at, expires_at)`;
 
-/** A marker for the change's own Core batch, selected from the row the change writes. */
+/**
+ * A marker for the change's own Core batch, selected from the row the change writes. Called with
+ * no source the marker is written unconditionally: the batch alone ties it to the change, so every
+ * statement that decides whether the change applies must then carry `expectedRowsAffected` (a
+ * change that does not apply rolls the batch back, the marker with it).
+ */
 export interface AdminDirectoryMarkerSource {
   /** The table the change writes (a code constant, never input). */
   table: 'tenants' | 'oauth_clients';
@@ -283,7 +302,7 @@ export interface AdminDirectoryMarkerSource {
   params: readonly unknown[];
 }
 
-export type AdminDirectoryMarker = (source: AdminDirectoryMarkerSource) => {
+export type AdminDirectoryMarker = (source?: AdminDirectoryMarkerSource) => {
   id: string;
   statement: PreparedStatement;
 };
@@ -299,7 +318,7 @@ function markerFactory(input: {
 }): AdminDirectoryMarker {
   const id = adminDirectoryMarkerId(input.uuid);
   return (source) => {
-    if (source.table !== 'tenants' && source.table !== 'oauth_clients')
+    if (source !== undefined && source.table !== 'tenants' && source.table !== 'oauth_clients')
       throw new Error(ADMIN_DIRECTORY_MARKER_INVALID);
     return {
       id,
@@ -307,8 +326,9 @@ function markerFactory(input: {
         sql: `INSERT INTO idempotency_records ${MARKER_COLUMNS}
           SELECT CAST(? AS TEXT), CAST(? AS TEXT), 'custom', CAST(? AS TEXT), CAST(? AS TEXT),
             CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT), 'completed', 200,
-            CAST(? AS TEXT), CAST(? AS BIGINT), CAST(? AS BIGINT), CAST(? AS BIGINT)
-          FROM ${source.table} WHERE ${source.where}`,
+            CAST(? AS TEXT), CAST(? AS BIGINT), CAST(? AS BIGINT), CAST(? AS BIGINT)${
+              source === undefined ? '' : `\n          FROM ${source.table} WHERE ${source.where}`
+            }`,
         params: [
           id,
           input.tenantId,
@@ -322,7 +342,7 @@ function markerFactory(input: {
           input.nowSeconds,
           input.nowSeconds,
           UNSETTLED_EXPIRES_AT,
-          ...source.params,
+          ...(source?.params ?? []),
         ],
       },
     };

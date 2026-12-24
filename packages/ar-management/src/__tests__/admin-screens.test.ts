@@ -5,6 +5,7 @@ const mocks = vi.hoisted(() => {
     query: vi.fn(),
     queryOne: vi.fn(),
     execute: vi.fn(),
+    batch: vi.fn(),
   };
   /** The tenant's `login-ui` settings as KV holds them (account pages), or null. */
   const settings = { loginUi: null as string | null };
@@ -149,6 +150,27 @@ beforeEach(() => {
   mocks.db.query.mockReset();
   mocks.db.queryOne.mockReset();
   mocks.db.execute.mockReset();
+  mocks.db.batch.mockReset();
+  mocks.db.batch.mockImplementation(
+    async (
+      statements: Array<{ sql: string; params?: unknown[]; expectedRowsAffected?: number }>
+    ) => {
+      const results: unknown[] = [];
+      for (const statement of statements) {
+        const result = (await mocks.db.execute(statement.sql, statement.params)) as
+          | { rowsAffected: number }
+          | undefined;
+        if (
+          statement.expectedRowsAffected !== undefined &&
+          result?.rowsAffected !== statement.expectedRowsAffected
+        ) {
+          throw new Error('database_batch_rows_affected_mismatch');
+        }
+        results.push(result);
+      }
+      return results;
+    }
+  );
 
   mocks.db.queryOne.mockImplementation(async (sql: string, params: unknown[] = []) => {
     if (sql.includes('FROM screens') && sql.includes('screen_key = ?')) {
@@ -370,6 +392,32 @@ describe('admin screens', () => {
     );
     expect(response.status).toBe(500);
     expect(await readJson(response)).toMatchObject({ error: 'server_error' });
+  });
+
+  it('answers "key taken" only when a unique violation left a screen under that key', async () => {
+    const screen = {
+      screen_key: 'staff_details',
+      display_name: 'Staff details',
+      screen_kind: 'custom',
+      fields: [{ field: 'staff_note', label: 'Staff note', type: 'text' }],
+    };
+    // A unique violation on a row of the batch that is not the screen's: no screen has the key.
+    mocks.db.batch.mockRejectedValueOnce(
+      new Error('UNIQUE constraint failed: idempotency_records.id')
+    );
+    const other = await adminScreenCreateHandler(createMutationContext(screen));
+    expect(other.status).toBe(500);
+
+    // Another request stored the key between this one's check and its insert.
+    const stored = mocks.db.queryOne.getMockImplementation();
+    let reads = 0;
+    mocks.db.queryOne.mockImplementation(async (sql: string, params: unknown[] = []) => {
+      if (sql.includes('screen_key = ?')) return (reads += 1) === 1 ? null : { id: 'other' };
+      return (await stored?.(sql, params)) as unknown;
+    });
+    mocks.db.batch.mockRejectedValueOnce(new Error('UNIQUE constraint failed: screens.screen_key'));
+    const taken = await adminScreenCreateHandler(createMutationContext(screen));
+    expect(taken.status).toBe(409);
   });
 
   it('rejects unsupported blocks in Account screens', async () => {

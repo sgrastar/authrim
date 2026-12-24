@@ -1,8 +1,8 @@
 // The directory audit's switch, identifiers and settling, over an in-memory stand-in for the Core
 // marker table. The whole write (intent, marker with the change, outcome, reconciliation) runs end
 // to end in ar-runtime-aws admin-fresh-http.directory.integration.test.ts.
-import { describe, expect, it } from 'vitest';
-import type { DatabaseAdapter } from '@authrim/ar-lib-core';
+import { describe, expect, it, vi } from 'vitest';
+import type { DatabaseAdapter, PreparedStatement } from '@authrim/ar-lib-core';
 import {
   ADMIN_DIRECTORY_CO_COMMIT_INVALID,
   ADMIN_DIRECTORY_MARKER_INVALID,
@@ -11,8 +11,23 @@ import {
   adminDirectoryIntentRecordId,
   adminDirectoryMarkerId,
   adminDirectoryOutcomeRecordId,
+  runAdminDirectoryAuditedWrite,
   settleAdminDirectoryIntent,
 } from '../admin-directory-audited-mutation';
+
+// The Admin database, for the one case that runs a whole write: nothing pending, every record kept.
+vi.mock('@authrim/ar-lib-core', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@authrim/ar-lib-core')>()),
+  requireDedicatedAdminDatabaseAdapter: () => ({ query: async () => [], batch: async () => [] }),
+  AdminAuditLogRepository: class {
+    async prepareAuditLog() {
+      return { statements: [], confirm: async () => undefined };
+    }
+  },
+}));
+vi.mock('../admin-shared', () => ({
+  buildAdminAuditRow: async () => ({ admin_user_id: 'admin-1' }),
+}));
 
 const UUID = '0f8a2c6e-1b2d-4e5f-8a9b-0c1d2e3f4a5b';
 
@@ -170,5 +185,59 @@ describe('settling an intent from the Core marker', () => {
     await expect(
       settleAdminDirectoryIntent(adapter, { tenantId: 'default', uuid: UUID })
     ).rejects.toThrow(ADMIN_DIRECTORY_MARKER_INVALID);
+  });
+});
+
+describe('the service flow and screen actions', () => {
+  it.each([
+    ['flow_assignment_upsert', 'flow-assignment-upsert'],
+    ['screen.updated', 'screen-updated'],
+    ['rp_service_flow_save', 'rp-service-flow-save'],
+  ] as const)('derives and settles the IDs of %s', async (action, code) => {
+    const intent = adminDirectoryIntentRecordId(action, UUID);
+    expect(intent).toBe(`admin-directory-intent-${code}-${UUID}`);
+    expect(adminDirectoryOutcomeRecordId(intent)).toBe(`admin-directory-outcome-${code}-${UUID}`);
+
+    const { rows, adapter } = markerTable();
+    const body = JSON.stringify({
+      version: 1,
+      intentId: intent,
+      tenantId: 'default',
+      action,
+      resourceType: 'flow',
+      resourceId: 'resource-1',
+    });
+    rows.set(adminDirectoryMarkerId(UUID), {
+      id: adminDirectoryMarkerId(UUID),
+      tenant_id: 'default',
+      method: ADMIN_DIRECTORY_MARKER_METHOD,
+      status: 'completed',
+      idempotency_key: `admin-directory-write:${UUID}`,
+      body_hash: await sha256(body),
+      response_body: body,
+    });
+    await expect(
+      settleAdminDirectoryIntent(adapter, { tenantId: 'default', uuid: UUID })
+    ).resolves.toMatchObject({ applied: true, marker: { action, intentId: intent } });
+  });
+
+  it('writes a marker with no source unconditionally', async () => {
+    let statement: PreparedStatement | undefined;
+    const c = {
+      env: {},
+      get: (name: string) => (name === 'tenantId' ? 'default' : { userId: 'admin-1' }),
+    };
+    await runAdminDirectoryAuditedWrite(c as never, {
+      action: 'screen.updated',
+      resourceId: 'screen-1',
+      core: { execute: async () => ({ rowsAffected: 1 }) } as unknown as DatabaseAdapter,
+      change: async (marker) => {
+        statement = marker().statement;
+        return { value: true, applied: true };
+      },
+    });
+    expect(statement?.sql).toContain('INSERT INTO idempotency_records');
+    expect(statement?.sql).not.toMatch(/\bFROM\b|\bWHERE\b/u);
+    expect(statement?.params).toHaveLength(12);
   });
 });

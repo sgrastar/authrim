@@ -121,6 +121,7 @@ function createContext(options: {
   });
 
   return {
+    env: {},
     req: {
       json: vi.fn(async () => options.body ?? {}),
       param: vi.fn((name: string) => options.params?.[name]),
@@ -390,10 +391,21 @@ function installDbMock() {
     return fn(mocks.db);
   });
   mocks.db.batch.mockImplementation(
-    async (statements: Array<{ sql: string; params?: unknown[] }>) => {
+    async (
+      statements: Array<{ sql: string; params?: unknown[]; expectedRowsAffected?: number }>
+    ) => {
       const results: unknown[] = [];
       for (const statement of statements) {
-        results.push(await mocks.db.execute(statement.sql, statement.params));
+        const result = (await mocks.db.execute(statement.sql, statement.params)) as
+          | { rowsAffected: number }
+          | undefined;
+        if (
+          statement.expectedRowsAffected !== undefined &&
+          result?.rowsAffected !== statement.expectedRowsAffected
+        ) {
+          throw new Error('database_batch_rows_affected_mismatch');
+        }
+        results.push(result);
       }
       return results;
     }

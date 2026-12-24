@@ -6,7 +6,7 @@
  * operations that match the Flow runtime contract model.
  */
 
-import { ADMIN_PERMISSIONS } from '@authrim/ar-lib-core';
+import { ADMIN_PERMISSIONS, AuditLogDeliveryError } from '@authrim/ar-lib-core';
 import {
   requirePlatformTenantManagementAuthority,
   hasPlatformTenantManagementAuthority,
@@ -54,7 +54,7 @@ import {
   screenShowsConsentWidget,
   type ScreenField,
 } from '@authrim/ar-lib-core';
-import { recordAdminOperationAudit } from './admin-operation-audit';
+import { runAuditedCoreBatch } from './admin-audited-core-batch';
 
 type AdminContext = Context<{ Bindings: Env; Variables: { adminAuth?: AdminAuthContext } }>;
 type BaseContext = Context<{ Bindings: Env }>;
@@ -1118,43 +1118,44 @@ export async function adminFlowCreateHandler(c: AdminContext) {
     const runtime = normalizeRuntime(flowId, kind, editor, body.runtime);
     const adminUserId = getAdminUserId(c);
 
-    await db.execute(
-      `INSERT INTO flows (
+    await runAuditedCoreBatch(asBaseContext(c), {
+      action: 'flow_create',
+      resourceId: flowId,
+      core: db,
+      statements: [
+        {
+          sql: `INSERT INTO flows (
         id, tenant_id, client_id, profile_id, name, description, graph_definition,
         compiled_plan, version, is_active, is_builtin, created_by, created_at, updated_by,
         updated_at, slug, display_name, kind, status, draft_editor_json, draft_runtime_base_json,
         template_id
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        flowId,
-        tenantId,
-        null,
-        'human-basic',
-        displayName,
-        body.description ?? null,
-        JSON.stringify(editor),
-        JSON.stringify(runtime),
-        '1.0.0',
-        body.status === 'disabled' ? 0 : 1,
-        0,
-        adminUserId,
-        now,
-        adminUserId,
-        now,
-        slug,
-        displayName,
-        kind,
-        body.status ?? 'draft',
-        JSON.stringify(editor),
-        JSON.stringify(runtime),
-        body.template_id ?? null,
-      ]
-    );
-
-    await recordAdminOperationAudit(asBaseContext(c), {
-      action: 'flow_create',
-      resourceType: 'flow',
-      resourceId: flowId,
+          params: [
+            flowId,
+            tenantId,
+            null,
+            'human-basic',
+            displayName,
+            body.description ?? null,
+            JSON.stringify(editor),
+            JSON.stringify(runtime),
+            '1.0.0',
+            body.status === 'disabled' ? 0 : 1,
+            0,
+            adminUserId,
+            now,
+            adminUserId,
+            now,
+            slug,
+            displayName,
+            kind,
+            body.status ?? 'draft',
+            JSON.stringify(editor),
+            JSON.stringify(runtime),
+            body.template_id ?? null,
+          ],
+        },
+      ],
       metadata: {
         slug,
         kind,
@@ -1303,11 +1304,22 @@ export async function adminFlowUpdateHandler(c: AdminContext) {
     const adminUserId = getAdminUserId(c);
     updates.push('updated_by = ?', 'updated_at = ?');
     params.push(adminUserId, now, tenantId, flowId);
-    const changed = await db.execute(
-      `UPDATE flows SET ${updates.join(', ')} WHERE tenant_id = ? AND id = ? AND is_builtin = 0`,
-      params
-    );
-    if (changed.rowsAffected !== 1)
+    const { applied } = await runAuditedCoreBatch(asBaseContext(c), {
+      action: 'flow_update',
+      resourceId: flowId,
+      core: db,
+      statements: [
+        {
+          sql: `UPDATE flows SET ${updates.join(', ')} WHERE tenant_id = ? AND id = ? AND is_builtin = 0`,
+          params,
+          expectedRowsAffected: 1,
+        },
+      ],
+      metadata: {
+        fields: Object.keys(body),
+      },
+    });
+    if (!applied)
       return c.json(
         {
           error: 'conflict',
@@ -1315,15 +1327,6 @@ export async function adminFlowUpdateHandler(c: AdminContext) {
         },
         409
       );
-
-    await recordAdminOperationAudit(asBaseContext(c), {
-      action: 'flow_update',
-      resourceType: 'flow',
-      resourceId: flowId,
-      metadata: {
-        fields: Object.keys(body),
-      },
-    });
 
     const updated = await getFlowRow(db, tenantId, flowId);
     return c.json({ flow: updated ? rowToFlow(updated) : null });
@@ -1365,11 +1368,22 @@ export async function adminFlowDeleteHandler(c: AdminContext) {
     }
 
     const now = nowSeconds();
-    const changed = await db.execute(
-      'UPDATE flows SET deleted_at = ?, status = ?, is_active = 0, updated_at = ? WHERE tenant_id = ? AND id = ? AND is_builtin = 0 AND NOT EXISTS (SELECT 1 FROM flow_assignments a WHERE a.tenant_id=flows.tenant_id AND a.flow_id=flows.id)',
-      [now, 'disabled', now, tenantId, flowId]
-    );
-    if (changed.rowsAffected !== 1)
+    const { applied } = await runAuditedCoreBatch(asBaseContext(c), {
+      action: 'flow_delete',
+      resourceId: flowId,
+      core: db,
+      statements: [
+        {
+          sql: 'UPDATE flows SET deleted_at = ?, status = ?, is_active = 0, updated_at = ? WHERE tenant_id = ? AND id = ? AND is_builtin = 0 AND NOT EXISTS (SELECT 1 FROM flow_assignments a WHERE a.tenant_id=flows.tenant_id AND a.flow_id=flows.id)',
+          params: [now, 'disabled', now, tenantId, flowId],
+          expectedRowsAffected: 1,
+        },
+      ],
+      metadata: {
+        slug: existing.slug,
+      },
+    });
+    if (!applied)
       return c.json(
         {
           error: 'conflict',
@@ -1377,14 +1391,6 @@ export async function adminFlowDeleteHandler(c: AdminContext) {
         },
         409
       );
-    await recordAdminOperationAudit(asBaseContext(c), {
-      action: 'flow_delete',
-      resourceType: 'flow',
-      resourceId: flowId,
-      metadata: {
-        slug: existing.slug,
-      },
-    });
     return c.json({ success: true });
   } catch (error) {
     getLogger(asBaseContext(c))
@@ -1490,36 +1496,47 @@ async function adminFlowPublishUnguarded(c: AdminContext) {
     const now = nowSeconds();
     const adminUserId = getAdminUserId(c);
 
-    const results = await db.batch([
-      {
-        sql: `INSERT INTO flow_versions (
+    const { applied } = await runAuditedCoreBatch(asBaseContext(c), {
+      action: 'flow_publish',
+      resourceId: flowId,
+      core: db,
+      statements: [
+        {
+          sql: `INSERT INTO flow_versions (
           id, tenant_id, flow_id, version_number, schema_version, runtime_snapshot_json,
           editor_snapshot_json, validation_result_json, published_by, published_at, created_at
         ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? FROM flows
           WHERE tenant_id = ? AND id = ? AND is_builtin = 0 AND deleted_at IS NULL`,
-        params: [
-          versionId,
-          tenantId,
-          flowId,
-          nextVersion,
-          FLOW_RUNTIME_CONTRACT_SCHEMA_VERSION,
-          JSON.stringify(runtime),
-          JSON.stringify(editor),
-          JSON.stringify(validation),
-          adminUserId,
-          now,
-          now,
-          tenantId,
-          flowId,
-        ],
-      },
-      {
-        sql: `UPDATE flows SET status = ?, is_active = 1, published_version_id = ?, updated_by = ?, updated_at = ?
+          params: [
+            versionId,
+            tenantId,
+            flowId,
+            nextVersion,
+            FLOW_RUNTIME_CONTRACT_SCHEMA_VERSION,
+            JSON.stringify(runtime),
+            JSON.stringify(editor),
+            JSON.stringify(validation),
+            adminUserId,
+            now,
+            now,
+            tenantId,
+            flowId,
+          ],
+          expectedRowsAffected: 1,
+        },
+        {
+          sql: `UPDATE flows SET status = ?, is_active = 1, published_version_id = ?, updated_by = ?, updated_at = ?
           WHERE tenant_id = ? AND id = ? AND is_builtin = 0 AND deleted_at IS NULL`,
-        params: ['published', versionId, adminUserId, now, tenantId, flowId],
+          params: ['published', versionId, adminUserId, now, tenantId, flowId],
+          expectedRowsAffected: 1,
+        },
+      ],
+      metadata: {
+        flow_version_id: versionId,
+        version_number: nextVersion,
       },
-    ]);
-    if (results[0].rowsAffected !== 1 || results[1].rowsAffected !== 1)
+    });
+    if (!applied)
       return c.json(
         {
           error: 'conflict',
@@ -1527,16 +1544,6 @@ async function adminFlowPublishUnguarded(c: AdminContext) {
         },
         409
       );
-
-    await recordAdminOperationAudit(asBaseContext(c), {
-      action: 'flow_publish',
-      resourceType: 'flow',
-      resourceId: flowId,
-      metadata: {
-        flow_version_id: versionId,
-        version_number: nextVersion,
-      },
-    });
 
     return c.json({
       version: {
@@ -1655,43 +1662,44 @@ export async function adminFlowImportHandler(c: AdminContext) {
     const runtime = normalizeRuntime(flowId, kind, editor, payload.runtime);
     const adminUserId = getAdminUserId(c);
 
-    await db.execute(
-      `INSERT INTO flows (
+    await runAuditedCoreBatch(asBaseContext(c), {
+      action: 'flow_import',
+      resourceId: flowId,
+      core: db,
+      statements: [
+        {
+          sql: `INSERT INTO flows (
         id, tenant_id, client_id, profile_id, name, description, graph_definition,
         compiled_plan, version, is_active, is_builtin, created_by, created_at, updated_by,
         updated_at, slug, display_name, kind, status, draft_editor_json, draft_runtime_base_json,
         template_id
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        flowId,
-        tenantId,
-        null,
-        'human-basic',
-        displayName,
-        null,
-        JSON.stringify(editor),
-        JSON.stringify(runtime),
-        '1.0.0',
-        1,
-        0,
-        adminUserId,
-        now,
-        adminUserId,
-        now,
-        slug,
-        displayName,
-        kind,
-        'draft',
-        JSON.stringify(editor),
-        JSON.stringify(runtime),
-        typeof payload.preview?.template_id === 'string' ? payload.preview.template_id : null,
-      ]
-    );
-
-    await recordAdminOperationAudit(asBaseContext(c), {
-      action: 'flow_import',
-      resourceType: 'flow',
-      resourceId: flowId,
+          params: [
+            flowId,
+            tenantId,
+            null,
+            'human-basic',
+            displayName,
+            null,
+            JSON.stringify(editor),
+            JSON.stringify(runtime),
+            '1.0.0',
+            1,
+            0,
+            adminUserId,
+            now,
+            adminUserId,
+            now,
+            slug,
+            displayName,
+            kind,
+            'draft',
+            JSON.stringify(editor),
+            JSON.stringify(runtime),
+            typeof payload.preview?.template_id === 'string' ? payload.preview.template_id : null,
+          ],
+        },
+      ],
       metadata: {
         slug,
         kind,
@@ -1954,8 +1962,16 @@ export async function adminRpServiceFlowPutHandler(c: AdminContext) {
           },
         ];
         try {
-          await db.batch(statements);
+          await runAuditedCoreBatch(asBaseContext(c), {
+            action: 'rp_service_flow_save',
+            resourceId: clientId,
+            core: db,
+            statements,
+            metadata: { flow_id: flowId, flow_version_id: versionId },
+          });
         } catch (error) {
+          // The save committed and only its record failed: not a stale save.
+          if (error instanceof AuditLogDeliveryError) throw error;
           const read = await readRpServiceFlow(db, tenantId, clientId, kind);
           if (read?.is_builtin === 1)
             return c.json(
@@ -1975,12 +1991,6 @@ export async function adminRpServiceFlowPutHandler(c: AdminContext) {
             );
           throw error;
         }
-        await recordAdminOperationAudit(asBaseContext(c), {
-          action: 'rp_service_flow_save',
-          resourceType: 'oauth_client',
-          resourceId: clientId,
-          metadata: { flow_id: flowId, flow_version_id: versionId },
-        });
         return c.json({
           service_flow: {
             kind,
@@ -2092,41 +2102,40 @@ async function adminFlowAssignmentUpsertUnguarded(c: AdminContext) {
     const enabled = body.enabled !== false ? 1 : 0;
 
     // Replacing an override is one atomic write: a failed insert must retain the old assignment.
-    await db.batch([
-      {
-        sql:
-          body.target_type === 'tenant'
-            ? `DELETE FROM flow_assignments
+    await runAuditedCoreBatch(asBaseContext(c), {
+      action: 'flow_assignment_upsert',
+      resourceId: body.flow_id,
+      core: db,
+      statements: [
+        {
+          sql:
+            body.target_type === 'tenant'
+              ? `DELETE FROM flow_assignments
              WHERE tenant_id = ? AND target_type = ? AND target_id IS NULL AND flow_kind = ?`
-            : `DELETE FROM flow_assignments
+              : `DELETE FROM flow_assignments
              WHERE tenant_id = ? AND target_type = ? AND target_id = ? AND flow_kind = ?`,
-        params:
-          body.target_type === 'tenant'
-            ? [tenantId, body.target_type, body.flow_kind]
-            : [tenantId, body.target_type, targetId, body.flow_kind],
-      },
-      {
-        sql: `INSERT INTO flow_assignments (
+          params:
+            body.target_type === 'tenant'
+              ? [tenantId, body.target_type, body.flow_kind]
+              : [tenantId, body.target_type, targetId, body.flow_kind],
+        },
+        {
+          sql: `INSERT INTO flow_assignments (
           id, tenant_id, target_type, target_id, flow_kind, flow_id, enabled, created_at, updated_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        params: [
-          generateId(),
-          tenantId,
-          body.target_type,
-          targetId,
-          body.flow_kind,
-          body.flow_id,
-          enabled,
-          now,
-          now,
-        ],
-      },
-    ]);
-
-    await recordAdminOperationAudit(asBaseContext(c), {
-      action: 'flow_assignment_upsert',
-      resourceType: 'flow',
-      resourceId: body.flow_id,
+          params: [
+            generateId(),
+            tenantId,
+            body.target_type,
+            targetId,
+            body.flow_kind,
+            body.flow_id,
+            enabled,
+            now,
+            now,
+          ],
+        },
+      ],
       metadata: {
         target_type: body.target_type,
         target_id: targetId,
@@ -2174,21 +2183,24 @@ export async function adminFlowAssignmentDeleteHandler(c: AdminContext) {
       return invalidRequest(c, 'target_id is required for Client/SP Flow assignments');
     }
 
-    await db.execute(
-      body.target_type === 'tenant'
-        ? `DELETE FROM flow_assignments
-           WHERE tenant_id = ? AND target_type = ? AND target_id IS NULL AND flow_kind = ?`
-        : `DELETE FROM flow_assignments
-           WHERE tenant_id = ? AND target_type = ? AND target_id = ? AND flow_kind = ?`,
-      body.target_type === 'tenant'
-        ? [tenantId, body.target_type, body.flow_kind]
-        : [tenantId, body.target_type, targetId, body.flow_kind]
-    );
-
-    await recordAdminOperationAudit(asBaseContext(c), {
+    await runAuditedCoreBatch(asBaseContext(c), {
       action: 'flow_assignment_delete',
-      resourceType: 'flow_assignment',
       resourceId: `${body.target_type}:${targetId ?? 'tenant'}:${body.flow_kind}`,
+      core: db,
+      statements: [
+        {
+          sql:
+            body.target_type === 'tenant'
+              ? `DELETE FROM flow_assignments
+           WHERE tenant_id = ? AND target_type = ? AND target_id IS NULL AND flow_kind = ?`
+              : `DELETE FROM flow_assignments
+           WHERE tenant_id = ? AND target_type = ? AND target_id = ? AND flow_kind = ?`,
+          params:
+            body.target_type === 'tenant'
+              ? [tenantId, body.target_type, body.flow_kind]
+              : [tenantId, body.target_type, targetId, body.flow_kind],
+        },
+      ],
       metadata: {
         target_type: body.target_type,
         target_id: targetId,
@@ -2254,43 +2266,44 @@ export async function adminFlowCopyHandler(c: AdminContext) {
     const runtime = normalizeRuntime(newFlowId, kind, editor, source.runtime);
     const validation = splitIssues(validateDraft(editor, false));
 
-    await db.execute(
-      `INSERT INTO flows (
+    await runAuditedCoreBatch(asBaseContext(c), {
+      action: 'flow_copy',
+      resourceId: newFlowId,
+      core: db,
+      statements: [
+        {
+          sql: `INSERT INTO flows (
         id, tenant_id, client_id, profile_id, name, description, graph_definition,
         compiled_plan, version, is_active, is_builtin, created_by, created_at, updated_by,
         updated_at, slug, display_name, kind, status, draft_editor_json, draft_runtime_base_json,
         template_id
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        newFlowId,
-        tenantId,
-        null,
-        'human-basic',
-        displayName,
-        source.description,
-        JSON.stringify(editor),
-        JSON.stringify(runtime),
-        '1.0.0',
-        1,
-        0,
-        adminUserId,
-        now,
-        adminUserId,
-        now,
-        slug,
-        displayName,
-        kind,
-        'draft',
-        JSON.stringify(editor),
-        JSON.stringify(runtime),
-        source.template_id,
-      ]
-    );
-
-    await recordAdminOperationAudit(asBaseContext(c), {
-      action: 'flow_copy',
-      resourceType: 'flow',
-      resourceId: newFlowId,
+          params: [
+            newFlowId,
+            tenantId,
+            null,
+            'human-basic',
+            displayName,
+            source.description,
+            JSON.stringify(editor),
+            JSON.stringify(runtime),
+            '1.0.0',
+            1,
+            0,
+            adminUserId,
+            now,
+            adminUserId,
+            now,
+            slug,
+            displayName,
+            kind,
+            'draft',
+            JSON.stringify(editor),
+            JSON.stringify(runtime),
+            source.template_id,
+          ],
+        },
+      ],
       metadata: {
         source_flow_id: flowId,
         slug,
@@ -2494,11 +2507,20 @@ export async function adminFlowProtectionHandler(c: AdminContext) {
   const db = getCoreAdapter(asBaseContext(c), tenantId);
   const id = getPathId(c);
   if (!id || !(await getFlowRow(db, tenantId, id))) return c.json({ error: 'not_found' }, 404);
-  const changed = await db.execute(
-    'UPDATE flows SET is_builtin = ?, updated_by = ?, updated_at = ? WHERE tenant_id = ? AND id = ? AND deleted_at IS NULL',
-    [body.read_only ? 1 : 0, getAdminUserId(c), nowSeconds(), tenantId, id]
-  );
-  if (changed.rowsAffected !== 1)
+  const { applied } = await runAuditedCoreBatch(asBaseContext(c), {
+    action: 'flow_protection_change',
+    resourceId: id,
+    core: db,
+    statements: [
+      {
+        sql: 'UPDATE flows SET is_builtin = ?, updated_by = ?, updated_at = ? WHERE tenant_id = ? AND id = ? AND deleted_at IS NULL',
+        params: [body.read_only ? 1 : 0, getAdminUserId(c), nowSeconds(), tenantId, id],
+        expectedRowsAffected: 1,
+      },
+    ],
+    metadata: { read_only: body.read_only },
+  });
+  if (!applied)
     return c.json(
       {
         error: 'conflict',
@@ -2506,11 +2528,5 @@ export async function adminFlowProtectionHandler(c: AdminContext) {
       },
       409
     );
-  await recordAdminOperationAudit(asBaseContext(c), {
-    action: 'flow_protection_change',
-    resourceType: 'flow',
-    resourceId: id,
-    metadata: { read_only: body.read_only },
-  });
   return c.json({ read_only: body.read_only });
 }
