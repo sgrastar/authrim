@@ -602,15 +602,30 @@ describe('aws init', () => {
     });
   });
 
-  it('refuses the login screen on the console host without the issuer, before anything is written', async () => {
+  it('takes the login screen on the console host with the issuer elsewhere', async () => {
     const h = harness(root);
     expect(
       await h.execute({ issuerHost: 'auth.example.com', loginHost: 'console.example.com' })
-    ).toBe(2);
-    expect(h.text()).toContain(
-      'The login screen can share the console host only when the issuer is on that host too'
+    ).toBe(0);
+    const derive = h.calls.findLast(
+      (call) => call.sub === 'derive' && call.args.includes('--console-host')
     );
-    expect(h.subs().filter((sub) => MUTATING.includes(sub))).toEqual([]);
+    expect(derive?.args.slice(-4)).toEqual([
+      '--issuer-host',
+      'auth.example.com',
+      '--login-host',
+      'console.example.com',
+    ]);
+    expect(JSON.parse(h.answersContent())).toMatchObject({
+      consoleOrigin: 'https://console.example.com',
+      issuerOrigin: 'https://auth.example.com',
+      loginUiOrigin: 'https://console.example.com',
+    });
+    expect(h.text()).toContain('Issuer: https://auth.example.com');
+    expect(h.text()).toContain('Login screen: https://console.example.com');
+  });
+
+  it('refuses a malformed host, before anything is written', async () => {
     const malformed = harness(root);
     expect(await malformed.execute({ issuerHost: 'https://auth.example.com' })).toBe(2);
     expect(malformed.text()).toContain('Enter a host name such as console.example.com.');

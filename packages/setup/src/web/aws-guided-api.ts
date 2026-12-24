@@ -19,8 +19,6 @@ import {
   GUIDED_HOST,
   GUIDED_PROFILE,
   GUIDED_REGION,
-  guidedHostLayoutError,
-  resolveGuidedHosts,
   type AwsGuidedDatabase,
   type AwsGuidedWrites,
 } from '../core/aws-guided-steps.js';
@@ -170,8 +168,7 @@ function writes(input: Record<string, unknown>): { writes?: AwsGuidedWrites } {
 }
 
 /**
- * The issuer and login screen hosts beside the console host (each absent: its default). A layout
- * the engine refuses (the login screen on the console host without the issuer) is refused here.
+ * The issuer and login screen hosts beside the console host (each absent: its default).
  */
 function hosts(
   input: Record<string, unknown>,
@@ -185,10 +182,7 @@ function hosts(
   if (consoleHost === undefined) {
     if (value.issuerHost !== undefined || value.loginHost !== undefined)
       fail('aws_web_input_invalid', 'host');
-    return value;
   }
-  if (guidedHostLayoutError(resolveGuidedHosts({ host: consoleHost, ...value })))
-    fail('aws_web_input_invalid', 'loginHost');
   return value;
 }
 

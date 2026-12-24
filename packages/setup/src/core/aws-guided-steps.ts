@@ -173,10 +173,7 @@ export const GUIDED_BLOCKED_GROUPS: Record<string, readonly string[]> = {
     'aws_db_bootstrap_users_requires_new_environment',
   ],
   writesDowngrade: ['aws_setup_guided_writes_downgrade_unsupported'],
-  hostLayout: [
-    'aws_setup_guided_hosts_ui_without_issuer',
-    'aws_setup_guided_multi_tenant_unsupported',
-  ],
+  hostLayout: ['aws_setup_guided_multi_tenant_unsupported'],
   predatesOidc: ['aws_setup_guided_environment_predates_oidc'],
 };
 
@@ -506,6 +503,10 @@ export const resolveFinalizeWrites = (
 
 // ---- engine arguments and answers ---------------------------------------------------------------
 
+/**
+ * The login host is left out only when it is the engine's default: the issuer host, itself the
+ * console host when not given.
+ */
 export const deriveArguments = (
   profile: string,
   region?: string,
@@ -519,7 +520,9 @@ export const deriveArguments = (
   ...(consoleHost && hosts.issuerHost && hosts.issuerHost !== consoleHost
     ? ['--issuer-host', hosts.issuerHost]
     : []),
-  ...(consoleHost && hosts.loginHost && hosts.loginHost !== consoleHost
+  ...(consoleHost &&
+  hosts.loginHost &&
+  (hosts.loginHost !== consoleHost || (hosts.issuerHost || consoleHost) !== consoleHost)
     ? ['--login-host', hosts.loginHost]
     : []),
 ];
@@ -541,13 +544,6 @@ export function resolveGuidedHosts(input: {
 }): GuidedHosts {
   const issuerHost = input.issuerHost || input.host;
   return { consoleHost: input.host, issuerHost, loginHost: input.loginHost || issuerHost };
-}
-
-/** The engine's layout code for hosts it refuses, or undefined for an accepted layout. */
-export function guidedHostLayoutError(hosts: GuidedHosts): string | undefined {
-  if (hosts.loginHost === hosts.consoleHost && hosts.loginHost !== hosts.issuerHost)
-    return 'aws_setup_guided_hosts_ui_without_issuer';
-  return undefined;
 }
 
 /** One distinct host of a layout with its roles (sorted, as the engine lists them). */

@@ -23,6 +23,11 @@ const SEPARATE: AwsHostLayout = {
   adminUiOrigin: ADMIN,
 };
 const SHARED: AwsHostLayout = { issuerOrigin: ISSUER, loginUiOrigin: ISSUER, adminUiOrigin: ADMIN };
+const WITH_CONSOLE: AwsHostLayout = {
+  issuerOrigin: ISSUER,
+  loginUiOrigin: LOGIN,
+  adminUiOrigin: LOGIN,
+};
 const TARGET = '/api/auth/passkey/verify?x=1';
 
 function hostOf(layout: AwsHostLayout, name: string): AwsPublicHost {
@@ -241,28 +246,34 @@ describe('tenant request rebuild', () => {
     return rebuildTenantRequest(raw, context, layout);
   }
 
-  it('addresses the issuer and marks the login UI hop on the separate layout', async () => {
-    const request = await rebuilt(
-      SEPARATE,
-      'login.example.test',
-      await signLoginUiAssertion(SECRET, assertion())
-    );
-    expect(request.url).toBe(`${ISSUER}${TARGET}`);
-    expect(request.headers.get('origin')).toBe(ISSUER);
-    expect(request.headers.get('x-authrim-browser-origin')).toBe(LOGIN);
-    expect(request.headers.get('x-authrim-ui-proxy')).toBe('login-ui');
-    expect(request.headers.get('x-forwarded-for')).toBe('198.51.100.20');
-    expect(request.headers.get('x-forwarded-proto')).toBe('https');
-    expect(presentedHeader(request)).toEqual({
-      kind: 'present',
-      origin: LOGIN,
-      source: 'origin',
-    });
-    for (const name of ['x-tenant-id', 'x-authrim-mode-override', 'x-authrim-login-ui-assertion'])
-      expect(request.headers.has(name)).toBe(false);
-    expect(request.headers.get('host')).toBeNull();
-    expect(await request.text()).toBe('{}');
-  });
+  it.each([
+    ['of its own', SEPARATE],
+    ['shared with the console', WITH_CONSOLE],
+  ])(
+    'addresses the issuer and marks the login UI hop on a login host %s',
+    async (_name, layout) => {
+      const request = await rebuilt(
+        layout,
+        'login.example.test',
+        await signLoginUiAssertion(SECRET, assertion())
+      );
+      expect(request.url).toBe(`${ISSUER}${TARGET}`);
+      expect(request.headers.get('origin')).toBe(ISSUER);
+      expect(request.headers.get('x-authrim-browser-origin')).toBe(LOGIN);
+      expect(request.headers.get('x-authrim-ui-proxy')).toBe('login-ui');
+      expect(request.headers.get('x-forwarded-for')).toBe('198.51.100.20');
+      expect(request.headers.get('x-forwarded-proto')).toBe('https');
+      expect(presentedHeader(request)).toEqual({
+        kind: 'present',
+        origin: LOGIN,
+        source: 'origin',
+      });
+      for (const name of ['x-tenant-id', 'x-authrim-mode-override', 'x-authrim-login-ui-assertion'])
+        expect(request.headers.has(name)).toBe(false);
+      expect(request.headers.get('host')).toBeNull();
+      expect(await request.text()).toBe('{}');
+    }
+  );
 
   it('passes a foreign presented origin on as the Origin and drops it when none was presented', async () => {
     const foreign = await signLoginUiAssertion(

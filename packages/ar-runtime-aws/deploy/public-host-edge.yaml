@@ -127,7 +127,7 @@ Parameters:
     Default: ''
     AllowedPattern: ^$|^[A-Z0-9]{10,32}$
 Rules:
-  LoginAndAdminHostsNeedTheIssuer:
+  ConsoleOnLoginHostNeedsLoginOrigin:
     Assertions:
     - Assert:
         Fn::Or:
@@ -138,7 +138,11 @@ Rules:
         - Fn::Equals:
           - Ref: LoginHost
           - Ref: IssuerHost
-      AssertDescription: The login UI and the admin console may share a host only when it is the issuer host.
+        - Fn::Not:
+          - Fn::Equals:
+            - Ref: LoginOriginDomainName
+            - ''
+      AssertDescription: The admin console on a separate login host needs LoginOriginDomainName.
   SeparateAdminHostNeedsApiDomain:
     RuleCondition:
       Fn::Not:
@@ -294,9 +298,18 @@ Conditions:
     Fn::Equals:
     - Ref: LoginHost
     - Ref: IssuerHost
+  LoginHostIsAdmin:
+    Fn::And:
+    - Fn::Not:
+      - Condition: IssuerHostIsAdmin
+    - Fn::Equals:
+      - Ref: AdminHost
+      - Ref: LoginHost
   AdminOnlyHost:
     Fn::Not:
-    - Condition: IssuerHostIsAdmin
+    - Fn::Or:
+      - Condition: IssuerHostIsAdmin
+      - Condition: LoginHostIsAdmin
   LoginOnlyHost:
     Fn::Not:
     - Condition: IssuerHostIsLogin
@@ -405,7 +418,10 @@ Resources:
                 Fn::If:
                 - IssuerHostIsAdmin
                 - Fn::Sub: arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${IssuerDistribution}
-                - Fn::Sub: arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${AdminDistribution}
+                - Fn::If:
+                  - LoginHostIsAdmin
+                  - Fn::Sub: arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${LoginDistribution}
+                  - Fn::Sub: arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${AdminDistribution}
         - Sid: DenyInsecureTransport
           Effect: Deny
           Principal: '*'
@@ -568,14 +584,7 @@ Resources:
           - PathPattern: /api/set-language
             TargetOriginId: login
             ViewerProtocolPolicy: redirect-to-https
-            AllowedMethods:
-            - GET
-            - HEAD
-            - OPTIONS
-            - PUT
-            - POST
-            - PATCH
-            - DELETE
+            AllowedMethods: [GET, HEAD, OPTIONS, PUT, POST, PATCH, DELETE]
             Compress: true
             CachePolicyId:
               Fn::FindInMap:
@@ -593,14 +602,7 @@ Resources:
           - PathPattern: /admin
             TargetOriginId: console
             ViewerProtocolPolicy: redirect-to-https
-            AllowedMethods:
-            - GET
-            - HEAD
-            - OPTIONS
-            - PUT
-            - POST
-            - PATCH
-            - DELETE
+            AllowedMethods: [GET, HEAD, OPTIONS, PUT, POST, PATCH, DELETE]
             Compress: true
             CachePolicyId:
               Fn::FindInMap:
@@ -618,14 +620,7 @@ Resources:
           - PathPattern: /
             TargetOriginId: login
             ViewerProtocolPolicy: redirect-to-https
-            AllowedMethods:
-            - GET
-            - HEAD
-            - OPTIONS
-            - PUT
-            - POST
-            - PATCH
-            - DELETE
+            AllowedMethods: [GET, HEAD, OPTIONS, PUT, POST, PATCH, DELETE]
             Compress: true
             CachePolicyId:
               Fn::FindInMap:
@@ -643,12 +638,8 @@ Resources:
           - PathPattern: /_authrim_admin/immutable/*
             TargetOriginId: console-static
             ViewerProtocolPolicy: redirect-to-https
-            AllowedMethods:
-            - GET
-            - HEAD
-            CachedMethods:
-            - GET
-            - HEAD
+            AllowedMethods: [GET, HEAD]
+            CachedMethods: [GET, HEAD]
             Compress: true
             CachePolicyId:
               Fn::FindInMap:
@@ -663,12 +654,8 @@ Resources:
           - PathPattern: /_authrim_login/immutable/*
             TargetOriginId: login-static
             ViewerProtocolPolicy: redirect-to-https
-            AllowedMethods:
-            - GET
-            - HEAD
-            CachedMethods:
-            - GET
-            - HEAD
+            AllowedMethods: [GET, HEAD]
+            CachedMethods: [GET, HEAD]
             Compress: true
             CachePolicyId:
               Fn::FindInMap:
@@ -683,14 +670,7 @@ Resources:
           - PathPattern: /verify-email-code*
             TargetOriginId: login
             ViewerProtocolPolicy: redirect-to-https
-            AllowedMethods:
-            - GET
-            - HEAD
-            - OPTIONS
-            - PUT
-            - POST
-            - PATCH
-            - DELETE
+            AllowedMethods: [GET, HEAD, OPTIONS, PUT, POST, PATCH, DELETE]
             Compress: true
             CachePolicyId:
               Fn::FindInMap:
@@ -708,14 +688,7 @@ Resources:
           - PathPattern: /_authrim_admin/*
             TargetOriginId: console
             ViewerProtocolPolicy: redirect-to-https
-            AllowedMethods:
-            - GET
-            - HEAD
-            - OPTIONS
-            - PUT
-            - POST
-            - PATCH
-            - DELETE
+            AllowedMethods: [GET, HEAD, OPTIONS, PUT, POST, PATCH, DELETE]
             Compress: true
             CachePolicyId:
               Fn::FindInMap:
@@ -733,14 +706,7 @@ Resources:
           - PathPattern: /_authrim_login/*
             TargetOriginId: login
             ViewerProtocolPolicy: redirect-to-https
-            AllowedMethods:
-            - GET
-            - HEAD
-            - OPTIONS
-            - PUT
-            - POST
-            - PATCH
-            - DELETE
+            AllowedMethods: [GET, HEAD, OPTIONS, PUT, POST, PATCH, DELETE]
             Compress: true
             CachePolicyId:
               Fn::FindInMap:
@@ -758,14 +724,7 @@ Resources:
           - PathPattern: /logout-complete*
             TargetOriginId: login
             ViewerProtocolPolicy: redirect-to-https
-            AllowedMethods:
-            - GET
-            - HEAD
-            - OPTIONS
-            - PUT
-            - POST
-            - PATCH
-            - DELETE
+            AllowedMethods: [GET, HEAD, OPTIONS, PUT, POST, PATCH, DELETE]
             Compress: true
             CachePolicyId:
               Fn::FindInMap:
@@ -783,14 +742,7 @@ Resources:
           - PathPattern: /api/admin/*
             TargetOriginId: api
             ViewerProtocolPolicy: https-only
-            AllowedMethods:
-            - GET
-            - HEAD
-            - OPTIONS
-            - PUT
-            - POST
-            - PATCH
-            - DELETE
+            AllowedMethods: [GET, HEAD, OPTIONS, PUT, POST, PATCH, DELETE]
             Compress: false
             CachePolicyId:
               Fn::FindInMap:
@@ -808,14 +760,7 @@ Resources:
           - PathPattern: /logged-out*
             TargetOriginId: login
             ViewerProtocolPolicy: redirect-to-https
-            AllowedMethods:
-            - GET
-            - HEAD
-            - OPTIONS
-            - PUT
-            - POST
-            - PATCH
-            - DELETE
+            AllowedMethods: [GET, HEAD, OPTIONS, PUT, POST, PATCH, DELETE]
             Compress: true
             CachePolicyId:
               Fn::FindInMap:
@@ -833,14 +778,7 @@ Resources:
           - PathPattern: /statements*
             TargetOriginId: login
             ViewerProtocolPolicy: redirect-to-https
-            AllowedMethods:
-            - GET
-            - HEAD
-            - OPTIONS
-            - PUT
-            - POST
-            - PATCH
-            - DELETE
+            AllowedMethods: [GET, HEAD, OPTIONS, PUT, POST, PATCH, DELETE]
             Compress: true
             CachePolicyId:
               Fn::FindInMap:
@@ -858,14 +796,7 @@ Resources:
           - PathPattern: /account*
             TargetOriginId: login
             ViewerProtocolPolicy: redirect-to-https
-            AllowedMethods:
-            - GET
-            - HEAD
-            - OPTIONS
-            - PUT
-            - POST
-            - PATCH
-            - DELETE
+            AllowedMethods: [GET, HEAD, OPTIONS, PUT, POST, PATCH, DELETE]
             Compress: true
             CachePolicyId:
               Fn::FindInMap:
@@ -883,14 +814,7 @@ Resources:
           - PathPattern: /consent*
             TargetOriginId: login
             ViewerProtocolPolicy: redirect-to-https
-            AllowedMethods:
-            - GET
-            - HEAD
-            - OPTIONS
-            - PUT
-            - POST
-            - PATCH
-            - DELETE
+            AllowedMethods: [GET, HEAD, OPTIONS, PUT, POST, PATCH, DELETE]
             Compress: true
             CachePolicyId:
               Fn::FindInMap:
@@ -908,14 +832,7 @@ Resources:
           - PathPattern: /admin/*
             TargetOriginId: console
             ViewerProtocolPolicy: redirect-to-https
-            AllowedMethods:
-            - GET
-            - HEAD
-            - OPTIONS
-            - PUT
-            - POST
-            - PATCH
-            - DELETE
+            AllowedMethods: [GET, HEAD, OPTIONS, PUT, POST, PATCH, DELETE]
             Compress: true
             CachePolicyId:
               Fn::FindInMap:
@@ -933,14 +850,7 @@ Resources:
           - PathPattern: /enroll*
             TargetOriginId: login
             ViewerProtocolPolicy: redirect-to-https
-            AllowedMethods:
-            - GET
-            - HEAD
-            - OPTIONS
-            - PUT
-            - POST
-            - PATCH
-            - DELETE
+            AllowedMethods: [GET, HEAD, OPTIONS, PUT, POST, PATCH, DELETE]
             Compress: true
             CachePolicyId:
               Fn::FindInMap:
@@ -958,14 +868,7 @@ Resources:
           - PathPattern: /reauth*
             TargetOriginId: login
             ViewerProtocolPolicy: redirect-to-https
-            AllowedMethods:
-            - GET
-            - HEAD
-            - OPTIONS
-            - PUT
-            - POST
-            - PATCH
-            - DELETE
+            AllowedMethods: [GET, HEAD, OPTIONS, PUT, POST, PATCH, DELETE]
             Compress: true
             CachePolicyId:
               Fn::FindInMap:
@@ -983,14 +886,7 @@ Resources:
           - PathPattern: /setup/*
             TargetOriginId: console
             ViewerProtocolPolicy: redirect-to-https
-            AllowedMethods:
-            - GET
-            - HEAD
-            - OPTIONS
-            - PUT
-            - POST
-            - PATCH
-            - DELETE
+            AllowedMethods: [GET, HEAD, OPTIONS, PUT, POST, PATCH, DELETE]
             Compress: true
             CachePolicyId:
               Fn::FindInMap:
@@ -1008,14 +904,7 @@ Resources:
           - PathPattern: /signup*
             TargetOriginId: login
             ViewerProtocolPolicy: redirect-to-https
-            AllowedMethods:
-            - GET
-            - HEAD
-            - OPTIONS
-            - PUT
-            - POST
-            - PATCH
-            - DELETE
+            AllowedMethods: [GET, HEAD, OPTIONS, PUT, POST, PATCH, DELETE]
             Compress: true
             CachePolicyId:
               Fn::FindInMap:
@@ -1033,14 +922,7 @@ Resources:
           - PathPattern: /error*
             TargetOriginId: login
             ViewerProtocolPolicy: redirect-to-https
-            AllowedMethods:
-            - GET
-            - HEAD
-            - OPTIONS
-            - PUT
-            - POST
-            - PATCH
-            - DELETE
+            AllowedMethods: [GET, HEAD, OPTIONS, PUT, POST, PATCH, DELETE]
             Compress: true
             CachePolicyId:
               Fn::FindInMap:
@@ -1058,14 +940,7 @@ Resources:
           - PathPattern: /login*
             TargetOriginId: login
             ViewerProtocolPolicy: redirect-to-https
-            AllowedMethods:
-            - GET
-            - HEAD
-            - OPTIONS
-            - PUT
-            - POST
-            - PATCH
-            - DELETE
+            AllowedMethods: [GET, HEAD, OPTIONS, PUT, POST, PATCH, DELETE]
             Compress: true
             CachePolicyId:
               Fn::FindInMap:
@@ -1083,14 +958,7 @@ Resources:
           - PathPattern: /geo/*
             TargetOriginId: console
             ViewerProtocolPolicy: redirect-to-https
-            AllowedMethods:
-            - GET
-            - HEAD
-            - OPTIONS
-            - PUT
-            - POST
-            - PATCH
-            - DELETE
+            AllowedMethods: [GET, HEAD, OPTIONS, PUT, POST, PATCH, DELETE]
             Compress: true
             CachePolicyId:
               Fn::FindInMap:
@@ -1106,14 +974,7 @@ Resources:
         DefaultCacheBehavior:
           TargetOriginId: api
           ViewerProtocolPolicy: https-only
-          AllowedMethods:
-          - GET
-          - HEAD
-          - OPTIONS
-          - PUT
-          - POST
-          - PATCH
-          - DELETE
+          AllowedMethods: [GET, HEAD, OPTIONS, PUT, POST, PATCH, DELETE]
           Compress: false
           CachePolicyId:
             Fn::FindInMap:
@@ -1192,12 +1053,8 @@ Resources:
         - PathPattern: /health/ready
           TargetOriginId: api
           ViewerProtocolPolicy: https-only
-          AllowedMethods:
-          - GET
-          - HEAD
-          CachedMethods:
-          - GET
-          - HEAD
+          AllowedMethods: [GET, HEAD]
+          CachedMethods: [GET, HEAD]
           Compress: false
           CachePolicyId:
             Fn::FindInMap:
@@ -1212,12 +1069,8 @@ Resources:
         - PathPattern: /_authrim_admin/immutable/*
           TargetOriginId: console-static
           ViewerProtocolPolicy: redirect-to-https
-          AllowedMethods:
-          - GET
-          - HEAD
-          CachedMethods:
-          - GET
-          - HEAD
+          AllowedMethods: [GET, HEAD]
+          CachedMethods: [GET, HEAD]
           Compress: true
           CachePolicyId:
             Fn::FindInMap:
@@ -1229,14 +1082,7 @@ Resources:
         - PathPattern: /api/admin/*
           TargetOriginId: api
           ViewerProtocolPolicy: https-only
-          AllowedMethods:
-          - GET
-          - HEAD
-          - OPTIONS
-          - PUT
-          - POST
-          - PATCH
-          - DELETE
+          AllowedMethods: [GET, HEAD, OPTIONS, PUT, POST, PATCH, DELETE]
           Compress: false
           CachePolicyId:
             Fn::FindInMap:
@@ -1251,14 +1097,7 @@ Resources:
         DefaultCacheBehavior:
           TargetOriginId: console
           ViewerProtocolPolicy: redirect-to-https
-          AllowedMethods:
-          - GET
-          - HEAD
-          - OPTIONS
-          - PUT
-          - POST
-          - PATCH
-          - DELETE
+          AllowedMethods: [GET, HEAD, OPTIONS, PUT, POST, PATCH, DELETE]
           Compress: true
           CachePolicyId:
             Fn::FindInMap:
@@ -1344,18 +1183,36 @@ Resources:
               - TLSv1.2
               OriginReadTimeout: 30
           - Ref: AWS::NoValue
+        - Fn::If:
+          - LoginHostIsAdmin
+          - Id: console
+            DomainName:
+              Ref: ConsoleOriginDomainName
+            CustomOriginConfig:
+              OriginProtocolPolicy: https-only
+              OriginSSLProtocols:
+              - TLSv1.2
+              OriginReadTimeout: 30
+          - Ref: AWS::NoValue
+        - Fn::If:
+          - LoginHostIsAdmin
+          - Id: console-static
+            DomainName:
+              Ref: ConsoleStaticBucketDomainName
+            OriginPath:
+              Ref: ConsoleStaticAssetsPrefix
+            OriginAccessControlId:
+              Fn::GetAtt:
+              - StaticOriginAccessControl
+              - Id
+            S3OriginConfig:
+              OriginAccessIdentity: ''
+          - Ref: AWS::NoValue
         CacheBehaviors:
         - PathPattern: /api/set-language
           TargetOriginId: login
           ViewerProtocolPolicy: redirect-to-https
-          AllowedMethods:
-          - GET
-          - HEAD
-          - OPTIONS
-          - PUT
-          - POST
-          - PATCH
-          - DELETE
+          AllowedMethods: [GET, HEAD, OPTIONS, PUT, POST, PATCH, DELETE]
           Compress: true
           CachePolicyId:
             Fn::FindInMap:
@@ -1367,17 +1224,29 @@ Resources:
             - ManagedPolicies
             - Ids
             - AllViewerExceptHostHeader
+        - Fn::If:
+          - LoginHostIsAdmin
+          - PathPattern: /health/ready
+            TargetOriginId: api
+            ViewerProtocolPolicy: https-only
+            AllowedMethods: [GET, HEAD]
+            CachedMethods: [GET, HEAD]
+            Compress: false
+            CachePolicyId:
+              Fn::FindInMap:
+              - ManagedPolicies
+              - Ids
+              - CachingDisabled
+            OriginRequestPolicyId:
+              Fn::FindInMap:
+              - ManagedPolicies
+              - Ids
+              - AllViewerAndCloudFrontHeaders
+          - Ref: AWS::NoValue
         - PathPattern: /authorize
           TargetOriginId: api
           ViewerProtocolPolicy: https-only
-          AllowedMethods:
-          - GET
-          - HEAD
-          - OPTIONS
-          - PUT
-          - POST
-          - PATCH
-          - DELETE
+          AllowedMethods: [GET, HEAD, OPTIONS, PUT, POST, PATCH, DELETE]
           Compress: false
           CachePolicyId:
             Fn::FindInMap:
@@ -1392,14 +1261,7 @@ Resources:
         - PathPattern: /logout
           TargetOriginId: api
           ViewerProtocolPolicy: https-only
-          AllowedMethods:
-          - GET
-          - HEAD
-          - OPTIONS
-          - PUT
-          - POST
-          - PATCH
-          - DELETE
+          AllowedMethods: [GET, HEAD, OPTIONS, PUT, POST, PATCH, DELETE]
           Compress: false
           CachePolicyId:
             Fn::FindInMap:
@@ -1411,15 +1273,45 @@ Resources:
             - ManagedPolicies
             - Ids
             - AllViewerAndCloudFrontHeaders
+        - Fn::If:
+          - LoginHostIsAdmin
+          - PathPattern: /admin
+            TargetOriginId: console
+            ViewerProtocolPolicy: redirect-to-https
+            AllowedMethods: [GET, HEAD, OPTIONS, PUT, POST, PATCH, DELETE]
+            Compress: true
+            CachePolicyId:
+              Fn::FindInMap:
+              - ManagedPolicies
+              - Ids
+              - CachingDisabled
+            OriginRequestPolicyId:
+              Fn::FindInMap:
+              - ManagedPolicies
+              - Ids
+              - AllViewerExceptHostHeader
+          - Ref: AWS::NoValue
+        - Fn::If:
+          - LoginHostIsAdmin
+          - PathPattern: /_authrim_admin/immutable/*
+            TargetOriginId: console-static
+            ViewerProtocolPolicy: redirect-to-https
+            AllowedMethods: [GET, HEAD]
+            CachedMethods: [GET, HEAD]
+            Compress: true
+            CachePolicyId:
+              Fn::FindInMap:
+              - ManagedPolicies
+              - Ids
+              - CachingOptimized
+            ResponseHeadersPolicyId:
+              Ref: StaticResponseHeadersPolicy
+          - Ref: AWS::NoValue
         - PathPattern: /_authrim_login/immutable/*
           TargetOriginId: login-static
           ViewerProtocolPolicy: redirect-to-https
-          AllowedMethods:
-          - GET
-          - HEAD
-          CachedMethods:
-          - GET
-          - HEAD
+          AllowedMethods: [GET, HEAD]
+          CachedMethods: [GET, HEAD]
           Compress: true
           CachePolicyId:
             Fn::FindInMap:
@@ -1428,17 +1320,64 @@ Resources:
             - CachingOptimized
           ResponseHeadersPolicyId:
             Ref: StaticResponseHeadersPolicy
+        - Fn::If:
+          - LoginHostIsAdmin
+          - PathPattern: /_authrim_admin/*
+            TargetOriginId: console
+            ViewerProtocolPolicy: redirect-to-https
+            AllowedMethods: [GET, HEAD, OPTIONS, PUT, POST, PATCH, DELETE]
+            Compress: true
+            CachePolicyId:
+              Fn::FindInMap:
+              - ManagedPolicies
+              - Ids
+              - CachingDisabled
+            OriginRequestPolicyId:
+              Fn::FindInMap:
+              - ManagedPolicies
+              - Ids
+              - AllViewerExceptHostHeader
+          - Ref: AWS::NoValue
+        - Fn::If:
+          - LoginHostIsAdmin
+          - PathPattern: /admin/*
+            TargetOriginId: console
+            ViewerProtocolPolicy: redirect-to-https
+            AllowedMethods: [GET, HEAD, OPTIONS, PUT, POST, PATCH, DELETE]
+            Compress: true
+            CachePolicyId:
+              Fn::FindInMap:
+              - ManagedPolicies
+              - Ids
+              - CachingDisabled
+            OriginRequestPolicyId:
+              Fn::FindInMap:
+              - ManagedPolicies
+              - Ids
+              - AllViewerExceptHostHeader
+          - Ref: AWS::NoValue
+        - Fn::If:
+          - LoginHostIsAdmin
+          - PathPattern: /setup/*
+            TargetOriginId: console
+            ViewerProtocolPolicy: redirect-to-https
+            AllowedMethods: [GET, HEAD, OPTIONS, PUT, POST, PATCH, DELETE]
+            Compress: true
+            CachePolicyId:
+              Fn::FindInMap:
+              - ManagedPolicies
+              - Ids
+              - CachingDisabled
+            OriginRequestPolicyId:
+              Fn::FindInMap:
+              - ManagedPolicies
+              - Ids
+              - AllViewerExceptHostHeader
+          - Ref: AWS::NoValue
         - PathPattern: /auth/*
           TargetOriginId: api
           ViewerProtocolPolicy: https-only
-          AllowedMethods:
-          - GET
-          - HEAD
-          - OPTIONS
-          - PUT
-          - POST
-          - PATCH
-          - DELETE
+          AllowedMethods: [GET, HEAD, OPTIONS, PUT, POST, PATCH, DELETE]
           Compress: false
           CachePolicyId:
             Fn::FindInMap:
@@ -1453,14 +1392,7 @@ Resources:
         - PathPattern: /api/*
           TargetOriginId: api
           ViewerProtocolPolicy: https-only
-          AllowedMethods:
-          - GET
-          - HEAD
-          - OPTIONS
-          - PUT
-          - POST
-          - PATCH
-          - DELETE
+          AllowedMethods: [GET, HEAD, OPTIONS, PUT, POST, PATCH, DELETE]
           Compress: false
           CachePolicyId:
             Fn::FindInMap:
@@ -1472,17 +1404,28 @@ Resources:
             - ManagedPolicies
             - Ids
             - AllViewerAndCloudFrontHeaders
+        - Fn::If:
+          - LoginHostIsAdmin
+          - PathPattern: /geo/*
+            TargetOriginId: console
+            ViewerProtocolPolicy: redirect-to-https
+            AllowedMethods: [GET, HEAD, OPTIONS, PUT, POST, PATCH, DELETE]
+            Compress: true
+            CachePolicyId:
+              Fn::FindInMap:
+              - ManagedPolicies
+              - Ids
+              - CachingDisabled
+            OriginRequestPolicyId:
+              Fn::FindInMap:
+              - ManagedPolicies
+              - Ids
+              - AllViewerExceptHostHeader
+          - Ref: AWS::NoValue
         DefaultCacheBehavior:
           TargetOriginId: login
           ViewerProtocolPolicy: redirect-to-https
-          AllowedMethods:
-          - GET
-          - HEAD
-          - OPTIONS
-          - PUT
-          - POST
-          - PATCH
-          - DELETE
+          AllowedMethods: [GET, HEAD, OPTIONS, PUT, POST, PATCH, DELETE]
           Compress: true
           CachePolicyId:
             Fn::FindInMap:

@@ -1178,7 +1178,7 @@ describe('web wizard AWS path: the public hosts and the sign-in side', () => {
     return vm.runInContext('awsReadHosts()', harness.context) as Record<string, string> | null;
   };
 
-  it('reads three hosts with their defaults and refuses the layout the engine refuses', () => {
+  it('reads three hosts with their defaults, in every layout', () => {
     const harness = scriptHarness();
     expect(read(harness, '', '')).toEqual({
       host: 'console.example.com',
@@ -1196,11 +1196,12 @@ describe('web wizard AWS path: the public hosts and the sign-in side', () => {
       issuerHost: 'auth.example.com',
       loginHost: 'login.example.com',
     });
-    expect(harness.get('aws-hosts-layout-error').style.display).toBe('none');
-    // The login screen on the console host while the issuer is elsewhere.
-    expect(read(harness, 'auth.example.com', 'console.example.com')).toBeNull();
-    expect(harness.get('aws-hosts-layout-error').style.display).toBe('block');
-    expect(harness.get('aws-login-host').attributes.get('aria-invalid')).toBe('true');
+    // The login screen on the console host while the issuer is elsewhere: named, not a default.
+    expect(read(harness, 'auth.example.com', 'console.example.com')).toEqual({
+      host: 'console.example.com',
+      issuerHost: 'auth.example.com',
+      loginHost: 'console.example.com',
+    });
     // All three on one host is the default layout.
     expect(read(harness, 'console.example.com', 'console.example.com')).toEqual({
       host: 'console.example.com',

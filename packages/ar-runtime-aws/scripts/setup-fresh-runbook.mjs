@@ -182,7 +182,8 @@ export function freshEnvironmentRunbook({ plan, planSha256, state, paths }) {
         "as your input secret's awsLoginUiProxySecret and awsLoginUiOriginVerifySecret), and " +
         'upload its static files; then give the edge stack its LoginOriginDomainName, static ' +
         'bucket outputs and LoginOriginVerifySecretArn and LoginOriginVerifySecretVersionId (and ' +
-        "LoginApiDomainName, the workload's LoginRegionalDomainName, for a separate login host). " +
+        "LoginApiDomainName, the workload's LoginRegionalDomainName, for a separate login host; for " +
+        "one the console shares, LoginApiDomainName and LoginCertificateArn are the console host's). " +
         'Then point each host at its distribution. /api/admin/* then reaches the serving ' +
         'function on the console host itself; requests that reach API Gateway without ' +
         'CloudFront are refused.',

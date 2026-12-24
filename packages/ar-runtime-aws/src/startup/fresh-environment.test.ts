@@ -206,6 +206,7 @@ describe('parseAwsFreshEnvironmentManifest', () => {
       expect(parse(freshManifest()).oidc).toBeUndefined();
       expect(parse(oidcFreshManifest())).toEqual(oidcFreshManifest());
       expect(parse(oidcFreshManifest({ loginUiOrigin: ISSUER })).oidc?.loginUiOrigin).toBe(ISSUER);
+      expect(parse(oidcFreshManifest({ loginUiOrigin: ADMIN })).oidc?.loginUiOrigin).toBe(ADMIN);
     });
 
     it.each([
@@ -237,7 +238,6 @@ describe('parseAwsFreshEnvironmentManifest', () => {
         'an admin origin other than the console',
         (o: Record<string, unknown>) => (o.adminUiOrigin = 'https://other.example.test'),
       ],
-      ['a login UI on the console host', (o: Record<string, unknown>) => (o.loginUiOrigin = ADMIN)],
       ['no keyState', (o: Record<string, unknown>) => delete o.keyState],
       [
         'an unknown keyState key',

@@ -6,7 +6,8 @@
  * - the issuer host's distribution always exists; the admin console and the login UI join it when
  *   their host is the issuer's (conditions on the host parameters);
  * - a console-only host gets its own distribution when its host differs from the issuer's;
- * - a login-only host gets its own distribution when its host differs and the login origin is given.
+ * - a login host gets its own distribution when its host differs and the login origin is given; the
+ *   admin console joins it when it is on that host too.
  *
  * The login UI's origin (its HTTP API's execute-api name) gets two fixed headers wherever it is
  * used: the origin-verify secret its start entry checks, and the login host, which the start entry
@@ -302,7 +303,18 @@ function conditions() {
   return {
     IssuerHostIsAdmin: equals(ref('AdminHost'), ref('IssuerHost')),
     IssuerHostIsLogin: equals(ref('LoginHost'), ref('IssuerHost')),
-    AdminOnlyHost: not({ Condition: 'IssuerHostIsAdmin' }),
+    // The console and the login UI on one host that is not the issuer's.
+    LoginHostIsAdmin: {
+      'Fn::And': [
+        not({ Condition: 'IssuerHostIsAdmin' }),
+        equals(ref('AdminHost'), ref('LoginHost')),
+      ],
+    },
+    AdminOnlyHost: {
+      'Fn::Not': [
+        { 'Fn::Or': [{ Condition: 'IssuerHostIsAdmin' }, { Condition: 'LoginHostIsAdmin' }] },
+      ],
+    },
     LoginOnlyHost: not({ Condition: 'IssuerHostIsLogin' }),
     HasLoginOrigin: set('LoginOriginDomainName'),
     HasLoginApi: set('LoginApiDomainName'),
@@ -325,17 +337,18 @@ function rules(loginApiNeeded) {
   const both = (a, b) => ({ 'Fn::Or': [empty(a), empty(b)] });
   const empty = (name) => equals(ref(name), '');
   return {
-    LoginAndAdminHostsNeedTheIssuer: {
+    ConsoleOnLoginHostNeedsLoginOrigin: {
       Assertions: [
         {
           Assert: {
             'Fn::Or': [
               not(equals(ref('LoginHost'), ref('AdminHost'))),
               equals(ref('LoginHost'), ref('IssuerHost')),
+              not(empty('LoginOriginDomainName')),
             ],
           },
           AssertDescription:
-            'The login UI and the admin console may share a host only when it is the issuer host.',
+            'The admin console on a separate login host needs LoginOriginDomainName.',
         },
       ],
     },
@@ -488,7 +501,29 @@ function issuerBehaviours({ issuerAdmin, issuerLogin, issuerBoth }) {
   });
 }
 
-export function edgeTemplate({ issuer, issuerAdmin, issuerLogin, issuerBoth, admin, login }) {
+/**
+ * The login distribution's behaviours when the admin console may share its host: the login UI's
+ * own, always there, and the console's, each wrapped in the condition of that layout.
+ */
+function loginBehaviours({ login, loginAdmin }) {
+  const key = (item) => `${item.pathPattern}\n${item.origin}`;
+  const own = login.behaviours.map(key);
+  const kept = loginAdmin.behaviours.map(key).filter((item) => own.includes(item));
+  if (kept.join() !== own.join()) throw new Error('aws_edge_behaviour_groups_inconsistent');
+  return loginAdmin.behaviours.map((item) =>
+    own.includes(key(item)) ? behaviour(item) : ifThen('LoginHostIsAdmin', behaviour(item))
+  );
+}
+
+export function edgeTemplate({
+  issuer,
+  issuerAdmin,
+  issuerLogin,
+  issuerBoth,
+  admin,
+  login,
+  loginAdmin,
+}) {
   const loginApi = login.behaviours.some((item) => item.origin === 'api');
   const resources = {
     StaticOriginAccessControl: {
@@ -546,10 +581,17 @@ export function edgeTemplate({ issuer, issuerAdmin, issuerLogin, issuerBoth, adm
                       'Fn::Sub':
                         'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${IssuerDistribution}',
                     },
-                    {
-                      'Fn::Sub':
-                        'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${AdminDistribution}',
-                    }
+                    ifThen(
+                      'LoginHostIsAdmin',
+                      {
+                        'Fn::Sub':
+                          'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${LoginDistribution}',
+                      },
+                      {
+                        'Fn::Sub':
+                          'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${AdminDistribution}',
+                      }
+                    )
                   ),
                 },
               },
@@ -657,8 +699,12 @@ export function edgeTemplate({ issuer, issuerAdmin, issuerLogin, issuerBoth, adm
       certificate: 'LoginCertificateArn',
       condition: 'HasLoginDistribution',
       defaultOrigin: login.defaultOrigin,
-      origins: [...loginOrigins(), ifThen('HasLoginApi', apiOrigin('LoginApiDomainName'))],
-      behaviours: plainBehaviours(login.behaviours),
+      origins: [
+        ...loginOrigins(),
+        ifThen('HasLoginApi', apiOrigin('LoginApiDomainName')),
+        ...consoleOrigins().map((origin) => ifThen('LoginHostIsAdmin', origin)),
+      ],
+      behaviours: loginBehaviours({ login, loginAdmin }),
     }),
   };
   // The issuer host may not reference an API origin that a console-only slot owns: each

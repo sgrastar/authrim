@@ -666,22 +666,22 @@ export function createFakeAws(root, { bootstrap = 'role', zone = true } = {}) {
         TemplateBody: change.TemplateBody,
         Outputs: Object.entries({
           ...outputs[change.kind],
-          // A separate console host gets its own distribution in the edge stack and its own API
-          // custom domain in the workload.
+          // A separate console host gets its own distribution in the edge stack (the login host's
+          // when they are one host) and its own API custom domain in the workload.
           ...(change.kind === 'edge' &&
-          change.Parameters.find((p) => p.ParameterKey === 'AdminHost').ParameterValue !==
-            change.Parameters.find((p) => p.ParameterKey === 'IssuerHost').ParameterValue
+          !['IssuerHost', 'LoginHost'].some(
+            (key) =>
+              change.Parameters.find((p) => p.ParameterKey === key).ParameterValue ===
+              change.Parameters.find((p) => p.ParameterKey === 'AdminHost').ParameterValue
+          )
             ? {
                 AdminDistributionId: 'E2234567890ABC',
                 AdminDistributionDomainName: ADMIN_DISTRIBUTION,
               }
             : {}),
           ...(change.kind === 'edge' &&
-          !['IssuerHost', 'AdminHost'].some(
-            (key) =>
-              change.Parameters.find((p) => p.ParameterKey === key).ParameterValue ===
-              change.Parameters.find((p) => p.ParameterKey === 'LoginHost').ParameterValue
-          )
+          change.Parameters.find((p) => p.ParameterKey === 'LoginHost').ParameterValue !==
+            change.Parameters.find((p) => p.ParameterKey === 'IssuerHost').ParameterValue
             ? {
                 LoginDistributionId: 'E3234567890ABC',
                 LoginDistributionDomainName: LOGIN_DISTRIBUTION,

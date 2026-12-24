@@ -3,21 +3,20 @@
  * login host, chosen once by `configure` and permanent afterwards.
  *
  * Layouts: all three on one host; issuer = login with a separate console host; issuer = console
- * with a separate login host; all three separate. A login host shared with the console but not
- * with the issuer is refused (`aws_setup_guided_hosts_ui_without_issuer`, the host map's rule:
- * edge-behaviours.mjs hostRoles). Only the tenant `default` exists
- * (`aws_setup_guided_multi_tenant_unsupported` otherwise).
+ * with a separate login host; login = console with a separate issuer host; all three separate.
+ * Only the tenant `default` exists (`aws_setup_guided_multi_tenant_unsupported` otherwise).
  *
  * Certificates per distinct host: every host gets a us-east-1 certificate (its CloudFront
  * distribution) and one in the target Region (its API Gateway custom domain on the serving API):
- * every host carries API paths, a login host of its own the login UI's (the route inventory's
- * `servedOnSeparateLoginHost` entries).
+ * every host carries API paths, a login host apart from the issuer the login UI's (the route
+ * inventory's `servedOnSeparateLoginHost` entries).
  *
  * `freshEnvironment.oidc` in the config (and so in the plan):
  *   { issuerOrigin, loginUiOrigin, adminUiOrigin, tokenFamilyId,
  *     certificates: { issuer: {regional, global}, admin?: {regional, global},
  *                     login?: {regional, global} } }
- * `admin` only when the console host is not the issuer host, `login` only for a login-only host.
+ * `admin` only when the console host is not the issuer host, `login` only for a login-only host (a
+ * login host shared with the console uses `admin`).
  * The console host's certificates are also the ones `freshEnvironment.certificateArn` (regional,
  * when it is the issuer host) and `freshEnvironment.console.certificateArn` (global) name; the
  * normalizer keeps the two places equal.
@@ -76,7 +75,7 @@ export function originHost(origin) {
 /**
  * The layout of three origins: `{ admin, issuer, login }` (hosts) and `hosts`, each distinct host
  * with its sorted roles and the certificates it needs (`regional`, `global`), the console host
- * first. Refuses a layout the host map refuses, under the guided code.
+ * first.
  */
 export function guidedHostLayout({ consoleOrigin, issuerOrigin, loginUiOrigin }) {
   const admin = originHost(consoleOrigin);
@@ -85,8 +84,7 @@ export function guidedHostLayout({ consoleOrigin, issuerOrigin, loginUiOrigin })
   let roles;
   try {
     roles = hostRoles({ issuerOrigin, loginUiOrigin, adminUiOrigin: consoleOrigin });
-  } catch (error) {
-    if (error?.code === 'aws_setup_guided_hosts_ui_without_issuer') throw error;
+  } catch {
     return fail('answers_invalid');
   }
   const hosts = [...roles]
@@ -193,7 +191,9 @@ export function freshOidcManifest(oidc, kmsKeyArn, stage = buildStage()) {
  * The edge stack's parameters (deploy/public-host-edge.yaml). Never an origin-verify value: the
  * console's own origin-verify secret and the login UI secret, each by ARN and pinned version,
  * resolved by CloudFormation. `login` is the login UI stack's outputs; a login host of its own
- * also needs the workload's custom domain for that host (`workload.login`).
+ * also needs the workload's custom domain for that host (`workload.login`). A login host shared
+ * with the console but not the issuer is served by the login distribution: that slot then gets the
+ * console host's certificate and custom domain, the only ones the shared host has.
  */
 export function edgeStackParameters({
   oidc,
@@ -207,13 +207,19 @@ export function edgeStackParameters({
   const { layout, certificates } = oidc;
   const separateAdmin = layout.admin !== layout.issuer;
   const separateLogin = certificates.login !== undefined;
+  const loginWithConsole = separateAdmin && layout.login === layout.admin;
+  const loginSlot = separateLogin
+    ? { certificateArn: certificates.login.global, apiDomainName: workload.login }
+    : loginWithConsole
+      ? { certificateArn: certificates.admin.global, apiDomainName: workload.admin }
+      : { certificateArn: '', apiDomainName: '' };
   return {
     IssuerHost: layout.issuer,
     LoginHost: layout.login,
     AdminHost: layout.admin,
     IssuerCertificateArn: certificates.issuer.global,
     AdminCertificateArn: separateAdmin ? certificates.admin.global : '',
-    LoginCertificateArn: separateLogin ? certificates.login.global : '',
+    LoginCertificateArn: loginSlot.certificateArn,
     IssuerApiDomainName: workload.issuer,
     AdminApiDomainName: separateAdmin ? workload.admin : '',
     OriginVerifySecretArn: consoleConfig.originVerifySecretArn,
@@ -221,7 +227,7 @@ export function edgeStackParameters({
     ConsoleOriginDomainName: consoleOutputs.originDomainName,
     ConsoleStaticBucketName: consoleOutputs.bucketName,
     ConsoleStaticBucketDomainName: consoleOutputs.bucketDomainName,
-    LoginApiDomainName: separateLogin ? workload.login : '',
+    LoginApiDomainName: loginSlot.apiDomainName,
     LoginOriginDomainName: login.originDomainName,
     LoginStaticBucketName: login.bucketName,
     LoginStaticBucketDomainName: login.bucketDomainName,
@@ -249,6 +255,7 @@ export function tenantEdgeStackParameters({ oidc, consoleConfig, loginUiConfig, 
 /** The distribution domain the edge stack gave `host`. */
 export function hostDistribution(layout, outputs, host) {
   if (host === layout.issuer) return outputs?.IssuerDistributionDomainName;
-  if (host === layout.admin) return outputs?.AdminDistributionDomainName;
-  return outputs?.LoginDistributionDomainName;
+  // The console on the login host is served by the login distribution.
+  if (host === layout.login) return outputs?.LoginDistributionDomainName;
+  return outputs?.AdminDistributionDomainName;
 }

@@ -40,8 +40,6 @@ export const awsGuidedEn = {
   'awsGuided.q.issuerHost':
     'Issuer host name: the sign-in address applications use (Enter keeps the console host)',
   'awsGuided.q.loginHost': 'Login screen host name (Enter keeps the issuer host)',
-  'awsGuided.invalid.hostLayout':
-    'The login screen can share the console host only when the issuer is on that host too. Choose another login host, or put the issuer on the console host.',
   'awsGuided.hosts.permanent':
     'The host choice is permanent for this environment: the hosts cannot be changed after the setup.',
   'awsGuided.hosts.drTwin': 'A disaster-recovery twin of this environment must use the same hosts.',
@@ -245,7 +243,7 @@ export const awsGuidedEn = {
   'awsGuided.blocked.writesDowngrade':
     'This environment was finished with user management (add, edit, suspend, lock, activate, delete), which cannot be narrowed afterwards. Run the same command with --writes users.',
   'awsGuided.blocked.hostLayout':
-    'This host layout is not supported: the login screen can share the console host only when the issuer is on that host too, and an environment serves one tenant only. Choose other hosts for a new environment.',
+    'This host layout is not supported: an environment serves one tenant only. Choose other hosts for a new environment.',
   'awsGuided.blocked.predatesOidc':
     'This environment was created by an earlier version of the setup, which had no issuer or login hosts. It cannot be updated: create a new environment.',
   'awsGuided.blocked.tenantNotReady':
@@ -580,8 +578,6 @@ export const awsGuidedJa: Record<AwsGuidedKey, string> = {
   'awsGuided.q.issuerHost':
     'Issuerのホスト名: アプリがサインインに使うアドレス（Enterでコンソールと同じホスト）',
   'awsGuided.q.loginHost': 'ログイン画面のホスト名（EnterでIssuerと同じホスト）',
-  'awsGuided.invalid.hostLayout':
-    'ログイン画面がコンソールと同じホストを使えるのは、Issuerも同じホストにある場合だけです。ログイン画面に別のホストを選ぶか、Issuerをコンソールのホストにしてください。',
   'awsGuided.hosts.permanent':
     'ホストの選択はこの環境では変えられません。セットアップのあとでホストを変更することはできません。',
   'awsGuided.hosts.drTwin':
@@ -786,7 +782,7 @@ export const awsGuidedJa: Record<AwsGuidedKey, string> = {
   'awsGuided.blocked.writesDowngrade':
     'この環境はユーザーの管理（追加・編集・停止・ロック・再開・削除）ができる状態で仕上げ済みのため、あとから範囲を狭められません。--writes users を付けて同じコマンドを実行してください。',
   'awsGuided.blocked.hostLayout':
-    'このホストの組み合わせには対応していません。ログイン画面がコンソールと同じホストを使えるのはIssuerも同じホストにある場合だけで、1つの環境が扱えるテナントは1つだけです。別のホストで新しい環境を作ってください。',
+    'このホストの組み合わせには対応していません。1つの環境が扱えるテナントは1つだけです。別のホストで新しい環境を作ってください。',
   'awsGuided.blocked.predatesOidc':
     'この環境は、Issuerやログインのホストがなかったころのセットアップで作られました。更新はできないため、新しい環境を作ってください。',
   'awsGuided.blocked.tenantNotReady':
