@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { untrack } from 'svelte';
 	import type { SettingMeta } from '@authrim/ar-lib-core/utils/settings-manager';
 	import { t } from '#lib/i18n/i18n.svelte.js';
 	import Icon from '#lib/ui/icons/Icon.svelte';
@@ -51,6 +52,8 @@
 		peek?: (key: string) => unknown;
 		/** Allow decimals in a number. */
 		decimal?: boolean;
+		/** Told when the field starts and stops holding typed text that is not in `entry` (it does not fit). */
+		oninvalid?: (invalid: boolean) => void;
 	}
 
 	let {
@@ -61,7 +64,8 @@
 		level,
 		error,
 		decimal = false,
-		peek
+		peek,
+		oninvalid
 	}: Props = $props();
 
 	const field = $derived(fieldOf(key));
@@ -101,6 +105,14 @@
 	const lockedText = $derived(
 		level === 'client' ? t('settings.locked.tenant') : t('settings.locked.platform')
 	);
+
+	let invalid = $state(false);
+	$effect(() => {
+		if (!invalid) return;
+		// What the page reads to answer is not this effect's to follow.
+		untrack(() => oninvalid?.(true));
+		return () => oninvalid?.(false);
+	});
 
 	const numberOf = (value: unknown) => (typeof value === 'number' ? value : null);
 	const inherited = $derived(!entry.here);
@@ -159,6 +171,7 @@
 						disabled={inherited}
 						min={toSeconds(meta.min)}
 						max={toSeconds(meta.max)}
+						bind:invalid
 						bind:value={
 							() => (typeof entry.v === 'number' ? toSeconds(entry.v)! : null),
 							(seconds) => (entry.v = seconds === null ? null : inMs ? seconds * 1000 : seconds)
@@ -175,6 +188,7 @@
 						disabled={inherited}
 						min={meta.min}
 						max={meta.max}
+						bind:invalid
 						bind:value={() => numberOf(entry.v), (next) => (entry.v = next)}
 					/>
 				{:else if key === 'security.admin_second_factor_allowed_kinds'}

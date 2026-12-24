@@ -2,7 +2,6 @@
 	import { defineMeta } from '@storybook/sveltekit';
 	import { expect, fn, userEvent, waitFor, within } from 'storybook/test';
 	import { tenantsAccess } from '#lib/access/access.js';
-	import { ApiError } from '#lib/api/api-error.js';
 	import { fakeTenantDomains } from '#lib/api/fake/tenant-domains-fake.js';
 	import { fakeTenants } from '#lib/api/fake/tenants-fake.js';
 	import type { TenantCopyOptions, TenantInput } from '#lib/api/tenants.js';
@@ -12,7 +11,6 @@
 	import { toast } from '#lib/ui/toast/toast.svelte.js';
 	import TenantCopyFields from './TenantCopyFields.svelte';
 	import TenantDetailPage from './TenantDetailPage.svelte';
-	import TenantDomainsCard from './TenantDomainsCard.svelte';
 	import TenantListPage from './TenantListPage.svelte';
 	import { defaultCopyOptions } from './tenant-model';
 
@@ -423,186 +421,6 @@
 	{#snippet template()}
 		<div style="max-width: 520px; padding: 24px;">
 			<TenantCopyFields options={defaultCopyOptions()} />
-		</div>
-	{/snippet}
-</Story>
-
-<Story
-	name="Custom domains"
-	play={async ({ canvasElement }) => {
-		const canvas = within(canvasElement);
-		await canvas.findByText('login.acme.example');
-		await expect(canvas.getByText(t('tn.dom.primary'))).toBeInTheDocument();
-		await expect(canvas.getByText(t('tn.dom.status.pending'))).toBeInTheDocument();
-		await expect(
-			canvas.getByText(t('tn.dom.records.title', { hostname: 'id.acme.example' }))
-		).toBeInTheDocument();
-	}}
->
-	{#snippet template()}
-		<div style="max-width: 880px; padding: 24px;">
-			<TenantDomainsCard client={fakeTenantDomains({ delay: 100 })} tenantId="acme" canEdit />
-		</div>
-	{/snippet}
-</Story>
-
-<Story
-	name="Custom domains: add"
-	play={async ({ canvasElement }) => {
-		const canvas = within(canvasElement);
-		const body = within(canvasElement.ownerDocument.body);
-		toast.dismissAll();
-		await userEvent.click(await canvas.findByRole('button', { name: t('tn.dom.add') }));
-		const dialog = await body.findByRole('dialog');
-		const field = within(dialog).getByLabelText(new RegExp(escapeRe(t('tn.dom.f.hostname'))));
-		await userEvent.type(field, 'https://bad');
-		await userEvent.click(within(dialog).getByRole('button', { name: t('tn.dom.add.submit') }));
-		await within(dialog).findByText(t('tn.dom.f.hostnameInvalid'));
-		await userEvent.clear(field);
-		await userEvent.type(field, 'Auth.Acme.Example.');
-		await userEvent.click(within(dialog).getByRole('button', { name: t('tn.dom.add.submit') }));
-		await canvas.findByText('auth.acme.example');
-		await waitForSettledToasts();
-	}}
->
-	{#snippet template()}
-		<Toaster />
-		<div style="max-width: 880px; padding: 24px;">
-			<TenantDomainsCard client={fakeTenantDomains()} tenantId="acme" canEdit />
-		</div>
-	{/snippet}
-</Story>
-
-<Story
-	name="Custom domains: set up by hand"
-	play={async ({ canvasElement }) => {
-		const canvas = within(canvasElement);
-		await canvas.findByText(t('tn.dom.manualNote'));
-		await expect(canvas.getByText(t('tn.dom.status.pending_manual'))).toBeInTheDocument();
-	}}
->
-	{#snippet template()}
-		<div style="max-width: 880px; padding: 24px;">
-			<TenantDomainsCard
-				client={fakeTenantDomains({
-					cloudflareConfigured: false,
-					domains: [
-						{
-							id: 'dom_manual',
-							tenantId: 'acme',
-							hostname: 'sso.acme.example',
-							isPrimary: false,
-							isActive: true,
-							status: 'pending_manual',
-							sslStatus: null,
-							managedByCloudflare: false,
-							validationRecords: [],
-							lastSyncAt: null,
-							createdAt: null
-						}
-					]
-				})}
-				tenantId="acme"
-				canEdit
-			/>
-		</div>
-	{/snippet}
-</Story>
-
-<Story
-	name="Custom domains: none, read-only"
-	play={async ({ canvasElement }) => {
-		const canvas = within(canvasElement);
-		await canvas.findByText(t('tn.dom.empty'));
-		await expect(canvas.queryByRole('button', { name: t('tn.dom.add') })).toBeNull();
-	}}
->
-	{#snippet template()}
-		<div style="max-width: 880px; padding: 24px;">
-			<TenantDomainsCard
-				client={fakeTenantDomains({ domains: [] })}
-				tenantId="acme"
-				canEdit={false}
-			/>
-		</div>
-	{/snippet}
-</Story>
-
-<Story
-	name="Custom domains: refused by Cloudflare, HTTP check"
-	play={async ({ canvasElement }) => {
-		const canvas = within(canvasElement);
-		await canvas.findByText(t('tn.dom.failedNote', { hostnames: 'old.acme.example' }));
-		await expect(canvas.getByText(t('tn.dom.record.howHttp'))).toBeInTheDocument();
-		await expect(canvas.getByText(t('tn.dom.record.url'))).toBeInTheDocument();
-	}}
->
-	{#snippet template()}
-		<div style="max-width: 880px; padding: 24px;">
-			<TenantDomainsCard
-				client={fakeTenantDomains({
-					domains: [
-						{
-							id: 'dom_failed',
-							tenantId: 'acme',
-							hostname: 'old.acme.example',
-							isPrimary: false,
-							isActive: true,
-							status: 'failed',
-							sslStatus: null,
-							managedByCloudflare: false,
-							validationRecords: [],
-							lastSyncAt: null,
-							createdAt: null
-						},
-						{
-							id: 'dom_http',
-							tenantId: 'acme',
-							hostname: 'web.acme.example',
-							isPrimary: false,
-							isActive: true,
-							status: 'pending',
-							sslStatus: 'pending_validation',
-							managedByCloudflare: true,
-							validationRecords: [
-								{
-									kind: 'certificate',
-									type: 'HTTP',
-									name: 'http://web.acme.example/.well-known/acme-challenge/abc',
-									value: 'abc.def'
-								}
-							],
-							lastSyncAt: null,
-							createdAt: null
-						}
-					]
-				})}
-				tenantId="acme"
-				canEdit
-			/>
-		</div>
-	{/snippet}
-</Story>
-
-<Story
-	name="Custom domains: unexposed route"
-	play={async ({ canvasElement }) => {
-		const canvas = within(canvasElement);
-		await waitFor(() => expect(canvas.queryByText(t('tn.dom.title'))).toBeNull());
-	}}
->
-	{#snippet template()}
-		<div style="max-width: 880px; padding: 24px;">
-			<TenantDomainsCard
-				client={{
-					...fakeTenantDomains(),
-					list: async () => {
-						throw new ApiError(404, 'not_found', '');
-					}
-				}}
-				tenantId="acme"
-				canEdit
-			/>
 		</div>
 	{/snippet}
 </Story>

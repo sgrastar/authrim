@@ -54,9 +54,11 @@
 		onsent: () => void;
 		/** Override the zone the role's end is typed in (tests; normally the admin's choice). */
 		zone?: TimeZoneMode;
+		/** Platform → Administrators: the invitation is for every tenant, with no scope or groups. */
+		platform?: boolean;
 	}
 
-	let { client, access, tenantId, listHref, onsent, zone }: Props = $props();
+	let { client, access, tenantId, listHref, onsent, zone, platform = false }: Props = $props();
 
 	let roles = $state<RoleChoice[]>([]);
 	let groups = $state<GroupChoice[]>([]);
@@ -70,7 +72,9 @@
 	let email = $state('');
 	let name = $state('');
 	let roleId = $state('');
-	let scope = $state<InvitationInput['scope_type']>('tenant');
+	let scope = $state<InvitationInput['scope_type']>(
+		untrack(() => (platform ? 'global' : 'tenant'))
+	);
 	let roleEnds = $state('');
 	let groupIds = $state<string[]>([]);
 	let expiresIn = $state('24');
@@ -86,10 +90,15 @@
 		try {
 			const [allRoles, allGroups, home] = await Promise.all([
 				client.listRoles(),
-				client.listGroups(),
+				platform ? Promise.resolve([]) : client.listGroups(),
 				access.global ? client.defaultTenantId() : Promise.resolve(null)
 			]);
 			globalHere = access.global && home === tenantId;
+			// Never a role for one tenant from here: without knowing the default tenant, no form.
+			if (platform && !globalHere) {
+				phase = 'failed';
+				return;
+			}
 			roles = invitableRoles(allRoles, globalHere);
 			groups = allGroups;
 			phase = 'ready';
@@ -230,7 +239,9 @@
 						bind:value={roleId}
 						error={shownProblem('role')}
 					/>
-					{#if globalHere}
+					{#if platform}
+						<Callout icon="info">{t('pa.invite.scope')}</Callout>
+					{:else if globalHere}
 						<FieldRow label={t('tm.new.scope')} plain>
 							<RadioGroup
 								label={t('tm.new.scope')}
@@ -252,7 +263,9 @@
 						bind:value={roleEnds}
 						error={shownProblem('roleEnds')}
 					/>
-					{#if groups.length > 0}
+					{#if platform}
+						<!-- Groups give roles in their own tenant only. -->
+					{:else if groups.length > 0}
 						<CheckboxRow
 							label={t('tm.new.groups')}
 							options={groupOptions}

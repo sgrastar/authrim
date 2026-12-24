@@ -29,6 +29,8 @@ import { enCredentialIssuance } from './credential-issuance/en';
 import { enAccountPages } from './account-pages/en';
 import { enMachineAccess } from './machine-access/en';
 import { enTenants } from './tenants/en';
+import { enPlatformAdmins } from './platform-admins/en';
+import { enDomains } from './domains/en';
 import { enTenantDiscovery } from './tenant-discovery/en';
 import { enAuthMethods } from './auth-methods/en';
 import { enSessionProfiles } from './session-profiles/en';
@@ -37,6 +39,9 @@ import { enPlatformProfiles } from './platform-profiles/en';
 import { enLaunchers } from './launchers/en';
 import { enUsers } from './users/en';
 import { enSamlLocal } from './saml-local/en';
+import { enSocial } from './social/en';
+import { enRuntime } from './runtime/en';
+import { enAllSettings } from './all-settings/en';
 
 export const en = {
 	'highlight.title': 'Highlight changes',
@@ -82,6 +87,8 @@ export const en = {
 	...enAccountPages,
 	...enMachineAccess,
 	...enTenants,
+	...enPlatformAdmins,
+	...enDomains,
 	...enTenantDiscovery,
 	...enAuthMethods,
 	...enSessionProfiles,
@@ -90,6 +97,9 @@ export const en = {
 	...enLaunchers,
 	...enUsers,
 	...enSamlLocal,
+	...enSocial,
+	...enRuntime,
+	...enAllSettings,
 	'app.adminLabel': 'Admin',
 	'app.env.dev': 'Development',
 	'app.env.prod': 'Production',

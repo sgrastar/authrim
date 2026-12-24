@@ -29,6 +29,8 @@ import { deCredentialIssuance } from './credential-issuance/de';
 import { deAccountPages } from './account-pages/de';
 import { deMachineAccess } from './machine-access/de';
 import { deTenants } from './tenants/de';
+import { dePlatformAdmins } from './platform-admins/de';
+import { deDomains } from './domains/de';
 import { deTenantDiscovery } from './tenant-discovery/de';
 import { deAuthMethods } from './auth-methods/de';
 import { deSessionProfiles } from './session-profiles/de';
@@ -37,6 +39,9 @@ import { dePlatformProfiles } from './platform-profiles/de';
 import { deLaunchers } from './launchers/de';
 import { deUsers } from './users/de';
 import { deSamlLocal } from './saml-local/de';
+import { deSocial } from './social/de';
+import { deRuntime } from './runtime/de';
+import { deAllSettings } from './all-settings/de';
 
 export const de = {
 	'highlight.title': 'Änderungen hervorheben',
@@ -82,6 +87,8 @@ export const de = {
 	...deAccountPages,
 	...deMachineAccess,
 	...deTenants,
+	...dePlatformAdmins,
+	...deDomains,
 	...deTenantDiscovery,
 	...deAuthMethods,
 	...deSessionProfiles,
@@ -90,6 +97,9 @@ export const de = {
 	...deLaunchers,
 	...deUsers,
 	...deSamlLocal,
+	...deSocial,
+	...deRuntime,
+	...deAllSettings,
 	'app.adminLabel': 'Verwaltungskonsole',
 	'app.env.dev': 'Entwicklung',
 	'app.env.prod': 'Produktion',

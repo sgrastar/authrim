@@ -38,6 +38,10 @@ export interface RoleAssignment {
 	scope_type: 'tenant' | 'global';
 	expires_at: number | null;
 	created_at: number;
+	/** The administrator's account is in service (not suspended, locked or deleted). */
+	user_active?: boolean;
+	/** The administrator's account was deleted; the assignment row stays behind. */
+	user_deleted?: boolean;
 }
 
 export interface PermissionChoice {
@@ -110,7 +114,9 @@ export function roleAssignmentFromRow(value: unknown): RoleAssignment {
 		name: textOrNull(user.name),
 		scope_type: row.scope_type === 'global' ? 'global' : 'tenant',
 		expires_at: countOrNull(row.expires_at),
-		created_at: count(row.created_at)
+		created_at: count(row.created_at),
+		user_active: user.is_active === true && user.status === 'active',
+		user_deleted: user.is_active === false
 	};
 }
 

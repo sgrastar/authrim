@@ -68,6 +68,12 @@ export interface LiveConnectionCreation {
 	};
 	create: (answers: Answers, serviceName: string) => Promise<CreatedConnection>;
 	navigate: (connection: CreatedConnection) => void | Promise<void>;
+	/** Where social providers are added from a template; absent when they cannot be. */
+	social?: {
+		client: ExternalProvidersClient;
+		/** The tenant's issuer, for the callback address; null when it cannot be read. */
+		issuer: () => Promise<string | null>;
+	};
 }
 
 export function rpRedirectsReady(form: RpForm): boolean {
@@ -151,17 +157,31 @@ export function spCreateInput(answers: Answers, name: string): CreateServiceProv
 }
 
 export function opWriteInput(form: OpForm, hasSecret = false): ExternalProviderWrite {
+	const oauth2 = form.protocol === 'oauth2';
+	const authorization = form.authorizationEndpoint?.trim() ?? '';
+	const token = form.tokenEndpoint?.trim() ?? '';
+	const userinfo = form.userinfoEndpoint?.trim() ?? '';
 	if (
 		!form.name.trim() ||
-		httpsUrlProblem(form.issuer) ||
 		!form.clientId.trim() ||
 		(!hasSecret && !form.clientSecret) ||
-		!form.scopes?.trim().split(/\s+/).includes('openid')
+		!form.scopes?.trim() ||
+		(oauth2
+			? httpsUrlProblem(authorization) ||
+				httpsUrlProblem(token) ||
+				(userinfo && httpsUrlProblem(userinfo))
+			: httpsUrlProblem(form.issuer) || !form.scopes.trim().split(/\s+/).includes('openid'))
 	)
 		throw new Error(t('sf.create.invalid'));
 	return {
 		name: form.name.trim(),
-		issuer: form.issuer.trim(),
+		...(oauth2
+			? {
+					authorization_endpoint: authorization,
+					token_endpoint: token,
+					...(userinfo ? { userinfo_endpoint: userinfo } : {})
+				}
+			: { issuer: form.issuer.trim() }),
 		client_id: form.clientId.trim(),
 		...(form.clientSecret ? { client_secret: form.clientSecret } : {}),
 		scopes: form.scopes.trim(),
@@ -169,7 +189,7 @@ export function opWriteInput(form: OpForm, hasSecret = false): ExternalProviderW
 		require_email_verified: form.requireEmailVerified !== false,
 		trust_email: form.trustEmail === true,
 		jit_provisioning: form.jitProvisioning === true,
-		...(form.discovery && form.discovered && form.discovery.issuer === form.issuer.trim()
+		...(!oauth2 && form.discovery && form.discovered && form.discovery.issuer === form.issuer.trim()
 			? {
 					authorization_endpoint: form.discovery.authorization_endpoint,
 					token_endpoint: form.discovery.token_endpoint,

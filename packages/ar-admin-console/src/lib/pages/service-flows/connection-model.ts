@@ -112,6 +112,19 @@ export interface OpForm {
 	requireEmailVerified?: boolean;
 	trustEmail?: boolean;
 	jitProvisioning?: boolean;
+	/** OpenID Connect unless set. An OAuth 2.0 provider has no issuer, only its own addresses. */
+	protocol?: 'oauth2';
+	authorizationEndpoint?: string;
+	tokenEndpoint?: string;
+	userinfoEndpoint?: string;
+	/** OAuth 2.0: profile claim → field of the provider's answer; empty when it is sent as is. */
+	claims?: Record<string, string>;
+	/** Apple only: it proves itself with a signing key, stored or not yet, and no client secret. */
+	signingKey?: 'stored' | 'missing';
+	teamId?: string;
+	keyId?: string;
+	/** A new key to replace the stored one; the stored one is never read. */
+	privateKey?: string;
 	name: string;
 	issuer: string;
 	/** The discovery document at the issuer has been read (dummy). */

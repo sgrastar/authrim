@@ -25,9 +25,11 @@
 		/** Where "Create role" goes. */
 		newHref: string;
 		onopen: (roleId: string) => void;
+		/** Platform → Administrator roles: what the list says about whose roles these are. */
+		platform?: boolean;
 	}
 
-	let { client, access, newHref, onopen }: Props = $props();
+	let { client, access, newHref, onopen, platform = false }: Props = $props();
 
 	let roles = $state<AdminRoleDefinition[]>([]);
 	let phase = $state<'loading' | 'ready' | 'forbidden' | 'failed'>('loading');
@@ -68,7 +70,7 @@
 	{#if phase === 'forbidden'}
 		<EmptyState icon="lock" title={t('tr.list.noAccess')} />
 	{:else}
-		<Card title={t('tr.list.title')} flush>
+		<Card title={t('tr.list.title')} description={platform ? t('pa.roles.desc') : undefined} flush>
 			{#if phase === 'loading'}
 				<LoadingState label={t('common.loading')} />
 			{:else if phase === 'failed'}
@@ -93,7 +95,7 @@
 							{#if row.is_system}
 								<Badge>{t('tr.kind.system')}</Badge>
 							{:else}
-								<Badge tone="info">{t('tr.kind.custom')}</Badge>
+								<Badge tone="info">{t(platform ? 'pa.kind.custom' : 'tr.kind.custom')}</Badge>
 							{/if}
 						{:else if column.key === 'rank'}
 							{row.hierarchy_level}

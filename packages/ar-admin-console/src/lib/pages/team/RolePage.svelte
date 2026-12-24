@@ -49,10 +49,21 @@
 		ondeleted: () => void;
 		/** Opens an administrator's page. */
 		onopenadmin?: (adminId: string) => void;
+		/** Platform → Administrator roles: the holders are the default tenant's administrators. */
+		platform?: boolean;
 	}
 
-	let { client, roleId, access, who, listHref, oncreated, ondeleted, onopenadmin }: Props =
-		$props();
+	let {
+		client,
+		roleId,
+		access,
+		who,
+		listHref,
+		oncreated,
+		ondeleted,
+		onopenadmin,
+		platform = false
+	}: Props = $props();
 
 	const creating = $derived(roleId === 'new');
 	const empty: RoleDraft = {
@@ -182,7 +193,7 @@
 		{#snippet badges()}
 			{#if role}
 				<Badge tone={role.is_system ? 'neutral' : 'info'}>
-					{role.is_system ? t('tr.kind.system') : t('tr.kind.custom')}
+					{role.is_system ? t('tr.kind.system') : t(platform ? 'pa.kind.custom' : 'tr.kind.custom')}
 				</Badge>
 			{/if}
 		{/snippet}
@@ -265,7 +276,11 @@
 		{/if}
 
 		{#if role}
-			<Card title={t('tr.d.holders')} description={t('tr.d.holders.desc')} flush>
+			<Card
+				title={t('tr.d.holders')}
+				description={t(platform ? 'pa.roles.holders' : 'tr.d.holders.desc')}
+				flush
+			>
 				<p class="count">{t('tr.d.holders.count', { count: role.holder_count })}</p>
 				<DataTable
 					caption={t('tr.d.holders')}
@@ -286,7 +301,7 @@
 							{#if row.scope_type === 'global'}
 								<Badge tone="warning">{t('tm.d.scope.global')}</Badge>
 							{:else}
-								{t('tm.d.scope.tenant')}
+								{t(platform ? 'pa.scope.home' : 'tm.d.scope.tenant')}
 							{/if}
 						{:else if row.expires_at}
 							<DateTime value={row.expires_at} stacked />
@@ -303,7 +318,7 @@
 			{#if editable}
 				<DangerZone
 					title={t('tr.d.delete.title')}
-					description={t('tr.d.delete.desc')}
+					description={t(platform ? 'pa.roles.delete' : 'tr.d.delete.desc')}
 					actionLabel={t('tr.d.delete.action')}
 					confirmTitle={t('tr.d.delete.confirmTitle', { name: roleLabel(role) })}
 					confirmBody={t('tr.d.delete.confirmBody')}

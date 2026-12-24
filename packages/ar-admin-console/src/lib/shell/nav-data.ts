@@ -469,11 +469,13 @@ export const PLATFORM_AREAS: readonly NavArea[] = [
 		children: [
 			{
 				id: 'users',
-				label: 'nav.pa.users'
+				label: 'nav.pa.users',
+				details: true
 			},
 			{
 				id: 'roles',
-				label: 'nav.pa.roles'
+				label: 'nav.pa.roles',
+				details: true
 			},
 			{
 				id: 'sign-in',

@@ -28,6 +28,8 @@ import { jaCredentialIssuance } from './credential-issuance/ja';
 import { jaAccountPages } from './account-pages/ja';
 import { jaMachineAccess } from './machine-access/ja';
 import { jaTenants } from './tenants/ja';
+import { jaPlatformAdmins } from './platform-admins/ja';
+import { jaDomains } from './domains/ja';
 import { jaTenantDiscovery } from './tenant-discovery/ja';
 import { jaAuthMethods } from './auth-methods/ja';
 import { jaSessionProfiles } from './session-profiles/ja';
@@ -36,6 +38,9 @@ import { jaPlatformProfiles } from './platform-profiles/ja';
 import { jaLaunchers } from './launchers/ja';
 import { jaUsers } from './users/ja';
 import { jaSamlLocal } from './saml-local/ja';
+import { jaSocial } from './social/ja';
+import { jaRuntime } from './runtime/ja';
+import { jaAllSettings } from './all-settings/ja';
 
 /**
  * Japanese is the source locale: every other locale must provide exactly these keys.
@@ -84,6 +89,8 @@ export const ja = {
 	...jaAccountPages,
 	...jaMachineAccess,
 	...jaTenants,
+	...jaPlatformAdmins,
+	...jaDomains,
 	...jaTenantDiscovery,
 	...jaAuthMethods,
 	...jaSessionProfiles,
@@ -92,6 +99,9 @@ export const ja = {
 	...jaLaunchers,
 	...jaUsers,
 	...jaSamlLocal,
+	...jaSocial,
+	...jaRuntime,
+	...jaAllSettings,
 	'app.adminLabel': '管理コンソール',
 	'app.env.dev': '開発環境',
 	'app.env.prod': '本番環境',
