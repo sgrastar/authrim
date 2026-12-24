@@ -13,7 +13,7 @@ import { API_GROUPS, API_PAGES, groupOf } from './api-inventory';
 import { API_OPERATIONS } from './api-operations';
 import { NOT_APPLIED } from './effect';
 import { DRAFT, DRAFT_PAGES } from './inventory';
-import { categoryOf, SETTINGS_PAGES } from './placement';
+import { categoryOf, PLUGINS, SETTINGS_PAGES } from './placement';
 import { settingText } from './setting-text';
 
 const placed = SETTINGS_PAGES.flatMap((page) =>
@@ -234,10 +234,9 @@ describe('where settings live', () => {
 		expect(Object.keys(plugin)).toEqual(['plugin.enabled']);
 		expect(plugin['plugin.enabled'].status).toBeUndefined();
 		expect(NOT_APPLIED.has('plugin.enabled')).toBe(false);
-		expect(DRAFT.find((entry) => entry.key === 'plugin.enabled')).toMatchObject({
-			page: 'integrations/plugins',
-			depth: 'primary'
-		});
+		expect(PLUGINS.sections.flatMap((section) => section.settings)).toEqual([
+			{ key: 'plugin.enabled', depth: 'primary' }
+		]);
 	});
 
 	it('places the diagnostic logging PII filter and merged output as applied', () => {

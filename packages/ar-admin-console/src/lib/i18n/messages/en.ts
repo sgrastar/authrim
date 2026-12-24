@@ -44,9 +44,12 @@ import { enUsers } from './users/en';
 import { enSamlLocal } from './saml-local/en';
 import { enSocial } from './social/en';
 import { enRuntime } from './runtime/en';
+import { enPlatformInfra } from './platform-infra/en';
 import { enAllSettings } from './all-settings/en';
 import { enLifecycle } from './lifecycle/en';
+import { enPlugins } from './plugins/en';
 import { enSupport } from './support/en';
+import { enApprovals } from './approvals/en';
 
 export const en = {
 	'highlight.title': 'Highlight changes',
@@ -107,9 +110,12 @@ export const en = {
 	...enSamlLocal,
 	...enSocial,
 	...enRuntime,
+	...enPlatformInfra,
 	...enAllSettings,
 	...enLifecycle,
+	...enPlugins,
 	...enSupport,
+	...enApprovals,
 	'app.adminLabel': 'Admin',
 	'app.env.dev': 'Development',
 	'app.env.prod': 'Production',

@@ -43,9 +43,12 @@ import { jaUsers } from './users/ja';
 import { jaSamlLocal } from './saml-local/ja';
 import { jaSocial } from './social/ja';
 import { jaRuntime } from './runtime/ja';
+import { jaPlatformInfra } from './platform-infra/ja';
 import { jaAllSettings } from './all-settings/ja';
 import { jaLifecycle } from './lifecycle/ja';
+import { jaPlugins } from './plugins/ja';
 import { jaSupport } from './support/ja';
+import { jaApprovals } from './approvals/ja';
 
 /**
  * Japanese is the source locale: every other locale must provide exactly these keys.
@@ -109,9 +112,12 @@ export const ja = {
 	...jaSamlLocal,
 	...jaSocial,
 	...jaRuntime,
+	...jaPlatformInfra,
 	...jaAllSettings,
 	...jaLifecycle,
+	...jaPlugins,
 	...jaSupport,
+	...jaApprovals,
 	'app.adminLabel': '管理コンソール',
 	'app.env.dev': '開発環境',
 	'app.env.prod': '本番環境',

@@ -733,6 +733,20 @@ export const SUPPORT: SettingsPageDef = {
 	]
 };
 
+/** Integrations → Plugins: below the list of plugins. */
+export const PLUGINS: SettingsPageDef = {
+	id: 'plugins',
+	nav: 'integrations/plugins',
+	title: 'nav.int.plugins',
+	sections: [
+		{
+			id: 'external-plugins',
+			title: 'pl.external.title',
+			settings: [{ key: 'plugin.enabled', depth: 'primary' }]
+		}
+	]
+};
+
 export const SETTINGS_PAGES: readonly SettingsPageDef[] = [
 	LOGOUT,
 	PROTECTION,
@@ -748,5 +762,6 @@ export const SETTINGS_PAGES: readonly SettingsPageDef[] = [
 	PLATFORM_STORAGE_TOPOLOGY,
 	RUNTIME,
 	LIFECYCLE,
-	SUPPORT
+	SUPPORT,
+	PLUGINS
 ];

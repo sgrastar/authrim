@@ -44,9 +44,12 @@ import { deUsers } from './users/de';
 import { deSamlLocal } from './saml-local/de';
 import { deSocial } from './social/de';
 import { deRuntime } from './runtime/de';
+import { dePlatformInfra } from './platform-infra/de';
 import { deAllSettings } from './all-settings/de';
 import { deLifecycle } from './lifecycle/de';
+import { dePlugins } from './plugins/de';
 import { deSupport } from './support/de';
+import { deApprovals } from './approvals/de';
 
 export const de = {
 	'highlight.title': 'Änderungen hervorheben',
@@ -107,9 +110,12 @@ export const de = {
 	...deSamlLocal,
 	...deSocial,
 	...deRuntime,
+	...dePlatformInfra,
 	...deAllSettings,
 	...deLifecycle,
+	...dePlugins,
 	...deSupport,
+	...deApprovals,
 	'app.adminLabel': 'Verwaltungskonsole',
 	'app.env.dev': 'Entwicklung',
 	'app.env.prod': 'Produktion',
