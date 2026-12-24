@@ -1,6 +1,5 @@
 export const jaAuthMethods = {
 	'am.list.title': '認証方式プロフィール',
-	'am.list.description': '認証方式のプロフィールを管理します。',
 	'am.list.create': 'プロフィールを作成',
 	'am.list.name': 'プロフィール名',
 	'am.list.methods': '利用できる方式',
@@ -23,7 +22,6 @@ export const jaAuthMethods = {
 	'am.page.nameTaken': '同じ名前のプロフィールがすでにあります。',
 	'am.page.editName': 'プロフィール名を編集',
 	'am.page.nameDone': '完了',
-	'am.page.description': 'このプロフィールで利用できる認証方式を設定します。',
 	'am.page.saved': 'プロフィールを保存しました。',
 	'am.page.loadFailed': 'プロフィールを読み込めませんでした。',
 	'am.page.notFound': 'プロフィールが見つかりません。',

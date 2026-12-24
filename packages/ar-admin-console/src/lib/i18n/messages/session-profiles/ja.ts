@@ -1,7 +1,5 @@
 export const jaSessionProfiles = {
 	'sp.list.title': 'セッションプロフィール',
-	'sp.list.description':
-		'サインイン後のセッションの長さ、延長、シングルサインオンをプロフィールとしてまとめ、サービスフローで選びます。',
 	'sp.list.create': 'プロフィールを作成',
 	'sp.list.name': 'プロフィール名',
 	'sp.list.summary': 'セッションの長さ・シングルサインオン',
@@ -26,8 +24,6 @@ export const jaSessionProfiles = {
 	'sp.page.nameTaken': '同じ名前のプロフィールがすでにあります。',
 	'sp.page.editName': 'プロフィール名を編集',
 	'sp.page.nameDone': '完了',
-	'sp.page.description':
-		'このプロフィールを選んだサービスフローで作られるセッションの長さ、延長、シングルサインオンを決めます。Default はテナントのセッション設定そのものです。',
 	'sp.page.saved': 'プロフィールを保存しました。',
 	'sp.page.loadFailed': 'プロフィールを読み込めませんでした。',
 	'sp.page.notFound': 'プロフィールが見つかりません。',

@@ -31,8 +31,6 @@ export const enAuthz: Record<keyof typeof jaAuthz, string> = {
 	'az.grant.scopeResourceHint': 'Its type and ID, like “documents:42”, or the ID alone.',
 
 	// Users → Groups
-	'grp.page.desc':
-		'Groups of this tenant’s users. A role given to a group is held by everyone in it (and in the groups below it).',
 	'grp.create': 'Create group',
 	'grp.list.title': 'Groups',
 	'grp.list.col.group': 'Group',
@@ -225,8 +223,6 @@ export const enAuthz: Record<keyof typeof jaAuthz, string> = {
 	'grp.error.parentLoop': 'The parent was not found, or would make a loop.',
 
 	// Access → Roles
-	'eur.page.desc':
-		'Roles the tenant’s users can be given: each a set of “resource:action” permissions, given directly or through a group.',
 	'eur.create': 'Create role',
 	'eur.ceiling': 'You may create, change and give roles up to grant tier {ceiling}.',
 	'eur.list.title': 'Roles',
@@ -312,8 +308,6 @@ export const enAuthz: Record<keyof typeof jaAuthz, string> = {
 	'eur.error.system': 'A preset role cannot be changed or deleted.',
 
 	// Access → Access check
-	'acc.page.desc':
-		'Whether a user may do something, answered as the Check API answers a service’s backend, with why (the roles, groups or relationships that allowed it). Nothing is written.',
 	'acc.noAccess': 'You do not have permission to run access checks.',
 	'acc.form.title': 'What to check',
 	'acc.form.subject': 'User',
@@ -374,8 +368,6 @@ export const enAuthz: Record<keyof typeof jaAuthz, string> = {
 
 	// Settings → Authorization
 	'set.page.authorization': 'Authorization',
-	'set.page.authorization.desc':
-		'How the tenant’s users are authorized: what takes part besides roles and groups, the Check API, dynamic groups, and the role information put in tokens.',
 	'set.section.authzEngines': 'Besides roles',
 	'set.section.authzEngines.desc':
 		'Whether permission checks also use attribute rules (ABAC) and relationships (ReBAC), after roles.',
@@ -488,8 +480,6 @@ export const enAuthz: Record<keyof typeof jaAuthz, string> = {
 		'Puts each user’s per-resource permissions (given for one resource ID) into the access token’s authrim_resource_permissions claim when a code is exchanged. It does not change the Check API, which always evaluates per-resource permissions.',
 
 	// Access → Policies
-	'pol.page.desc':
-		'Attribute-based rules the Check API evaluates after roles, per-resource permissions and relationships. Each rule allows or denies some resource types and actions when its conditions hold.',
 	'pol.additive':
 		'Rules are additive: a deny never takes back a permission a role already gives. To require group membership and an attribute together, do not also give that permission to the group through a role.',
 	'pol.create': 'Create policy',
@@ -626,8 +616,6 @@ export const enAuthz: Record<keyof typeof jaAuthz, string> = {
 	'pol.sim.groups.partially_unknown':
 		'Some groups could not be read (some dynamic groups are unknown).',
 	// Relationships (Access → Relationships)
-	'rb.page.desc':
-		'Who has which relation on which object, and how a relation is computed from others.',
 	'rb.noAccess': 'You do not have permission to view relationships.',
 	'rb.readOnly': 'You can see relationships but not change them.',
 	'rb.scope.note':

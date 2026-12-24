@@ -2,8 +2,6 @@ import type { jaNotices } from './ja';
 
 export const enNotices: Record<keyof typeof jaNotices, string> = {
 	'nt.page': 'Notifications',
-	'nt.page.desc':
-		'Operational events and announcements from other admins. Ones that need action are closed with "Mark as handled" once looked at.',
 	'nt.open.title': 'Open notifications',
 	'nt.open.info':
 		'Information is cleared from your own screen only. Critical, high and caution notices disappear for everyone once someone marks them as handled.',

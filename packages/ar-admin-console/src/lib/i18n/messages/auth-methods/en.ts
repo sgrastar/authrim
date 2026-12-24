@@ -2,7 +2,6 @@ import type { jaAuthMethods } from './ja';
 
 export const enAuthMethods: { [K in keyof typeof jaAuthMethods]: string } = {
 	'am.list.title': 'Sign-in method profiles',
-	'am.list.description': 'Manage sign-in method profiles.',
 	'am.list.create': 'Create profile',
 	'am.list.name': 'Profile name',
 	'am.list.methods': 'Available methods',
@@ -25,7 +24,6 @@ export const enAuthMethods: { [K in keyof typeof jaAuthMethods]: string } = {
 	'am.page.nameTaken': 'A profile with this name already exists.',
 	'am.page.editName': 'Edit profile name',
 	'am.page.nameDone': 'Done',
-	'am.page.description': 'Choose the sign-in methods available in this profile.',
 	'am.page.saved': 'Profile saved.',
 	'am.page.loadFailed': 'Could not load the profile.',
 	'am.page.notFound': 'Profile not found.',

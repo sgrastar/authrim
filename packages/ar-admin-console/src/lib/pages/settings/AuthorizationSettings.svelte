@@ -33,7 +33,7 @@
 </script>
 
 <Page>
-	<PageHeader title={t('set.page.authorization')} description={t('set.page.authorization.desc')} />
+	<PageHeader title={t('set.page.authorization')} />
 	<SettingsPage
 		page={AUTHORIZATION}
 		{client}

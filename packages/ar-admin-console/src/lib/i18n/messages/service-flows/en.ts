@@ -271,8 +271,6 @@ export const enServiceFlows: Record<keyof typeof jaServiceFlows, string> = {
 	'sf.schema.providerStandard': 'The provider’s standard attributes',
 
 	'sf.wizard.title': 'Add service flow',
-	'sf.wizard.description':
-		'Add a connection to an app, a service or a provider, or a flow for signing people up and in.',
 	'sf.wizard.stepsNote': 'More steps appear once you choose the kind.',
 	'sf.wizard.finish': 'Continue to settings',
 	'sf.wizard.whereLabel': 'What do you want to add?',
@@ -520,7 +518,6 @@ export const enServiceFlows: Record<keyof typeof jaServiceFlows, string> = {
 	'sf.unsaved.confirm': 'Discard and go back',
 	'sf.unsaved.keep': 'Keep editing',
 	'sf.mock.title': 'Service flows',
-	'sf.mock.description': 'The service flows of this tenant.',
 	'sf.mock.connections': 'Service flows',
 	'sf.mock.empty': 'No service flows yet.',
 	'sf.mock.col.protocol': 'Protocol',
@@ -540,7 +537,6 @@ export const enServiceFlows: Record<keyof typeof jaServiceFlows, string> = {
 	'sf.maps.out.title': 'Passing on to the app',
 	'sf.maps.out.description': "Makes the attributes the app receives from Authrim's attributes.",
 	'sf.mock.users.title': 'All users',
-	'sf.mock.users.description': 'Sample page of the mock app. The data is made up.',
 	'sf.mock.users.card': 'Users',
 	'sf.mock.users.email': 'Email',
 	// SAML federations (aggregate metadata) as connections
@@ -771,8 +767,6 @@ export const enServiceFlows: Record<keyof typeof jaServiceFlows, string> = {
 	'sf.sp.tpl.scim_enterprise_user':
 		'Core User plus employee, organization, department, cost center, and manager attributes.',
 	'pf.title': 'Profiles (input and output sources)',
-	'pf.description':
-		'Make and change what is sent to apps and services (output sources) and what comes in (input sources). Saving switches a profile on.',
 	'pf.create.saml': 'New output source (SAML)',
 	'pf.create.oidc': 'New output source (OIDC)',
 	'pf.create.scim': 'New input source (SCIM)',

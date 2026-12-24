@@ -1,8 +1,6 @@
 import type { jaMachineAccess } from './ja';
 
 export const deMachineAccess: Record<keyof typeof jaMachineAccess, string> = {
-	'mc.page.desc':
-		'Hier registrieren Sie Automatisierungen und Systeme, die die Admin-API von Authrim anstelle eines Menschen nutzen. Eine Maschine meldet sich an, indem sie mit ihrem eigenen privaten Schlüssel signiert (private_key_jwt); Authrim speichert nur den öffentlichen Schlüssel.',
 	'mc.create': 'Neu',
 	'mc.advanced': 'Erweiterte Einstellungen',
 

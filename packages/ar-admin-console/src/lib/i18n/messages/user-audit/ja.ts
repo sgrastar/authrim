@@ -1,7 +1,5 @@
 /** Monitoring → Audit logs: the end-user event log. Spread into `../ja.ts`. */
 export const jaUserAudit = {
-	'uaud.page.desc':
-		'ユーザーのサインイン、セッション、同意、アカウント変更などのイベントの記録です。',
 	'uaud.adminLink': '管理者の操作は管理操作ログで確認できます',
 	'uaud.filter.range': '期間',
 	'uaud.filter.event': 'イベント',

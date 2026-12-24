@@ -2,8 +2,6 @@ import type { jaSessionProfiles } from './ja';
 
 export const deSessionProfiles: { [K in keyof typeof jaSessionProfiles]: string } = {
 	'sp.list.title': 'Sitzungsprofile',
-	'sp.list.description':
-		'Fassen Sie zusammen, wie lange eine Sitzung dauert, ob sie verlängert werden kann und Single Sign-on, und wählen Sie in jedem Service-Flow ein Profil.',
 	'sp.list.create': 'Profil erstellen',
 	'sp.list.name': 'Profilname',
 	'sp.list.summary': 'Sitzungsdauer · Single Sign-on',
@@ -28,8 +26,6 @@ export const deSessionProfiles: { [K in keyof typeof jaSessionProfiles]: string 
 	'sp.page.nameTaken': 'Ein Profil mit diesem Namen gibt es bereits.',
 	'sp.page.editName': 'Profilnamen bearbeiten',
 	'sp.page.nameDone': 'Fertig',
-	'sp.page.description':
-		'Legt fest, wie lange eine Sitzung dauert, die ein Service-Flow mit diesem Profil erstellt, ob sie verlängert werden kann, und Single Sign-on. Default sind die Sitzungseinstellungen des Mandanten selbst.',
 	'sp.page.saved': 'Profil gespeichert.',
 	'sp.page.loadFailed': 'Das Profil konnte nicht geladen werden.',
 	'sp.page.notFound': 'Profil nicht gefunden.',

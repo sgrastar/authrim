@@ -178,7 +178,7 @@
 </script>
 
 <Page>
-	<PageHeader title={t('nt.page')} description={t('nt.page.desc')}>
+	<PageHeader title={t('nt.page')}>
 		{#snippet actions()}
 			{#if canWrite}
 				<Button

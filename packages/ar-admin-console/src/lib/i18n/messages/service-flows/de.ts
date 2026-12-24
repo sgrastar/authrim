@@ -279,8 +279,6 @@ export const deServiceFlows: Record<keyof typeof jaServiceFlows, string> = {
 	'sf.schema.providerStandard': 'Die Standardattribute des Anbieters',
 
 	'sf.wizard.title': 'Serviceablauf hinzufügen',
-	'sf.wizard.description':
-		'Fügen Sie eine Verbindung zu einer App, einem Dienst oder einem Anbieter hinzu, oder einen Ablauf zur Registrierung und Anmeldung von Personen.',
 	'sf.wizard.stepsNote': 'Weitere Schritte erscheinen, sobald Sie die Art gewählt haben.',
 	'sf.wizard.finish': 'Weiter zu den Einstellungen',
 	'sf.wizard.whereLabel': 'Was möchten Sie hinzufügen?',
@@ -541,7 +539,6 @@ export const deServiceFlows: Record<keyof typeof jaServiceFlows, string> = {
 	'sf.unsaved.confirm': 'Verwerfen und zurückgehen',
 	'sf.unsaved.keep': 'Weiter bearbeiten',
 	'sf.mock.title': 'Serviceabläufe',
-	'sf.mock.description': 'Die Serviceabläufe dieses Mandanten.',
 	'sf.mock.connections': 'Serviceabläufe',
 	'sf.mock.empty': 'Noch keine Serviceabläufe.',
 	'sf.mock.col.protocol': 'Protokoll',
@@ -563,7 +560,6 @@ export const deServiceFlows: Record<keyof typeof jaServiceFlows, string> = {
 	'sf.maps.out.description':
 		'Bildet aus den Attributen von Authrim die Attribute, die die App erhält.',
 	'sf.mock.users.title': 'Alle Benutzer',
-	'sf.mock.users.description': 'Beispielseite der Mock-App. Die Daten sind erfunden.',
 	'sf.mock.users.card': 'Benutzer',
 	'sf.mock.users.email': 'E-Mail',
 	// SAML federations (aggregate metadata) as connections
@@ -798,8 +794,6 @@ export const deServiceFlows: Record<keyof typeof jaServiceFlows, string> = {
 	'sf.sp.tpl.scim_enterprise_user':
 		'Core User plus Mitarbeiter-, Organisations-, Abteilungs-, Kostenstellen- und Vorgesetztenattribute.',
 	'pf.title': 'Profile (Eingabe- und Ausgabequellen)',
-	'pf.description':
-		'Erstellen und ändern Sie, was an Apps und Dienste gesendet wird (Ausgabequellen) und was eingeht (Eingabequellen). Speichern aktiviert ein Profil.',
 	'pf.create.saml': 'Neue Ausgabequelle (SAML)',
 	'pf.create.oidc': 'Neue Ausgabequelle (OIDC)',
 	'pf.create.scim': 'Neue Eingabequelle (SCIM)',

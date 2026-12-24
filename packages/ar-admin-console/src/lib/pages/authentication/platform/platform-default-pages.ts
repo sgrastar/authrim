@@ -41,7 +41,6 @@ export const PLATFORM_DEFAULT_PAGES: Readonly<Record<PlatformProfileKind, Settin
 		id: 'platform-default-methods',
 		nav: 'authentication/methods',
 		title: 'pp.title.method',
-		description: 'pp.desc.method',
 		sections: [
 			{
 				id: 'platform-default',
@@ -63,7 +62,6 @@ export const PLATFORM_DEFAULT_PAGES: Readonly<Record<PlatformProfileKind, Settin
 		id: 'platform-default-sessions',
 		nav: 'authentication/session-profiles',
 		title: 'pp.title.session',
-		description: 'pp.desc.session',
 		sections: [
 			{
 				id: 'platform-default',

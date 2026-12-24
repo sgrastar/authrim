@@ -2,8 +2,6 @@
 import type { jaTeam } from './ja';
 
 export const deTeam: Record<keyof typeof jaTeam, string> = {
-	'tm.page.desc':
-		'Die Administratoren dieses Mandanten und die versendeten Einladungen. Administratoren werden durch Einladung hinzugefügt: Die eingeladene Person wird einer, sobald sie einen Passkey registriert.',
 	'tm.tab.admins': 'Administratoren',
 	'tm.tab.invitations': 'Einladungen',
 	'tm.tab.signin': 'Anmeldeeinstellungen',
@@ -87,8 +85,6 @@ export const deTeam: Record<keyof typeof jaTeam, string> = {
 	'tm.toast.revoked': 'Die Einladung an {email} wird widerrufen',
 
 	'tm.new.title': 'Administrator einladen',
-	'tm.new.desc':
-		'Sendet eine Einladung per E-Mail. Die Person gibt den Code ein, registriert einen Passkey und wird zum Administrator mit der hier gewählten Rolle.',
 	'tm.new.back': 'Zurück zu den Administratoren',
 	'tm.new.who': 'Wen man einladen soll',
 	'tm.new.email': 'E-Mail-Adresse',
@@ -243,8 +239,6 @@ export const deTeam: Record<keyof typeof jaTeam, string> = {
 	'tm.d.delete.confirmBody':
 		'Das Konto und die ihm direkt zugewiesenen Rollen werden entfernt. Dies kann nicht rückgängig gemacht werden. Sie können sich selbst oder den letzten Administrator nicht löschen.',
 	'tm.toast.deleted': '{name} wird gelöscht',
-	'tg.page.desc':
-		'Sammeln Sie Administratoren und weisen Sie ihnen dieselben Rollen zu. Ein Administrator in einer Gruppe hat auch die Rollen der Gruppe inne.',
 	'tg.create': 'Gruppe erstellen',
 	'tg.list.title': 'Administratorgruppen',
 	'tg.list.col.group': 'Gruppe',
@@ -332,8 +326,6 @@ export const deTeam: Record<keyof typeof jaTeam, string> = {
 	'tg.d.delete.confirmBody':
 		'{count}-Mitglieder verlieren die Rollen dieser Gruppe. Dies kann nicht rückgängig gemacht werden.',
 	'tg.toast.deleted': '{name} wird gelöscht',
-	'tr.page.desc':
-		'Die Rollen, die Administratoren innehaben können. Integrierte Rollen werden von jedem Mandanten gemeinsam genutzt und können nicht geändert werden; Dieser Mandant kann eigene Rollen haben.',
 	'tr.create': 'Rolle erstellen',
 	'tr.list.title': 'Rollen',
 	'tr.list.col.role': 'Rolle',

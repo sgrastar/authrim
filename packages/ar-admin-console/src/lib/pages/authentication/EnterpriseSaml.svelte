@@ -66,7 +66,7 @@
 </script>
 
 <Page>
-	<PageHeader title={t('set.page.enterprise')} description={t('set.page.enterprise.desc')} />
+	<PageHeader title={t('set.page.enterprise')} />
 	<!-- Both panes stay mounted (only hidden), so unsaved edits survive a tab switch. -->
 	<Tabs
 		label={t('set.page.enterprise')}

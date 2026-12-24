@@ -2,7 +2,6 @@ import type { jaStorageTopology } from './ja';
 
 /** Platform → Infrastructure → Storage topology. Spread into `../ar.ts`. */
 export const arStorageTopology: Record<keyof typeof jaStorageTopology, string> = {
-	'stor.page.desc': 'المكان الذي تحفظ فيه المنصة بياناتها. حاليًا أرشيف السجلات فقط.',
 	'stor.logArchive.title': 'أرشيف السجلات',
 	'stor.logArchive.desc':
 		'مدة بقاء سجلات التدقيق والأمان في D1، وكيف تقرأ شاشات السجلات الأرشيف في R2. ينطبق على جميع المستأجرين.',

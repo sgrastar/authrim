@@ -933,7 +933,6 @@ export const ar = {
 	'me.keyring.issue': 'إصدار بيانات اعتماد المسؤول',
 	'me.keyringDesc': 'بيانات اعتماد المسؤول الخاصة بك. يمكنك استخدامها لتسجيل الدخول وغيره.',
 	'keyring.page.title': 'إصدار بيانات اعتماد المسؤول',
-	'keyring.page.desc': 'أصدر بيانات اعتماد المسؤول الخاصة بك إلى تطبيق محفظة.',
 	'keyring.back': 'العودة إلى الحساب',
 	'keyring.creating': 'جارٍ إنشاء رمز QR…',
 	'keyring.reauth.button': 'تسجيل الدخول مرة أخرى',

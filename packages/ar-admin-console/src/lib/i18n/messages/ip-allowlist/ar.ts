@@ -1,8 +1,6 @@
 import type { jaIpAllowlist } from './ja';
 
 export const arIpAllowlist: Record<keyof typeof jaIpAllowlist, string> = {
-	'ip.page.desc':
-		'قيّد عناوين IP التي يمكنها الوصول إلى وحدة تحكم الإدارة وواجهة Admin API. ينطبق ذلك على مسؤولي هذا المستأجر ولا يؤثر في تسجيل دخول المستخدمين النهائيين.',
 	'ip.add': 'إضافة IP',
 	'ip.check': 'فحص عنوان IP',
 

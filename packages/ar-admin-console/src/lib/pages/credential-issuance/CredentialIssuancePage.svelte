@@ -28,7 +28,7 @@
 </script>
 
 <Page>
-	<PageHeader title={t('nav.set.credentialIssuance')} description={t('ci.page.desc')} />
+	<PageHeader title={t('nav.set.credentialIssuance')} />
 	{#if !access.read}
 		<EmptyState icon="lock" title={t('ci.noAccess')} />
 	{:else}

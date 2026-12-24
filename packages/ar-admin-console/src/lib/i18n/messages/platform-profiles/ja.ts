@@ -2,10 +2,6 @@
 export const jaPlatformProfiles = {
 	'pp.title.method': 'プラットフォームの方式プロフィール',
 	'pp.title.session': 'プラットフォームのセッションプロフィール',
-	'pp.desc.method':
-		'全テナントで使えるサインイン方式のプロフィールと、各テナントの Default の下に重なるプラットフォームの Default を管理します。',
-	'pp.desc.session':
-		'全テナントで使えるセッションのプロフィールと、各テナントの Default の下に重なるプラットフォームの Default を管理します。',
 	'pp.tab.profiles': 'プロフィール',
 	'pp.tab.default': 'Default と許可',
 	'pp.list.name': 'プロフィール名',

@@ -28,7 +28,7 @@
 </script>
 
 <Page>
-	<PageHeader title={t('sf.mock.users.title')} description={t('sf.mock.users.description')} />
+	<PageHeader title={t('sf.mock.users.title')} />
 	<Card title={t('sf.mock.users.card')} flush>
 		<DataTable {columns} {rows} rowKey={(row) => row.id} caption={t('sf.mock.users.card')}>
 			{#snippet cell(row, column)}

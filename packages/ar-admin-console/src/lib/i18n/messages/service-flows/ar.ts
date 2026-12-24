@@ -262,8 +262,6 @@ export const arServiceFlows: Record<keyof typeof jaServiceFlows, string> = {
 	'sf.schema.providerStandard': 'السمات القياسية للمزود',
 
 	'sf.wizard.title': 'إضافة مسار خدمة',
-	'sf.wizard.description':
-		'أضف اتصالًا بتطبيق أو خدمة أو مزوّد، أو مسارًا لإنشاء الحسابات وتسجيل الدخول.',
 	'sf.wizard.stepsNote': 'تظهر المزيد من الخطوات بمجرد اختيار النوع.',
 	'sf.wizard.finish': 'المتابعة إلى الإعدادات',
 	'sf.wizard.whereLabel': 'ماذا تريد أن تضيف؟',
@@ -506,7 +504,6 @@ export const arServiceFlows: Record<keyof typeof jaServiceFlows, string> = {
 	'sf.unsaved.confirm': 'تجاهل والعودة',
 	'sf.unsaved.keep': 'استمر في التحرير',
 	'sf.mock.title': 'مسارات الخدمة',
-	'sf.mock.description': 'مسارات الخدمة لهذا المستأجر.',
 	'sf.mock.connections': 'مسارات الخدمة',
 	'sf.mock.empty': 'لا توجد خدمة تتدفق حتى الآن.',
 	'sf.mock.col.protocol': 'بروتوكول',
@@ -526,7 +523,6 @@ export const arServiceFlows: Record<keyof typeof jaServiceFlows, string> = {
 	'sf.maps.out.title': 'التمرير إلى التطبيق',
 	'sf.maps.out.description': 'يُنشئ السمات التي يتلقاها التطبيق من سمات Authrim.',
 	'sf.mock.users.title': 'كافة المستخدمين',
-	'sf.mock.users.description': 'صفحة عينة من التطبيق الوهمي. تتكون البيانات.',
 	'sf.mock.users.card': 'المستخدمين',
 	'sf.mock.users.email': 'البريد الإلكتروني',
 	// SAML federations (aggregate metadata) as connections
@@ -745,8 +741,6 @@ export const arServiceFlows: Record<keyof typeof jaServiceFlows, string> = {
 	'sf.sp.tpl.scim_enterprise_user':
 		'Core User مع سمات الموظف والمؤسسة والقسم ومركز التكلفة والمدير.',
 	'pf.title': 'الملفات (مصادر الإدخال والإخراج)',
-	'pf.description':
-		'أنشئ وعدّل ما يُرسل إلى التطبيقات والخدمات (مصادر الإخراج) وما يرد (مصادر الإدخال). يُفعّل الحفظ الملف.',
 	'pf.create.saml': 'مصدر إخراج جديد (SAML)',
 	'pf.create.oidc': 'مصدر إخراج جديد (OIDC)',
 	'pf.create.scim': 'مصدر إدخال جديد (SCIM)',

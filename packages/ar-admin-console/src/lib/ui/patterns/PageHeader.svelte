@@ -7,7 +7,6 @@
 	 */
 	interface Props {
 		title: string;
-		description?: string;
 		/** The way back, at the top start, above the context line and the title. */
 		back?: Snippet;
 		/** End-aligned primary actions (create, invite). At most one primary button. */
@@ -31,7 +30,6 @@
 
 	let {
 		title,
-		description,
 		back,
 		actions,
 		eyebrow,
@@ -62,7 +60,6 @@
 				{:else}
 					<h1 bind:this={titleElement} tabindex="-1">{title}</h1>
 				{/if}
-				{#if description}<p>{description}</p>{/if}
 			</div>
 			{#if badges || actions}
 				<div class="page-head__aside">
@@ -141,13 +138,6 @@
 		font-weight: var(--heading-weight);
 		letter-spacing: var(--heading-tracking);
 		overflow-wrap: anywhere;
-	}
-
-	p {
-		max-width: 62ch;
-		margin: 6px 0 0;
-		font-size: var(--fs-control);
-		color: var(--text-secondary);
 	}
 
 	.page-head__actions {

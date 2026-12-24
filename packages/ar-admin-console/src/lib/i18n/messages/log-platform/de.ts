@@ -2,7 +2,6 @@ import type { jaLogPlatform } from './ja';
 
 /** Monitoring → Log platform: is the log platform healthy. Spread into `../de.ts`. */
 export const deLogPlatform: Record<keyof typeof jaLogPlatform, string> = {
-	'lplat.page.desc': 'Ob Protokolle gespeichert werden und lesbar sind.',
 	'lplat.asOf': 'Stand',
 	'lplat.period':
 		'Zustellzahlen gelten für die letzten 24 Stunden; das Archiv zeigt seine aktuellen Gesamtwerte.',

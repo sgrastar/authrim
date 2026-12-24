@@ -195,7 +195,7 @@
 </script>
 
 <Page>
-	<PageHeader title={t('nav.custom.accountPage')} description={t('ap.page.desc')}>
+	<PageHeader title={t('nav.custom.accountPage')}>
 		{#snippet actions()}
 			{#if canWrite && phase === 'ready'}
 				<Button

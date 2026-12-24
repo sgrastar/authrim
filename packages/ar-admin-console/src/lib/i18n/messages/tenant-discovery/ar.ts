@@ -1,9 +1,6 @@
 import type { jaTenantDiscovery } from './ja';
 
 export const arTenantDiscovery: Record<keyof typeof jaTenantDiscovery, string> = {
-	'td.page.desc':
-		'كيف يُنسب الطلب إلى مستأجر، وكيف يجد الزائر مستأجره عند المدخل المشترك إن لم يتسنَّ ذلك.',
-
 	'td.order.title': 'ترتيب التحديد',
 	'td.order.desc': 'يُفحص اسم المضيف وفق هذه القواعد من الأعلى؛ وأول قاعدة تنطبق هي التي تقرر.',
 	'td.order.step.ui_host.title': 'مضيفات تسجيل الدخول المشتركة',

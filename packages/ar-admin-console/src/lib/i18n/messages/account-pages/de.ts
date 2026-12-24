@@ -1,8 +1,6 @@
 import type { jaAccountPages } from './ja';
 
 export const deAccountPages: Record<keyof typeof jaAccountPages, string> = {
-	'ap.page.desc':
-		'Die Kontoseite, die angemeldete Nutzer sehen. Stellen Sie eine Seite aus Screens zusammen, speichern Sie sie und veröffentlichen Sie sie, damit Nutzer sie sehen.',
 	'ap.new': 'Seite erstellen',
 	'ap.list.title': 'Kontoseiten',
 	'ap.col.name': 'Seite',

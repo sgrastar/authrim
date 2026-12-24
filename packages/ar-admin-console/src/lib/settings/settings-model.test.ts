@@ -34,7 +34,6 @@ const SESSION_PROFILES: SettingsPageDef = {
 	id: 'session-test',
 	nav: 'authentication/session-profiles',
 	title: 'set.page.sessionProfiles',
-	description: 'set.page.sessionProfiles.desc',
 	sections: [SIGN_IN, ...TOKENS.sections.filter((s) => s.id === 'app-tokens'), ...LOGOUT.sections]
 };
 const levels = { session: 'edit', oauth: 'edit' } as const;

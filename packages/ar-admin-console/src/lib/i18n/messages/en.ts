@@ -946,7 +946,6 @@ export const en = {
 	'me.keyring.issue': 'Issue an administrator credential',
 	'me.keyringDesc': 'Your administrator credentials. You can use them to sign in and more.',
 	'keyring.page.title': 'Issue an administrator credential',
-	'keyring.page.desc': 'Issue your administrator credential to a wallet app.',
 	'keyring.back': 'Back to account',
 	'keyring.creating': 'Creating the QR code…',
 	'keyring.reauth.button': 'Sign in again',

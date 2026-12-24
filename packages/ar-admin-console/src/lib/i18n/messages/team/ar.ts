@@ -2,8 +2,6 @@
 import type { jaTeam } from './ja';
 
 export const arTeam: Record<keyof typeof jaTeam, string> = {
-	'tm.page.desc':
-		'المسؤولون عن هذا المستأجر والدعوات المرسلة. تتم إضافة المسؤولين عن طريق الدعوة: يصبح الشخص المدعو واحدًا بمجرد قيامه بتسجيل مفتاح المرور.',
 	'tm.tab.admins': 'المسؤولين',
 	'tm.tab.invitations': 'الدعوات',
 	'tm.tab.signin': 'إعدادات تسجيل الدخول',
@@ -86,8 +84,6 @@ export const arTeam: Record<keyof typeof jaTeam, string> = {
 	'tm.toast.revoked': 'تم إلغاء الدعوة إلى {email}',
 
 	'tm.new.title': 'دعوة المسؤول',
-	'tm.new.desc':
-		'يرسل دعوة عبر البريد الإلكتروني. يقوم الشخص بإدخال الرمز وتسجيل مفتاح المرور، ويصبح مسؤولاً بالدور الذي تم اختياره هنا.',
 	'tm.new.back': 'العودة إلى المسؤولين',
 	'tm.new.who': 'من يدعو',
 	'tm.new.email': 'عنوان البريد الإلكتروني',
@@ -234,8 +230,6 @@ export const arTeam: Record<keyof typeof jaTeam, string> = {
 	'tm.d.delete.confirmBody':
 		'تتم إزالة الحساب والأدوار الممنوحة له مباشرة. لا يمكن التراجع عن هذا. لا يمكنك حذف نفسك أو المسؤول الأخير.',
 	'tm.toast.deleted': 'تم حذف {name}',
-	'tg.page.desc':
-		'جمع المسؤولين ومنحهم نفس الأدوار. يتولى المسؤول في المجموعة أدوار المجموعة أيضًا.',
 	'tg.create': 'إنشاء مجموعة',
 	'tg.list.title': 'مجموعات المسؤولين',
 	'tg.list.col.group': 'المجموعة',
@@ -321,8 +315,6 @@ export const arTeam: Record<keyof typeof jaTeam, string> = {
 	'tg.d.delete.confirmTitle': 'هل تريد حذف {name}؟',
 	'tg.d.delete.confirmBody': 'يفقد أعضاء {count} أدوار هذه المجموعة. لا يمكن التراجع عن هذا.',
 	'tg.toast.deleted': 'تم حذف {name}',
-	'tr.page.desc':
-		'الأدوار التي يمكن للمسؤولين الاحتفاظ بها. تتم مشاركة الأدوار المضمنة بواسطة كل مستأجر ولا يمكن تغييرها؛ يمكن أن يكون لهذا المستأجر أدوار خاصة به.',
 	'tr.create': 'إنشاء دور',
 	'tr.list.title': 'الأدوار',
 	'tr.list.col.role': 'الدور',

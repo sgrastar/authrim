@@ -965,7 +965,6 @@ export const de = {
 	'me.keyringDesc':
 		'Ihre Administrator-Berechtigungen. Sie können damit unter anderem die Anmeldung durchführen.',
 	'keyring.page.title': 'Administrator-Berechtigung ausstellen',
-	'keyring.page.desc': 'Stellen Sie Ihre Administrator-Berechtigung für eine Wallet-App aus.',
 	'keyring.back': 'Zurück zum Konto',
 	'keyring.creating': 'QR-Code wird erstellt…',
 	'keyring.reauth.button': 'Erneut anmelden',

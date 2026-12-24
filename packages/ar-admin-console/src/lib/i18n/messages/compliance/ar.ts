@@ -2,8 +2,6 @@ import type { jaCompliance } from './ja';
 
 export const arCompliance: Record<keyof typeof jaCompliance, string> = {
 	'cmp.page': 'الامتثال',
-	'cmp.page.desc':
-		'فحوصات مأخوذة مما يطبّقه Authrim، وتغطية المصادقة متعددة العوامل، ومراجعات الوصول، وتقارير الأدلة، ومدة الاحتفاظ بالبيانات.',
 	'cmp.tab.overview': 'نظرة عامة',
 	'cmp.tab.reviews': 'مراجعات الوصول',
 	'cmp.tab.reports': 'التقارير',

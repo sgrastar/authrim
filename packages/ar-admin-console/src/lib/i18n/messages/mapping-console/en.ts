@@ -39,10 +39,6 @@ export const enMappingConsole: Record<keyof typeof jaMappingConsole, string> = {
 		'The mapping was saved, but its latest details could not be loaded. Try loading again.',
 	'mc.page.appTitle': 'User information sent to this app',
 	'mc.page.setTitle': 'Edit user information mapping rules',
-	'mc.page.setsDesc':
-		'Manage rules that map user attributes to the fields an app receives. For example, send a user’s department as a field named department. A collection of these rules is a mapping.',
-	'mc.hist.appDesc':
-		'Review who changed this app’s mapping choice and its before and after settings. Check the impact before restoring the setting from before a selected change. Edits to the rules within a set are not included.',
 	'mc.nav.back': 'Back',
 	'mc.nav.editSet': 'Edit set',
 	'mc.nav.tenants': 'Tenants',
@@ -54,8 +50,6 @@ export const enMappingConsole: Record<keyof typeof jaMappingConsole, string> = {
 	'mc.nav.searchTenants': 'Search tenants',
 	'mc.nav.searchSets': 'Search sets',
 	'mc.nav.changeDefault': 'Change mapping default',
-	'mc.nav.tenantsDescription':
-		'Review the default user information mapping rules for each tenant’s apps. Select tenants to change their default together. App-specific choices stay unchanged.',
 
 	'mc.loading': 'Loading',
 	'mc.loadFailed': 'This could not be loaded. Please try again.',
@@ -162,8 +156,6 @@ export const enMappingConsole: Record<keyof typeof jaMappingConsole, string> = {
 	'mc.ro.next': 'Give another set',
 
 	'mc.ex.title': 'Investigate attributes',
-	'mc.ex.desc':
-		'Use a test user to check which fields this app receives and why others are omitted. Compare destinations and consent conditions. Values are not displayed, and settings are not changed.',
 	'mc.ex.form': 'Test conditions',
 	'mc.ex.app': 'App',
 	'mc.ex.user': 'Test user',
@@ -235,8 +227,6 @@ export const enMappingConsole: Record<keyof typeof jaMappingConsole, string> = {
 	'mc.ex.fix.issuance_stopped': 'Fix in: the reason for no token, shown above',
 
 	'mc.ch.title': 'Edit mapping',
-	'mc.ch.desc':
-		'Edit which user attributes are sent to an app and under which field names, such as department → department. Saving affects apps that use this set. You can check the impact before saving.',
 	'mc.ch.usedBy': 'Apps using this set: {count}',
 	'mc.ch.mapping': 'Attribute mapping',
 	'mc.ch.claim': 'Attribute sent',
@@ -293,8 +283,6 @@ export const enMappingConsole: Record<keyof typeof jaMappingConsole, string> = {
 	'mc.ch.saved': 'Saved.',
 
 	'mc.app.title': 'Identity mapping of {app}',
-	'mc.app.desc':
-		'Choose the rules for sending user information, such as affiliation and department, to this app. Follow the tenant default, choose a set for this app, or use no additional mapping.',
 	'mc.app.current': 'Rules used by the saved settings',
 	'mc.app.choice': 'This app’s choice',
 	'mc.app.follow': 'Follow the tenant default',
@@ -311,8 +299,6 @@ export const enMappingConsole: Record<keyof typeof jaMappingConsole, string> = {
 	'mc.app.saved': 'Saved.',
 
 	'mc.hist.title': 'Mapping settings change history',
-	'mc.hist.desc':
-		'Review changes to this tenant’s default and its apps’ choices. Check the previous and current settings and their impact before restoring the setting from before a selected change. Edits to the rules within a set are not included.',
 	'mc.hist.col.when': 'When',
 	'mc.hist.col.who': 'Changed by',
 	'mc.hist.col.level': 'Level changed',

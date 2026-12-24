@@ -4,8 +4,6 @@
  */
 export const jaCompliance = {
 	'cmp.page': 'コンプライアンス',
-	'cmp.page.desc':
-		'Authrim が実際に適用している内容から読んだチェック、MFA の状況、アクセスレビュー、証跡レポート、データの保持期間です。',
 	'cmp.tab.overview': '概要',
 	'cmp.tab.reviews': 'アクセスレビュー',
 	'cmp.tab.reports': 'レポート',

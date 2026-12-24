@@ -1,8 +1,6 @@
 import type { jaMachineAccess } from './ja';
 
 export const enMachineAccess: Record<keyof typeof jaMachineAccess, string> = {
-	'mc.page.desc':
-		'Register automations and systems, rather than people, to use the Authrim Admin API. A machine signs in by signing with its own private key (private_key_jwt); Authrim keeps only the public key.',
 	'mc.create': 'New',
 	'mc.advanced': 'Advanced settings',
 

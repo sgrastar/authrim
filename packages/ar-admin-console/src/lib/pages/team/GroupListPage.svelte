@@ -110,7 +110,7 @@
 </script>
 
 <Page>
-	<PageHeader title={t('nav.set.teamGroups')} description={t('tg.page.desc')}>
+	<PageHeader title={t('nav.set.teamGroups')}>
 		{#snippet actions()}
 			{#if access.groupsEdit}
 				<Button variant="primary" icon="plus" onclick={openCreate}>{t('tg.create')}</Button>

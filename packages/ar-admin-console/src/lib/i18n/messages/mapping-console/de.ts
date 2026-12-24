@@ -41,10 +41,6 @@ export const deMappingConsole: Record<keyof typeof jaMappingConsole, string> = {
 		'Das Mapping wurde gespeichert, aber die aktuellen Details konnten nicht geladen werden. Laden Sie sie erneut.',
 	'mc.page.appTitle': 'An diese App gesendete Benutzerinformationen',
 	'mc.page.setTitle': 'Zuordnungsregeln für Benutzerinformationen bearbeiten',
-	'mc.page.setsDesc':
-		'Verwalten Sie Regeln, die Benutzerattribute den Feldern einer App zuordnen. Beispielsweise kann die Abteilung als Feld department übertragen werden. Mehrere Regeln bilden einen Mapping.',
-	'mc.hist.appDesc':
-		'Prüfen Sie, wer die Zuordnung dieser App geändert hat, sowie die vorherigen und aktuellen Einstellungen. Prüfen Sie die Auswirkungen vor einer Wiederherstellung. Änderungen an Regeln innerhalb eines Satzes sind nicht enthalten.',
 	'mc.nav.back': 'Zurück',
 	'mc.nav.editSet': 'Set bearbeiten',
 	'mc.nav.tenants': 'Mandanten',
@@ -56,8 +52,6 @@ export const deMappingConsole: Record<keyof typeof jaMappingConsole, string> = {
 	'mc.nav.searchTenants': 'Mandanten suchen',
 	'mc.nav.searchSets': 'Sets suchen',
 	'mc.nav.changeDefault': 'Mapping-Standard ändern',
-	'mc.nav.tenantsDescription':
-		'Prüfen Sie die Standardregeln für Benutzerinformationen in den Apps jedes Mandanten. Wählen Sie Mandanten, um deren Standard gemeinsam zu ändern. App-spezifische Einstellungen bleiben bestehen.',
 
 	'mc.loading': 'Wird geladen',
 	'mc.loadFailed': 'Konnte nicht geladen werden. Bitte versuchen Sie es erneut.',
@@ -168,8 +162,6 @@ export const deMappingConsole: Record<keyof typeof jaMappingConsole, string> = {
 	'mc.ro.next': 'Ein weiteres Mapping vergeben',
 
 	'mc.ex.title': 'Attribute untersuchen',
-	'mc.ex.desc':
-		'Prüfen Sie mit einem Testbenutzer, welche Felder diese App erhält und warum andere fehlen. Vergleichen Sie Ziele und Einwilligungen. Werte werden nicht angezeigt und Einstellungen nicht geändert.',
 	'mc.ex.form': 'Testbedingungen',
 	'mc.ex.app': 'App',
 	'mc.ex.user': 'Testbenutzer',
@@ -242,8 +234,6 @@ export const deMappingConsole: Record<keyof typeof jaMappingConsole, string> = {
 		'Zu beheben in: dem oben genannten Grund, warum kein Token ausgestellt wird',
 
 	'mc.ch.title': 'Mapping bearbeiten',
-	'mc.ch.desc':
-		'Bearbeiten Sie, welche Benutzerattribute unter welchen Feldnamen an Apps gesendet werden, etwa Abteilung → department. Speichern wirkt sich auf alle Apps aus, die diesen Satz verwenden. Die Auswirkungen können vorher geprüft werden.',
 	'mc.ch.usedBy': 'Apps, die dieses Mapping verwenden: {count}',
 	'mc.ch.mapping': 'Attribut-Mapping',
 	'mc.ch.claim': 'Gesendetes Attribut',
@@ -302,8 +292,6 @@ export const deMappingConsole: Record<keyof typeof jaMappingConsole, string> = {
 	'mc.ch.saved': 'Gespeichert.',
 
 	'mc.app.title': 'Identity-Mapping von {app}',
-	'mc.app.desc':
-		'Wählen Sie Regeln für Benutzerinformationen wie Zugehörigkeit und Abteilung, die diese App erhält: Mandantenstandard, eigener Satz für diese App oder keine zusätzliche Zuordnung.',
 	'mc.app.current': 'Regeln der gespeicherten Einstellungen',
 	'mc.app.choice': 'Auswahl dieser App',
 	'mc.app.follow': 'Dem Mandanten-Standard folgen',
@@ -321,8 +309,6 @@ export const deMappingConsole: Record<keyof typeof jaMappingConsole, string> = {
 	'mc.app.saved': 'Gespeichert.',
 
 	'mc.hist.title': 'Änderungsverlauf der Zuordnungseinstellungen',
-	'mc.hist.desc':
-		'Prüfen Sie Änderungen am Mandantenstandard und an den Einstellungen seiner Apps. Vergleichen Sie Einstellungen und Auswirkungen, bevor Sie den Zustand vor einer Änderung wiederherstellen. Änderungen an Regeln innerhalb eines Satzes sind nicht enthalten.',
 	'mc.hist.col.when': 'Zeitpunkt',
 	'mc.hist.col.who': 'Geändert von',
 	'mc.hist.col.level': 'Geänderte Ebene',
