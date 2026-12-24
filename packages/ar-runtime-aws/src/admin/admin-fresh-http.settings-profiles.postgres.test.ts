@@ -127,7 +127,7 @@ function controlStandIn() {
             ({ rows: [{ id: values[1] }], rowCount: 1 }) as never
         ),
       },
-      ['default']
+      '*'
     );
     const urlOf = (database: string, user?: string) => {
       const url = new URL(databaseUrl ?? '');
