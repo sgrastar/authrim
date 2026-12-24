@@ -23,6 +23,8 @@ import { jaLogPlatform } from './log-platform/ja';
 import { jaStorageTopology } from './storage-topology/ja';
 import { jaTeam } from './team/ja';
 import { jaAuthz } from './authz/ja';
+import { jaProtectedResources } from './protected-resources/ja';
+import { jaRoleRules } from './role-rules/ja';
 import { jaIpAllowlist } from './ip-allowlist/ja';
 import { jaCredentialIssuance } from './credential-issuance/ja';
 import { jaAccountPages } from './account-pages/ja';
@@ -30,6 +32,7 @@ import { jaMachineAccess } from './machine-access/ja';
 import { jaTenants } from './tenants/ja';
 import { jaPlatformAdmins } from './platform-admins/ja';
 import { jaDomains } from './domains/ja';
+import { jaInvitations } from './invitations/ja';
 import { jaTenantDiscovery } from './tenant-discovery/ja';
 import { jaAuthMethods } from './auth-methods/ja';
 import { jaSessionProfiles } from './session-profiles/ja';
@@ -41,6 +44,8 @@ import { jaSamlLocal } from './saml-local/ja';
 import { jaSocial } from './social/ja';
 import { jaRuntime } from './runtime/ja';
 import { jaAllSettings } from './all-settings/ja';
+import { jaLifecycle } from './lifecycle/ja';
+import { jaSupport } from './support/ja';
 
 /**
  * Japanese is the source locale: every other locale must provide exactly these keys.
@@ -84,6 +89,8 @@ export const ja = {
 	...jaStorageTopology,
 	...jaTeam,
 	...jaAuthz,
+	...jaProtectedResources,
+	...jaRoleRules,
 	...jaIpAllowlist,
 	...jaCredentialIssuance,
 	...jaAccountPages,
@@ -91,6 +98,7 @@ export const ja = {
 	...jaTenants,
 	...jaPlatformAdmins,
 	...jaDomains,
+	...jaInvitations,
 	...jaTenantDiscovery,
 	...jaAuthMethods,
 	...jaSessionProfiles,
@@ -102,6 +110,8 @@ export const ja = {
 	...jaSocial,
 	...jaRuntime,
 	...jaAllSettings,
+	...jaLifecycle,
+	...jaSupport,
 	'app.adminLabel': '管理コンソール',
 	'app.env.dev': '開発環境',
 	'app.env.prod': '本番環境',

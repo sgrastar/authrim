@@ -460,6 +460,8 @@ export const jaAuthz = {
 	'az.keys.new.endsPast': 'キーの期限は未来の日時にしてください。',
 	'az.keys.op.subscribe': '変更の購読（subscribe）',
 	'az.keys.op.subscribe.desc': '権限の判定結果の変更を受け取ります。',
+	'az.keys.op.resources': 'リソースの登録（resources）',
+	'az.keys.op.resources.desc': 'アプリのサーバーが、保護するリソースを登録、更新、削除します。',
 	'az.keys.secret.copied': 'コピーしました。シークレットはこのページに保持されていません。',
 	'az.keys.listDenied': 'ここでキーを作成できますが、既存のキーの一覧は見られません。',
 	'az.keys.new.nameRequired': '名前を入力してください。',

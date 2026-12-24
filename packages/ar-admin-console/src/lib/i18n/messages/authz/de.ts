@@ -466,6 +466,9 @@ export const deAuthz: Record<keyof typeof jaAuthz, string> = {
 	'az.keys.op.subscribe': 'Abonnieren',
 	'az.keys.op.subscribe.desc':
 		'Änderungen an den Ergebnissen von Berechtigungsprüfungen verfolgen.',
+	'az.keys.op.resources': 'Ressourcen registrieren',
+	'az.keys.op.resources.desc':
+		'Der Server der Anwendung registriert, aktualisiert und entfernt die geschützten Ressourcen.',
 	'az.keys.secret.copied':
 		'Kopiert. Das Schlüsselgeheimnis wird auf dieser Seite nicht mehr vorgehalten.',
 	'az.keys.listDenied':

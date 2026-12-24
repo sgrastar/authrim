@@ -340,50 +340,6 @@ export const arAllSettings: Record<keyof typeof jaAllSettings, string> = {
 		'الحد الأقصى للمطالبات المخصصة المعطاة دفعة واحدة',
 	'set.k.limits.max_custom_claims': 'الحد الأقصى للمطالبات المخصصة في رمز الهوية',
 
-	'set.k.account-lifecycle.guest.deletion_enabled': 'حذف حسابات الضيوف تلقائيًا',
-	'set.k.account-lifecycle.guest.deletion_enabled.desc':
-		'يشمل الضيوف الذين يُنشؤون بعد التشغيل. لا تُحذف الحسابات الموجودة.',
-	'set.k.account-lifecycle.guest.deletion_after_days': 'عدد الأيام قبل حذف الضيف',
-	'set.k.account-lifecycle.guest.deletion_after_days.desc':
-		'تُحسب من يوم إنشاء الحساب لا من آخر استخدام.',
-	'set.k.account-lifecycle.guest.upgrade_enabled': 'السماح للضيوف بالتحول إلى حساب كامل',
-	'set.k.account-lifecycle.guest.upgrade_enabled.desc':
-		'يتيح للضيف إضافة طريقة لتسجيل الدخول مع الاحتفاظ بالحساب نفسه.',
-	'set.k.account-lifecycle.guest.upgrade_hold_minutes':
-		'مدة تأجيل حذف الضيف أثناء تحوله (بالدقائق)',
-	'set.k.account-lifecycle.registration.cleanup_enabled': 'حذف التسجيلات غير المكتملة',
-	'set.k.account-lifecycle.registration.cleanup_enabled.desc':
-		'يحذف حسابات التسجيلات المتروكة بعد انتهاء مهلتها (كل 6 ساعات).',
-	'set.k.account-lifecycle.registration.pending_ttl_hours':
-		'عدد الساعات قبل حذف التسجيل غير المكتمل',
-	'set.k.account-lifecycle.registration.pending_ttl_hours.desc':
-		'بعد الحذف يمكن التسجيل مجددًا بالبريد الإلكتروني نفسه.',
-	'set.k.account-lifecycle.registration.cleanup_max_per_run':
-		'الحد الأقصى للتسجيلات غير المكتملة المحذوفة في كل مرة',
-	'set.k.account-lifecycle.registration.cleanup_time_budget_seconds':
-		'الوقت المخصص لحذف التسجيلات غير المكتملة في كل مرة (بالثواني)',
-	'set.k.account-lifecycle.deletion.tombstone_retention_days':
-		'عدد أيام الاحتفاظ بسجل الحساب المحذوف',
-	'set.k.account-lifecycle.deletion.tombstone_retention_days.desc':
-		'يبين السجل متى حُذف الحساب ومن حذفه ولماذا. يسري على الحسابات المحذوفة بعد التغيير.',
-	'set.k.account-lifecycle.deletion.block_reregistration':
-		'رفض الحسابات الجديدة لعناوين البريد المحذوفة',
-	'set.k.account-lifecycle.deletion.block_reregistration.desc':
-		'ما دام سجل الحذف محفوظًا، لا يمكن للشخص ولا للمسؤول إنشاء حساب بالعنوان نفسه. ولا يذكر الرفض أن الحساب حُذف.',
-	'set.k.credential-enrolment.link_ttl_seconds': 'مدة صلاحية رابط تسجيل مفتاح المرور (بالثواني)',
-	'set.k.credential-enrolment.link_ttl_seconds.desc':
-		'مدة إمكان استخدام الرابط الذي يصدره المسؤول. المدة الأقصر أكثر أمانًا.',
-	'set.k.credential-enrolment.min_issued_at_ms':
-		'رفض روابط تسجيل مفتاح المرور الصادرة قبل هذا الوقت (بالمللي ثانية)',
-	'set.k.credential-enrolment.min_issued_at_ms.desc':
-		'بالمللي ثانية منذ 1 يناير 1970 (UTC). لإبطال الروابط السابقة بعد الانتقال إلى مركز بيانات آخر. القيمة 0 لا ترفض أي رابط.',
-	'set.k.support_ops.allow_self_approval': 'عمليات الدعم: السماح بموافقة الشخص على طلبه',
-	'set.k.support_ops.allow_self_approval.desc': 'أبقه متوقفًا حيث يجب أن يشارك شخصان.',
-	'set.k.support_ops.duty_separation': 'عمليات الدعم: الفصل بين المهام',
-	'set.k.support_ops.duty_separation.requester_approver': 'الفصل بين الطلب والموافقة',
-	'set.k.support_ops.duty_separation.requester_approver_executor':
-		'الفصل بين الطلب والموافقة والتنفيذ',
-
 	'set.k.tenant.logo_uri': 'عنوان شعار المستأجر',
 	'set.k.login-ui.brand_name': 'اسم العلامة',
 	'set.k.login-ui.header_name': 'الاسم في الترويسة',

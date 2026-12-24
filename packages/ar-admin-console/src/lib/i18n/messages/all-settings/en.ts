@@ -348,50 +348,6 @@ export const enAllSettings: Record<keyof typeof jaAllSettings, string> = {
 	'set.k.limits.custom_claim_schemas_max_per_target': 'Most custom claims given at once',
 	'set.k.limits.max_custom_claims': 'Most custom claims in an ID token',
 
-	'set.k.account-lifecycle.guest.deletion_enabled': 'Delete guest accounts automatically',
-	'set.k.account-lifecycle.guest.deletion_enabled.desc':
-		'Covers guests created after this is turned on. Existing accounts are not deleted.',
-	'set.k.account-lifecycle.guest.deletion_after_days': 'Days until a guest is deleted',
-	'set.k.account-lifecycle.guest.deletion_after_days.desc':
-		'Counted from the day the account was created, not last used.',
-	'set.k.account-lifecycle.guest.upgrade_enabled': 'Let guests become full accounts',
-	'set.k.account-lifecycle.guest.upgrade_enabled.desc':
-		'Lets a guest add a sign-in method and keep the same account.',
-	'set.k.account-lifecycle.guest.upgrade_hold_minutes':
-		'How long deletion waits while a guest is upgrading (minutes)',
-	'set.k.account-lifecycle.registration.cleanup_enabled': 'Delete unfinished sign-ups',
-	'set.k.account-lifecycle.registration.cleanup_enabled.desc':
-		'Deletes the accounts of abandoned sign-ups once their time is up (every 6 hours).',
-	'set.k.account-lifecycle.registration.pending_ttl_hours':
-		'Hours until an unfinished sign-up is deleted',
-	'set.k.account-lifecycle.registration.pending_ttl_hours.desc':
-		'Once deleted, the same email address can sign up again.',
-	'set.k.account-lifecycle.registration.cleanup_max_per_run':
-		'Most unfinished sign-ups deleted per run',
-	'set.k.account-lifecycle.registration.cleanup_time_budget_seconds':
-		'Time spent deleting unfinished sign-ups per run (seconds)',
-	'set.k.account-lifecycle.deletion.tombstone_retention_days':
-		'Days the record of a deleted account is kept',
-	'set.k.account-lifecycle.deletion.tombstone_retention_days.desc':
-		'The record says when, by whom and why. Applies to accounts deleted after the change.',
-	'set.k.account-lifecycle.deletion.block_reregistration':
-		'Refuse new accounts for deleted email addresses',
-	'set.k.account-lifecycle.deletion.block_reregistration.desc':
-		'While the deletion record is kept, neither the person nor an administrator can create an account with the same address. The refusal does not say that the account was deleted.',
-	'set.k.credential-enrolment.link_ttl_seconds': 'Passkey registration link lifetime (seconds)',
-	'set.k.credential-enrolment.link_ttl_seconds.desc':
-		'How long a link issued by an administrator can be used. Shorter is safer.',
-	'set.k.credential-enrolment.min_issued_at_ms':
-		'Refuse passkey registration links issued before this time (milliseconds)',
-	'set.k.credential-enrolment.min_issued_at_ms.desc':
-		'In milliseconds since 1 January 1970 (UTC). For stopping earlier links after a move to another data centre. 0 refuses none.',
-	'set.k.support_ops.allow_self_approval': 'Support operations: allow approving one’s own request',
-	'set.k.support_ops.allow_self_approval.desc': 'Keep this off where two people must be involved.',
-	'set.k.support_ops.duty_separation': 'Support operations: separation of duties',
-	'set.k.support_ops.duty_separation.requester_approver': 'Separate request and approval',
-	'set.k.support_ops.duty_separation.requester_approver_executor':
-		'Separate request, approval and execution',
-
 	'set.k.tenant.logo_uri': 'Tenant logo address',
 	'set.k.login-ui.brand_name': 'Brand name',
 	'set.k.login-ui.header_name': 'Name in the header',

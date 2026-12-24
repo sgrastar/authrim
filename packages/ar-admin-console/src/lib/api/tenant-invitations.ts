@@ -4,7 +4,8 @@
  * Not the invitations of administrators (`admin-team.ts`).
  *
  * The API lists one tenant at a time, keeps no record of a cancelled one (the row is deleted) and
- * cannot send one again (its link is shown once, when it is made).
+ * cannot send one again (its link is shown once, when it is made). An invitation addressed to an
+ * e-mail address is mailed as it is made. The link holds a secret: never log it.
  */
 import { API_BASE_URL, adminFetch } from './admin-request';
 import { errorFromResponse } from './api-error';
@@ -32,18 +33,47 @@ export interface TenantInvitationList {
 	total: number;
 }
 
+export interface NewTenantInvitation {
+	/** Null: anyone with the link can use it, and nothing is mailed. */
+	email: string | null;
+	roleId: string | null;
+	groupId: string | null;
+	/** Null: no limit. */
+	maxUses: number | null;
+	/** 1 to `TENANT_INVITATION_MAX_HOURS`. */
+	expiresInHours: number;
+}
+
+export interface CreatedTenantInvitation {
+	id: string;
+	/** Given once, here: the API keeps it to itself afterwards. */
+	inviteUrl: string;
+	/** Epoch ms. */
+	expiresAt: number;
+	/** The invitation was mailed to the address (always false without one). */
+	emailSent: boolean;
+}
+
 export interface TenantInvitationsClient {
 	list(
 		tenantId: string,
 		includeExpired: boolean,
 		signal?: AbortSignal
 	): Promise<TenantInvitationList>;
+	/**
+	 * A role or a group outside the admin's reach answers 403; a role that cannot be given or a
+	 * group that is not active 400; an address while admin-sent e-mail is off 403.
+	 */
+	create(tenantId: string, input: NewTenantInvitation): Promise<CreatedTenantInvitation>;
 	/** The link stops working; the invitation is deleted. */
 	cancel(tenantId: string, invitationId: string): Promise<void>;
 }
 
 /** The most the API lists at once. */
 export const TENANT_INVITATIONS_LIMIT = 100;
+/** The API's limits on a new invitation. */
+export const TENANT_INVITATION_MAX_HOURS = 720;
+export const TENANT_INVITATION_MAX_USES = 1000;
 
 type Row = Record<string, unknown>;
 
@@ -89,6 +119,31 @@ export const httpTenantInvitations: TenantInvitationsClient = {
 			),
 			total: count(body.total)
 		};
+	},
+	async create(tenantId, input) {
+		return withStepUp(async (receipt) => {
+			const response = await adminFetch(invitationsUrl(tenantId), {
+				method: 'POST',
+				tenantId,
+				headers: stepUpHeaders(receipt),
+				includeJsonContentType: true,
+				body: JSON.stringify({
+					invited_email: input.email,
+					role_id: input.roleId,
+					group_id: input.groupId,
+					max_uses: input.maxUses ?? -1,
+					expires_in_hours: input.expiresInHours
+				})
+			});
+			if (!response.ok) throw await errorFromResponse(response);
+			const body = record(await response.json());
+			return {
+				id: text(body.id),
+				inviteUrl: text(body.invite_url),
+				expiresAt: count(body.expires_at) * 1000,
+				emailSent: body.email_sent === true
+			};
+		});
 	},
 	async cancel(tenantId, invitationId) {
 		await withStepUp(async (receipt) => {

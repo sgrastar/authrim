@@ -367,54 +367,6 @@ export const deAllSettings: Record<keyof typeof jaAllSettings, string> = {
 		'Höchstzahl der auf einmal weitergegebenen eigenen Claims',
 	'set.k.limits.max_custom_claims': 'Höchstzahl der eigenen Claims im ID-Token',
 
-	'set.k.account-lifecycle.guest.deletion_enabled': 'Gastkonten automatisch löschen',
-	'set.k.account-lifecycle.guest.deletion_enabled.desc':
-		'Gilt für Gäste, die nach dem Einschalten angelegt werden. Bestehende Konten werden nicht gelöscht.',
-	'set.k.account-lifecycle.guest.deletion_after_days': 'Tage bis zum Löschen eines Gasts',
-	'set.k.account-lifecycle.guest.deletion_after_days.desc':
-		'Gezählt ab dem Anlegen des Kontos, nicht ab der letzten Verwendung.',
-	'set.k.account-lifecycle.guest.upgrade_enabled': 'Gästen ein vollwertiges Konto ermöglichen',
-	'set.k.account-lifecycle.guest.upgrade_enabled.desc':
-		'Ein Gast kann ein Anmeldeverfahren hinzufügen und dasselbe Konto behalten.',
-	'set.k.account-lifecycle.guest.upgrade_hold_minutes':
-		'Wartezeit der Löschung, während ein Gast umgewandelt wird (Minuten)',
-	'set.k.account-lifecycle.registration.cleanup_enabled':
-		'Nicht abgeschlossene Registrierungen löschen',
-	'set.k.account-lifecycle.registration.cleanup_enabled.desc':
-		'Löscht die Konten abgebrochener Registrierungen nach Ablauf der Frist (alle 6 Stunden).',
-	'set.k.account-lifecycle.registration.pending_ttl_hours':
-		'Stunden bis zum Löschen einer nicht abgeschlossenen Registrierung',
-	'set.k.account-lifecycle.registration.pending_ttl_hours.desc':
-		'Danach ist eine neue Registrierung mit derselben E-Mail-Adresse möglich.',
-	'set.k.account-lifecycle.registration.cleanup_max_per_run':
-		'Höchstzahl gelöschter Registrierungen je Durchlauf',
-	'set.k.account-lifecycle.registration.cleanup_time_budget_seconds':
-		'Zeit für das Löschen nicht abgeschlossener Registrierungen je Durchlauf (Sekunden)',
-	'set.k.account-lifecycle.deletion.tombstone_retention_days':
-		'Aufbewahrung des Löschvermerks eines Kontos (Tage)',
-	'set.k.account-lifecycle.deletion.tombstone_retention_days.desc':
-		'Der Vermerk nennt Zeitpunkt, Urheber und Grund. Gilt für danach gelöschte Konten.',
-	'set.k.account-lifecycle.deletion.block_reregistration':
-		'Neue Konten für gelöschte E-Mail-Adressen abweisen',
-	'set.k.account-lifecycle.deletion.block_reregistration.desc':
-		'Solange der Löschvermerk besteht, können weder die Person selbst noch Administratoren ein Konto mit derselben Adresse anlegen. Die Ablehnung verrät nicht, dass das Konto gelöscht wurde.',
-	'set.k.credential-enrolment.link_ttl_seconds':
-		'Gültigkeit des Links zur Passkey-Registrierung (Sekunden)',
-	'set.k.credential-enrolment.link_ttl_seconds.desc':
-		'Wie lange ein von Administratoren ausgestellter Link gilt. Kürzer ist sicherer.',
-	'set.k.credential-enrolment.min_issued_at_ms':
-		'Vor diesem Zeitpunkt ausgestellte Links zur Passkey-Registrierung abweisen (Millisekunden)',
-	'set.k.credential-enrolment.min_issued_at_ms.desc':
-		'In Millisekunden seit dem 1. Januar 1970 (UTC). Macht frühere Links nach einem Umzug in ein anderes Rechenzentrum ungültig. Bei 0 wird keiner abgewiesen.',
-	'set.k.support_ops.allow_self_approval':
-		'Support-Vorgänge: Freigabe der eigenen Anfrage zulassen',
-	'set.k.support_ops.allow_self_approval.desc':
-		'Lassen Sie dies ausgeschaltet, wenn das Vier-Augen-Prinzip gilt.',
-	'set.k.support_ops.duty_separation': 'Support-Vorgänge: Aufgabentrennung',
-	'set.k.support_ops.duty_separation.requester_approver': 'Anfrage und Freigabe trennen',
-	'set.k.support_ops.duty_separation.requester_approver_executor':
-		'Anfrage, Freigabe und Ausführung trennen',
-
 	'set.k.tenant.logo_uri': 'Adresse des Mandantenlogos',
 	'set.k.login-ui.brand_name': 'Markenname',
 	'set.k.login-ui.header_name': 'Name in der Kopfzeile',

@@ -659,6 +659,80 @@ export const RUNTIME: SettingsPageDef = {
 	]
 };
 
+/**
+ * Users → Account lifecycle: how end-user accounts age and end. The guest accounts and applying
+ * the retention to existing ones are listed on the same page, from their own API.
+ */
+export const LIFECYCLE: SettingsPageDef = {
+	id: 'lifecycle',
+	nav: 'users/lifecycle',
+	title: 'nav.users.lifecycle',
+	sections: [
+		{
+			id: 'guest-accounts',
+			title: 'set.section.guests',
+			description: 'set.section.guests.desc',
+			settings: [
+				{ key: 'account-lifecycle.guest.deletion_enabled', depth: 'primary' },
+				{ key: 'account-lifecycle.guest.deletion_after_days', depth: 'primary' },
+				{ key: 'account-lifecycle.guest.upgrade_enabled', depth: 'primary' },
+				{ key: 'account-lifecycle.guest.upgrade_hold_minutes', depth: 'primary' }
+			]
+		},
+		{
+			id: 'unfinished-signups',
+			title: 'set.section.unfinishedSignups',
+			description: 'set.section.unfinishedSignups.desc',
+			advanced: 'set.section.unfinishedSignups.advanced',
+			settings: [
+				{ key: 'account-lifecycle.registration.cleanup_enabled', depth: 'primary' },
+				{ key: 'account-lifecycle.registration.pending_ttl_hours', depth: 'primary' },
+				{ key: 'account-lifecycle.registration.cleanup_max_per_run', depth: 'advanced' },
+				{ key: 'account-lifecycle.registration.cleanup_time_budget_seconds', depth: 'advanced' }
+			]
+		},
+		{
+			id: 'deleted-accounts',
+			title: 'set.section.deletedAccounts',
+			description: 'set.section.deletedAccounts.desc',
+			settings: [
+				{ key: 'account-lifecycle.deletion.tombstone_retention_days', depth: 'primary' },
+				{ key: 'account-lifecycle.deletion.block_reregistration', depth: 'primary' }
+			]
+		}
+	]
+};
+
+/**
+ * Users → Support actions: the links an administrator issues for a user to register a passkey, and
+ * who may approve and run the bulk actions that need approval. The page shows those actions above.
+ */
+export const SUPPORT: SettingsPageDef = {
+	id: 'support',
+	nav: 'users/support',
+	title: 'nav.users.support',
+	sections: [
+		{
+			id: 'passkey-links',
+			title: 'set.section.passkeyLinks',
+			description: 'set.section.passkeyLinks.desc',
+			advanced: 'set.section.passkeyLinks.advanced',
+			settings: [
+				{ key: 'credential-enrolment.link_ttl_seconds', depth: 'primary' },
+				{ key: 'credential-enrolment.min_issued_at_ms', depth: 'advanced' }
+			]
+		},
+		{
+			id: 'support-approvals',
+			title: 'set.section.supportApprovals',
+			settings: [
+				{ key: 'support_ops.allow_self_approval', depth: 'primary' },
+				{ key: 'support_ops.duty_separation', depth: 'primary' }
+			]
+		}
+	]
+};
+
 export const SETTINGS_PAGES: readonly SettingsPageDef[] = [
 	LOGOUT,
 	PROTECTION,
@@ -672,5 +746,7 @@ export const SETTINGS_PAGES: readonly SettingsPageDef[] = [
 	AUTHORIZATION,
 	TENANT_DISCOVERY,
 	PLATFORM_STORAGE_TOPOLOGY,
-	RUNTIME
+	RUNTIME,
+	LIFECYCLE,
+	SUPPORT
 ];

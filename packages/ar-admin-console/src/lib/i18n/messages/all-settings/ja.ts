@@ -346,48 +346,6 @@ export const jaAllSettings = {
 	'set.k.limits.custom_claim_schemas_max_per_target': '一度に渡すカスタムクレームの上限',
 	'set.k.limits.max_custom_claims': 'ID トークンに入れるカスタムクレームの上限',
 
-	// Users
-	'set.k.account-lifecycle.guest.deletion_enabled': 'ゲストのアカウントを自動で削除する',
-	'set.k.account-lifecycle.guest.deletion_enabled.desc':
-		'オンにした後に作られたゲストが対象です。すでにあるアカウントは削除されません。',
-	'set.k.account-lifecycle.guest.deletion_after_days': 'ゲストを削除するまでの日数',
-	'set.k.account-lifecycle.guest.deletion_after_days.desc':
-		'最後に使った日ではなく、作られた日から数えます。',
-	'set.k.account-lifecycle.guest.upgrade_enabled': 'ゲストの本登録を認める',
-	'set.k.account-lifecycle.guest.upgrade_enabled.desc':
-		'ゲストが、同じアカウントのままログイン方法を登録できるようにします。',
-	'set.k.account-lifecycle.guest.upgrade_hold_minutes': '本登録中のゲストの削除を待つ時間（分）',
-	'set.k.account-lifecycle.registration.cleanup_enabled': '終わらなかった新規登録を削除する',
-	'set.k.account-lifecycle.registration.cleanup_enabled.desc':
-		'途中でやめた登録のアカウントを、期限が過ぎたら削除します（6 時間ごと）。',
-	'set.k.account-lifecycle.registration.pending_ttl_hours':
-		'終わらなかった新規登録を削除するまでの時間（時間）',
-	'set.k.account-lifecycle.registration.pending_ttl_hours.desc':
-		'削除されると、同じメールアドレスでもう一度登録できます。',
-	'set.k.account-lifecycle.registration.cleanup_max_per_run':
-		'終わらなかった新規登録を一度に削除する数',
-	'set.k.account-lifecycle.registration.cleanup_time_budget_seconds':
-		'終わらなかった新規登録の削除にかける時間（秒）',
-	'set.k.account-lifecycle.deletion.tombstone_retention_days': 'アカウントを削除した記録の保持日数',
-	'set.k.account-lifecycle.deletion.tombstone_retention_days.desc':
-		'いつ、だれが、なぜ削除したかの記録です。変更後に削除するアカウントから反映されます。',
-	'set.k.account-lifecycle.deletion.block_reregistration': '削除したメールアドレスでの再登録を断る',
-	'set.k.account-lifecycle.deletion.block_reregistration.desc':
-		'削除の記録を保持している間、同じメールアドレスでの新規登録と、管理者によるアカウント作成を断ります。削除済みであることは、相手に伝えません。',
-	'set.k.credential-enrolment.link_ttl_seconds': 'パスキー登録リンクの有効期間（秒）',
-	'set.k.credential-enrolment.link_ttl_seconds.desc':
-		'管理者が発行したリンクを使える時間です。短いほど安全です。',
-	'set.k.credential-enrolment.min_issued_at_ms':
-		'この時刻より前に発行したパスキー登録リンクを断る（ミリ秒）',
-	'set.k.credential-enrolment.min_issued_at_ms.desc':
-		'1970 年 1 月 1 日（UTC）からのミリ秒で指定します。別のデータセンターへ移した後に、以前のリンクを使えなくするためのものです。0 にすると断りません。',
-	'set.k.support_ops.allow_self_approval': 'サポート操作：自分の申請を自分で承認できる',
-	'set.k.support_ops.allow_self_approval.desc':
-		'2 人で確認する運用では、オフのままにしてください。',
-	'set.k.support_ops.duty_separation': 'サポート操作：役割の分け方',
-	'set.k.support_ops.duty_separation.requester_approver': '申請と承認を分ける',
-	'set.k.support_ops.duty_separation.requester_approver_executor': '申請・承認・実行を分ける',
-
 	// Customization
 	'set.k.tenant.logo_uri': 'テナントのロゴの URL',
 	'set.k.login-ui.brand_name': 'ブランド名',

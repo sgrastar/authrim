@@ -9,8 +9,8 @@ import type { TimeZoneMode } from '#lib/ui/time/format-time.js';
 import type { MessageKey } from '#lib/i18n/i18n.svelte.js';
 import { authzRefusal } from './authz-errors';
 
-/** The operations a key can be limited to (the three the API takes). */
-export const KEY_OPERATIONS = ['check', 'batch', 'subscribe'] as const;
+/** The operations a key can be limited to (the four the API takes). */
+export const KEY_OPERATIONS = ['check', 'batch', 'subscribe', 'resources'] as const;
 export type KeyOperation = (typeof KEY_OPERATIONS)[number];
 
 export interface KeyForm {

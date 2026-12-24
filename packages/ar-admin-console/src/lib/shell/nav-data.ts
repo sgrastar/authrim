@@ -80,7 +80,10 @@ export const TENANT_AREAS: readonly NavArea[] = [
 			{
 				id: 'apis',
 				label: 'nav.access.protectedResources',
-				group: 'nav.access.group.protected'
+				group: 'nav.access.group.protected',
+				platform: 'tenant',
+				requires: { permission: 'admin:roles:read' },
+				details: true
 			},
 			{
 				id: 'roles',
@@ -94,7 +97,10 @@ export const TENANT_AREAS: readonly NavArea[] = [
 			{
 				id: 'role-rules',
 				label: 'nav.access.roleRules',
-				group: 'nav.access.group.grants'
+				group: 'nav.access.group.grants',
+				platform: 'tenant',
+				requires: { permission: 'admin:roles:read' },
+				details: true
 			},
 			{
 				id: 'relationships',

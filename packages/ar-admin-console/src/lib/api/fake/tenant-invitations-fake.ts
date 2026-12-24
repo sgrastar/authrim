@@ -5,6 +5,7 @@
 import { ApiError } from '../api-error';
 import {
 	TENANT_INVITATIONS_LIMIT,
+	type NewTenantInvitation,
 	type TenantInvitation,
 	type TenantInvitationsClient
 } from '../tenant-invitations';
@@ -15,6 +16,12 @@ export interface FakeTenantInvitationsOptions {
 	/** Reading these tenants' invitations fails with this status. */
 	failOn?: Record<string, 403 | 500>;
 	failCancel?: 403 | 404 | 500;
+	/** Making one fails as the API would. */
+	failCreate?: { status: number; code?: string; message?: string };
+	/** The address is taken but the mail could not be queued. */
+	mailFails?: boolean;
+	/** Told what was asked of `create`. */
+	oncreate?: (tenantId: string, input: NewTenantInvitation) => void;
 }
 
 const HOUR = 3_600_000;
@@ -81,6 +88,37 @@ export function fakeTenantInvitations(
 			return {
 				invitations: structuredClone(found.slice(0, TENANT_INVITATIONS_LIMIT)),
 				total: found.length
+			};
+		},
+		async create(tenantId, input) {
+			await wait();
+			options.oncreate?.(tenantId, structuredClone(input));
+			const failure = options.failCreate;
+			if (failure) {
+				throw new ApiError(failure.status, failure.code ?? '', failure.message ?? 'Fake failure', {
+					error: failure.code,
+					message: failure.message
+				});
+			}
+			const now = Date.now();
+			const id = `ti_new_${invitations.length + 1}`;
+			const expiresAt = now + input.expiresInHours * HOUR;
+			invitations.push({
+				id,
+				tenantId,
+				email: input.email,
+				roleId: input.roleId,
+				groupId: input.groupId,
+				maxUses: input.maxUses,
+				useCount: 0,
+				expiresAt,
+				createdAt: now
+			});
+			return {
+				id,
+				inviteUrl: `https://${tenantId}.example.com/discover?invite_token=sample-${id}`,
+				expiresAt,
+				emailSent: input.email !== null && !options.mailFails
 			};
 		},
 		async cancel(tenantId, invitationId) {

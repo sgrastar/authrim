@@ -81,7 +81,8 @@
 	const OPERATION_TEXT = {
 		check: { label: 'az.keys.op.check', desc: 'az.keys.op.check.desc' },
 		batch: { label: 'az.keys.op.batch', desc: 'az.keys.op.batch.desc' },
-		subscribe: { label: 'az.keys.op.subscribe', desc: 'az.keys.op.subscribe.desc' }
+		subscribe: { label: 'az.keys.op.subscribe', desc: 'az.keys.op.subscribe.desc' },
+		resources: { label: 'az.keys.op.resources', desc: 'az.keys.op.resources.desc' }
 	} as const;
 </script>
 
