@@ -17,6 +17,7 @@
  */
 
 import { createHash } from 'node:crypto';
+import type { SettingsWriteFence } from '../services/settings-write-fence';
 import type { PreparedStatement } from '../db/adapter';
 import { createLogger } from './logger';
 import { sanitizeObject } from './security';
@@ -70,6 +71,11 @@ export interface SettingsReadOptions {
   parents?: SettingScope[];
 }
 
+/** The document of the save was changed by another one. */
+const DOCUMENT_MOVED = 'Settings were updated by someone else. Please refresh.';
+/** The document is as it was, but another save moved the fence this one was decided under. */
+const FENCE_MOVED = 'Other settings were updated at the same moment. Please try again.';
+
 /** Options of `SettingsManager.patch`. */
 export interface SettingsPatchOptions extends SettingsReadOptions {
   /**
@@ -84,6 +90,13 @@ export interface SettingsPatchOptions extends SettingsReadOptions {
    * is saved uses it to act only on a change that will be accepted.
    */
   dryRun?: boolean;
+  /**
+   * The fence the save was decided under: it is moved in the same atomic batch as the save and its
+   * co-committed audit record, and a fence another writer moved first is a ConflictError with
+   * nothing saved. Refused (thrown) without a co-committed audit, which is what makes that batch:
+   * a fence is never dropped. A dry run moves none.
+   */
+  fence?: SettingsWriteFence;
 }
 
 interface InheritedLayer {
@@ -334,6 +347,8 @@ export interface SettingsCoCommit {
    * created it first), instead of updating from the expected version.
    */
   readonly createsDocument?: boolean;
+  /** Moved first in the same batch; one that another writer moved is a lost race (false). */
+  readonly fence?: SettingsWriteFence;
 }
 
 /** Strong source used for platform, tenant and client settings; KV remains a runtime projection. */
@@ -363,7 +378,11 @@ export interface SettingsCanonicalStore {
       scope: SettingScope;
       expectedVersion: string;
       document: CanonicalSettingsDocument;
-    }>
+      /** As SettingsCoCommit's, for this document; only with `coCommit`. */
+      createsDocument?: boolean;
+    }>,
+    /** Committed in the same atomic batch as all the saves, or not at all. */
+    coCommit?: Pick<SettingsCoCommit, 'statements' | 'fence'>
   ): Promise<boolean>;
   markProjected(category: string, scope: SettingScope, version: string): Promise<void>;
   /**
@@ -700,7 +719,7 @@ export class SettingsManager {
      * The audit record of a change as statements, committed by the canonical store in the same
      * atomic batch as the save (SettingsCoCommit): no change is saved without it. When set, a
      * change's event goes here instead of `auditCallback`, and saves that cannot carry it (no
-     * canonical store, `patchMany`, the Mapping Set choice's own history) are refused. Unset: as
+     * canonical store, the Mapping Set choice's own history) are refused. Unset: as
      * before, `auditCallback` after the save.
      *
      * When set, no read creates a document either: a missing one is read as `readOnly` reads it
@@ -1026,6 +1045,8 @@ export class SettingsManager {
     actor: string,
     options: SettingsPatchOptions = {}
   ): Promise<SettingsPatchResult> {
+    if (options.fence && !options.dryRun && !this.coCommitAudit)
+      throw new Error('settings_write_fence_unsupported');
     const {
       kvData,
       original,
@@ -1099,6 +1120,7 @@ export class SettingsManager {
           ? {
               statements: [...(await this.coCommitAudit(event))],
               ...(absent ? { createsDocument: true } : {}),
+              ...(options.fence ? { fence: options.fence } : {}),
             }
           : undefined;
       // A change with nothing to record (only locks moved) or with its own history row cannot
@@ -1138,20 +1160,22 @@ export class SettingsManager {
    * PATCHes of several categories of one scope, saved together: all of them or none. Each is
    * decided as `patch` decides it (its `ifMatch` checked, what it rejects left out); the
    * documents that change are then saved in one step of the canonical store, so a conflict on
-   * any of them saves none (ConflictError). Needs a canonical store that can do that.
+   * any of them saves none (ConflictError). Needs a canonical store that can do that. With a
+   * co-committed audit, the records of every document that changes are part of that one step.
    */
   async patchMany(
     scope: SettingScope,
     changes: ReadonlyArray<{
       category: string;
       request: SettingsPatchRequest;
-      options?: Omit<SettingsPatchOptions, 'dryRun'>;
+      options?: Omit<SettingsPatchOptions, 'dryRun' | 'fence'>;
     }>,
-    actor: string
+    actor: string,
+    /** The fence all of them were decided under, as `patch` takes one. */
+    fence?: SettingsWriteFence
   ): Promise<SettingsPatchResult[]> {
+    if (fence && !this.coCommitAudit) throw new Error('settings_write_fence_unsupported');
     if (this.readOnly) throw new Error('Settings manager is read-only');
-    // Its audit records are written after the save, which a co-committed audit forbids.
-    if (this.coCommitAudit) throw new Error('settings_audit_co_commit_unsupported');
     const store = this.canonicalStore;
     if (!store?.compareAndSetMany) throw new Error('settings_atomic_save_unavailable');
     if (new Set(changes.map((change) => change.category)).size !== changes.length)
@@ -1173,25 +1197,50 @@ export class SettingsManager {
         item.lockedNow.length > 0 ||
         item.unlockedNow.length > 0
     );
+    const eventOf = (item: (typeof changed)[number]): SettingsAuditEvent | null =>
+      Object.keys(item.diff).length > 0
+        ? {
+            event: 'settings.updated',
+            scope: scope.type,
+            scopeId: scope.type === 'platform' ? 'platform' : scope.id,
+            category: item.category,
+            diff: item.diff,
+            actor,
+            timestamp: new Date().toISOString(),
+          }
+        : null;
     if (changed.length > 0) {
+      const coCommitAudit = this.coCommitAudit;
+      const statements: PreparedStatement[] = [];
+      if (coCommitAudit) {
+        for (const item of changed) {
+          const event = eventOf(item);
+          // Nothing to record (only locks moved): refused, as `patch` refuses it.
+          if (!event) throw new Error('settings_audit_co_commit_unsupported');
+          statements.push(...(await coCommitAudit(event)));
+        }
+      }
       const saved = await store.compareAndSetMany(
         changed.map((item) => ({
           category: item.category,
           scope,
           expectedVersion: item.currentVersion,
           document: { data: item.kvData, version: generateVersion(item.kvData) },
-        }))
+          ...(coCommitAudit && item.absent ? { createsDocument: true } : {}),
+        })),
+        ...(coCommitAudit ? [{ statements, ...(fence ? { fence } : {}) }] : [])
       );
       if (!saved) {
         // Name the version of the first document another save changed meanwhile.
         for (const item of changed) {
           const latest = await store.load(item.category, scope);
+          if (coCommitAudit && item.absent && !latest) continue;
           if (latest?.version !== item.currentVersion)
-            throw new ConflictError('Settings were updated by someone else. Please refresh.', {
+            throw new ConflictError(DOCUMENT_MOVED, {
               currentVersion: latest?.version ?? item.currentVersion,
             });
         }
-        throw new ConflictError('Settings were updated by someone else. Please refresh.', {
+        throw new ConflictError(fence ? FENCE_MOVED : DOCUMENT_MOVED, {
           currentVersion: changed[0].currentVersion,
         });
       }
@@ -1203,17 +1252,8 @@ export class SettingsManager {
         await this.projectLatest(item.category, scope, getKVKey(item.category, scope))
       );
       this.invalidateCache(item.category, scope);
-      if (this.auditCallback && Object.keys(item.diff).length > 0) {
-        await this.auditCallback({
-          event: 'settings.updated',
-          scope: scope.type,
-          scopeId: scope.type === 'platform' ? 'platform' : scope.id,
-          category: item.category,
-          diff: item.diff,
-          actor,
-          timestamp: new Date().toISOString(),
-        });
-      }
+      const event = eventOf(item);
+      if (!this.coCommitAudit && this.auditCallback && event) await this.auditCallback(event);
     }
     return decided.map((item, index) => ({
       version: generateVersion(item.kvData),
@@ -1433,9 +1473,11 @@ export class SettingsManager {
         ))
       ) {
         const latest = await this.canonicalStore.load(category, scope);
-        throw new ConflictError('Settings were updated by someone else. Please refresh.', {
-          currentVersion: latest?.version ?? expectedVersion,
-        });
+        const currentVersion = latest?.version ?? expectedVersion;
+        throw new ConflictError(
+          coCommit?.fence && currentVersion === expectedVersion ? FENCE_MOVED : DOCUMENT_MOVED,
+          { currentVersion }
+        );
       }
       return this.projectLatest(category, scope, key);
     }

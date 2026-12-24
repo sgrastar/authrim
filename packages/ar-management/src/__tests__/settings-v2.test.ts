@@ -16,6 +16,7 @@ import { Hono } from 'hono';
 import type { D1Database } from '@cloudflare/workers-types';
 import type {
   AdminAuthContext,
+  AdminSettingsSaveCandidate,
   Env,
   SettingsGetResult,
   SettingsPatchResult,
@@ -1036,6 +1037,244 @@ describe('Settings API v2', () => {
         await expect(
           mockKV.get('plugins:provider-projection:desired:human-verification-cloudflare-turnstile')
         ).resolves.toBeNull();
+      });
+
+      describe('where the deployment refuses human verification changes', () => {
+        const RESTRICTED = { ADMIN_HUMAN_VERIFICATION_SETTINGS_RESTRICTIONS: 'refuse_changes' };
+        const PLATFORM_URL = '/api/admin/platform/settings/authentication-methods';
+        const HV = 'authentication-methods.human_verification';
+        const LOGIN = `${HV}.login_enabled`;
+        const PROVIDER = `${HV}.provider`;
+        const TOTP = 'authentication-methods.totp.login_enabled';
+        const DESIRED =
+          'plugins:provider-projection:desired:human-verification-cloudflare-turnstile';
+        const REFUSAL = {
+          error: 'invalid_request',
+          error_description: 'aws_admin_human_verification_settings_unsupported',
+        };
+        const READY = {
+          [TURNSTILE_ENABLED_KEY]: 'true',
+          [TURNSTILE_GLOBAL_CONFIG_KEY]: TURNSTILE_CONFIG,
+        };
+
+        async function read(ctx: ReturnType<typeof createTestApp>, url: string) {
+          const res = await ctx.app.request(url, { method: 'GET' }, ctx.mockEnv);
+          return res.json<SettingsGetResult>();
+        }
+
+        async function save(
+          ctx: ReturnType<typeof createTestApp>,
+          url: string,
+          body: { set?: Record<string, unknown>; clear?: string[]; disable?: string[] }
+        ) {
+          const { version } = await read(ctx, url);
+          return ctx.app.request(
+            url,
+            {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ ifMatch: version, ...body }),
+            },
+            ctx.mockEnv
+          );
+        }
+
+        it('refuses a save that would change one, and saves none of it', async () => {
+          const ctx = createTestApp({ kv: createMockKV(READY), env: RESTRICTED });
+          const before = await read(ctx, AUTHENTICATION_METHODS_URL);
+          const res = await save(ctx, AUTHENTICATION_METHODS_URL, {
+            set: { [`${HV}.pow_max_number`]: 30_000, [TOTP]: true },
+          });
+          expect(res.status).toBe(400);
+          expect(await res.json()).toEqual(REFUSAL);
+          const after = await read(ctx, AUTHENTICATION_METHODS_URL);
+          expect(after.version).toBe(before.version);
+          expect(after.values[TOTP]).toBe(before.values[TOTP]);
+        });
+
+        // These settings are each tenant's alone: the platform never holds one, restricted or not.
+        it.each([
+          ['set', RESTRICTED],
+          ['not set', {}],
+        ])('stores none for the platform with the restriction %s', async (_name, env) => {
+          const ctx = createTestApp({ kv: createMockKV(READY), env });
+          const res = await save(ctx, PLATFORM_URL, { set: { [LOGIN]: true, [TOTP]: true } });
+          expect(res.status).toBe(200);
+          const body = await res.json<SettingsPatchResult>();
+          expect(body.applied).toEqual([TOTP]);
+          expect(Object.keys(body.rejected)).toEqual([LOGIN]);
+        });
+
+        it('refuses turning a flow on and clearing or disabling a stored value', async () => {
+          const ctx = createTestApp({
+            kv: createMockKV({
+              ...READY,
+              [AUTHENTICATION_METHODS_KEY]: JSON.stringify({ [LOGIN]: true }),
+            }),
+            env: RESTRICTED,
+          });
+          const signup = { [`${HV}.signup_enabled`]: true };
+          for (const body of [{ set: signup }, { clear: [LOGIN] }, { disable: [LOGIN] }]) {
+            const res = await save(ctx, AUTHENTICATION_METHODS_URL, body);
+            expect(res.status).toBe(400);
+            expect(await res.json()).toEqual(REFUSAL);
+          }
+          expect((await read(ctx, AUTHENTICATION_METHODS_URL)).values[LOGIN]).toBe(true);
+        });
+
+        it('lets values that already hold through, and projects nothing for them', async () => {
+          const ctx = createTestApp({ kv: createMockKV(READY), env: RESTRICTED });
+          const res = await save(ctx, AUTHENTICATION_METHODS_URL, {
+            set: {
+              [LOGIN]: false,
+              [PROVIDER]: 'human-verification-cloudflare-turnstile',
+              [TOTP]: true,
+            },
+            clear: [`${HV}.reauth_enabled`],
+          });
+          expect(res.status).toBe(200);
+          expect((await read(ctx, AUTHENTICATION_METHODS_URL)).values[TOTP]).toBe(true);
+          await expect(ctx.mockKV.get(DESIRED)).resolves.toBeNull();
+          // Reverting to the inherited values changes nothing either.
+          const reverted = await save(ctx, AUTHENTICATION_METHODS_URL, {
+            clear: [LOGIN, PROVIDER],
+          });
+          expect(reverted.status).toBe(200);
+          await expect(ctx.mockKV.get(DESIRED)).resolves.toBeNull();
+        });
+
+        it('answers a stale version as a conflict', async () => {
+          const ctx = createTestApp({ kv: createMockKV(READY), env: RESTRICTED });
+          const res = await ctx.app.request(
+            AUTHENTICATION_METHODS_URL,
+            {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ ifMatch: 'stale', set: { [LOGIN]: true } }),
+            },
+            ctx.mockEnv
+          );
+          expect(res.status).toBe(409);
+        });
+
+        it('fails the save, with nothing written, for a value it does not know', async () => {
+          const ctx = createTestApp({
+            kv: createMockKV(READY),
+            env: { ADMIN_HUMAN_VERIFICATION_SETTINGS_RESTRICTIONS: 'on' },
+          });
+          const before = await read(ctx, AUTHENTICATION_METHODS_URL);
+          const res = await save(ctx, AUTHENTICATION_METHODS_URL, { set: { [TOTP]: true } });
+          expect(res.status).toBe(500);
+          expect((await read(ctx, AUTHENTICATION_METHODS_URL)).version).toBe(before.version);
+        });
+
+        it('changes nothing where it is not set', async () => {
+          const ctx = createTestApp({ kv: createMockKV(READY) });
+          const res = await save(ctx, AUTHENTICATION_METHODS_URL, { set: { [LOGIN]: true } });
+          expect(res.status).toBe(200);
+          await expect(ctx.mockKV.get(DESIRED)).resolves.toEqual(expect.any(String));
+        });
+      });
+
+      describe("where the deployment asks whether a save would stop a tenant's sign-in", () => {
+        const PLATFORM_URL = '/api/admin/platform/settings/security';
+        const TOTP = 'authentication-methods.totp.login_enabled';
+        const refusal = (reason: string) => ({
+          error: 'invalid_request',
+          error_description: 'aws_admin_settings_would_stop_sign_in',
+          reason,
+        });
+
+        function appWith(answer: string | null) {
+          const asked: Array<{ category: string; scope: unknown; document: unknown }> = [];
+          const guard = vi.fn(async (candidates: readonly AdminSettingsSaveCandidate[]) => {
+            for (const { category, scope, document } of candidates)
+              asked.push({ category, scope, document: await document() });
+            return answer === null ? null : { refusal: answer };
+          });
+          return {
+            asked,
+            guard,
+            ctx: createTestApp({ kv: createMockKV(), env: { ADMIN_SETTINGS_SAVE_GUARD: guard } }),
+          };
+        }
+        async function read(ctx: ReturnType<typeof createTestApp>, url: string) {
+          const res = await ctx.app.request(url, { method: 'GET' }, ctx.mockEnv);
+          return res.json<SettingsGetResult>();
+        }
+        const save = (
+          ctx: ReturnType<typeof createTestApp>,
+          url: string,
+          body: { ifMatch: string; set: Record<string, unknown> }
+        ) =>
+          ctx.app.request(
+            url,
+            {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(body),
+            },
+            ctx.mockEnv
+          );
+
+        it("refuses a tenant's save with the reason, and saves nothing", async () => {
+          const { ctx, guard, asked } = appWith('aws_login_methods_unsupported');
+          const before = await read(ctx, AUTHENTICATION_METHODS_URL);
+          const res = await save(ctx, AUTHENTICATION_METHODS_URL, {
+            ifMatch: before.version,
+            set: { [TOTP]: true, 'authentication-methods.unknown': 1 },
+          });
+          expect(res.status).toBe(400);
+          expect(await res.json()).toEqual(refusal('aws_login_methods_unsupported'));
+          expect(await read(ctx, AUTHENTICATION_METHODS_URL)).toEqual(before);
+          // Asked once, with what the save would leave (without the key it rejects).
+          expect(guard).toHaveBeenCalledTimes(1);
+          expect(guard).toHaveBeenCalledWith(expect.anything(), { dryRun: false });
+          expect(asked).toEqual([
+            {
+              category: 'authentication-methods',
+              scope: { type: 'tenant', id: 'tenant_123' },
+              document: { [TOTP]: true },
+            },
+          ]);
+        });
+
+        it('refuses a platform save before it asks for a step-up', async () => {
+          const { ctx, asked } = appWith('aws_par_required_policy_unsupported');
+          const before = await read(ctx, PLATFORM_URL);
+          const res = await save(ctx, PLATFORM_URL, {
+            ifMatch: before.version,
+            set: { 'security.par_required': true, 'security.admin_step_up_enforced': false },
+          });
+          expect(res.status).toBe(400);
+          expect(await res.json()).toEqual(refusal('aws_par_required_policy_unsupported'));
+          expect((await read(ctx, PLATFORM_URL)).version).toBe(before.version);
+          expect(asked).toMatchObject([{ category: 'security', scope: { type: 'platform' } }]);
+        });
+
+        it('saves what the check allows, and answers a stale save as a conflict', async () => {
+          const { ctx, asked } = appWith(null);
+          const { version } = await read(ctx, AUTHENTICATION_METHODS_URL);
+          const set = { [TOTP]: true };
+          const stale = await save(ctx, AUTHENTICATION_METHODS_URL, { ifMatch: 'stale', set });
+          expect(stale.status).toBe(409);
+          expect(asked).toEqual([]);
+          const res = await save(ctx, AUTHENTICATION_METHODS_URL, { ifMatch: version, set });
+          expect(res.status).toBe(200);
+          expect((await read(ctx, AUTHENTICATION_METHODS_URL)).values[TOTP]).toBe(true);
+        });
+
+        it('fails the save, with nothing written, when the check itself fails', async () => {
+          const { ctx, guard } = appWith(null);
+          guard.mockRejectedValue(new Error('unreachable'));
+          const before = await read(ctx, AUTHENTICATION_METHODS_URL);
+          const res = await save(ctx, AUTHENTICATION_METHODS_URL, {
+            ifMatch: before.version,
+            set: { [TOTP]: true },
+          });
+          expect(res.status).toBe(500);
+          expect((await read(ctx, AUTHENTICATION_METHODS_URL)).version).toBe(before.version);
+        });
       });
 
       describe('human verification must not be required of a flow its provider cannot serve', () => {

@@ -645,9 +645,6 @@ describe.each(['scheduled', 'pipeline'] as const)('DatabaseSettingsCanonicalStor
         })
       );
       expect(auditCallback).not.toHaveBeenCalled();
-      await expect(settings.patchMany(tenant, [], 'admin-1')).rejects.toThrow(
-        'settings_audit_co_commit_unsupported'
-      );
     });
 
     it('lets the manager refuse a change when its record cannot be written', async () => {
@@ -849,6 +846,229 @@ describe.each(['scheduled', 'pipeline'] as const)('DatabaseSettingsCanonicalStor
           { id: 'b1', action: 'fixture.audit', resource_id: null },
         ]);
       });
+    });
+  });
+
+  describe('saving several categories at once with their audit records', () => {
+    const tenant = { type: 'tenant', id: 'tenant-a' } as const;
+    const auditRows = () =>
+      db
+        .prepare(
+          "SELECT id, resource_id FROM admin_audit_log WHERE action='fixture.audit' ORDER BY id"
+        )
+        .all();
+    const auditRow = (id: string, resourceId: string | null = null) => ({
+      sql: `INSERT INTO admin_audit_log (id, tenant_id, action, resource_id, result, created_at)
+            VALUES (?, 'tenant-a', 'fixture.audit', ?, 'success', 1)`,
+      params: [id, resourceId],
+    });
+    const takenRow = () =>
+      db
+        .prepare(
+          "INSERT INTO admin_audit_log (id, tenant_id, action, result, created_at) VALUES ('taken', 'tenant-a', 'fixture.audit', 'success', 1)"
+        )
+        .run();
+    const auditCallback = vi.fn(async () => undefined);
+    const before = { security: { 'security.enabled': true }, oauth: { 'oauth.sso_enabled': true } };
+    const after = {
+      security: { 'security.enabled': false },
+      oauth: { 'oauth.sso_enabled': false },
+    };
+
+    function coCommitted(
+      coCommitAudit: (event: { category: string }) => Promise<PreparedStatement[]> = async (
+        event
+      ) => [auditRow(`audit-${event.category}`, event.category)]
+    ) {
+      const settings = category(
+        new SettingsManager({
+          env: {},
+          kv: { get: async () => null, put } as unknown as KVNamespace,
+          canonicalStore: store,
+          cacheTTL: 0,
+          strictReads: true,
+          auditCallback,
+          coCommitAudit,
+        })
+      );
+      settings.registerCategory({
+        category: 'oauth',
+        label: 'OAuth',
+        description: 'OAuth',
+        settings: {
+          'oauth.sso_enabled': {
+            key: 'oauth.sso_enabled',
+            type: 'boolean',
+            default: true,
+            label: 'SSO',
+            description: 'SSO',
+            visibility: 'admin',
+          },
+        },
+      });
+      return settings;
+    }
+    async function seed(name: 'security' | 'oauth') {
+      const data = before[name];
+      await store.create(name, tenant, { data, version: generateVersion(data) });
+    }
+    async function changes(settings: SettingsManager) {
+      return [
+        {
+          category: 'security',
+          request: {
+            ifMatch: (await settings.getAll('security', tenant)).version,
+            set: after.security,
+          },
+        },
+        {
+          category: 'oauth',
+          request: { ifMatch: (await settings.getAll('oauth', tenant)).version, set: after.oauth },
+        },
+      ];
+    }
+    /** What the store is asked to save: security and oauth, each from `expected` to `after`. */
+    const writes = (creates: { security?: boolean; oauth?: boolean } = {}) =>
+      (['security', 'oauth'] as const).map((name) => ({
+        category: name,
+        scope: tenant,
+        expectedVersion: generateVersion(before[name]),
+        document: { data: after[name], version: generateVersion(after[name]) },
+        ...(creates[name] ? { createsDocument: true } : {}),
+      }));
+
+    beforeEach(() => auditCallback.mockClear());
+
+    it.each([
+      ['stored documents', ['security', 'oauth'] as const],
+      ['one document stored and one not yet', ['security'] as const],
+      ['documents not stored yet', [] as const],
+    ])('commits every document and its record: %s', async (_name, stored) => {
+      for (const name of stored) await seed(name);
+      const batch = vi.spyOn(DatabaseSettingsCanonicalStore.prototype, 'compareAndSetMany');
+      const settings = coCommitted();
+      const results = await settings.patchMany(tenant, await changes(settings), 'admin-1');
+      expect(results.map((result) => result.applied)).toEqual([
+        ['security.enabled'],
+        ['oauth.sso_enabled'],
+      ]);
+      expect((await store.load('security', tenant))?.data).toEqual(after.security);
+      expect((await store.load('oauth', tenant))?.data).toEqual(after.oauth);
+      expect(auditRows()).toEqual([
+        { id: 'audit-oauth', resource_id: 'oauth' },
+        { id: 'audit-security', resource_id: 'security' },
+      ]);
+      expect(batch).toHaveBeenCalledTimes(1);
+      batch.mockRestore();
+      expect(auditCallback).not.toHaveBeenCalled();
+    });
+
+    it('records only the documents that change', async () => {
+      await seed('security');
+      await seed('oauth');
+      const settings = coCommitted();
+      const [security, oauth] = await changes(settings);
+      await settings.patchMany(
+        tenant,
+        [security, { ...oauth, request: { ifMatch: oauth.request.ifMatch } }],
+        'admin-1'
+      );
+      expect(auditRows()).toEqual([{ id: 'audit-security', resource_id: 'security' }]);
+    });
+
+    it('commits nothing when a version is stale or a record cannot be prepared', async () => {
+      await seed('security');
+      await seed('oauth');
+      const settings = coCommitted();
+      const [security, oauth] = await changes(settings);
+      const stale = { ...oauth, request: { ...oauth.request, ifMatch: generateVersion({}) } };
+      await expect(settings.patchMany(tenant, [security, stale], 'admin-1')).rejects.toBeInstanceOf(
+        ConflictError
+      );
+      const failing = coCommitted(async (event) => {
+        if (event.category === 'oauth') throw new Error('audit_unavailable');
+        return [auditRow('audit-security')];
+      });
+      await expect(failing.patchMany(tenant, [security, oauth], 'admin-1')).rejects.toThrow(
+        'audit_unavailable'
+      );
+      expect((await store.load('security', tenant))?.data).toEqual(before.security);
+      expect((await store.load('oauth', tenant))?.data).toEqual(before.oauth);
+      expect(auditRows()).toEqual([]);
+    });
+
+    it('reports a conflict, committing nothing, when a document moves before the batch', async () => {
+      await seed('security');
+      await seed('oauth');
+      const other = { 'oauth.sso_enabled': true, extra: 1 };
+      const settings = coCommitted(async (event) => {
+        if (event.category === 'oauth')
+          await store.compareAndSet('oauth', tenant, generateVersion(before.oauth), {
+            data: other,
+            version: generateVersion(other),
+          });
+        return [auditRow(`audit-${event.category}`)];
+      });
+      await expect(
+        settings.patchMany(tenant, await changes(settings), 'admin-1')
+      ).rejects.toMatchObject({ currentVersion: generateVersion(other) });
+      expect((await store.load('security', tenant))?.data).toEqual(before.security);
+      expect((await store.load('oauth', tenant))?.data).toEqual(other);
+      expect(auditRows()).toEqual([]);
+    });
+
+    it('answers false, committing nothing, when another save created a document first', async () => {
+      await seed('security');
+      await seed('oauth');
+      await expect(
+        store.compareAndSetMany(writes({ oauth: true }), { statements: [auditRow('late')] })
+      ).resolves.toBe(false);
+      expect((await store.load('security', tenant))?.data).toEqual(before.security);
+      expect(auditRows()).toEqual([]);
+    });
+
+    it('throws, committing nothing, when a record statement fails', async () => {
+      await seed('security');
+      takenRow();
+      await expect(
+        store.compareAndSetMany(writes({ oauth: true }), {
+          statements: [auditRow('first'), auditRow('taken')],
+        })
+      ).rejects.toThrow(/admin_audit_log/u);
+      expect((await store.load('security', tenant))?.data).toEqual(before.security);
+      expect(await store.load('oauth', tenant)).toBeNull();
+      expect(auditRows()).toEqual([{ id: 'taken', resource_id: null }]);
+    });
+
+    it('never replays the batch, and throws when its answer is lost', async () => {
+      await seed('security');
+      await seed('oauth');
+      const base = adapter(db);
+      const options: unknown[] = [];
+      const lossy = new DatabaseSettingsCanonicalStore(
+        {
+          ...base,
+          async batch(statements: PreparedStatement[], batchOptions?: unknown) {
+            options.push(batchOptions);
+            await base.batch(statements);
+            throw new Error('network');
+          },
+        },
+        () => now++
+      );
+      await expect(
+        lossy.compareAndSetMany(writes(), { statements: [auditRow('lost')] })
+      ).rejects.toThrow('network');
+      expect(options).toEqual([{ retry: false }]);
+    });
+
+    it('refuses an empty record, and creating a document without records', async () => {
+      await expect(store.compareAndSetMany(writes(), { statements: [] })).rejects.toThrow(
+        'settings_canonical_store_invalid'
+      );
+      await expect(store.compareAndSetMany(writes({ oauth: true }))).rejects.toThrow(
+        'settings_canonical_store_invalid'
+      );
     });
   });
 

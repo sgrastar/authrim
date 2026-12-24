@@ -15,7 +15,9 @@ import {
   getTenantIdFromContext,
   resolveTenantAssignedDatabaseSourcesFromRegistry,
   type DatabaseAdapter,
+  type DatabaseSource,
 } from '@authrim/ar-lib-core';
+import { listRuntimeDirectoryPiiStores } from './runtime-account-directory-list';
 
 type AdminContext = Context<{ Bindings: Env }>;
 
@@ -175,6 +177,28 @@ export function mergeScreenResponsePages(
   };
 }
 
+/**
+ * The tenant's PII databases: from the runtime's account directory where it supplies one, else
+ * from the tenant's registry.
+ */
+async function screenResponseStores(
+  env: Env,
+  tenantId: string
+): Promise<Array<{ bindingRef: string; source: DatabaseSource }>> {
+  const directory = env.RUNTIME_DATA_PORTS?.accountDirectory;
+  if (directory) {
+    const stores = await listRuntimeDirectoryPiiStores(directory, { tenantId });
+    return stores.map(({ bindingRef, db }) => ({ bindingRef, source: db }));
+  }
+  return resolveTenantAssignedDatabaseSourcesFromRegistry(env, {
+    tenantId,
+    role: 'tenant_pii',
+    dataRole: 'tenant_pii',
+    maxStores: 32,
+    concurrency: PII_STORE_CONCURRENCY,
+  });
+}
+
 export async function adminScreenResponsesHandler(c: AdminContext) {
   const log = getLogger(c).module('ADMIN_SCREENS');
   const limit = readLimit(c.req.query('limit'));
@@ -192,13 +216,7 @@ export async function adminScreenResponsesHandler(c: AdminContext) {
     if (!screen) {
       return c.json({ error: 'not_found', error_description: 'Screen not found' }, 404);
     }
-    const stores = await resolveTenantAssignedDatabaseSourcesFromRegistry(c.env, {
-      tenantId,
-      role: 'tenant_pii',
-      dataRole: 'tenant_pii',
-      maxStores: 32,
-      concurrency: PII_STORE_CONCURRENCY,
-    });
+    const stores = await screenResponseStores(c.env, tenantId);
     const pages: ScreenResponseItem[][] = [];
     for (let index = 0; index < stores.length; index += PII_STORE_CONCURRENCY) {
       const batch = stores.slice(index, index + PII_STORE_CONCURRENCY);

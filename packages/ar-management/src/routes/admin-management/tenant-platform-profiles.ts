@@ -25,7 +25,14 @@ import {
   type PlatformProfileKind,
   type ProfileOverride,
 } from '@authrim/ar-lib-core';
+import { adminAuditCoCommitEnabled } from '../../admin-audited-mutation';
 import { writeAdminAuditLog } from '../../admin-shared';
+import {
+  HUMAN_VERIFICATION_SETTINGS_UNSUPPORTED,
+  humanVerificationSettingsRestricted,
+  refusesHumanVerificationProfileChange,
+} from '../../aws-admin-human-verification-restrictions';
+import { deleteOverrideWithAudit, saveOverrideWithAudit } from './audited-profile-change';
 import { checkProfileValues, profileValuesError } from './profile-input';
 
 type AdminContext = Context<{ Bindings: Env; Variables: { adminAuth?: AdminAuthContext } }>;
@@ -194,38 +201,76 @@ export async function saveTenantOverride(
       400
     );
   }
-  const auth = c.get('adminAuth');
-  const result = await new NamedProfileRepository(adapter, PROFILE_DOC_KIND[kind]).saveOverride(
-    tenantId,
-    { id: platform.id, name: platform.name, version: platform.version },
-    check.values,
-    version,
-    auth?.userId ?? null
-  );
-  if (result.status === 'conflict') {
-    return c.json(
+  const changed = (currentVersion: number | null) =>
+    c.json(
       {
         error: 'conflict',
         error_description: 'The profile changed; reload and try again',
-        current_version: result.currentVersion,
+        current_version: currentVersion,
       },
       409
     );
+  // Only method profiles can hold these settings (checkProfileValues).
+  let decidedOver: { id: string | null } | undefined;
+  if (kind === 'method' && humanVerificationSettingsRestricted(c.env)) {
+    const copy = await new NamedProfileRepository(adapter, PROFILE_DOC_KIND[kind]).findOverride(
+      tenantId,
+      id
+    );
+    // Answered here: the save below then only ever writes over the copy decided on.
+    if ((copy?.version ?? null) !== version) return changed(copy?.version ?? null);
+    decidedOver = { id: copy?.id ?? null };
+    if (refusesHumanVerificationProfileChange(c.env, (copy ?? platform).values, check.values)) {
+      return c.json(
+        {
+          error: 'invalid_request',
+          error_description: HUMAN_VERIFICATION_SETTINGS_UNSUPPORTED,
+        },
+        400
+      );
+    }
   }
-  await writeAdminAuditLog(c, {
+  const auth = c.get('adminAuth');
+  const base = { id: platform.id, name: platform.name, version: platform.version };
+  const actor = auth?.userId ?? null;
+  const record = (override: ProfileOverride) => ({
     action: `${AUDIT[kind].action}.${version === null ? 'override_created' : 'override_updated'}`,
     resourceType: AUDIT[kind].resource,
     resourceId: platform.id,
-    result: 'success',
     metadata: {
       scope: 'tenant_override',
       platform_profile_id: platform.id,
       platform_version: platform.version,
-      base_version: result.override.baseVersion,
-      version: result.override.version,
+      base_version: override.baseVersion,
+      version: override.version,
     },
-    after: { values: result.override.values },
+    after: { values: override.values },
   });
+  const docKind = PROFILE_DOC_KIND[kind];
+  const together = adminAuditCoCommitEnabled(c.env);
+  const result = together
+    ? await saveOverrideWithAudit(
+        c,
+        docKind,
+        tenantId,
+        base,
+        check.values,
+        version,
+        actor,
+        record,
+        decidedOver
+      )
+    : await new NamedProfileRepository(adapter, docKind).saveOverride(
+        tenantId,
+        base,
+        check.values,
+        version,
+        actor
+      );
+  if (result.status === 'conflict') return changed(result.currentVersion);
+  if (!together) {
+    await writeAdminAuditLog(c, { ...record(result.override), result: 'success' });
+  }
   return c.json({ profile: platformEntry(platform, result.override, changeAllowed) });
 }
 
@@ -240,15 +285,13 @@ export async function deleteTenantOverride(
   const platform = await new PlatformProfileRepository(adapter, kind).find(id);
   const repo = new NamedProfileRepository(adapter, PROFILE_DOC_KIND[kind]);
   const override = await repo.findOverride(tenantId, id);
-  if (!override) {
-    return c.json({ error: 'not_found', error_description: 'There is no change to remove' }, 404);
-  }
-  await repo.deleteOverride(tenantId, id);
-  await writeAdminAuditLog(c, {
+  const nothingToRemove = () =>
+    c.json({ error: 'not_found', error_description: 'There is no change to remove' }, 404);
+  if (!override) return nothingToRemove();
+  const record = {
     action: `${AUDIT[kind].action}.override_removed`,
     resourceType: AUDIT[kind].resource,
     resourceId: id,
-    result: 'success',
     metadata: {
       scope: 'tenant_override',
       platform_profile_id: id,
@@ -257,7 +300,15 @@ export async function deleteTenantOverride(
       version: override.version,
     },
     before: { values: override.values },
-  });
+  };
+  if (adminAuditCoCommitEnabled(c.env)) {
+    if (!(await deleteOverrideWithAudit(c, PROFILE_DOC_KIND[kind], tenantId, id, record))) {
+      return nothingToRemove();
+    }
+  } else {
+    await repo.deleteOverride(tenantId, id);
+    await writeAdminAuditLog(c, { ...record, result: 'success' });
+  }
   if (!platform) return c.body(null, 204);
   const changeAllowed = await readProfileSwitch(c.env, kind, 'tenant_change_allowed').catch(
     (error: unknown) => {

@@ -495,6 +495,73 @@ describe('fresh environment m6_tenants end-to-end tenant creation, switching, an
     }
   });
 
+  it.each([
+    ['when its row exists', 'delta', 1, 'tenant_seed'],
+    ['before it becomes active', 'epsilon', 2, 'tenant_active'],
+  ])(
+    'tries a creation again whose move of the settings fence failed %s',
+    async (_when, id, failing, step) => {
+      const lifecycle = () =>
+        coreDb.prepare('SELECT lifecycle_state FROM tenants WHERE id = ?').get(id);
+      const fence = () =>
+        adminDb
+          .prepare(
+            `SELECT epoch_or_version AS epoch FROM admin_coordination_state
+              WHERE scope_id = '__platform__' AND state_key = 'settings_fence:sign_in_settings'`
+          )
+          .get() as { epoch: number };
+      const start = fence().epoch;
+      const execute = adminAdapter.execute.bind(adminAdapter);
+      let moves = 0;
+      const spy = vi.spyOn(adminAdapter, 'execute').mockImplementation((sql, params) => {
+        if (sql.includes('epoch_or_version = admin_coordination_state.epoch_or_version + 1')) {
+          moves += 1;
+          if (moves === failing) return Promise.reject(new Error('connection refused'));
+        }
+        return execute(sql, params);
+      });
+      try {
+        const created = await send(instanceA.app, '/api/admin/tenants', {
+          cookie,
+          body: { id, name: `Tenant ${id}` },
+        });
+        expect(created.status).toBe(202);
+      } finally {
+        spy.mockRestore();
+      }
+      expect(moves).toBe(failing);
+      expect(lifecycle()).toEqual({ lifecycle_state: 'provisioning' });
+      expect(
+        adminDb
+          .prepare(
+            "SELECT status, current_step FROM admin_jobs WHERE job_type = 'tenant_provisioning' AND tenant_id = ?"
+          )
+          .get(id)
+      ).toEqual({ status: 'waiting_retry', current_step: step });
+      const saved = adminDb
+        .prepare('SELECT COUNT(*) AS n FROM settings_documents WHERE tenant_id = ?')
+        .get(id) as { n: number };
+      expect(saved.n > 0).toBe(failing === 2);
+      expect(fence().epoch).toBe(start + failing - 1);
+
+      const later = Date.now() + 20_000;
+      const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => later);
+      try {
+        await runAwsAdminTaskTick({
+          env: instanceA.admin.env(),
+          tenantId: 'default',
+          state: { get: async () => null, put: async () => undefined },
+          log: { info: () => undefined, warn: () => undefined, error: () => undefined },
+          nowMs: () => later,
+        });
+      } finally {
+        nowSpy.mockRestore();
+      }
+      expect(lifecycle()).toEqual({ lifecycle_state: 'active' });
+      expect(fence().epoch).toBe(start + 2);
+    }
+  );
+
   it('advances seedSubstep monotonically across multiple slow deadline-limited ticks without repeating completed tenant_seed sub-steps', async () => {
     const baseNow = Date.now();
     // Fail initial synchronous attempt so scheduled ticks drive every step under tight simulated latency.

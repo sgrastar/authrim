@@ -140,7 +140,8 @@ async function step(
   }
 }
 
-const SETTINGS_UNAVAILABLE = 'aws_tenant_settings_unavailable';
+/** The tenant's settings could not be read. */
+export const AWS_TENANT_SETTINGS_UNAVAILABLE = 'aws_tenant_settings_unavailable';
 const METHOD_CODES = [
   'aws_passkey_settings_missing',
   'aws_passkey_settings_invalid',
@@ -176,10 +177,71 @@ export function refreshTokenLifetimeSupported(values: Record<string, unknown>): 
   return hasAbsolute && within(absolute);
 }
 
+/** What the settings checks read a tenant's settings with. */
+export interface AwsTenantSignInSettingsInput {
+  tenantId: string;
+  /**
+   * The tenant's Env, or one that reads the same settings (`SETTINGS`) with the same origins
+   * (sign-in-origin-env.ts) and can look the tenant's custom domain up (`RUNTIME_DATA_PORTS`).
+   */
+  env: Env;
+  loginUiOrigin: string;
+  /** Whether the tenant runtime of this deployment creates accounts (its `ACCOUNT_PROVISIONER`). */
+  provisionsAccounts: boolean;
+}
+
+/**
+ * The readiness conditions that depend on the tenant's settings alone (its own and the platform's
+ * under them), in order; throws the first failure as a TenantReadinessError. The admin side asks
+ * them too, of the settings a save would leave (admin/admin-settings-save-guard.ts).
+ */
+export async function assertAwsTenantSignInSettingsReady(
+  input: AwsTenantSignInSettingsInput
+): Promise<void> {
+  const { env, tenantId } = input;
+  const settings = env.SETTINGS as unknown as SettingsKeyReader;
+  await step(AWS_TENANT_SETTINGS_UNAVAILABLE, METHOD_CODES, () =>
+    assertPasskeyLoginMethodsReady(settings, tenantId, {
+      allowEmailOtp: input.provisionsAccounts,
+    })
+  );
+  // A new environment has no older configuration store: only the feature flags apply.
+  await step(AWS_TENANT_SETTINGS_UNAVAILABLE, ['aws_login_flow_feature_disabled'], () =>
+    assertLoginFlowFeaturesReady(env, tenantId)
+  );
+  await step(AWS_TENANT_SETTINGS_UNAVAILABLE, ['aws_login_ui_lite_mode_unsupported'], async () => {
+    const values = await resolveEffectiveSettings(env, 'login-ui', { tenantId, fresh: true });
+    if (values['login-ui.lite_mode'] !== 'off')
+      throw new Error('aws_login_ui_lite_mode_unsupported');
+  });
+  await step(
+    AWS_TENANT_SETTINGS_UNAVAILABLE,
+    ['aws_registration_unsupported', AWS_REFRESH_TOKEN_LIFETIME_UNSUPPORTED],
+    async () => {
+      const values = await resolveEffectiveSettings(env, 'oauth', { tenantId, fresh: true });
+      if (isTrue(values['oauth.prompt_create_enabled']) && !input.provisionsAccounts)
+        throw new Error('aws_registration_unsupported');
+      if (!refreshTokenLifetimeSupported(values))
+        throw new Error(AWS_REFRESH_TOKEN_LIFETIME_UNSUPPORTED);
+    }
+  );
+  await step(AWS_TENANT_SETTINGS_UNAVAILABLE, ['aws_par_required_policy_unsupported'], async () => {
+    const values = await resolveEffectiveSettings(env, 'security', { tenantId, fresh: true });
+    if (isTrue(values['security.fapi_enabled']) || isTrue(values['security.par_required']))
+      throw new Error('aws_par_required_policy_unsupported');
+  });
+  await step(AWS_TENANT_SETTINGS_UNAVAILABLE, ['aws_login_ui_profile_unsupported'], () =>
+    assertLoginUiProfileReady(env, tenantId, {
+      baseUrl: input.loginUiOrigin,
+      login: '/login',
+      reauth: '/reauth',
+    })
+  );
+}
+
 /** Every readiness condition in order; throws the first failure as a TenantReadinessError. */
 export async function assertAwsFreshTenantReady(input: AwsTenantReadinessInput): Promise<void> {
   const { env, tenantId } = input;
-  const settings = env.SETTINGS as unknown as SettingsKeyReader;
   // The codes are written out here (as in tenant-action-codes.ts) so the list of readiness codes
   // can be read off this file.
   await step(
@@ -278,43 +340,12 @@ export async function assertAwsFreshTenantReady(input: AwsTenantReadinessInput):
   await step('aws_region_shard_unavailable', [], () =>
     getRegionShardConfig(env, tenantId, { bypassCache: true })
   );
-  await step(SETTINGS_UNAVAILABLE, METHOD_CODES, () =>
-    assertPasskeyLoginMethodsReady(settings, tenantId, {
-      allowEmailOtp: Boolean(env.ACCOUNT_PROVISIONER),
-    })
-  );
-  // A new environment has no older configuration store: only the feature flags apply.
-  await step(SETTINGS_UNAVAILABLE, ['aws_login_flow_feature_disabled'], () =>
-    assertLoginFlowFeaturesReady(env, tenantId)
-  );
-  await step(SETTINGS_UNAVAILABLE, ['aws_login_ui_lite_mode_unsupported'], async () => {
-    const values = await resolveEffectiveSettings(env, 'login-ui', { tenantId, fresh: true });
-    if (values['login-ui.lite_mode'] !== 'off')
-      throw new Error('aws_login_ui_lite_mode_unsupported');
+  await assertAwsTenantSignInSettingsReady({
+    env,
+    tenantId,
+    loginUiOrigin: input.loginUiOrigin,
+    provisionsAccounts: Boolean(env.ACCOUNT_PROVISIONER),
   });
-  await step(
-    SETTINGS_UNAVAILABLE,
-    ['aws_registration_unsupported', AWS_REFRESH_TOKEN_LIFETIME_UNSUPPORTED],
-    async () => {
-      const values = await resolveEffectiveSettings(env, 'oauth', { tenantId, fresh: true });
-      if (isTrue(values['oauth.prompt_create_enabled']) && !env.ACCOUNT_PROVISIONER)
-        throw new Error('aws_registration_unsupported');
-      if (!refreshTokenLifetimeSupported(values))
-        throw new Error(AWS_REFRESH_TOKEN_LIFETIME_UNSUPPORTED);
-    }
-  );
-  await step(SETTINGS_UNAVAILABLE, ['aws_par_required_policy_unsupported'], async () => {
-    const values = await resolveEffectiveSettings(env, 'security', { tenantId, fresh: true });
-    if (isTrue(values['security.fapi_enabled']) || isTrue(values['security.par_required']))
-      throw new Error('aws_par_required_policy_unsupported');
-  });
-  await step(SETTINGS_UNAVAILABLE, ['aws_login_ui_profile_unsupported'], () =>
-    assertLoginUiProfileReady(env, tenantId, {
-      baseUrl: input.loginUiOrigin,
-      login: '/login',
-      reauth: '/reauth',
-    })
-  );
   await step(
     'aws_login_flow_profile_unsupported',
     [

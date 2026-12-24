@@ -18,6 +18,7 @@ import type {
   RuntimeAccountDirectoryEntry,
   RuntimeAccountDirectoryPosition,
   RuntimeAccountDirectoryReadPort,
+  RuntimeAccountStore,
 } from '@authrim/ar-lib-core/types/runtime-data-ports';
 
 const MAX_LIMIT = 100;
@@ -323,20 +324,16 @@ export async function findRuntimeDirectoryAdminContacts(
   return found;
 }
 
-/**
- * The tenant's account Core stores, each once, as tenantCoreStores gives them for
- * `tenant_core/users`. Anything a port returns that could not be such a set fails closed.
- */
-export async function listRuntimeDirectoryAccountStores(
+/** The port's account stores; anything that could not be a tenant's set fails closed. */
+async function validatedAccountStores(
   directory: RuntimeAccountDirectoryReadPort,
   input: { tenantId: string }
-): Promise<Array<{ bindingRef: string; db: DatabaseSource }>> {
+): Promise<RuntimeAccountStore[]> {
   if (!SAFE_ID.test(input.tenantId)) throw new Error('invalid_cross_shard_account_tenant');
   const stores = await directory.listAccountStores({ tenantId: input.tenantId });
   if (!Array.isArray(stores) || stores.length < 1 || stores.length > MAX_ACCOUNT_STORES) {
     throw new Error('runtime_account_directory_stores_invalid');
   }
-  const cores = new Map<string, DatabaseSource>();
   for (const store of stores) {
     if (
       !store ||
@@ -350,12 +347,51 @@ export async function listRuntimeDirectoryAccountStores(
     ) {
       throw new Error('runtime_account_directory_stores_invalid');
     }
-    const known = cores.get(store.coreBindingRef);
+  }
+  return stores;
+}
+
+/** One side of the stores, each binding once. */
+function distinctStores(
+  stores: readonly RuntimeAccountStore[],
+  side: (store: RuntimeAccountStore) => [bindingRef: string, db: DatabaseSource]
+): Array<{ bindingRef: string; db: DatabaseSource }> {
+  const distinct = new Map<string, DatabaseSource>();
+  for (const [bindingRef, db] of stores.map(side)) {
+    const known = distinct.get(bindingRef);
     // One binding is one database: the same name for two databases is not a set of stores.
-    if (known !== undefined && known !== store.coreDb) {
+    if (known !== undefined && known !== db) {
       throw new Error('runtime_account_directory_stores_invalid');
     }
-    cores.set(store.coreBindingRef, store.coreDb);
+    distinct.set(bindingRef, db);
   }
-  return [...cores].map(([bindingRef, db]) => ({ bindingRef, db }));
+  return [...distinct].map(([bindingRef, db]) => ({ bindingRef, db }));
+}
+
+/**
+ * The tenant's account Core stores, each once, as tenantCoreStores gives them for
+ * `tenant_core/users`. Anything a port returns that could not be such a set fails closed.
+ */
+export async function listRuntimeDirectoryAccountStores(
+  directory: RuntimeAccountDirectoryReadPort,
+  input: { tenantId: string }
+): Promise<Array<{ bindingRef: string; db: DatabaseSource }>> {
+  return distinctStores(await validatedAccountStores(directory, input), (store) => [
+    store.coreBindingRef,
+    store.coreDb,
+  ]);
+}
+
+/**
+ * The tenant's account PII stores, each once, from the same listing and under the same rules as
+ * the Core stores above.
+ */
+export async function listRuntimeDirectoryPiiStores(
+  directory: RuntimeAccountDirectoryReadPort,
+  input: { tenantId: string }
+): Promise<Array<{ bindingRef: string; db: DatabaseSource }>> {
+  return distinctStores(await validatedAccountStores(directory, input), (store) => [
+    store.piiBindingRef,
+    store.piiDb,
+  ]);
 }

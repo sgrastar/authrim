@@ -97,13 +97,15 @@ describe('createAwsAdminEnv', () => {
       (key) => admin[key] !== record[key]
     );
     const removed = AWS_ADMIN_ENV_UNSET.filter((key) => Object.hasOwn(record, key));
-    // Under m0 the setup enrolment, directory and client-write keys are absent from both, so they
+    // Under m0 the setup enrolment, settings, directory and client-write keys are absent from both, so they
     // are not among the changes.
     const composed = AWS_ADMIN_ENV_KEYS.filter(
       (key) =>
         ![
           'ADMIN_API_READ_ONLY_SETUP_ENROLMENT',
           'ADMIN_DIRECTORY_AUDIT_CO_COMMIT',
+          'ADMIN_HUMAN_VERIFICATION_SETTINGS_RESTRICTIONS',
+          'ADMIN_SETTINGS_SAVE_GUARD',
           'LOOKUP_ALIAS_DIRECTORY',
           'CLIENT_OWNED_CONFIGURATION',
         ].includes(key)
@@ -132,6 +134,24 @@ describe('createAwsAdminEnv', () => {
       derive({ tenantEnv: carried, config: { ...config, profile: 'm0_setup' } })
         .ADMIN_API_READ_ONLY_SETUP_ENROLMENT
     ).toBe('enabled');
+  });
+
+  it('never carries a human verification restriction into a composition that saves nothing', () => {
+    const carried = Object.freeze({
+      ...tenantEnv(),
+      ADMIN_HUMAN_VERIFICATION_SETTINGS_RESTRICTIONS: 'refuse_changes',
+    }) as unknown as Env;
+    expect(derive({ tenantEnv: carried })).not.toHaveProperty(
+      'ADMIN_HUMAN_VERIFICATION_SETTINGS_RESTRICTIONS'
+    );
+  });
+
+  it('never carries a settings save guard into a composition that saves nothing', () => {
+    const carried = Object.freeze({
+      ...tenantEnv(),
+      ADMIN_SETTINGS_SAVE_GUARD: async () => null,
+    }) as unknown as Env;
+    expect(derive({ tenantEnv: carried })).not.toHaveProperty('ADMIN_SETTINGS_SAVE_GUARD');
   });
 
   it('sets the admin bindings from the configuration', async () => {

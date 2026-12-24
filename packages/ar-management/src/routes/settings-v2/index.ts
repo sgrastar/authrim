@@ -81,6 +81,15 @@ import {
 import type { JsonObject, JsonValue } from '@authrim/ar-agent-access/core';
 import { ensureSupportedTenantId } from '../../single-tenant-guard';
 import { agentElevatedExecutionMiddleware } from '../../agent-elevated-execution';
+import {
+  HUMAN_VERIFICATION_SETTINGS_UNSUPPORTED,
+  refusesHumanVerificationSettingsChange,
+} from '../../aws-admin-human-verification-restrictions';
+import {
+  SETTINGS_WOULD_STOP_SIGN_IN,
+  judgeSettingsSave,
+  settingsWouldStopSignInBody,
+} from '../../aws-admin-settings-save-guard';
 import { identityMappingReferenceProblem } from './identity-mapping-reference';
 import { readPlatformIdentityMappingRelations } from '../../identity-mapping-platform-followers';
 import { parsePlatformSettingsPatch } from './platform-patch-guards';
@@ -1249,6 +1258,49 @@ settingsV2.patch('/platform/settings/:category', (c) => {
           }
 
           const actor = adminAuth?.userId ?? 'unknown';
+          // Where the deployment cannot carry a human verification change out, it is refused
+          // here, before anything is written.
+          if (
+            await refusesHumanVerificationSettingsChange({
+              env: c.env,
+              manager,
+              category,
+              scope,
+              body,
+              actor,
+            })
+          ) {
+            await recordSettingsAuditFailure(c, {
+              category,
+              scope,
+              reason: HUMAN_VERIFICATION_SETTINGS_UNSUPPORTED,
+            });
+            return c.json(
+              {
+                error: 'invalid_request',
+                error_description: HUMAN_VERIFICATION_SETTINGS_UNSUPPORTED,
+              },
+              400
+            );
+          }
+          // Where the deployment's sign-in serves only some settings, a save that would stop the
+          // sign-in of any tenant is refused here, before anything is written.
+          const { refusal: signInStop, fence } = await judgeSettingsSave({
+            env: c.env,
+            manager,
+            scope,
+            changes: [{ category, body }],
+            actor,
+          });
+          if (signInStop !== undefined) {
+            await recordSettingsAuditFailure(c, {
+              category,
+              scope,
+              reason: SETTINGS_WOULD_STOP_SIGN_IN,
+              metadata: { code: signInStop },
+            });
+            return c.json(settingsWouldStopSignInBody(signInStop), 400);
+          }
           const switchGuard: ProfileSwitchGuard = { compared: [] };
           const stepUpPending: StepUpSettingsPending = {};
           const refused = await gateStepUpSettingsPatch({
@@ -1265,6 +1317,7 @@ settingsV2.patch('/platform/settings/:category', (c) => {
           if (refused) return refused;
           const result = await manager.patch(category, scope, body, actor, {
             parents: settingsParentScopes(category, scope),
+            ...(fence ? { fence } : {}),
           });
           // A profile compared for a profile switch changed after the decision: put back.
           if (

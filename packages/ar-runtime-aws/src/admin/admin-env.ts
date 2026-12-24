@@ -5,7 +5,7 @@
  * binding. What the admin side may do is decided here by composition (the configured profile and
  * mode), not by runtime checks in shared code.
  */
-import type { Env } from '@authrim/ar-lib-core';
+import type { AdminSettingsSaveGuard, Env } from '@authrim/ar-lib-core';
 import { createSqlLookupAliasDirectory } from '@authrim/ar-lib-core/services/lookup-directory/tenant-alias-directory';
 import type { TenantAliasRouteProjection } from '@authrim/ar-lib-core/services/control-plane/control-plane-contracts';
 import type { DatabaseAdapter } from '@authrim/ar-lib-core/db/adapter';
@@ -60,6 +60,10 @@ export const AWS_ADMIN_ENV_KEYS = [
   'ADMIN_API_READ_ONLY_SETUP_ENROLMENT',
   // Set (to `enabled`) under a profile that writes the Core database (`m3_directory`) only.
   'ADMIN_DIRECTORY_AUDIT_CO_COMMIT',
+  // Set (to `refuse_changes`) under every composition that writes (each can save settings) only.
+  'ADMIN_HUMAN_VERIFICATION_SETTINGS_RESTRICTIONS',
+  // Set under every composition that writes and has a sign-in side only.
+  'ADMIN_SETTINGS_SAVE_GUARD',
   // Set under a profile that writes the Lookup database (`m4_clients`) only; removed otherwise.
   'LOOKUP_ALIAS_DIRECTORY',
   'CLIENT_OWNED_CONFIGURATION',
@@ -238,6 +242,12 @@ export interface ComposeAwsAdminEnvInput {
    * writes: each settings change then commits with its encrypted audit record or not at all.
    */
   auditStore?: AwsAdminAuditLogStore;
+  /**
+   * Asked before each settings save whether it would stop a tenant's sign-in
+   * (admin-settings-save-guard.ts); only a composition that writes gets it. Absent where the
+   * environment has no sign-in side.
+   */
+  settingsSaveGuard?: AdminSettingsSaveGuard;
   /** Optional pre-composed log store / S3 Iceberg archive bindings overriding the hot-only default. */
   auditStoreEnv?: Readonly<Record<string, unknown>>;
 }
@@ -286,6 +296,15 @@ export function composeAwsAdminEnv(
     ADMIN_DIRECTORY_AUDIT_CO_COMMIT: AWS_ADMIN_API_PROFILE_WRITES_CORE[config.profile]
       ? 'enabled'
       : undefined,
+    // No plugin subsystem runs here to carry out a change of the human verification settings: the
+    // Settings API refuses one (ar-management aws-admin-human-verification-restrictions.ts).
+    // Deleted below where nothing is saved, whatever the base carried.
+    ADMIN_HUMAN_VERIFICATION_SETTINGS_RESTRICTIONS: awsAdminApiComposesWrites(config)
+      ? 'refuse_changes'
+      : undefined,
+    ADMIN_SETTINGS_SAVE_GUARD: awsAdminApiComposesWrites(config)
+      ? input.settingsSaveGuard
+      : undefined,
     // The clients' discovery aliases, in the Lookup database through its writer role, and the
     // client-owned configuration check of a client delete. Composed from the route profile only.
     LOOKUP_ALIAS_DIRECTORY: input.databases.lookup
@@ -324,6 +343,9 @@ export function composeAwsAdminEnv(
   if (env.ADMIN_API_READ_ONLY_SETUP_ENROLMENT === undefined)
     delete env.ADMIN_API_READ_ONLY_SETUP_ENROLMENT;
   if (env.ADMIN_DIRECTORY_AUDIT_CO_COMMIT === undefined) delete env.ADMIN_DIRECTORY_AUDIT_CO_COMMIT;
+  if (env.ADMIN_HUMAN_VERIFICATION_SETTINGS_RESTRICTIONS === undefined)
+    delete env.ADMIN_HUMAN_VERIFICATION_SETTINGS_RESTRICTIONS;
+  if (env.ADMIN_SETTINGS_SAVE_GUARD === undefined) delete env.ADMIN_SETTINGS_SAVE_GUARD;
   if (env.LOOKUP_ALIAS_DIRECTORY === undefined) delete env.LOOKUP_ALIAS_DIRECTORY;
   if (env.CLIENT_OWNED_CONFIGURATION === undefined) delete env.CLIENT_OWNED_CONFIGURATION;
   return env as unknown as Env;

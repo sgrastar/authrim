@@ -28,6 +28,16 @@ import {
   patchTouchesHumanVerification,
 } from '../../human-verification-guards';
 import {
+  HUMAN_VERIFICATION_SETTINGS_UNSUPPORTED,
+  humanVerificationSettingsRestricted,
+  refusesHumanVerificationSettingsChange,
+} from '../../aws-admin-human-verification-restrictions';
+import {
+  SETTINGS_WOULD_STOP_SIGN_IN,
+  judgeSettingsSave,
+  settingsWouldStopSignInBody,
+} from '../../aws-admin-settings-save-guard';
+import {
   disableTenantExternalPlugins,
   ExternalPluginShutdownError,
   patchTurnsExternalPluginsOff,
@@ -576,6 +586,29 @@ export async function applyTenantSettingsChange(
         }
       }
 
+      // Where the deployment cannot carry a human verification change out, it is refused here,
+      // before anything is written (a dry run answers the same).
+      if (
+        await refusesHumanVerificationSettingsChange({
+          env: c.env,
+          manager,
+          category,
+          scope,
+          body,
+          actor,
+        })
+      ) {
+        input.onRefusal?.({ kind: 'state', code: HUMAN_VERIFICATION_SETTINGS_UNSUPPORTED });
+        await auditFailure({ category, scope, reason: HUMAN_VERIFICATION_SETTINGS_UNSUPPORTED });
+        return c.json(
+          {
+            error: 'invalid_request',
+            error_description: HUMAN_VERIFICATION_SETTINGS_UNSUPPORTED,
+          },
+          400
+        );
+      }
+
       const authenticationMethodsBefore =
         category === 'authentication-methods'
           ? await readScopedSettingsRecord(c.env, category, scope)
@@ -624,6 +657,27 @@ export async function applyTenantSettingsChange(
         }
       }
 
+      // Where the deployment's sign-in serves only some settings, a save that would stop the
+      // tenant's sign-in is refused here, before anything is written (a dry run answers the same).
+      const { refusal: signInStop, fence } = await judgeSettingsSave({
+        env: c.env,
+        manager,
+        scope,
+        changes: [{ category, body }],
+        actor,
+        dryRun,
+      });
+      if (signInStop !== undefined) {
+        input.onRefusal?.({ kind: 'state', code: SETTINGS_WOULD_STOP_SIGN_IN });
+        await auditFailure({
+          category,
+          scope,
+          reason: SETTINGS_WOULD_STOP_SIGN_IN,
+          metadata: { code: signInStop },
+        });
+        return c.json(settingsWouldStopSignInBody(signInStop), 400);
+      }
+
       // Weakening the step-up policy or shortening a retention needs a step-up of its own
       // (a dry run only decides, so it spends nothing).
       const switchGuard: ProfileSwitchGuard = { compared: [] };
@@ -647,6 +701,7 @@ export async function applyTenantSettingsChange(
       const result = await manager.patch(category, scope, body, actor, {
         parents: settingsParentScopes(category, scope),
         ...(dryRun ? { dryRun: true } : {}),
+        ...(fence ? { fence } : {}),
       });
 
       // A profile compared for a profile switch changed after the decision: the save is put back.
@@ -692,7 +747,9 @@ export async function applyTenantSettingsChange(
       if (
         !dryRun &&
         authenticationMethodsBefore &&
-        changedKeys.some((key) => key.startsWith(HUMAN_VERIFICATION_SETTING_PREFIX))
+        changedKeys.some((key) => key.startsWith(HUMAN_VERIFICATION_SETTING_PREFIX)) &&
+        // Restricted, only values that already held were written: there is nothing to project.
+        !humanVerificationSettingsRestricted(c.env)
       ) {
         const authenticationMethodsAfter = await readScopedSettingsRecord(c.env, category, scope);
         await scheduleInheritedHumanVerificationProjection(
@@ -844,7 +901,26 @@ export async function saveTenantSettingsTogether(input: {
     tenantId,
     run: async () => {
       const manager = getSettingsManager(c.env, c, true, false);
+      const actor = input.adminAuth?.userId ?? 'unknown';
       try {
+        // Judged as they are saved: the documents of all the changes at once.
+        const { refusal: signInStop, fence } = await judgeSettingsSave({
+          env: c.env,
+          manager,
+          scope,
+          changes: input.changes,
+          actor,
+        });
+        if (signInStop !== undefined) {
+          for (const change of input.changes)
+            await recordSettingsAuditFailure(c, {
+              category: change.category,
+              scope,
+              reason: SETTINGS_WOULD_STOP_SIGN_IN,
+              metadata: { code: signInStop },
+            });
+          return c.json(settingsWouldStopSignInBody(signInStop), 400);
+        }
         await manager.patchMany(
           scope,
           input.changes.map((change) => ({
@@ -852,7 +928,8 @@ export async function saveTenantSettingsTogether(input: {
             request: change.body,
             options: { parents: settingsParentScopes(change.category, scope) },
           })),
-          input.adminAuth?.userId ?? 'unknown'
+          actor,
+          fence
         );
         return new Response(null, { status: 204 });
       } catch (error) {
