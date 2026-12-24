@@ -53,7 +53,8 @@ export const PRESET_CLAIMS: readonly ClaimField[] = [
  * the `u` flag, `i` never takes a non-ASCII letter for an ASCII one.)
  */
 const DOMAIN = /^[a-z0-9-]+(\.[a-z0-9-]+)+$/i;
-const escapeDomain = (domain: string) => domain.replace(/\./g, '\\.');
+/** Every regex metacharacter, backslash included; a valid domain only ever has the dot. */
+const escapeDomain = (domain: string) => domain.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const eitherCase = (domain: string) =>
 	escapeDomain(domain).replace(/[a-z]/g, (letter) => `[${letter}${letter.toUpperCase()}]`);
 const anchored = (bodies: readonly string[]) =>
