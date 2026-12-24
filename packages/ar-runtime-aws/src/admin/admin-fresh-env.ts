@@ -22,6 +22,9 @@
  *   through the restricted Admin runtime connection on every call (admin-settings-store.ts). A
  *   setting with no saved document takes its code default, the secure option; nothing can be
  *   written through the binding.
+ * - `ADMIN_SETTINGS_SAVE_GUARD` (composed by composeAwsAdminEnv for a profile that writes, where
+ *   the environment has both origins): refuses a settings save the tenant runtime could not serve
+ *   (admin-settings-save-guard.ts).
  * - `AUTHRIM_CONFIG`: a reader with no keys (no snapshot of the older store exists).
  * - `AUTH_RUNTIME_PORTS`: real PostgreSQL ports over the state database (rate limits, sessions,
  *   replay guard), as the restored tenant's are. Its presence also keeps the shared rate limiter
@@ -103,6 +106,10 @@ import {
 import { createAwsLookupHmacKeyProvider } from './admin-lookup-keys';
 import type { AwsAdminAuditLogStore } from './admin-audit-store';
 import { awsAdminAuditLogStoreEnv } from './admin-audit-store';
+import {
+  createAwsAdminSettingsSaveGuard,
+  moveAwsSignInSettingsFence,
+} from './admin-settings-save-guard';
 import { createAwsAdminSettingsStore } from './admin-settings-store';
 import {
   createAwsAdminTenantConfigStore,
@@ -666,6 +673,7 @@ export function createAwsFreshAdminEnv(input: CreateAwsFreshAdminEnvInput): Env 
             tokenFamilyId: input.tenantProvisioning.tokenFamilyId,
             dataKeys: input.tenantProvisioning.dataKeys,
             adminAuditLogEnv: awsAdminAuditLogStoreEnv(input.auditStore),
+            moveSettingsFence: moveAwsSignInSettingsFence,
             reservedHosts: new Set(
               [input.config.origin, verifiedIssuerOrigin, verifiedLoginOrigin]
                 .filter((origin): origin is string => typeof origin === 'string' && origin !== '')
@@ -682,20 +690,36 @@ export function createAwsFreshAdminEnv(input: CreateAwsFreshAdminEnvInput): Env 
     ...(input.emailFromName !== undefined ? { EMAIL_FROM_NAME: input.emailFromName } : {}),
     ...(input.otpHmacSecret !== undefined ? { OTP_HMAC_SECRET: input.otpHmacSecret } : {}),
   };
+  const dataPorts = createAwsRuntimeDataPorts(
+    [platformInventory(input, input.databases.core, writesUsers)],
+    writesTenants
+      ? {
+          dynamicTenants: dynamicTenantDataConfig(input, input.databases.core, writesUsers),
+        }
+      : {}
+  );
   return composeAwsAdminEnv(
     { ...base, ...login, ...issuer, ...tenantsEnv, ...emailEnv },
     {
       tenantId: PLATFORM_TENANT_ID,
       config: input.config,
       databases: input.databases,
-      dataPorts: createAwsRuntimeDataPorts(
-        [platformInventory(input, input.databases.core, writesUsers)],
-        writesTenants
-          ? {
-              dynamicTenants: dynamicTenantDataConfig(input, input.databases.core, writesUsers),
-            }
-          : {}
-      ),
+      dataPorts,
+      // The tenant runtime of the environment (its origins, and account provisioning where the
+      // profile writes users) is what a settings save is judged against; none without `oidc`.
+      ...(verifiedIssuerOrigin && verifiedLoginOrigin
+        ? {
+            settingsSaveGuard: createAwsAdminSettingsSaveGuard({
+              admin: input.databases.admin,
+              core: input.databases.core,
+              dataPorts,
+              issuerOrigin: verifiedIssuerOrigin,
+              loginUiOrigin: verifiedLoginOrigin,
+              provisionsAccounts: writesUsers,
+              ...(input.tenantProvisioning ? { dataKeys: input.tenantProvisioning.dataKeys } : {}),
+            }),
+          }
+        : {}),
       state: input.state,
       loggingCursorHmacSecret: input.loggingCursorHmacSecret,
       audit: input.audit,

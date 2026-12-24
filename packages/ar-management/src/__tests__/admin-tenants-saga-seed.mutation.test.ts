@@ -366,6 +366,41 @@ describe('seedTenant', () => {
     });
   });
 
+  it('tells the deployment’s provisioner of the row, before any settings, and once it is saved not again', async () => {
+    const order: string[] = [];
+    const provisioner = {
+      tenantRowCreated: vi.fn(async (_input: unknown): Promise<void> => {
+        order.push('told');
+      }),
+      seedTenantRuntime: vi.fn(async () => undefined),
+    };
+    fakes.canonical.replace.mockImplementation(async () => {
+      order.push('settings');
+    });
+    const env = { TENANT_RUNTIME_PROVISIONER: provisioner };
+    const { tenantAdapter } = await seed(env);
+    expect(tenantAdapter.calls[0]?.sql).toContain('INSERT INTO tenants');
+    expect(provisioner.tenantRowCreated.mock.calls).toEqual([
+      [{ tenantId: 'second', adminAdapter: adapters.adminAdapter }],
+    ]);
+    expect(order[0]).toBe('told');
+    expect(order.filter((entry) => entry === 'settings').length).toBeGreaterThan(0);
+    await seed(env, operation({ seedSubstep: 1 }));
+    expect(provisioner.tenantRowCreated).toHaveBeenCalledTimes(1);
+  });
+
+  it('fails the step, writing no settings, when the provisioner cannot be told of the row', async () => {
+    const provisioner = {
+      tenantRowCreated: vi.fn().mockRejectedValue(new Error('connection refused')),
+      seedTenantRuntime: vi.fn(),
+    };
+    await expect(seed({ TENANT_RUNTIME_PROVISIONER: provisioner })).rejects.toThrow(
+      'connection refused'
+    );
+    expect(fakes.canonical.replace).not.toHaveBeenCalled();
+    expect(provisioner.seedTenantRuntime).not.toHaveBeenCalled();
+  });
+
   it('refuses to seed when the default policy preset is missing', async () => {
     const original = [...TENANT_POLICY_PRESETS];
     TENANT_POLICY_PRESETS.length = 0;

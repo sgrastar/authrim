@@ -1178,6 +1178,10 @@ function tenantProvisioningDependencies(
           lifecycleState: 'provisioning',
           nowTs: now,
         });
+        await env.TENANT_RUNTIME_PROVISIONER?.tenantRowCreated?.({
+          tenantId: operation.tenantId,
+          adminAdapter,
+        });
         completed = 1;
         checkSeedYield();
       }

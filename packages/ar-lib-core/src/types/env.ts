@@ -38,6 +38,8 @@ import type {
   AuthAccountProvisioningServiceBinding,
   ExternalIdpAccountProvisioningServiceBinding,
 } from '../services/account-provisioning';
+import type { SettingScope } from '../utils/settings-manager';
+import type { SettingsWriteFence } from '../services/settings-write-fence';
 import type { ExternalIdpAdminServiceBinding } from '../services/external-idp-token-revocation';
 
 export interface KeyManagerPublicServiceBinding {
@@ -449,6 +451,31 @@ export interface ClientOwnedConfigurationPort {
   deleteClientConfiguration(tenantId: string, clientId: string): Promise<void>;
 }
 
+/** One settings document as a save would leave it. */
+export interface AdminSettingsSaveCandidate {
+  category: string;
+  scope: SettingScope;
+  /**
+   * Reads the scope's document and answers it as the save would leave it. Asked by the guard, so
+   * that everything the decision rests on is read after its fence.
+   */
+  document(this: void): Promise<Readonly<Record<string, unknown>>>;
+}
+
+/**
+ * Asked by the Settings API before it writes anything, with every document the save would leave
+ * (more than one where they are saved together). Answers:
+ *
+ * - `refusal`: the code of what would stop a tenant's sign-in, or of why that could not be told;
+ * - `commitWith`: the save may go ahead, but only together with this fence, in its own batch:
+ *   another judged save that commits first moves the fence, and this one must then save nothing;
+ * - null: nothing to judge, or a `dryRun` (which saves nothing) that would not be refused.
+ */
+export type AdminSettingsSaveGuard = (
+  candidates: readonly AdminSettingsSaveCandidate[],
+  options?: { dryRun?: boolean }
+) => Promise<{ refusal: string } | { commitWith: SettingsWriteFence } | null>;
+
 /**
  * Resolves a tenant's canonical issuer origin for the Admin API's read-only tenant info display
  * (`GET /api/admin/tenants/:id/info`) when `ISSUER_URL` and `BASE_DOMAIN` are deliberately omitted
@@ -497,6 +524,14 @@ export interface NotificationDeliveryPort {
 export interface TenantRuntimeProvisionerPort {
   /** Isolation policies supported by this deployment's storage backend (defaults to both). */
   readonly supportedIsolationPolicies?: readonly ('shared_pool' | 'tenant_exclusive')[];
+  /**
+   * Told once the tenant's row exists (`provisioning`), before any of its settings are written. A
+   * failure fails the provisioning step, which is tried again; it may be told more than once.
+   */
+  tenantRowCreated?(input: {
+    tenantId: string;
+    adminAdapter: import('../db/adapter').DatabaseAdapter;
+  }): Promise<void>;
   seedTenantRuntime(input: {
     tenantId: string;
     coreAdapter: import('../db/adapter').DatabaseAdapter;
@@ -507,6 +542,7 @@ export interface TenantRuntimeProvisionerPort {
     resumeFromSubstep?: number;
     substepBase?: number;
   }): Promise<void>;
+  /** Told just before the tenant's row becomes `active`; a failure leaves it `provisioning`. */
   activateTenantRuntime?(input: {
     tenantId: string;
     coreAdapter: import('../db/adapter').DatabaseAdapter;
@@ -954,6 +990,20 @@ export interface Env extends LogIcebergSettingsEnv {
    * refuses every admin user update.
    */
   ADMIN_USER_UPDATE_RESTRICTIONS?: string;
+  /**
+   * Deployment composition only (never KV; set by the AWS runtime's admin Env for the profiles
+   * that save settings): exactly `refuse_changes` refuses a settings save that would change a
+   * human verification setting, whose providers live in the plugin subsystem that deployment does
+   * not have (ar-management aws-admin-human-verification-restrictions.ts). Unset (Cloudflare): no
+   * such refusal. Any other value fails every save of the authentication methods.
+   */
+  ADMIN_HUMAN_VERIFICATION_SETTINGS_RESTRICTIONS?: string;
+  /**
+   * Deployment composition only (set by the AWS runtime's admin Env for the profiles that save
+   * settings): asked before a settings save, refuses one that would stop a tenant's sign-in
+   * (AdminSettingsSaveGuard). Unset (Cloudflare): no such refusal.
+   */
+  ADMIN_SETTINGS_SAVE_GUARD?: AdminSettingsSaveGuard;
   /**
    * Deployment composition only (never KV; set per request by the AWS Admin API ingress): the
    * moment (epoch milliseconds) by which work a request starts in the background must hand over.

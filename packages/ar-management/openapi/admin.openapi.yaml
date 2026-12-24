@@ -3168,9 +3168,18 @@ paths:
             (`{error, message, issuer}`; best effort: an own issuer the known set does not hold is
             saved, and such tokens are still refused at the token endpoint by their ownership
             header).
+            On AWS (`m6_tenants`) a change of a human verification setting is refused with
+            `invalid_request` (`aws_admin_human_verification_settings_unsupported`), and so is a
+            save after which the tenant could no longer sign in
+            (`aws_admin_settings_would_stop_sign_in`, with the failing check's code as `reason`,
+            such as `aws_par_required_policy_unsupported`; a tenant whose sign-in already fails can
+            still be saved; `aws_admin_settings_guard_unavailable` when its settings cannot be read).
+            Both are decided before any write.
         '409':
           description: >-
             The settings changed since ifMatch (conflict, with currentVersion).
+            On AWS (`m6_tenants`) also when another save was decided at the same moment (nothing is
+            saved, and currentVersion may be the version sent): send the same request again.
           content:
             application/json:
               schema:
@@ -3541,11 +3550,19 @@ paths:
             (`{error, message, issuer}`; best effort: an own issuer the known set does not hold is
             saved, and such tokens are still refused at the token endpoint by their ownership
             header).
+            On AWS (`m6_tenants`) a change of a human verification setting is refused with
+            `invalid_request` (`aws_admin_human_verification_settings_unsupported`), and so is a
+            save after which any tenant whose sign-in works could no longer sign in
+            (`aws_admin_settings_would_stop_sign_in`, with the failing check's code as `reason`, or
+            `aws_admin_settings_guard_unavailable` when the tenants or their settings cannot be
+            read). Both are decided before any write.
         '409':
           description: >-
             The settings changed since ifMatch or expected_version, or the number of tenants
             following the platform default differs from expected_following. Reload the settings
             and repeat the preview before retrying.
+            On AWS (`m6_tenants`) also when another save was decided at the same moment (nothing is
+            saved, and currentVersion may be the version sent): send the same request again.
           content:
             application/json:
               schema:
@@ -37690,6 +37707,14 @@ paths:
         - Authentication Method Profiles
       operationId: postApiAdminAuthenticationMethodProfiles
       summary: Create an authentication method profile
+      description: >-
+        Refused with 409 when the name is taken (`profile_name_taken`), when the tenant has 50
+        profiles (`profile_limit_reached`), and on AWS (`m6_tenants`) when other profiles kept being
+        created at the same moment (`conflict`; send the same request again).
+
+        On AWS (`m6_tenants`) also refused with 400 `invalid_request`, before any write, when the
+        values name a human verification setting and it differs from what the tenant's Default
+        holds (`aws_admin_human_verification_settings_unsupported`).
       x-authrim-route-coverage: inferred-from-source
       requestBody:
         required: true
@@ -37753,6 +37778,16 @@ paths:
         the platform version it was made from), and is refused with 403 profile_not_editable when
         it changes one of them while the platform locks its Default or does not let tenants change
         its profiles (settings outside the Default still save).
+
+        On AWS (`m6_tenants`) a save of default is refused with 400 `invalid_request` when it
+        would change a human verification setting
+        (`aws_admin_human_verification_settings_unsupported`), or when the tenant could no longer
+        sign in with what it leaves (`aws_admin_settings_would_stop_sign_in`, with the failing
+        check's code as `reason`, such as `aws_login_methods_unsupported`; a tenant whose sign-in
+        already fails can still be saved). A saved profile, or the tenant's copy of a platform
+        profile, is refused the same way when a human verification setting would differ from what
+        it holds now, a left-out one included (a copy being made: from the platform's values).
+        Every refusal is decided before any write.
       x-authrim-route-coverage: inferred-from-source
       requestBody:
         required: true
@@ -37795,6 +37830,12 @@ paths:
       description: >-
         For default: removes the tenant's own values of the Default methods (the platform's
         Default holds again); always allowed.
+
+        On AWS (`m6_tenants`) removing the values of default is refused with 400
+        `invalid_request`, before any write, when it would change a human verification setting
+        (`aws_admin_human_verification_settings_unsupported`) or when the tenant could no longer
+        sign in with the platform's Default (`aws_admin_settings_would_stop_sign_in`, with the
+        failing check's code as `reason`).
       x-authrim-route-coverage: inferred-from-source
       responses:
         '204':
@@ -37855,6 +37896,10 @@ paths:
         - Session Profiles
       operationId: postApiAdminSessionProfiles
       summary: Create an session profile
+      description: >-
+        Refused with 409 when the name is taken (`profile_name_taken`), when the tenant has 50
+        profiles (`profile_limit_reached`), and on AWS (`m6_tenants`) when other profiles kept being
+        created at the same moment (`conflict`; send the same request again).
       x-authrim-route-coverage: inferred-from-source
       requestBody:
         required: true

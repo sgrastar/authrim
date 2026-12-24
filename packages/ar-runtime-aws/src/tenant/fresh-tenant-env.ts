@@ -32,6 +32,7 @@ import type { AwsFreshOidcManifest } from '../startup/deployment-config';
 import type { AwsStateStores } from '../storage/state-ports';
 import { createAwsFreshHealthReadiness } from './fresh-health-readiness';
 import { awsOidcSurface } from './oidc-surface';
+import { awsTenantSignInOriginEnv } from './sign-in-origin-env';
 import { createTenantRuntimeConfigLoader } from './tenant-config-kv';
 import { distinctTenantRoleConnections, type AwsTenantRoleConnections } from './tenant-connections';
 import {
@@ -182,19 +183,9 @@ export function createAwsFreshTenantEnv(input: CreateAwsFreshTenantEnvInput): {
   const ports: AwsTenantPortsInput = { ...input, tenantId };
   const data = tenantDataPorts(ports);
   const stores = input.stateStores;
-  const loginOnIssuer = manifest.loginUiOrigin === manifest.issuerOrigin;
   const env = {
-    DEFAULT_TENANT_ID: tenantId,
-    ISSUER_URL: manifest.issuerOrigin,
-    UI_URL: manifest.loginUiOrigin,
-    ALLOWED_ORIGINS: loginOnIssuer
-      ? manifest.issuerOrigin
-      : `${manifest.issuerOrigin},${manifest.loginUiOrigin}`,
-    LOGIN_UI_ENABLED: 'true',
-    LOGIN_UI_EXECUTION_HOST_MODE: loginOnIssuer ? 'issuer' : 'dedicated',
-    ENABLE_LOGIN_RUNTIME_FLOW: 'true',
+    ...awsTenantSignInOriginEnv(manifest),
     FLOW_RUNTIME_HMAC_SECRET: input.flowHmacSecret,
-    ENVIRONMENT: 'production',
     AUTHRIM_ENVIRONMENT_NAME: input.environmentName,
     AUTHRIM_TOKEN_FAMILY_ID: manifest.tokenFamilyId,
     RUNTIME_DATA_PORTS: data,

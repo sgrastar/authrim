@@ -995,6 +995,16 @@ export const ADMIN_RUNTIME_PERMISSION_MANIFEST = {
   ],
   tenantsWriteExceptions: [
     {
+      // A tenant's named profiles and its copies of the platform's (NamedProfileRepository), over
+      // the settings grants. DELETE: deleteStatement, deleteOverrideStatement. UPDATE: a rename
+      // through updateStatement (all three columns) and updateOverrideStatement (name, name_key);
+      // the other columns those two set are granted by the settings grants. Not granted: what only
+      // the platform's own profiles write (locked, status, state_token).
+      table: 'settings_documents',
+      tablePrivileges: ['DELETE'],
+      updatableColumns: ['category_or_key', 'name', 'name_key'],
+    },
+    {
       table: 'admin_jobs',
       tablePrivileges: ['INSERT'],
       updatableColumns: [

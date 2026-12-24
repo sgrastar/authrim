@@ -106,6 +106,63 @@ describe('screen response records', () => {
     }
   });
 
+  describe('through a runtime account directory', () => {
+    const database = (name: string) => ({ name, prepare: vi.fn(), batch: vi.fn(), exec: vi.fn() });
+    const store = (core: string, pii: string, piiDb: unknown) => ({
+      coreBindingRef: core,
+      coreDb: database(core),
+      piiBindingRef: pii,
+      piiDb,
+    });
+    const request = (stores: unknown) => {
+      const listAccountStores = vi.fn(async () => stores);
+      const env = { RUNTIME_DATA_PORTS: { accountDirectory: { listAccountStores } } };
+      return {
+        listAccountStores,
+        response: app().request('/api/admin/screens/screen_1/responses', {}, env),
+      };
+    };
+
+    it('reads each PII store it lists once, and never the registry', async () => {
+      const first = database('pii_a');
+      const second = database('pii_b');
+      const queries = new Map([
+        [first, vi.fn(async () => [row('a1', 100)])],
+        [second, vi.fn(async () => [row('b1', 200)])],
+      ]);
+      mocks.storeQueries = queries as unknown as typeof mocks.storeQueries;
+      const { response, listAccountStores } = request([
+        store('core_a', 'pii_a', first),
+        store('core_b', 'pii_a', first),
+        store('core_c', 'pii_b', second),
+      ]);
+
+      const answered = await response;
+      expect(answered.status).toBe(200);
+      const body = await answered.json<{ responses: ScreenResponseItem[] }>();
+      expect(body.responses.map((response) => response.id)).toEqual(['b1', 'a1']);
+      expect(listAccountStores).toHaveBeenCalledWith({ tenantId: 'tenant_a' });
+      for (const query of queries.values()) expect(query).toHaveBeenCalledTimes(1);
+      expect(mocks.resolveStores).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['no store', []],
+      [
+        'one name for two databases',
+        [
+          store('core_a', 'pii_a', database('pii_a')),
+          store('core_b', 'pii_a', database('another')),
+        ],
+      ],
+      ['a store without its database', [store('core_a', 'pii_a', undefined)]],
+    ])('fails when the directory lists %s', async (_name, stores) => {
+      const { response } = request(stores);
+      expect((await response).status).toBe(500);
+      expect(mocks.resolveStores).not.toHaveBeenCalled();
+    });
+  });
+
   it('reads after the cursor in every database', async () => {
     storesHolding({ pii_a: [] });
     const cursor = encodeScreenResponsesCursor({ createdAt: 200, id: 'b2' });

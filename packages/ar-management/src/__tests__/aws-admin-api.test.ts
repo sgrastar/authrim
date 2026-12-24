@@ -700,8 +700,64 @@ describe('AWS Admin API M6 service flow and screen surface', () => {
     ['GET', '/api/admin/consent-statements/statement-1/versions'],
     ['GET', '/api/admin/consent-statements/statement-1/versions/version-1/localizations'],
     ['GET', '/api/admin/custom-claims'],
+    // A screen's records
+    ['GET', '/api/admin/screens/screen-1/responses'],
+    // Profiles
+    ...['authentication-method-profiles', 'session-profiles'].flatMap(
+      (collection): Array<[string, string]> => [
+        ['POST', `/api/admin/${collection}`],
+        ['PUT', `/api/admin/${collection}/default`],
+        ['DELETE', `/api/admin/${collection}/default`],
+        ['PUT', `/api/admin/${collection}/profile-1`],
+        ['DELETE', `/api/admin/${collection}/profile-1`],
+      ]
+    ),
+    // Settings, read
     ['GET', '/api/admin/tenants/tenant-1/settings/rate-limit'],
     ['GET', '/api/admin/tenants/tenant-1/settings/login-ui'],
+    ['GET', '/api/admin/tenants/tenant-1/settings/identity-mapping'],
+    ['GET', '/api/admin/clients/client-1/settings'],
+    ['GET', '/api/admin/clients/client-1/settings/oauth'],
+    ['GET', '/api/admin/platform/settings/security'],
+    // Settings, saved
+    ...[
+      'session',
+      'oauth',
+      'security',
+      'tokens',
+      'federation',
+      'assurance',
+      'rate-limit',
+      'institution',
+      'feature-flags',
+      'check',
+      'groups',
+      'login-ui',
+      'authentication-methods',
+      'self-service',
+      'login-entry',
+      'tenant-discovery-ui',
+      'account-lifecycle',
+      'credential-enrolment',
+    ].map((category): [string, string] => [
+      'PATCH',
+      `/api/admin/tenants/tenant-1/settings/${category}`,
+    ]),
+    ...['oauth', 'security', 'login-ui'].map((category): [string, string] => [
+      'PATCH',
+      `/api/admin/clients/client-1/settings/${category}`,
+    ]),
+    ...[
+      'security',
+      'admin-invitations',
+      'machine-access',
+      'feature-flags',
+      'login-entry',
+      'tenant-discovery-ui',
+      'authentication-methods',
+      'profiles',
+      'session',
+    ].map((category): [string, string] => ['PATCH', `/api/admin/platform/settings/${category}`]),
   ];
 
   it.each(PAGES)('reaches %s %s under m6_tenants only', (method, path) => {
@@ -759,15 +815,18 @@ describe('AWS Admin API M6 service flow and screen surface', () => {
     ['GET', '/api/admin/consent-statements/us%61ge'],
     // Screens
     ['PATCH', '/api/admin/screens/screen-1'],
-    ['GET', '/api/admin/screens/screen-1/responses'],
+    ['DELETE', '/api/admin/screens/screen-1/responses'],
+    // The platform's own profiles
+    ...['authentication-method-profiles', 'session-profiles'].flatMap(
+      (collection): Array<[string, string]> => [
+        ['GET', `/api/admin/platform/${collection}`],
+        ['POST', `/api/admin/platform/${collection}`],
+        ['PUT', `/api/admin/platform/${collection}/profile-1`],
+        ['DELETE', `/api/admin/platform/${collection}/profile-1`],
+        ['PUT', `/api/admin/${collection}/profile%2D1`],
+      ]
+    ),
     // Writes and further reads of what the pages choose from
-    ['POST', '/api/admin/authentication-method-profiles'],
-    ['PUT', '/api/admin/authentication-method-profiles/default'],
-    ['DELETE', '/api/admin/authentication-method-profiles/profile-1'],
-    ['POST', '/api/admin/session-profiles'],
-    ['PUT', '/api/admin/session-profiles/default'],
-    ['DELETE', '/api/admin/session-profiles/profile-1'],
-    ['GET', '/api/admin/platform/session-profiles'],
     ['POST', '/api/admin/consent-statements'],
     ['PUT', '/api/admin/consent-statements/statement-1'],
     ['DELETE', '/api/admin/consent-statements/statement-1'],
@@ -781,11 +840,64 @@ describe('AWS Admin API M6 service flow and screen surface', () => {
     ['POST', '/api/admin/custom-claims'],
     ['GET', '/api/admin/custom-claims/claim-1'],
     ['GET', '/api/admin/custom-claims/presets'],
-    ['GET', '/api/admin/tenants/tenant-1/settings/oauth'],
-    ['GET', '/api/admin/tenants/tenant-1/settings/login-ui-lite'],
+    // Settings categories that are not saved here, by scope
+    ...[
+      'tenant',
+      'identity-mapping',
+      'plugin',
+      'dcr',
+      'ciba',
+      'device-flow',
+      'dr-backup',
+      'environment-banner',
+      'login-ui-lite',
+      'unknown',
+      'Session',
+      'login%2Dui',
+      'sess%69on',
+    ].map((category): [string, string] => [
+      'PATCH',
+      `/api/admin/tenants/tenant-1/settings/${category}`,
+    ]),
+    ...['client', 'device-flow', 'session', 'bulk', 'o%61uth'].map((category): [string, string] => [
+      'PATCH',
+      `/api/admin/clients/client-1/settings/${category}`,
+    ]),
+    ...[
+      'tenant',
+      'oauth',
+      'tokens',
+      'rate-limit',
+      'log-storage',
+      'identity-mapping',
+      'tenant-backup',
+      'tenant-capabilities',
+      'cache',
+      'bulk-apply',
+      'legacy-import',
+      'unknown',
+      'secur%69ty',
+    ].map((category): [string, string] => ['PATCH', `/api/admin/platform/settings/${category}`]),
+    ['PATCH', '/api/admin/clients/client-1/settings'],
+    ['PATCH', '/api/admin/clients/bulk/settings/oauth'],
+    ['GET', '/api/admin/clients/bulk/settings'],
     ['GET', '/api/admin/tenants/tenant-1/settings'],
-    ['PATCH', '/api/admin/tenants/tenant-1/settings/login-ui'],
-    ['PATCH', '/api/admin/tenants/tenant-1/settings/rate-limit'],
+    ['GET', '/api/admin/tenants/tenant-1/settings/oa%75th'],
+    ['PUT', '/api/admin/tenants/tenant-1/settings/oauth'],
+    ['DELETE', '/api/admin/tenants/tenant-1/settings/oauth'],
+    ['PUT', '/api/admin/platform/settings/security'],
+    ['DELETE', '/api/admin/platform/settings/security'],
+    ['GET', '/api/admin/platform/settings/legacy-import'],
+    ['POST', '/api/admin/platform/settings/legacy-import'],
+    // Settings history, comparison, rollback, bulk apply and metadata
+    ['GET', '/api/admin/settings/oauth/history'],
+    ['GET', '/api/admin/settings/oauth/history/1'],
+    ['POST', '/api/admin/settings/oauth/rollback'],
+    ['GET', '/api/admin/settings/oauth/current'],
+    ['GET', '/api/admin/settings/oauth/compare'],
+    ['POST', '/api/admin/settings/bulk-apply'],
+    ['GET', '/api/admin/settings/meta'],
+    ['GET', '/api/admin/settings/meta/oauth'],
   ])('refuses %s %s under m6_tenants', (method, path) => {
     expect(isAwsAdminApiRoute(method, path, 'm6_tenants')).toBe(false);
   });

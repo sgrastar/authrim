@@ -40,6 +40,11 @@ export interface AwsTenantProvisioningRuntimeInput {
   adminAuditLogEnv: LogIcebergRuntimeEnv;
   /** Lowercased hostnames already owned by the deployment (issuer, login UI, admin console). */
   reservedHosts?: ReadonlySet<string>;
+  /**
+   * Makes every settings save that was judged before now, and has not committed yet, lose
+   * (moveAwsSignInSettingsFence): called when a tenant's row exists and before it becomes active.
+   */
+  moveSettingsFence(this: void, admin: DatabaseAdapter): Promise<void>;
   now?: () => number;
 }
 
@@ -164,6 +169,9 @@ export function createAwsTenantRuntimeProvisioner(
     async readAppliedSchemaVersion() {
       return { provider: 'postgres', schemaVersion: 1 };
     },
+    async tenantRowCreated({ adminAdapter }) {
+      await input.moveSettingsFence(adminAdapter);
+    },
     async seedTenantRuntime(params) {
       const tenantOrigin = assertTenantOrigin(params.tenantId);
       const nowMs = params.nowMs ?? clock();
@@ -236,6 +244,9 @@ export function createAwsTenantRuntimeProvisioner(
         loginUiOrigin: tenantOrigin,
         tokenFamilyId: input.tokenFamilyId,
       };
+      // Before the row becomes active, and on every try: a save judged while the tenant's settings
+      // were still being written must not commit once it is served.
+      await input.moveSettingsFence(params.adminAdapter);
       const existing = await readTenantRuntimeBootstrapPhase(params.adminAdapter, params.tenantId);
       if (existing?.phase === 'enabled') return;
       const context: TenantBootstrapWriteContext = {

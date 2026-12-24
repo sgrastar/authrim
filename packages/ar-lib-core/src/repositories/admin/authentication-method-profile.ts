@@ -1,4 +1,4 @@
-import type { DatabaseAdapter } from '../../db/adapter';
+import type { DatabaseAdapter, PreparedStatement } from '../../db/adapter';
 import { generateId, getCurrentTimestamp } from '../base';
 
 export const AUTHENTICATION_METHOD_PROFILE_LIMIT = 50;
@@ -102,37 +102,9 @@ export class NamedProfileRepository {
     now: number = getCurrentTimestamp()
   ): Promise<AuthenticationMethodProfileCreateResult> {
     const id = generateId();
-    const key = nameKey(input.name);
+    const statement = this.createStatement(tenantId, id, input, createdBy, now);
     try {
-      const result = await this.adapter.execute(
-        `INSERT INTO settings_documents (
-           id, doc_kind, scope_kind, tenant_id, scope_id, category_or_key,
-           name, name_key, base_profile_id, document_json, revision, status,
-           created_by, created_at, updated_at
-         )
-         SELECT ?, ?, 'tenant', ?, ?, ?, ?, ?, NULL, ?, 1, 'active', ?, ?, ?
-          WHERE (
-            SELECT COUNT(*) FROM settings_documents
-             WHERE doc_kind = ? AND scope_kind = 'tenant' AND tenant_id = ?
-               AND base_profile_id IS NULL
-          ) < ?`,
-        [
-          id,
-          this.docKind,
-          tenantId,
-          tenantId,
-          `named:${key}`,
-          input.name,
-          key,
-          JSON.stringify(input.values),
-          createdBy,
-          now,
-          now,
-          this.docKind,
-          tenantId,
-          AUTHENTICATION_METHOD_PROFILE_LIMIT,
-        ]
-      );
+      const result = await this.adapter.execute(statement.sql, statement.params);
       if (result.rowsAffected === 0) return { status: 'limit_reached' };
     } catch (error) {
       if (isUniqueViolation(error)) return { status: 'name_taken' };
@@ -150,26 +122,9 @@ export class NamedProfileRepository {
     expectedVersion: number,
     now: number = getCurrentTimestamp()
   ): Promise<AuthenticationMethodProfileUpdateResult> {
-    const key = nameKey(input.name);
+    const statement = this.updateStatement(tenantId, id, input, expectedVersion, now);
     try {
-      const result = await this.adapter.execute(
-        `UPDATE settings_documents
-            SET category_or_key = ?, name = ?, name_key = ?, document_json = ?,
-                revision = revision + 1, updated_at = ?
-          WHERE doc_kind = ? AND scope_kind = 'tenant' AND tenant_id = ? AND id = ?
-            AND revision = ? AND base_profile_id IS NULL`,
-        [
-          `named:${key}`,
-          input.name,
-          key,
-          JSON.stringify(input.values),
-          now,
-          this.docKind,
-          tenantId,
-          id,
-          expectedVersion,
-        ]
-      );
+      const result = await this.adapter.execute(statement.sql, statement.params);
       if (result.rowsAffected === 0) {
         const current = await this.find(tenantId, id);
         return current
@@ -195,12 +150,8 @@ export class NamedProfileRepository {
   }
 
   async delete(tenantId: string, id: string): Promise<boolean> {
-    const result = await this.adapter.execute(
-      `DELETE FROM settings_documents
-        WHERE doc_kind = ? AND scope_kind = 'tenant' AND tenant_id = ? AND id = ?
-          AND base_profile_id IS NULL`,
-      [this.docKind, tenantId, id]
-    );
+    const statement = this.deleteStatement(tenantId, id);
+    const result = await this.adapter.execute(statement.sql, statement.params);
     return result.rowsAffected > 0;
   }
 
@@ -239,32 +190,13 @@ export class NamedProfileRepository {
     actor: string | null,
     now: number = getCurrentTimestamp()
   ): Promise<OverrideSaveResult> {
-    const key = nameKey(base.name);
+    const statement =
+      expectedVersion === null
+        ? this.createOverrideStatement(tenantId, generateId(), base, values, actor, now)
+        : this.updateOverrideStatement(tenantId, base, values, expectedVersion, now);
     if (expectedVersion === null) {
       try {
-        await this.adapter.execute(
-          `INSERT INTO settings_documents (
-             id, doc_kind, scope_kind, tenant_id, scope_id, category_or_key,
-             name, name_key, base_profile_id, base_version, document_json,
-             revision, status, created_by, created_at, updated_at
-           )
-           VALUES (?, ?, 'tenant', ?, ?, ?, ?, ?, ?, ?, ?, 1, 'active', ?, ?, ?)`,
-          [
-            generateId(),
-            this.docKind,
-            tenantId,
-            tenantId,
-            `override:${base.id}`,
-            base.name,
-            key,
-            base.id,
-            base.version,
-            JSON.stringify(values),
-            actor,
-            now,
-            now,
-          ]
-        );
+        await this.adapter.execute(statement.sql, statement.params);
       } catch (error) {
         if (isUniqueViolation(error)) {
           const current = await this.findOverride(tenantId, base.id);
@@ -273,22 +205,7 @@ export class NamedProfileRepository {
         throw error;
       }
     } else {
-      const result = await this.adapter.execute(
-        `UPDATE settings_documents
-            SET document_json = ?, name = ?, name_key = ?, revision = revision + 1, updated_at = ?
-          WHERE doc_kind = ? AND scope_kind = 'tenant' AND tenant_id = ?
-            AND base_profile_id = ? AND revision = ?`,
-        [
-          JSON.stringify(values),
-          base.name,
-          key,
-          now,
-          this.docKind,
-          tenantId,
-          base.id,
-          expectedVersion,
-        ]
-      );
+      const result = await this.adapter.execute(statement.sql, statement.params);
       if (result.rowsAffected === 0) {
         const current = await this.findOverride(tenantId, base.id);
         return { status: 'conflict', currentVersion: current?.version ?? null };
@@ -301,12 +218,191 @@ export class NamedProfileRepository {
 
   /** Removes the tenant's copy (the platform profile applies again). False when there was none. */
   async deleteOverride(tenantId: string, baseId: string): Promise<boolean> {
-    const result = await this.adapter.execute(
-      `DELETE FROM settings_documents
-        WHERE doc_kind = ? AND scope_kind = 'tenant' AND tenant_id = ? AND base_profile_id = ?`,
-      [this.docKind, tenantId, baseId]
-    );
+    const statement = this.deleteOverrideStatement(tenantId, baseId);
+    const result = await this.adapter.execute(statement.sql, statement.params);
     return result.rowsAffected > 0;
+  }
+
+  // The changes above as statements, for a caller that commits one with other rows in a batch of
+  // its own. A statement that does not apply (the limit is reached, the row is gone or has moved
+  // on) writes no row; a name or copy that is already there breaks a unique index. The caller
+  // decides what either means (`createRefusal`, `find`, `findIdByName`, `findOverride`).
+
+  /** `create` as a statement: writes the profile `id`, or no row once the limit is reached. */
+  createStatement(
+    tenantId: string,
+    id: string,
+    input: AuthenticationMethodProfileInput,
+    createdBy: string | null,
+    now: number
+  ): PreparedStatement {
+    const key = nameKey(input.name);
+    return {
+      sql: `INSERT INTO settings_documents (
+           id, doc_kind, scope_kind, tenant_id, scope_id, category_or_key,
+           name, name_key, base_profile_id, document_json, revision, status,
+           created_by, created_at, updated_at
+         )
+         SELECT ?, ?, 'tenant', ?, ?, ?, ?, ?, NULL, ?, 1, 'active', ?, ?, ?
+          WHERE (
+            SELECT COUNT(*) FROM settings_documents
+             WHERE doc_kind = ? AND scope_kind = 'tenant' AND tenant_id = ?
+               AND base_profile_id IS NULL
+          ) < ?`,
+      params: [
+        id,
+        this.docKind,
+        tenantId,
+        tenantId,
+        `named:${key}`,
+        input.name,
+        key,
+        JSON.stringify(input.values),
+        createdBy,
+        now,
+        now,
+        this.docKind,
+        tenantId,
+        AUTHENTICATION_METHOD_PROFILE_LIMIT,
+      ],
+    };
+  }
+
+  /** `update` as a statement: writes no row unless the profile is at `expectedVersion`. */
+  updateStatement(
+    tenantId: string,
+    id: string,
+    input: AuthenticationMethodProfileInput,
+    expectedVersion: number,
+    now: number
+  ): PreparedStatement {
+    const key = nameKey(input.name);
+    return {
+      sql: `UPDATE settings_documents
+            SET category_or_key = ?, name = ?, name_key = ?, document_json = ?,
+                revision = revision + 1, updated_at = ?
+          WHERE doc_kind = ? AND scope_kind = 'tenant' AND tenant_id = ? AND id = ?
+            AND revision = ? AND base_profile_id IS NULL`,
+      params: [
+        `named:${key}`,
+        input.name,
+        key,
+        JSON.stringify(input.values),
+        now,
+        this.docKind,
+        tenantId,
+        id,
+        expectedVersion,
+      ],
+    };
+  }
+
+  /** `delete` as a statement. */
+  deleteStatement(tenantId: string, id: string): PreparedStatement {
+    return {
+      sql: `DELETE FROM settings_documents
+        WHERE doc_kind = ? AND scope_kind = 'tenant' AND tenant_id = ? AND id = ?
+          AND base_profile_id IS NULL`,
+      params: [this.docKind, tenantId, id],
+    };
+  }
+
+  /** `saveOverride` with no expected version, as a statement: the tenant's first copy, `id`. */
+  createOverrideStatement(
+    tenantId: string,
+    id: string,
+    base: { id: string; name: string; version: number },
+    values: Record<string, unknown>,
+    actor: string | null,
+    now: number
+  ): PreparedStatement {
+    return {
+      sql: `INSERT INTO settings_documents (
+             id, doc_kind, scope_kind, tenant_id, scope_id, category_or_key,
+             name, name_key, base_profile_id, base_version, document_json,
+             revision, status, created_by, created_at, updated_at
+           )
+           VALUES (?, ?, 'tenant', ?, ?, ?, ?, ?, ?, ?, ?, 1, 'active', ?, ?, ?)`,
+      params: [
+        id,
+        this.docKind,
+        tenantId,
+        tenantId,
+        `override:${base.id}`,
+        base.name,
+        nameKey(base.name),
+        base.id,
+        base.version,
+        JSON.stringify(values),
+        actor,
+        now,
+        now,
+      ],
+    };
+  }
+
+  /** `saveOverride` of a copy at `expectedVersion`, as a statement. */
+  updateOverrideStatement(
+    tenantId: string,
+    base: { id: string; name: string },
+    values: Record<string, unknown>,
+    expectedVersion: number,
+    now: number,
+    /** The copy's own id: one removed and made again in between is then not written over. */
+    id?: string
+  ): PreparedStatement {
+    return {
+      sql: `UPDATE settings_documents
+            SET document_json = ?, name = ?, name_key = ?, revision = revision + 1, updated_at = ?
+          WHERE doc_kind = ? AND scope_kind = 'tenant' AND tenant_id = ?
+            AND base_profile_id = ? AND revision = ?${id === undefined ? '' : ' AND id = ?'}`,
+      params: [
+        JSON.stringify(values),
+        base.name,
+        nameKey(base.name),
+        now,
+        this.docKind,
+        tenantId,
+        base.id,
+        expectedVersion,
+        ...(id === undefined ? [] : [id]),
+      ],
+    };
+  }
+
+  /** `deleteOverride` as a statement. */
+  deleteOverrideStatement(tenantId: string, baseId: string): PreparedStatement {
+    return {
+      sql: `DELETE FROM settings_documents
+        WHERE doc_kind = ? AND scope_kind = 'tenant' AND tenant_id = ? AND base_profile_id = ?`,
+      params: [this.docKind, tenantId, baseId],
+    };
+  }
+
+  /** The id of the tenant's own profile of that name, or null. */
+  async findIdByName(tenantId: string, name: string): Promise<string | null> {
+    const row = await this.adapter.queryOne<{ id: string }>(
+      `SELECT id FROM settings_documents
+        WHERE doc_kind = ? AND scope_kind = 'tenant' AND tenant_id = ? AND name_key = ?
+          AND base_profile_id IS NULL`,
+      [this.docKind, tenantId, nameKey(name)]
+    );
+    return row ? String(row.id) : null;
+  }
+
+  /** Why a new profile of that name cannot be made now, in the order `create` answers; else null. */
+  async createRefusal(
+    tenantId: string,
+    name: string
+  ): Promise<'limit_reached' | 'name_taken' | null> {
+    const row = await this.adapter.queryOne<{ count: number }>(
+      `SELECT COUNT(*) AS count FROM settings_documents
+        WHERE doc_kind = ? AND scope_kind = 'tenant' AND tenant_id = ?
+          AND base_profile_id IS NULL`,
+      [this.docKind, tenantId]
+    );
+    if (Number(row?.count ?? 0) >= AUTHENTICATION_METHOD_PROFILE_LIMIT) return 'limit_reached';
+    return (await this.findIdByName(tenantId, name)) === null ? null : 'name_taken';
   }
 
   /** How many tenants have changed a platform profile (for what turning a switch off affects). */

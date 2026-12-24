@@ -45,6 +45,29 @@ describe('the Admin tenants grant profile and writer level', () => {
     );
   });
 
+  it('lets the tenants profile alone rename and delete a named profile, never lock or retire one', () => {
+    const held = (profile: Parameters<typeof runtimeRolePrivileges>[1]) =>
+      runtimeRolePrivileges(ADMIN_RUNTIME_PERMISSION_MANIFEST, profile)
+        .filter((item) => item.table === 'settings_documents' && item.privilege !== 'SELECT')
+        .map((item) => (item.column ? `${item.privilege} ${item.column}` : item.privilege))
+        .sort();
+    const settings = [
+      'INSERT',
+      'UPDATE document_json',
+      'UPDATE projected_at',
+      'UPDATE projection_state',
+      'UPDATE revision',
+      'UPDATE updated_at',
+      'UPDATE version_hash',
+    ];
+    expect(held('read_only')).toEqual([]);
+    expect(held('settings')).toEqual(settings);
+    expect(held('users')).toEqual(settings);
+    expect(held('tenants')).toEqual(
+      [...settings, 'DELETE', 'UPDATE category_or_key', 'UPDATE name', 'UPDATE name_key'].sort()
+    );
+  });
+
   it('extends the Core writer level with tenant creation, seeding and flow preset tables while preserving Lookup and PII writer sets', () => {
     const coreUsers = buildPostgresAdminDirectoryWriterGrantStatements(
       CORE_RUNTIME_PERMISSION_MANIFEST,

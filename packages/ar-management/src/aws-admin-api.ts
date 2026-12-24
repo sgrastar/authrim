@@ -343,6 +343,47 @@ function flowShape(method: string, suffix = ''): { method: string; path: RegExp 
   const statics = `(?!(?:${FLOWS_STATIC.join('|')})${suffix === '' ? '$' : '/'})`;
   return { method, path: new RegExp(`^${FLOWS}/${statics}${FLOW_ID}${suffix}$`, 'u') };
 }
+/** The tenant settings categories that may be saved, each by name. */
+const TENANT_SETTINGS_SAVES = [
+  'session',
+  'oauth',
+  'security',
+  'tokens',
+  'federation',
+  'assurance',
+  'rate-limit',
+  'institution',
+  'feature-flags',
+  'check',
+  'groups',
+  'login-ui',
+  'authentication-methods',
+  'self-service',
+  'login-entry',
+  'tenant-discovery-ui',
+  'account-lifecycle',
+  'credential-enrolment',
+] as const;
+/** The client settings categories that may be saved, each by name. */
+const CLIENT_SETTINGS_SAVES = ['oauth', 'security', 'login-ui'] as const;
+/** The platform settings categories that may be saved, besides M1's `environment-banner`. */
+const PLATFORM_SETTINGS_SAVES = [
+  'security',
+  'admin-invitations',
+  'machine-access',
+  'feature-flags',
+  'login-entry',
+  'tenant-discovery-ui',
+  'authentication-methods',
+  'profiles',
+  'session',
+] as const;
+const PROFILE_COLLECTIONS = [
+  '/api/admin/authentication-method-profiles',
+  '/api/admin/session-profiles',
+] as const;
+/** Static segments registered directly under `/api/admin/platform/settings/`. */
+const PLATFORM_SETTINGS_STATIC = ['legacy-import'] as const;
 /** Static segments registered directly under `/api/admin/consent-statements/`. */
 const CONSENT_STATEMENTS_STATIC = ['usage', 'reference-audit'] as const;
 
@@ -362,17 +403,36 @@ const CONSENT_STATEMENTS_STATIC = ['usage', 'reference-audit'] as const;
  *   database and is then recorded in the admin audit log.
  * - Screens: list, create, read, update and delete. The list, and the read of a built-in screen
  *   still in its older form, also create or bring up to date the tenant's built-in screens.
- * - What those two pages choose from, read only: authentication method and session profiles,
- *   consent statements (with their usage, versions and localizations), custom claims, and the
- *   tenant's `rate-limit` and `login-ui` settings (these two categories by name, no other).
+ * - A screen's response records, read from the tenant's PII stores as the runtime's account
+ *   directory lists them.
+ * - What those two pages choose from, read only: consent statements (with their usage, versions
+ *   and localizations) and custom claims.
+ * - Settings: any category's read at the tenant, client and platform level. Saves (PATCH) by
+ *   category name: TENANT_SETTINGS_SAVES, CLIENT_SETTINGS_SAVES, PLATFORM_SETTINGS_SAVES (and M1's
+ *   `environment-banner`). A save and its audit record commit together. A save that would change a
+ *   human verification setting answers 400 `aws_admin_human_verification_settings_unsupported`
+ *   (aws-admin-human-verification-restrictions.ts): its providers live in the plugin subsystem,
+ *   which this runtime does not have. A save that would leave a tenant with settings the sign-in
+ *   runtime cannot serve answers 400 `aws_admin_settings_would_stop_sign_in` with its `reason`
+ *   (aws-admin-settings-save-guard.ts): the tenant's own save, or a platform save for any tenant.
+ *   Such a save commits only if, since it was judged, no other judged save has and no tenant's
+ *   creation moved on to be judged too; else it answers 409.
+ * - Authentication method and session profiles: a tenant's own (create, read, update, delete), its
+ *   copies of the platform's, and its Default. Each change of a named profile or a copy commits
+ *   with its audit record; so does a change of a Default, whose settings documents (two, for the
+ *   session Default) are saved together with one record each. The settings refusals above apply to
+ *   a Default too, and the one of human verification settings to named method profiles and copies.
  *
- * Not here, each for a named reason: a screen's response records (their PII stores are found
- * through the tenant's runtime registry snapshot, which only a tenant created through this API
- * has: the platform tenant's read would fail); the flow list, delete, copy, validate, compile,
- * versions, export, import and node types, removing an assignment, and a client's usage (neither
- * page calls them); saving tenant settings, and every write of a profile, a consent statement or a
- * custom claim (none has been checked on AWS). A flow id may carry
- * colons (FLOW_ID); every other parameter refuses any encoded character.
+ * Not here, each for a named reason: the flow list, delete, copy, validate, compile, versions,
+ * export, import and node types, removing an assignment, and a client's usage (no served page
+ * calls them); every write of a consent statement or a custom claim, and of the platform's own
+ * profiles (none has been checked on AWS); the settings saves that reach what this runtime does
+ * not have or has not been checked with (`plugin`, `dcr`, `ciba`, `device-flow`, `log-storage`,
+ * `dr-backup`, `tenant-backup`, `tenant-capabilities`, `cache`, `bulk-apply`, `identity-mapping`,
+ * `tenant`, `client`, and with it `PATCH /api/admin/clients/:id/settings`, which saves `client`);
+ * settings history, comparison, rollback, bulk apply and the import of the older stores with its
+ * preview (none has been checked on AWS); the settings metadata (the console does not read it). A
+ * flow id may carry colons (FLOW_ID); every other parameter refuses any encoded character.
  */
 const M6_TENANTS: AwsAdminApiProfile = {
   exact: new Set([
@@ -387,11 +447,16 @@ const M6_TENANTS: AwsAdminApiProfile = {
     `GET ${SCREENS}`,
     `POST ${SCREENS}`,
     // What the two pages choose from
-    'GET /api/admin/authentication-method-profiles',
-    'GET /api/admin/session-profiles',
     `GET ${CONSENT_STATEMENTS}`,
     `GET ${CONSENT_STATEMENTS}/usage`,
     'GET /api/admin/custom-claims',
+    // Settings
+    ...PLATFORM_SETTINGS_SAVES.map((category) => `PATCH /api/admin/platform/settings/${category}`),
+    // Profiles
+    'GET /api/admin/authentication-method-profiles',
+    'POST /api/admin/authentication-method-profiles',
+    'GET /api/admin/session-profiles',
+    'POST /api/admin/session-profiles',
   ]),
   patterns: [
     ...M5_USERS.patterns,
@@ -409,9 +474,8 @@ const M6_TENANTS: AwsAdminApiProfile = {
     shape('GET', `${SCREENS}/:id`),
     shape('PUT', `${SCREENS}/:id`),
     shape('DELETE', `${SCREENS}/:id`),
+    shape('GET', `${SCREENS}/:id/responses`),
     // What the two pages choose from
-    shape('GET', '/api/admin/authentication-method-profiles/:id'),
-    shape('GET', '/api/admin/session-profiles/:id'),
     shapeExcept('GET', CONSENT_STATEMENTS, CONSENT_STATEMENTS_STATIC),
     shape('GET', `${CONSENT_STATEMENTS}/:id/versions`, CONSENT_STATEMENTS_STATIC),
     shape(
@@ -419,8 +483,21 @@ const M6_TENANTS: AwsAdminApiProfile = {
       `${CONSENT_STATEMENTS}/:id/versions/:version/localizations`,
       CONSENT_STATEMENTS_STATIC
     ),
-    shape('GET', '/api/admin/tenants/:id/settings/rate-limit'),
-    shape('GET', '/api/admin/tenants/:id/settings/login-ui'),
+    // Settings
+    shape('GET', '/api/admin/tenants/:id/settings/:category'),
+    ...TENANT_SETTINGS_SAVES.map((category) =>
+      shape('PATCH', `/api/admin/tenants/:id/settings/${category}`)
+    ),
+    shape('GET', '/api/admin/clients/:id/settings', ['bulk']),
+    shape('GET', '/api/admin/clients/:id/settings/:category', ['bulk']),
+    ...CLIENT_SETTINGS_SAVES.map((category) =>
+      shape('PATCH', `/api/admin/clients/:id/settings/${category}`, ['bulk'])
+    ),
+    shapeExcept('GET', '/api/admin/platform/settings', PLATFORM_SETTINGS_STATIC),
+    // Profiles
+    ...PROFILE_COLLECTIONS.flatMap((collection) =>
+      ['GET', 'PUT', 'DELETE'].map((method) => shape(method, `${collection}/:id`))
+    ),
   ],
 };
 

@@ -956,6 +956,14 @@ export {
   type AccountIdentifierWriteGuard,
 } from './services/account-identifier-write-ban';
 export {
+  DEPLOYMENT_FENCE_SCOPE,
+  batchWasRolledBack,
+  moveSettingsWriteFence,
+  readSettingsWriteFence,
+  type SettingsWriteFence,
+  type SettingsWriteFenceKey,
+} from './services/settings-write-fence';
+export {
   batchForLiveSubjects,
   isSubjectRemovedError,
   LIVE_SUBJECT_EXISTS_SQL,

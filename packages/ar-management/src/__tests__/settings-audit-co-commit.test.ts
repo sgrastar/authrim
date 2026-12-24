@@ -10,7 +10,12 @@ import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.
 import { DatabaseSync as SqliteDatabase } from 'node:sqlite';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { Hono } from 'hono';
-import type { DatabaseAdapter, Env } from '@authrim/ar-lib-core';
+import {
+  readSettingsWriteFence,
+  type AdminSettingsSaveGuard,
+  type DatabaseAdapter,
+  type Env,
+} from '@authrim/ar-lib-core';
 import { DatabaseSettingsCanonicalStore } from '@authrim/ar-lib-core/services/settings-canonical-store';
 import { generateVersion } from '@authrim/ar-lib-core/utils/settings-manager';
 
@@ -24,7 +29,13 @@ import {
   getSettingsManager,
   settingsAuditCoCommitEnabled,
 } from '../routes/settings-v2/settings-support';
+import {
+  applyTenantSettingsChange,
+  saveTenantSettingsTogether,
+} from '../routes/settings-v2/tenant-settings-apply';
 import { prepareAdminOperationAudit } from '../admin-operation-audit';
+
+type Json = Record<string, unknown>;
 
 interface Statement {
   all(...params: unknown[]): unknown[];
@@ -318,13 +329,222 @@ describe('a settings change with its audit record in one batch', () => {
     expect([records(), eventReceipts(), receipts()]).toEqual([0, 0, 0]);
   });
 
-  it('refuses a save with several categories, whose records come after the save', async () => {
-    await seedBanner();
-    const manager = getSettingsManager(env as unknown as Env, undefined, true);
-    await expect(manager.patchMany(PLATFORM, [], 'admin-1')).rejects.toThrow(
-      'settings_audit_co_commit_unsupported'
-    );
+  it('commits several categories with one record each, or none of them', async () => {
+    const tenant = { type: 'tenant', id: 'default' } as const;
+    const app = new Hono<{ Bindings: Env }>();
+    app.post('/together', async (c) => {
+      const context = c as unknown as { set(key: string, value: unknown): void };
+      context.set('tenantId', 'default');
+      context.set('adminAuth', ADMIN);
+      const manager = getSettingsManager(c.env, c as never, true);
+      const { stale } = await c.req.json<{ stale: boolean }>();
+      const session = await manager.getAll('session', tenant);
+      const oauth = await manager.getAll('oauth', tenant);
+      try {
+        await manager.patchMany(
+          tenant,
+          [
+            {
+              category: 'session',
+              request: { ifMatch: session.version, set: { 'session.default_ttl': 43_200_000 } },
+            },
+            {
+              category: 'oauth',
+              request: {
+                ifMatch: stale ? generateVersion({ stale }) : oauth.version,
+                set: { 'oauth.sso_enabled': false },
+              },
+            },
+          ],
+          'admin-1'
+        );
+        return c.json({ saved: true });
+      } catch (error) {
+        return c.json({ error: error instanceof Error ? error.name : 'unknown' }, 409);
+      }
+    });
+    const together = (stale: boolean) =>
+      app.request('/together', { method: 'POST', body: JSON.stringify({ stale }) }, env);
+    const documents = () =>
+      count("SELECT COUNT(*) AS n FROM settings_documents WHERE scope_kind='tenant'");
+
+    expect((await together(true)).status).toBe(409);
+    expect([documents(), records(), eventReceipts(), receipts()]).toEqual([0, 0, 0, 0]);
+    expect((await together(false)).status).toBe(200);
+    expect([documents(), records(), eventReceipts(), receipts()]).toEqual([2, 2, 2, 2]);
+    expect(mocks.recordAdminOperationAudit).not.toHaveBeenCalled();
   });
+});
+
+describe("a save that would stop a tenant's sign-in", () => {
+  const changes = (versions: Record<'session' | 'oauth', string>) => [
+    {
+      category: 'session' as const,
+      body: { ifMatch: versions.session, set: { 'session.default_ttl': 43_200_000 }, clear: [] },
+    },
+    {
+      category: 'oauth' as const,
+      body: { ifMatch: versions.oauth, set: { 'oauth.sso_enabled': false }, clear: [] },
+    },
+  ];
+  /** Runs `run` with the context, administrator and stored versions a route has. */
+  async function inRoute(
+    run: (
+      c: Parameters<typeof saveTenantSettingsTogether>[0]['c'],
+      versions: Record<'session' | 'oauth', string>
+    ) => Promise<Response | null>
+  ) {
+    const tenant = { type: 'tenant', id: 'default' } as const;
+    const app = new Hono<{ Bindings: Env }>();
+    app.post('/run', async (c) => {
+      const context = c as unknown as { set(key: string, value: unknown): void };
+      context.set('tenantId', 'default');
+      context.set('adminAuth', ADMIN);
+      const manager = getSettingsManager(c.env, c as never, true);
+      const versions = {
+        session: (await manager.getAll('session', tenant)).version,
+        oauth: (await manager.getAll('oauth', tenant)).version,
+      };
+      return (await run(c as never, versions)) ?? c.body(null, 204);
+    });
+    return app.request('/run', { method: 'POST' }, env);
+  }
+  const refusal = {
+    error: 'invalid_request',
+    error_description: 'aws_admin_settings_would_stop_sign_in',
+    reason: 'aws_refresh_token_lifetime_unsupported',
+  };
+  const documents = () =>
+    count("SELECT COUNT(*) AS n FROM settings_documents WHERE scope_kind='tenant'");
+
+  it('is judged with every document saved together, and saves none of them', async () => {
+    let answer: { refusal: string } | null = { refusal: refusal.reason };
+    const asked: unknown[] = [];
+    const guard: AdminSettingsSaveGuard = async (candidates) => {
+      for (const { category, scope, document } of candidates)
+        asked.push({ category, scope, document: await document() });
+      return answer;
+    };
+    env.ADMIN_SETTINGS_SAVE_GUARD = guard;
+    const together = () =>
+      inRoute((c, versions) =>
+        saveTenantSettingsTogether({
+          c,
+          adminAuth: ADMIN as never,
+          tenantId: 'default',
+          changes: changes(versions),
+        })
+      );
+    const refused = await together();
+    expect(refused.status).toBe(400);
+    expect(await refused.json()).toEqual(refusal);
+    const scope = { type: 'tenant', id: 'default' };
+    expect(asked).toEqual([
+      { category: 'session', scope, document: { 'session.default_ttl': 43_200_000 } },
+      { category: 'oauth', scope, document: { 'oauth.sso_enabled': false } },
+    ]);
+    expect(documents()).toBe(0);
+    // The refusal is recorded for each category, as a version conflict is.
+    expect(
+      mocks.recordAdminOperationAudit.mock.calls.map((call) => (call[1] as Json).metadata)
+    ).toEqual(
+      ['session', 'oauth'].map((category): unknown =>
+        expect.objectContaining({
+          category,
+          result: 'failure',
+          reason: 'aws_admin_settings_would_stop_sign_in',
+          code: refusal.reason,
+        })
+      )
+    );
+
+    answer = null;
+    expect((await together()).status).toBe(204);
+    expect(documents()).toBe(2);
+  });
+
+  it('is refused on a dry run too, which tells the caller and records nothing', async () => {
+    const guard = vi.fn(async () => ({ refusal: refusal.reason }));
+    env.ADMIN_SETTINGS_SAVE_GUARD = guard;
+    const onRefusal = vi.fn();
+    const refused = await inRoute((c, versions) =>
+      applyTenantSettingsChange({
+        c,
+        adminAuth: { ...ADMIN, tenantId: 'default' } as never,
+        tenantId: 'default',
+        category: 'oauth',
+        dryRun: true,
+        readBody: async () => changes(versions)[1].body,
+        onRefusal,
+      })
+    );
+    expect(refused.status).toBe(400);
+    expect(await refused.json()).toEqual(refusal);
+    expect(onRefusal).toHaveBeenCalledWith({
+      kind: 'state',
+      code: 'aws_admin_settings_would_stop_sign_in',
+    });
+    expect(guard).toHaveBeenCalledWith(expect.anything(), { dryRun: true });
+    expect(documents()).toBe(0);
+    expect(mocks.recordAdminOperationAudit).not.toHaveBeenCalled();
+  });
+
+  it.each(['one', 'both'] as const)(
+    'commits %s with the fence of the judgement, or answers a conflict and saves nothing',
+    async (kind) => {
+      const key = { scopeId: '__platform__', name: 'sign_in_settings' };
+      let overtaken = true;
+      env.ADMIN_SETTINGS_SAVE_GUARD = async () => {
+        const fence = await readSettingsWriteFence(adapter, key);
+        // Another judged save commits before this one does.
+        if (overtaken)
+          await adapter.batch([...(await readSettingsWriteFence(adapter, key)).statements]);
+        return { commitWith: fence };
+      };
+      let ifMatch = '';
+      const run = () =>
+        inRoute((c, versions) => {
+          ifMatch = versions.oauth;
+          return kind === 'both'
+            ? saveTenantSettingsTogether({
+                c,
+                adminAuth: ADMIN as never,
+                tenantId: 'default',
+                changes: changes(versions),
+              })
+            : applyTenantSettingsChange({
+                c,
+                adminAuth: { ...ADMIN, tenantId: 'default' } as never,
+                tenantId: 'default',
+                category: 'oauth',
+                readBody: async () => changes(versions)[1].body,
+              });
+        });
+      const epoch = () =>
+        count(
+          "SELECT epoch_or_version AS n FROM admin_coordination_state WHERE state_key='settings_fence:sign_in_settings'"
+        );
+      const lost = await run();
+      expect(lost.status).toBe(409);
+      expect(await lost.json()).toMatchObject({
+        error: 'conflict',
+        message: 'Other settings were updated at the same moment. Please try again.',
+        ...(kind === 'one' ? { currentVersion: ifMatch } : {}),
+      });
+      expect([documents(), records(), receipts(), epoch()]).toEqual([0, 0, 0, 1]);
+      // Recorded as any version conflict is.
+      const categories = kind === 'one' ? ['oauth'] : ['session', 'oauth'];
+      expect(
+        mocks.recordAdminOperationAudit.mock.calls.map((call) => (call[1] as Json).metadata)
+      ).toMatchObject(
+        categories.map((category) => ({ category, result: 'failure', reason: 'version_conflict' }))
+      );
+
+      overtaken = false;
+      expect((await run()).ok).toBe(true);
+      expect([documents(), records(), epoch()]).toEqual([categories.length, categories.length, 2]);
+    }
+  );
 });
 
 describe('without the switch (Cloudflare)', () => {

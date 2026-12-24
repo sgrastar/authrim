@@ -19,13 +19,25 @@ import {
   requireDedicatedAdminDatabaseAdapter,
   validateSettingValue,
 } from '@authrim/ar-lib-core';
+import { adminAuditCoCommitEnabled } from '../../admin-audited-mutation';
 import { writeAdminAuditLog } from '../../admin-shared';
+import {
+  HUMAN_VERIFICATION_SETTINGS_UNSUPPORTED,
+  humanVerificationSettingsRestricted,
+  refusesHumanVerificationInNewProfile,
+  refusesHumanVerificationProfileChange,
+} from '../../aws-admin-human-verification-restrictions';
 import {
   canAccessTenant,
   hasTenantSettingsPermission,
 } from '../settings-v2/settings-authorization';
 import { applyTenantSettingsChange } from '../settings-v2/tenant-settings-apply';
 import { getSettingsManager } from '../settings-v2/settings-support';
+import {
+  createProfileWithAudit,
+  deleteProfileWithAudit,
+  updateProfileWithAudit,
+} from './audited-profile-change';
 import {
   DEFAULT_BASE_VERSION_KEY,
   defaultLayerStatus,
@@ -108,6 +120,22 @@ const conflict = (c: AdminContext, version: number) =>
       current_version: version,
     },
     409
+  );
+const createBusy = (c: AdminContext) =>
+  c.json(
+    {
+      error: 'conflict',
+      error_description: 'Other profiles were created at the same moment; try again',
+    },
+    409
+  );
+const humanVerificationRefused = (c: AdminContext) =>
+  c.json(
+    {
+      error: 'invalid_request',
+      error_description: HUMAN_VERIFICATION_SETTINGS_UNSUPPORTED,
+    },
+    400
   );
 const failure = (c: AdminContext, action: string, error: unknown) => {
   getLogger(c as unknown as Context<{ Bindings: Env }>)
@@ -247,16 +275,38 @@ authenticationMethodProfilesRouter.post('/', async (c) => {
   if (input.name.toLowerCase() === 'default') return invalid(c, 'name', 'Default is reserved');
   try {
     if (!(await tenantMayCreateProfile(c, 'method'))) return creationNotAllowed(c);
-    const result = await repo(c).create(getTenantIdFromContext(c), input, auth.userId);
-    if (result.status === 'name_taken') return c.json({ error: 'profile_name_taken' }, 409);
-    if (result.status === 'limit_reached') return c.json({ error: 'profile_limit_reached' }, 409);
-    await writeAdminAuditLog(c, {
+    if (
+      await refusesHumanVerificationInNewProfile(
+        c.env,
+        input.values,
+        async () => (await readDefault(c, true)).effective.values
+      )
+    )
+      return humanVerificationRefused(c);
+    const tenantId = getTenantIdFromContext(c);
+    const record = (profile: { id: string; name: string }) => ({
       action: 'authentication_method.profile.created',
       resourceType: 'authentication_method_profile',
-      resourceId: result.profile.id,
-      result: 'success',
-      metadata: { name: result.profile.name },
+      resourceId: profile.id,
+      metadata: { name: profile.name },
     });
+    const together = adminAuditCoCommitEnabled(c.env);
+    const result = together
+      ? await createProfileWithAudit(
+          c,
+          'authentication_method_profile',
+          tenantId,
+          input,
+          auth.userId,
+          record
+        )
+      : await repo(c).create(tenantId, input, auth.userId);
+    if (result.status === 'name_taken') return c.json({ error: 'profile_name_taken' }, 409);
+    if (result.status === 'limit_reached') return c.json({ error: 'profile_limit_reached' }, 409);
+    if (result.status === 'busy') return createBusy(c);
+    if (!together) {
+      await writeAdminAuditLog(c, { ...record(result.profile), result: 'success' });
+    }
     return c.json({ profile: { ...result.profile, is_system: false, scope: 'tenant' } }, 201);
   } catch (error) {
     return failure(c, 'create', error);
@@ -380,17 +430,39 @@ authenticationMethodProfilesRouter.put('/:id', async (c) => {
   }
   if (input.name.toLowerCase() === 'default') return invalid(c, 'name', 'Default is reserved');
   try {
-    const result = await repo(c).update(getTenantIdFromContext(c), id, input, expected);
-    if (result.status === 'not_found') return missing(c);
-    if (result.status === 'name_taken') return c.json({ error: 'profile_name_taken' }, 409);
-    if (result.status === 'conflict') return conflict(c, result.currentVersion);
-    await writeAdminAuditLog(c, {
+    const tenantId = getTenantIdFromContext(c);
+    if (humanVerificationSettingsRestricted(c.env)) {
+      const held = await repo(c).find(tenantId, id);
+      // Answered here: the update below then only ever saves over the version decided on.
+      if (!held) return missing(c);
+      if (held.version !== expected) return conflict(c, held.version);
+      if (refusesHumanVerificationProfileChange(c.env, held.values, input.values))
+        return humanVerificationRefused(c);
+    }
+    const record = (profile: { name: string; version: number }) => ({
       action: 'authentication_method.profile.updated',
       resourceType: 'authentication_method_profile',
       resourceId: id,
-      result: 'success',
-      metadata: { name: result.profile.name, version: result.profile.version },
+      metadata: { name: profile.name, version: profile.version },
     });
+    const together = adminAuditCoCommitEnabled(c.env);
+    const result = together
+      ? await updateProfileWithAudit(
+          c,
+          'authentication_method_profile',
+          tenantId,
+          id,
+          input,
+          expected,
+          record
+        )
+      : await repo(c).update(tenantId, id, input, expected);
+    if (result.status === 'not_found') return missing(c);
+    if (result.status === 'name_taken') return c.json({ error: 'profile_name_taken' }, 409);
+    if (result.status === 'conflict') return conflict(c, result.currentVersion);
+    if (!together) {
+      await writeAdminAuditLog(c, { ...record(result.profile), result: 'success' });
+    }
     return c.json({ profile: { ...result.profile, is_system: false, scope: 'tenant' } });
   } catch (error) {
     return failure(c, 'update', error);
@@ -453,14 +525,20 @@ authenticationMethodProfilesRouter.delete('/:id', async (c) => {
         409
       );
     }
-    if (!(await repo(c).delete(getTenantIdFromContext(c), id))) return missing(c);
-    await writeAdminAuditLog(c, {
+    const record = {
       action: 'authentication_method.profile.deleted',
       resourceType: 'authentication_method_profile',
       resourceId: id,
-      result: 'success',
       metadata: { name: profile.name },
-    });
+    };
+    if (adminAuditCoCommitEnabled(c.env)) {
+      const tenantId = getTenantIdFromContext(c);
+      if (!(await deleteProfileWithAudit(c, 'authentication_method_profile', tenantId, id, record)))
+        return missing(c);
+      return c.body(null, 204);
+    }
+    if (!(await repo(c).delete(getTenantIdFromContext(c), id))) return missing(c);
+    await writeAdminAuditLog(c, { ...record, result: 'success' });
     return c.body(null, 204);
   } catch (error) {
     return failure(c, 'delete', error);

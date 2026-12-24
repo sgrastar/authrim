@@ -207,6 +207,7 @@ describe('m6_tenants composition and single-store Control provisioning', () => {
       tokenFamilyId: 'family',
       dataKeys: {} as never,
       adminAuditLogEnv: {},
+      moveSettingsFence: async () => undefined,
     });
     const adapter = {} as unknown as DatabaseAdapter;
     expect(`acme.${issuerHost}`.length).toBeGreaterThan(253);
@@ -225,6 +226,28 @@ describe('m6_tenants composition and single-store Control provisioning', () => {
         coreAdapter: adapter,
       } as never)
     ).rejects.toThrow('aws_tenant_provisioner_tenant_invalid');
+  });
+
+  it('moves the settings fence when a tenant’s row exists and before it is enabled', async () => {
+    const moveSettingsFence = vi.fn(async (_admin: DatabaseAdapter) => undefined);
+    const provisioner = createAwsTenantRuntimeProvisioner({
+      issuerHost: 'id.example.test',
+      tokenFamilyId: TOKEN_FAMILY_ID,
+      dataKeys: memoryKms().port,
+      adminAuditLogEnv: {},
+      moveSettingsFence,
+    });
+    const admin = fakeDb('admin');
+    const input = { tenantId: 'acme', adminAdapter: admin, coreAdapter: fakeDb('core'), nowMs: 1 };
+    await provisioner.tenantRowCreated?.(input);
+    expect(moveSettingsFence.mock.calls).toEqual([[admin]]);
+    // A failure is the step's own, and nothing is enabled.
+    moveSettingsFence.mockRejectedValue(new Error('connection refused'));
+    await expect(provisioner.tenantRowCreated?.(input)).rejects.toThrow('connection refused');
+    await expect(provisioner.activateTenantRuntime?.(input)).rejects.toThrow('connection refused');
+    expect(moveSettingsFence).toHaveBeenCalledTimes(3);
+    expect(admin.queryOne).not.toHaveBeenCalled();
+    expect(admin.batch).not.toHaveBeenCalled();
   });
 
   it('computes canonical tenant subdomain origins', () => {

@@ -1,4 +1,4 @@
-import type { DatabaseAdapter } from '../db/adapter';
+import type { DatabaseAdapter, PreparedStatement } from '../db/adapter';
 import type {
   CanonicalSettingsDocument,
   SettingScope,
@@ -15,6 +15,7 @@ import {
   type IdentityMappingLevelHistoryInput,
 } from './identity-mapping-level-history';
 import type { LogIcebergRuntimeEnv } from './log-iceberg-runtime';
+import { batchWasRolledBack, type SettingsWriteFence } from './settings-write-fence';
 
 type Database = Pick<DatabaseAdapter, 'query' | 'queryOne' | 'execute'> &
   Partial<Pick<DatabaseAdapter, 'batch'>>;
@@ -192,6 +193,11 @@ function refusedByDocumentKey(error: unknown): boolean {
       message
     );
   });
+}
+
+/** Whether the batch was rolled back because another writer moved the fence it carried. */
+async function lostFence(fence: SettingsWriteFence | undefined, error: unknown): Promise<boolean> {
+  return fence !== undefined && batchWasRolledBack(error) && (await fence.moved());
 }
 
 export class DatabaseSettingsCanonicalStore implements SettingsCanonicalStore {
@@ -499,8 +505,9 @@ export class DatabaseSettingsCanonicalStore implements SettingsCanonicalStore {
    * table on purpose unless the document now holds this save's version, so a lost race rolls the
    * statements back with it. True when the batch committed; the document then holds this save's
    * version (the same document saved by another request at the same moment also commits, with
-   * this request's record). False only for a refused race. Any other failure is thrown, nothing
-   * of it saved, and an outcome that cannot be told is thrown too, never reported as saved.
+   * this request's record). False only for a refused race: the document moved, or the fence did
+   * (moved first in the batch, so a lost one stops it before the document is touched). Any other
+   * failure is thrown, nothing of it saved, and an outcome that cannot be told is thrown too, never reported as saved.
    */
   private async compareAndSetWith(
     key: ReturnType<typeof identity>,
@@ -515,6 +522,7 @@ export class DatabaseSettingsCanonicalStore implements SettingsCanonicalStore {
     try {
       await this.database.batch(
         [
+          ...(coCommit.fence?.statements ?? []),
           {
             sql: `UPDATE settings_documents
             SET document_json=?,version_hash=?,revision=revision+1,projection_state='pending',updated_at=?,projected_at=NULL
@@ -532,6 +540,7 @@ export class DatabaseSettingsCanonicalStore implements SettingsCanonicalStore {
       );
       return true;
     } catch (error) {
+      if (await lostFence(coCommit.fence, error)) return false;
       const current = await this.database.queryOne<{ version_hash: string | null }>(
         `SELECT version_hash FROM settings_documents WHERE ${key.where}`,
         key.params,
@@ -555,8 +564,8 @@ export class DatabaseSettingsCanonicalStore implements SettingsCanonicalStore {
    * INSERT of the document (no upsert, no ignore), then the statements. The row's key is unique
    * (the deterministic id and the document key), so when another save created the document
    * first, committed or not, the INSERT breaks that constraint and the whole batch rolls back:
-   * of two first saves exactly one commits. True when the batch committed. False only for that
-   * refusal: the document's own key refused the batch on its only try and a document now exists
+   * of two first saves exactly one commits. True when the batch committed. False only for a lost
+   * fence and for that refusal: the document's own key refused the batch on its only try and a document now exists
    * (refusedByDocumentKey). A caller statement's constraint (the audit record's) is thrown even
    * when another save has since created the document.
    * Anything else is thrown with nothing of it saved (no document is left behind by a failing
@@ -572,29 +581,8 @@ export class DatabaseSettingsCanonicalStore implements SettingsCanonicalStore {
     try {
       await this.database.batch(
         [
-          {
-            // New documents queue behind existing ones for reconciliation (reconciled_at = now),
-            // as create() does.
-            sql: `INSERT INTO settings_documents (
-               id, doc_kind, scope_kind, tenant_id, scope_id, category_or_key,
-               document_json, version_hash, revision, projection_state,
-               projected_at, reconciled_at, created_at, updated_at
-             )
-             VALUES (?, 'settings_document', ?, ?, ?, ?, ?, ?, 1, 'pending', NULL, ?, ?, ?)`,
-            params: [
-              key.id,
-              key.scopeKind,
-              key.dbTenantId,
-              key.dbScopeId,
-              key.category,
-              saved.json,
-              saved.version,
-              now,
-              now,
-              now,
-            ],
-            expectedRowsAffected: 1,
-          },
+          ...(coCommit.fence?.statements ?? []),
+          this.insertStatement(key, saved, now),
           ...coCommit.statements.map((statement) => ({ ...statement })),
         ],
         // Never replayed: a try whose answer was lost may have committed.
@@ -602,6 +590,7 @@ export class DatabaseSettingsCanonicalStore implements SettingsCanonicalStore {
       );
       return true;
     } catch (error) {
+      if (await lostFence(coCommit.fence, error)) return false;
       const current = await this.database.queryOne<{ version_hash: string | null }>(
         `SELECT version_hash FROM settings_documents WHERE ${key.where}`,
         key.params,
@@ -623,6 +612,8 @@ export class DatabaseSettingsCanonicalStore implements SettingsCanonicalStore {
    *
    * Success means every document holds this save's version, however it got there: a retried batch
    * whose first try committed, or another save that wrote the very same document, is a success.
+   *
+   * With `coCommit`, see compareAndSetManyWith.
    */
   async compareAndSetMany(
     writes: ReadonlyArray<{
@@ -630,27 +621,36 @@ export class DatabaseSettingsCanonicalStore implements SettingsCanonicalStore {
       scope: SettingScope;
       expectedVersion: string;
       document: CanonicalSettingsDocument;
-    }>
+      createsDocument?: boolean;
+    }>,
+    coCommit?: Pick<SettingsCoCommit, 'statements' | 'fence'>
   ): Promise<boolean> {
     if (!this.database.batch) throw new Error('settings_canonical_batch_required');
     if (writes.length === 0) return true;
+    // Only a save that carries statements creates documents (as compareAndSet).
+    if (!coCommit && writes.some((write) => write.createsDocument)) invalid();
     const items = writes.map((write) => {
       if (!VERSION_HASH_PATTERN.test(write.expectedVersion)) invalid();
       return {
         key: identity(write.category, write.scope),
         expected: write.expectedVersion,
         saved: document(write.document),
+        creates: write.createsDocument === true,
       };
     });
     const names = items.map((item) => item.key.storageKey);
     if (new Set(names).size !== names.length) invalid();
     const now = this.timestamp();
-    const updates = items.map((item) => ({
-      sql: `UPDATE settings_documents
+    const updates = items.map((item) =>
+      item.creates
+        ? this.insertStatement(item.key, item.saved, now)
+        : {
+            sql: `UPDATE settings_documents
         SET document_json=?,version_hash=?,revision=revision+1,projection_state='pending',updated_at=?,projected_at=NULL
         WHERE ${item.key.where} AND version_hash=?`,
-      params: [item.saved.json, item.saved.version, now, ...item.key.params, item.expected],
-    }));
+            params: [item.saved.json, item.saved.version, now, ...item.key.params, item.expected],
+          }
+    );
     const allSaved = items.map((item) => ({
       sql: `EXISTS (SELECT 1 FROM settings_documents WHERE ${item.key.where} AND version_hash=?)`,
       params: [...item.key.params, item.saved.version],
@@ -663,6 +663,7 @@ export class DatabaseSettingsCanonicalStore implements SettingsCanonicalStore {
       sql: `INSERT INTO settings_documents (id, doc_kind, scope_kind, category_or_key, created_at, updated_at) SELECT NULL, 'settings_document', 'tenant', '', 0, 0 WHERE NOT (${saved})`,
       params: savedParams,
     };
+    if (coCommit) return this.compareAndSetManyWith(items, updates, coCommit, check);
     try {
       await this.database.batch([...updates, check]);
     } catch (error) {
@@ -682,6 +683,93 @@ export class DatabaseSettingsCanonicalStore implements SettingsCanonicalStore {
     }
     // The check passed inside the batch: every document holds this save's version.
     return true;
+  }
+
+  /**
+   * compareAndSetMany with the caller's statements (the audit records) in the same batch, as
+   * compareAndSetWith does for one document: the documents (updated from the expected version, or
+   * inserted where none was stored), the statements, then the check that fails the batch unless
+   * every document holds this save's version. True when the batch committed. False only for a
+   * refused race: another save moved one of the documents or the fence, or created one first. Any other
+   * failure is thrown, nothing of it saved, and so is an outcome that cannot be told.
+   */
+  private async compareAndSetManyWith(
+    items: ReadonlyArray<{
+      key: ReturnType<typeof identity>;
+      expected: string;
+      saved: { version: string };
+      creates: boolean;
+    }>,
+    documents: readonly PreparedStatement[],
+    { statements, fence }: Pick<SettingsCoCommit, 'statements' | 'fence'>,
+    check: PreparedStatement
+  ): Promise<boolean> {
+    if (!this.database.batch) throw new Error('settings_canonical_batch_required');
+    if (statements.length === 0) invalid();
+    try {
+      await this.database.batch(
+        [
+          ...(fence?.statements ?? []),
+          ...documents,
+          ...statements.map((statement) => ({ ...statement })),
+          check,
+        ],
+        // Never replayed: a try whose answer was lost may have committed.
+        { retry: false }
+      );
+      return true;
+    } catch (error) {
+      if (await lostFence(fence, error)) return false;
+      const createdFirst = refusedByDocumentKey(error);
+      const lostRace = refusedOnItsOnlyTry(error);
+      for (const item of items) {
+        const current = await this.database.queryOne<{ version_hash: string | null }>(
+          `SELECT version_hash FROM settings_documents WHERE ${item.key.where}`,
+          item.key.params,
+          { consistencyClass: 'primary_required' }
+        );
+        if (item.creates) {
+          if (current && createdFirst) return false;
+        } else if (
+          current?.version_hash !== item.expected &&
+          current?.version_hash !== item.saved.version &&
+          lostRace
+        )
+          return false;
+      }
+      throw error;
+    }
+  }
+
+  /** The plain INSERT of a document's first save (no upsert, no ignore). */
+  private insertStatement(
+    key: ReturnType<typeof identity>,
+    saved: { json: string; version: string },
+    now: number
+  ): PreparedStatement {
+    return {
+      // New documents queue behind existing ones for reconciliation (reconciled_at = now),
+      // as create() does.
+      sql: `INSERT INTO settings_documents (
+               id, doc_kind, scope_kind, tenant_id, scope_id, category_or_key,
+               document_json, version_hash, revision, projection_state,
+               projected_at, reconciled_at, created_at, updated_at
+             )
+             VALUES (?, 'settings_document', ?, ?, ?, ?, ?, ?, 1, 'pending', NULL, ?, ?, ?)`,
+      params: [
+        key.id,
+        key.scopeKind,
+        key.dbTenantId,
+        key.dbScopeId,
+        key.category,
+        saved.json,
+        saved.version,
+        now,
+        now,
+        now,
+      ],
+      expectedRowsAffected: 1,
+    };
   }
 
   /** Replace a document for a fenced/bootstrap workflow that has no concurrent editor. */

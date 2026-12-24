@@ -261,7 +261,7 @@ describe('prepareTenant, activateLookup and activateTenant', () => {
     });
   });
 
-  async function activate(op = operation()) {
+  async function activate(op = operation(), env: Record<string, unknown> = {}) {
     const platform = createAdapter((sql) =>
       sql.startsWith('SELECT lifecycle_state') ? { lifecycle_state: 'active' } : { rowsAffected: 1 }
     );
@@ -295,9 +295,9 @@ describe('prepareTenant, activateLookup and activateTenant', () => {
         }),
       })
     );
-    const { deps, env } = await dependencies({ DB: platform });
+    const { deps, env: fullEnv } = await dependencies({ DB: platform, ...env });
     const observation = await deps.activateTenant(op, coreRoute());
-    return { platform, tenantAdapter, observation, env: env as Record<string, any> };
+    return { platform, tenantAdapter, observation, env: fullEnv as Record<string, any> };
   }
 
   it('activates the tenant in both databases, caches it and observes the route', async () => {
@@ -337,6 +337,19 @@ describe('prepareTenant, activateLookup and activateTenant', () => {
         },
       ],
     });
+  });
+
+  it('leaves the tenant’s row as it is when the deployment’s provisioner fails', async () => {
+    const provisioner = {
+      activateTenantRuntime: vi.fn().mockRejectedValue(new Error('connection refused')),
+    };
+    await expect(
+      activate(operation(), { TENANT_RUNTIME_PROVISIONER: provisioner })
+    ).rejects.toThrow('connection refused');
+    const tenantAdapter = fakes.d1.get('tenant-provisioning:second') as ReturnType<
+      typeof createAdapter
+    >;
+    expect(tenantAdapter.calls).toEqual([]);
   });
 
   it('audits a clone with its source and preparation result', async () => {

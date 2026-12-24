@@ -3,6 +3,7 @@
 // under `m0` none but signing out. A route added to the app later is refused unless a profile
 // names it, and this sweep lists it if one does by accident.
 import { describe, expect, it } from 'vitest';
+import { ALL_CATEGORY_META } from '@authrim/ar-lib-core';
 import { app } from '../index';
 import { AWS_ADMIN_API_PROFILES, isAwsAdminApiRoute } from '../aws-admin-api';
 
@@ -224,38 +225,88 @@ describe('the AWS Admin API profiles against every registered route', () => {
     expect(reachable(reads, 'm5_users')).toEqual(expect.arrayContaining([...before]));
   });
 
-  // `m6_tenants` is `m5_users` plus tenant creation and the service flow and screen pages.
-  it('reaches under m6_tenants the writes of m5_users plus tenant creation, service flow and screen writes', () => {
+  // `m6_tenants` is `m5_users` plus tenant creation, the service flow and screen pages, settings and
+  // profiles. Settings are saved by category name, so the sweep's stand-in category shows none.
+  it('reaches under m6_tenants the writes of m5_users plus tenant creation, service flow, screen and profile writes', () => {
     expect(
       reachable(writes, 'm6_tenants').filter(
         (entry) => !reachable(writes, 'm5_users').includes(entry)
       )
     ).toEqual([
+      'DELETE /api/admin/authentication-method-profiles/id-1',
       'DELETE /api/admin/screens/id-1',
+      'DELETE /api/admin/session-profiles/id-1',
       'PATCH /api/admin/flows/id-1',
       'PATCH /api/admin/flows/id-1/protection',
+      'POST /api/admin/authentication-method-profiles',
       'POST /api/admin/flows',
       'POST /api/admin/flows/id-1/publish',
       'POST /api/admin/screens',
+      'POST /api/admin/session-profiles',
       'POST /api/admin/tenants',
       'POST /api/admin/tenants/id-1/provisioning/retry',
+      'PUT /api/admin/authentication-method-profiles/id-1',
       'PUT /api/admin/clients/id-1/service-flow',
       'PUT /api/admin/flow-assignments',
       'PUT /api/admin/screens/id-1',
+      'PUT /api/admin/session-profiles/id-1',
     ]);
     expect(reachable(writes, 'm6_tenants')).toEqual(
       expect.arrayContaining(reachable(writes, 'm5_users'))
     );
   });
 
-  // The two tenant settings categories are named literally, so the sweep's stand-in category is
-  // refused and they do not show up here.
-  it('reaches under m6_tenants the reads of m5_users plus tenants, service flows, screens and what those pages choose from', () => {
+  // Every category of the settings catalogue, so one added later is refused until a list names it.
+  it('saves under m6_tenants the settings categories named for each scope, and no other', () => {
+    const saved = (prefix: string) =>
+      Object.keys(ALL_CATEGORY_META)
+        .filter((category) =>
+          isAwsAdminApiRoute('PATCH', `${prefix}/settings/${category}`, 'm6_tenants')
+        )
+        .sort();
+    expect(saved('/api/admin/tenants/tenant-1')).toEqual([
+      'account-lifecycle',
+      'assurance',
+      'authentication-methods',
+      'check',
+      'credential-enrolment',
+      'feature-flags',
+      'federation',
+      'groups',
+      'institution',
+      'login-entry',
+      'login-ui',
+      'oauth',
+      'rate-limit',
+      'security',
+      'self-service',
+      'session',
+      'tenant-discovery-ui',
+      'tokens',
+    ]);
+    expect(saved('/api/admin/clients/client-1')).toEqual(['login-ui', 'oauth', 'security']);
+    expect(saved('/api/admin/platform')).toEqual([
+      'admin-invitations',
+      'authentication-methods',
+      'environment-banner',
+      'feature-flags',
+      'login-entry',
+      'machine-access',
+      'profiles',
+      'security',
+      'session',
+      'tenant-discovery-ui',
+    ]);
+  });
+
+  it('reaches under m6_tenants the reads of m5_users plus tenants, service flows, screens, settings and what those pages choose from', () => {
     const reads = registered(READS);
     const before = new Set(reachable(reads, 'm5_users'));
     expect(reachable(reads, 'm6_tenants').filter((entry) => !before.has(entry))).toEqual([
       'GET /api/admin/authentication-method-profiles',
       'GET /api/admin/authentication-method-profiles/id-1',
+      'GET /api/admin/clients/clientId-1/settings',
+      'GET /api/admin/clients/clientId-1/settings/environment-banner',
       'GET /api/admin/clients/id-1/service-flow',
       'GET /api/admin/consent-statements',
       'GET /api/admin/consent-statements/id-1',
@@ -267,11 +318,13 @@ describe('the AWS Admin API profiles against every registered route', () => {
       'GET /api/admin/flows/id-1',
       'GET /api/admin/screens',
       'GET /api/admin/screens/id-1',
+      'GET /api/admin/screens/id-1/responses',
       'GET /api/admin/session-profiles',
       'GET /api/admin/session-profiles/id-1',
       'GET /api/admin/tenant-flow-presets',
       'GET /api/admin/tenants/id-1',
       'GET /api/admin/tenants/id-1/provisioning',
+      'GET /api/admin/tenants/tenantId-1/settings/environment-banner',
     ]);
     expect(reachable(reads, 'm6_tenants')).toEqual(expect.arrayContaining([...before]));
   });

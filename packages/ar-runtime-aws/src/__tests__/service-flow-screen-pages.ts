@@ -335,6 +335,8 @@ export function testServiceFlowAndScreenPages(tenantId: string, context: () => P
       version: version + 1,
       display_name: 'Staff details 2',
     });
+    expect(await ok(`${path}/responses`)).toEqual({ responses: [], next_cursor: null });
+    await ok('/api/admin/screens/no-such-screen/responses', {}, 404);
     await ok(path, { method: 'DELETE', headers: at(version) }, 409);
     const deleted = await recorded('screen-deleted', () =>
       send(path, { method: 'DELETE', headers: at(version + 1) })
@@ -395,8 +397,8 @@ export function testServiceFlowAndScreenPages(tenantId: string, context: () => P
       ['GET', '/api/admin/flows'],
       ['GET', '/api/admin/flows/node-types'],
       ['DELETE', `/api/admin/flows/${flowId}`],
-      ['GET', '/api/admin/screens/screen-1/responses'],
-      ['GET', `/api/admin/tenants/${tenantId}/settings/oauth`],
+      ['GET', '/api/admin/screens/screen-1/activity'],
+      ['PATCH', `/api/admin/tenants/${tenantId}/settings/tenant`],
     ])
       expect(await send(path, { method }), `${method} ${path}`).toMatchObject({
         status: 404,
