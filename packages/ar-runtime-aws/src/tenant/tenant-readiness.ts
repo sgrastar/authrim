@@ -239,6 +239,38 @@ export async function assertAwsTenantSignInSettingsReady(
   );
 }
 
+/**
+ * The readiness conditions of the login Flow, its screen, the login client and its origin; throws
+ * the first failure as a TenantReadinessError. The admin side asks them too, of the rows a write
+ * would leave (admin/admin-settings-save-guard.ts).
+ */
+export async function assertAwsTenantLoginFlowReady(input: {
+  coreDb: DatabaseAdapter;
+  tenantId: string;
+  loginUiOrigin: string;
+  loginFlow?: AwsTenantLoginFlowCheck;
+}): Promise<void> {
+  await step(
+    'aws_login_flow_profile_unsupported',
+    [
+      'aws_login_flow_profile_unsupported',
+      'aws_login_flow_assignment_missing',
+      'aws_login_flow_version_missing',
+      'aws_login_client_unavailable',
+      'aws_login_client_channel_unavailable',
+      'aws_login_client_channels_invalid',
+      'aws_login_origin_unavailable',
+    ],
+    () =>
+      (input.loginFlow ?? passkeyOnlyOidcLoginFlowCheck)({
+        coreDb: input.coreDb,
+        tenantId: input.tenantId,
+        loginUiOrigin: input.loginUiOrigin,
+        clientId: AWS_LOGIN_UI_CLIENT_ID,
+      })
+  );
+}
+
 /** Every readiness condition in order; throws the first failure as a TenantReadinessError. */
 export async function assertAwsFreshTenantReady(input: AwsTenantReadinessInput): Promise<void> {
   const { env, tenantId } = input;
@@ -346,25 +378,12 @@ export async function assertAwsFreshTenantReady(input: AwsTenantReadinessInput):
     loginUiOrigin: input.loginUiOrigin,
     provisionsAccounts: Boolean(env.ACCOUNT_PROVISIONER),
   });
-  await step(
-    'aws_login_flow_profile_unsupported',
-    [
-      'aws_login_flow_profile_unsupported',
-      'aws_login_flow_assignment_missing',
-      'aws_login_flow_version_missing',
-      'aws_login_client_unavailable',
-      'aws_login_client_channel_unavailable',
-      'aws_login_client_channels_invalid',
-      'aws_login_origin_unavailable',
-    ],
-    () =>
-      (input.loginFlow ?? passkeyOnlyOidcLoginFlowCheck)({
-        coreDb: input.coreEndUserDb,
-        tenantId,
-        loginUiOrigin: input.loginUiOrigin,
-        clientId: AWS_LOGIN_UI_CLIENT_ID,
-      })
-  );
+  await assertAwsTenantLoginFlowReady({
+    coreDb: input.coreEndUserDb,
+    tenantId,
+    loginUiOrigin: input.loginUiOrigin,
+    loginFlow: input.loginFlow,
+  });
   await step(
     'aws_event_policy_unavailable',
     [

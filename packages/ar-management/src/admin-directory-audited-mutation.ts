@@ -33,6 +33,11 @@
  * follow-up run late (by a reconciler) cannot undo a later change; and a client delete settles
  * that client's create intent first when it has no outcome yet.
  *
+ * A write of what a tenant signs in with also carries a fence (aws-admin-settings-save-guard.ts):
+ * it moves in the intent's batch and names the intent, so a write whose fence was lost has no
+ * intent and changes nothing, and `adminDirectoryWriteDecided` tells the next judgement whether the
+ * named write may still commit.
+ *
  * The intent ID names the resource only through the marker. An action that creates its resource
  * under a fresh UUID (a client) uses that UUID as the intent's: reconciliation then knows the
  * resource even when no marker was committed (the request ended before its Core batch).
@@ -41,11 +46,14 @@ import type { Context } from 'hono';
 import {
   AdminAuditLogRepository,
   AuditLogDeliveryError,
+  batchWasRolledBack,
   createLogger,
   requireDedicatedAdminDatabaseAdapter,
   type AdminAuditLogCreateInput,
   type DatabaseAdapter,
   type Env,
+  type FencedOutsideWrite,
+  type OutsideWriteFence,
   type PreparedStatement,
 } from '@authrim/ar-lib-core';
 import { LOG_ICEBERG_WRITER_TRANSACTION_TIMEOUT_MS } from '@authrim/ar-lib-core/services/log-iceberg-lease';
@@ -81,6 +89,8 @@ export const ADMIN_DIRECTORY_ACTIONS = {
   'screen.created': { code: 'screen-created', resourceType: 'screen' },
   'screen.updated': { code: 'screen-updated', resourceType: 'screen' },
   'screen.deleted': { code: 'screen-deleted', resourceType: 'screen' },
+  // A tenant's built-in screens, made or brought up to date by a request that reads them.
+  'screen.defaults_updated': { code: 'screen-defaults-updated', resourceType: 'screen' },
 } as const;
 export type AdminDirectoryAction = keyof typeof ADMIN_DIRECTORY_ACTIONS;
 
@@ -417,6 +427,29 @@ export async function settleAdminDirectoryIntent(
   return { applied: true, marker };
 }
 
+/**
+ * Whether a write named by a fence is decided: its marker, or the fence row that rejects it, is in
+ * the Core database. A recent one with neither may still be running; an older one is settled here,
+ * and so never commits later. Its outcome is left to reconciliation.
+ */
+export async function adminDirectoryWriteDecided(
+  write: FencedOutsideWrite,
+  core: DatabaseAdapter,
+  now: number = Date.now()
+): Promise<boolean> {
+  const uuid = parseIntentRecordId(write.intentId)?.uuid;
+  if (uuid === undefined) throw new Error(ADMIN_DIRECTORY_MARKER_INVALID);
+  const row = await core.queryOne<{ id: string }>(
+    "SELECT id FROM idempotency_records WHERE id = ? AND scope = 'custom'",
+    [adminDirectoryMarkerId(uuid)],
+    { consistencyClass: 'primary_required' }
+  );
+  if (row) return true;
+  if (now - write.requestedAt < ADMIN_DIRECTORY_INTENT_SETTLE_AFTER_MS) return false;
+  await settleAdminDirectoryIntent(core, { tenantId: write.tenantId, uuid, now });
+  return true;
+}
+
 /** Once its outcome is committed, the marker may expire like any other completed record. */
 async function acknowledgeMarker(core: DatabaseAdapter, uuid: string, now: number): Promise<void> {
   const nowSeconds = Math.floor(now / 1000);
@@ -436,15 +469,16 @@ async function acknowledgeMarker(core: DatabaseAdapter, uuid: string, now: numbe
 /**
  * One admin audit record in one Admin batch (the receipt and the encrypted record, each required
  * to write exactly one row), read back once committed. A second record under the same ID fails its
- * batch: the receipt then no longer matches the record's guard.
+ * batch: the receipt then no longer matches the record's guard. `first` commits with the record.
  */
 async function commitRecord(
   env: Env,
   admin: DatabaseAdapter,
-  row: AdminAuditLogCreateInput
+  row: AdminAuditLogCreateInput,
+  first: readonly PreparedStatement[] = []
 ): Promise<void> {
   const prepared = await new AdminAuditLogRepository(admin, env).prepareAuditLog(row);
-  await admin.batch([...prepared.statements]);
+  await admin.batch([...first, ...prepared.statements]);
   await prepared.confirm();
 }
 
@@ -616,6 +650,14 @@ async function settleIntentBefore(input: {
   });
 }
 
+/** Another judged write moved the fence first: no intent was recorded and nothing was changed. */
+export class AdminDirectoryFenceLostError extends Error {
+  constructor() {
+    super('admin_directory_fence_lost');
+    this.name = 'AdminDirectoryFenceLostError';
+  }
+}
+
 export interface AdminDirectoryWriteInput<T> {
   action: AdminDirectoryAction;
   resourceId: string;
@@ -630,6 +672,8 @@ export interface AdminDirectoryWriteInput<T> {
    * other: the resource's own fresh UUID, equal to `resourceId`, used as the intent's UUID.
    */
   intentUuid?: string;
+  /** Moved with the intent, naming it; when it was lost, AdminDirectoryFenceLostError is thrown. */
+  fence?: OutsideWriteFence;
   /**
    * The change: one Core batch that includes `marker(...)`'s statement, selected from the row it
    * writes. `applied: false` is a change that committed without touching that row (a version
@@ -702,8 +746,11 @@ export async function runAdminDirectoryAuditedWrite<T>(
     { tenantId }
   );
   try {
-    await commitRecord(env, admin, intentRow);
+    const named = { intentId, tenantId, requestedAt: Date.now() };
+    await commitRecord(env, admin, intentRow, input.fence?.statementsNaming(named));
   } catch (error) {
+    if (input.fence && batchWasRolledBack(error) && (await input.fence.moved().catch(() => false)))
+      throw new AdminDirectoryFenceLostError();
     log.error('Directory write refused: its intent was not recorded', {
       action: input.action,
     });

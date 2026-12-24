@@ -28,7 +28,7 @@ function record(value: unknown): RecordValue | null {
 }
 
 /** The screen an OpenID Connect login Flow's sign-in step names: the built-in sign-in screen. */
-const LOGIN_SCREEN_REF = 'login';
+export const LOGIN_SCREEN_REF = 'login';
 /** The step component that screen is resolved for (runtime-screen-resolution.ts). */
 const LOGIN_SCREEN_COMPONENT = 'authentication_method_selector';
 

@@ -24,7 +24,8 @@
  *   written through the binding.
  * - `ADMIN_SETTINGS_SAVE_GUARD` (composed by composeAwsAdminEnv for a profile that writes, where
  *   the environment has both origins): refuses a settings save the tenant runtime could not serve
- *   (admin-settings-save-guard.ts).
+ *   (admin-settings-save-guard.ts). `ADMIN_SIGN_IN_CHANGE_GUARD`, beside it, refuses such a change
+ *   of a service flow, its assignment, a screen or an app.
  * - `AUTHRIM_CONFIG`: a reader with no keys (no snapshot of the older store exists).
  * - `AUTH_RUNTIME_PORTS`: real PostgreSQL ports over the state database (rate limits, sessions,
  *   replay guard), as the restored tenant's are. Its presence also keeps the shared rate limiter
@@ -107,7 +108,7 @@ import { createAwsLookupHmacKeyProvider } from './admin-lookup-keys';
 import type { AwsAdminAuditLogStore } from './admin-audit-store';
 import { awsAdminAuditLogStoreEnv } from './admin-audit-store';
 import {
-  createAwsAdminSettingsSaveGuard,
+  createAwsAdminSignInGuards,
   moveAwsSignInSettingsFence,
 } from './admin-settings-save-guard';
 import { createAwsAdminSettingsStore } from './admin-settings-store';
@@ -706,10 +707,10 @@ export function createAwsFreshAdminEnv(input: CreateAwsFreshAdminEnvInput): Env 
       databases: input.databases,
       dataPorts,
       // The tenant runtime of the environment (its origins, and account provisioning where the
-      // profile writes users) is what a settings save is judged against; none without `oidc`.
+      // profile writes users) is what a settings save or a change is judged against; none without `oidc`.
       ...(verifiedIssuerOrigin && verifiedLoginOrigin
         ? {
-            settingsSaveGuard: createAwsAdminSettingsSaveGuard({
+            signInGuards: createAwsAdminSignInGuards({
               admin: input.databases.admin,
               core: input.databases.core,
               dataPorts,

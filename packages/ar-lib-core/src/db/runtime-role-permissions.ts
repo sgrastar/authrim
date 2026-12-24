@@ -933,11 +933,12 @@ export const ADMIN_RUNTIME_PERMISSION_MANIFEST = {
     },
   ],
   // The Admin side of the tenant and client writes (ar-management's `m3_directory` routes). Their
-  // audit intents, outcomes and reconciliation records use `settings`' audit grants. Only the
-  // client update's identity-mapping change history needs more: prepareIdentityMappingLevelHistory
+  // audit intents, outcomes and reconciliation records use `settings`' audit grants. Two
+  // things need more. The client update's identity-mapping change history:
+  // prepareIdentityMappingLevelHistory
   // (INSERT), commitIdentityMappingLevelHistory (status, source_version, updated_at, committed_at),
   // abortIdentityMappingLevelHistory (status, updated_at) and the receipt acknowledgement
-  // (receipt_acknowledged_at). No DELETE.
+  // (receipt_acknowledged_at). And the fence below. No DELETE.
   directoryWriteExceptions: [
     {
       table: 'admin_config_history',
@@ -949,6 +950,14 @@ export const ADMIN_RUNTIME_PERMISSION_MANIFEST = {
         'committed_at',
         'receipt_acknowledged_at',
       ],
+    },
+    // The fence of the writes a sign-in is judged by (settings-write-fence.ts), settings saves
+    // included: its row is made the first time, and a flow, screen or client write moves it,
+    // naming its audit intent.
+    {
+      table: 'admin_coordination_state',
+      tablePrivileges: ['INSERT'],
+      updatableColumns: ['epoch_or_version', 'value_json'],
     },
   ],
   // The Admin side of creating and deleting a user (ar-management's user create and delete

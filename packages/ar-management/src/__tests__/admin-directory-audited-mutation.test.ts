@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { DatabaseAdapter, PreparedStatement } from '@authrim/ar-lib-core';
 import {
   ADMIN_DIRECTORY_CO_COMMIT_INVALID,
+  ADMIN_DIRECTORY_INTENT_SETTLE_AFTER_MS,
   ADMIN_DIRECTORY_MARKER_INVALID,
   ADMIN_DIRECTORY_MARKER_METHOD,
   adminDirectoryAuditCoCommitEnabled,
@@ -12,6 +13,7 @@ import {
   adminDirectoryMarkerId,
   adminDirectoryOutcomeRecordId,
   runAdminDirectoryAuditedWrite,
+  adminDirectoryWriteDecided,
   settleAdminDirectoryIntent,
 } from '../admin-directory-audited-mutation';
 
@@ -119,6 +121,41 @@ async function sha256(text: string): Promise<string> {
   const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
   return Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, '0')).join('');
 }
+
+describe('a write a fence names', () => {
+  const NOW = 1_800_000_000_000;
+  const named = (requestedAt: number) => ({
+    intentId: adminDirectoryIntentRecordId('flow_publish', UUID),
+    tenantId: 'default',
+    requestedAt,
+  });
+
+  it('is open while it is recent, and is ruled out once its request must have ended', async () => {
+    const { rows, adapter } = markerTable();
+    const ask = (age: number) => adminDirectoryWriteDecided(named(NOW - age), adapter, NOW);
+    expect(await ask(0)).toBe(false);
+    expect(await ask(ADMIN_DIRECTORY_INTENT_SETTLE_AFTER_MS - 1)).toBe(false);
+    expect(rows.size).toBe(0);
+    expect(await ask(ADMIN_DIRECTORY_INTENT_SETTLE_AFTER_MS)).toBe(true);
+    // Its own marker can no longer be written under that ID.
+    expect(rows.get(adminDirectoryMarkerId(UUID))?.status).toBe('rejected');
+  });
+
+  it('is decided as soon as its marker or its rejection is there', async () => {
+    for (const status of ['completed', 'rejected']) {
+      const { rows, adapter } = markerTable();
+      rows.set(adminDirectoryMarkerId(UUID), { status });
+      expect(await adminDirectoryWriteDecided(named(NOW), adapter, NOW), status).toBe(true);
+    }
+  });
+
+  it('is never taken for decided when it cannot be recognised', async () => {
+    const { adapter } = markerTable();
+    await expect(
+      adminDirectoryWriteDecided({ ...named(NOW), intentId: 'another-record' }, adapter, NOW)
+    ).rejects.toThrow('admin_directory_marker_invalid');
+  });
+});
 
 describe('settling an intent from the Core marker', () => {
   it('fences an intent whose change never committed, and answers not applied every time', async () => {

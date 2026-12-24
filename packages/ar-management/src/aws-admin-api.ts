@@ -402,7 +402,10 @@ const CONSENT_STATEMENTS_STATIC = ['usage', 'reference-audit'] as const;
  *   publish, protect) and a client's own service flow (read, save). Each write changes the Core
  *   database and is then recorded in the admin audit log.
  * - Screens: list, create, read, update and delete. The list, and the read of a built-in screen
- *   still in its older form, also create or bring up to date the tenant's built-in screens.
+ *   still in its older form, also create or bring up to date the tenant's built-in screens, as one
+ *   recorded write (left to the next read while another write is in its way).
+ *   A write of these, or of an app, after which the tenant could no longer sign in answers 400
+ *   `aws_admin_change_would_stop_sign_in` with its `reason` (aws-admin-settings-save-guard.ts).
  * - A screen's response records, read from the tenant's PII stores as the runtime's account
  *   directory lists them.
  * - What those two pages choose from, read only: consent statements (with their usage, versions
@@ -415,8 +418,8 @@ const CONSENT_STATEMENTS_STATIC = ['usage', 'reference-audit'] as const;
  *   which this runtime does not have. A save that would leave a tenant with settings the sign-in
  *   runtime cannot serve answers 400 `aws_admin_settings_would_stop_sign_in` with its `reason`
  *   (aws-admin-settings-save-guard.ts): the tenant's own save, or a platform save for any tenant.
- *   Such a save commits only if, since it was judged, no other judged save has and no tenant's
- *   creation moved on to be judged too; else it answers 409.
+ *   Such a save commits only if, since it was judged, no other judged save or write has and no
+ *   tenant's creation moved on to be judged too; else it answers 409.
  * - Authentication method and session profiles: a tenant's own (create, read, update, delete), its
  *   copies of the platform's, and its Default. Each change of a named profile or a copy commits
  *   with its audit record; so does a change of a Default, whose settings documents (two, for the
