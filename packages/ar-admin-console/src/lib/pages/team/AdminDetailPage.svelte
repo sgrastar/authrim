@@ -4,6 +4,7 @@
 	import type { AdminDetail, AdminTeamClient } from '#lib/api/admin-team.js';
 	import { ApiError } from '#lib/api/api-error.js';
 	import { t, type MessageKey } from '#lib/i18n/i18n.svelte.js';
+	import Callout from '#lib/ui/patterns/Callout.svelte';
 	import Card from '#lib/ui/patterns/Card.svelte';
 	import ConfirmDialog from '#lib/ui/patterns/ConfirmDialog.svelte';
 	import DangerZone from '#lib/ui/patterns/DangerZone.svelte';
@@ -44,9 +45,21 @@
 		ondeleted: () => void;
 		/** Override the zone role ends are typed in (tests; normally the admin's choice). */
 		zone?: TimeZoneMode;
+		/** Platform → Administrators: roles are given for every tenant only. */
+		platform?: boolean;
 	}
 
-	let { client, adminId, access, tenantId, listHref, groupHref, ondeleted, zone }: Props = $props();
+	let {
+		client,
+		adminId,
+		access,
+		tenantId,
+		listHref,
+		groupHref,
+		ondeleted,
+		zone,
+		platform = false
+	}: Props = $props();
 
 	type Change = 'suspend' | 'activate' | 'unlock';
 
@@ -193,7 +206,7 @@
 					<Button icon="checkCircle" disabled={busy} onclick={() => (pending = 'activate')}>
 						{t('tm.action.activate')}
 					</Button>
-				{:else}
+				{:else if !admin.last_platform_admin}
 					<Button icon="close" disabled={busy} onclick={() => (pending = 'suspend')}>
 						{t('tm.action.suspend')}
 					</Button>
@@ -215,6 +228,9 @@
 			{/snippet}
 		</EmptyState>
 	{:else}
+		{#if admin.last_platform_admin}
+			<Callout>{t('pa.last')}</Callout>
+		{/if}
 		<Card title={t('tm.d.profile')}>
 			{#snippet actions()}
 				{#if access.edit}
@@ -245,6 +261,7 @@
 			{globalHere}
 			{groupHref}
 			{zone}
+			{platform}
 			onchanged={() => load(true)}
 		/>
 
@@ -293,7 +310,7 @@
 			{/if}
 		</Card>
 
-		{#if access.delete}
+		{#if access.delete && !admin.last_platform_admin}
 			<DangerZone
 				title={t('tm.d.delete.title')}
 				description={t('tm.d.delete.desc')}

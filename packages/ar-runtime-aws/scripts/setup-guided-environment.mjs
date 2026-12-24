@@ -220,7 +220,7 @@ export function normalizeGuidedAnswers(answers, saved) {
     fail('answers_invalid');
   const issuerOrigin = answers.issuerOrigin ?? answers.consoleOrigin;
   const loginUiOrigin = answers.loginUiOrigin ?? issuerOrigin;
-  // https origins without a port, in an accepted layout (hosts_ui_without_issuer otherwise).
+  // https origins without a port.
   const layout = guidedHostLayout({
     consoleOrigin: answers.consoleOrigin,
     issuerOrigin,

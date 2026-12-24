@@ -13,6 +13,7 @@ import type {
 	AdminListPage,
 	AdminListQuery,
 	AdminTeamClient,
+	CrossTenantAdmin,
 	GroupChoice,
 	HeldRole,
 	InvitationCreated,
@@ -40,7 +41,8 @@ export type FakeTeamCall =
 	| 'revokeInvitation'
 	| 'listRoles'
 	| 'listGroups'
-	| 'defaultTenantId';
+	| 'defaultTenantId'
+	| 'crossTenantAdmins';
 
 export interface FakeAdminTeamOptions {
 	admins?: TeamAdmin[];
@@ -57,6 +59,8 @@ export interface FakeAdminTeamOptions {
 	cancelStepUp?: boolean;
 	/** The deployment's default tenant (null: cannot be read). */
 	defaultTenant?: string | null;
+	/** Platform administrators who belong to another tenant than the default one. */
+	elsewhere?: CrossTenantAdmin[];
 	/** The roles, groups and passkeys of each admin; defaults to `sampleHoldings()`. */
 	holdings?: Record<string, Holdings>;
 	/** The signed-in admin (cannot delete themself). */
@@ -619,6 +623,11 @@ export function fakeAdminTeam(options: FakeAdminTeamOptions = {}): AdminTeamClie
 		defaultTenantId: () =>
 			call('defaultTenantId', () =>
 				options.defaultTenant === undefined ? 'acme' : options.defaultTenant
-			)
+			),
+		crossTenantAdmins: () =>
+			call('crossTenantAdmins', () => ({
+				defaultTenantId: options.defaultTenant ?? 'acme',
+				elsewhere: structuredClone(options.elsewhere ?? [])
+			}))
 	};
 }

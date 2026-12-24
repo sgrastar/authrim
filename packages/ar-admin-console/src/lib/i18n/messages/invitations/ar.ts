@@ -1,0 +1,40 @@
+import type { jaInvitations } from './ja';
+
+export const arInvitations: Record<keyof typeof jaInvitations, string> = {
+	'inv.create': 'إنشاء دعوة',
+	'inv.desc': 'روابط للتسجيل في هذا المستأجر بصفة مستخدم نهائي. لا تشمل دعوات المسؤولين.',
+	'inv.cut': 'تُعرض أحدث 100 دعوة فقط.',
+	'inv.noMatch': 'لا توجد دعوات بهذه الحالة',
+	'inv.filter.all': 'الكل',
+	'inv.cancel.body':
+		'سيتوقف رابط الدعوة عن العمل وستختفي الدعوة من القائمة. لا يمكن التراجع عن ذلك.',
+	'inv.new.title': 'إنشاء دعوة تسجيل',
+	'inv.new.submit': 'إنشاء',
+	'inv.new.email': 'عنوان البريد الإلكتروني (اختياري)',
+	'inv.new.emailHint':
+		'تُرسل دعوة إلى هذا العنوان. إذا تُرك فارغًا، يمكن لأي شخص لديه الرابط استخدامه.',
+	'inv.new.emailOff': 'البريد المُرسل من المسؤولين معطّل في هذه البيئة، لذا يُنشأ رابط فقط.',
+	'inv.new.emailInvalid': 'تحقق من صيغة عنوان البريد الإلكتروني.',
+	'inv.new.role': 'الدور (اختياري)',
+	'inv.new.noRole': 'بدون',
+	'inv.new.roleHint': 'يُمنح للحساب الذي يسجّل.',
+	'inv.new.group': 'المجموعة (اختيارية)',
+	'inv.new.expires': 'مدة الصلاحية',
+	'inv.new.days': 'عدد الأيام: {days}',
+	'inv.new.unlimited': 'بلا حد لمرات الاستخدام',
+	'inv.new.unlimitedBody': 'يعمل أي عدد من المرات حتى انتهاء صلاحيته.',
+	'inv.new.uses': 'عدد مرات الاستخدام',
+	'inv.new.usesInvalid': 'أدخل عددًا صحيحًا من 1 إلى 1000.',
+	'inv.done.title': 'أُنشئت الدعوة',
+	'inv.done.once': 'يظهر هذا الرابط الآن فقط. انسخه قبل الإغلاق.',
+	'inv.done.copy': 'رابط الدعوة',
+	'inv.done.mailed': 'تُرسل الدعوة إلى {email}.',
+	'inv.done.notMailed': 'تعذّر إرسال الدعوة إلى {email}. سلّم الرابط بنفسك.',
+	'inv.error.cancelled': 'لم يُنشأ شيء: أُلغي التحقق من الهوية.',
+	'inv.error.mailOff': 'البريد المُرسل من المسؤولين معطّل. اترك العنوان فارغًا.',
+	'inv.error.role': 'لا يمكن منح هذا الدور بدعوة. اختر دورًا آخر.',
+	'inv.error.group': 'هذه المجموعة غير نشطة. اختر مجموعة أخرى.',
+	'inv.error.forbidden': 'لا يُسمح لك بمنح هذا الدور أو هذه المجموعة.',
+	'inv.error.invalid': 'تحقق مما أدخلته.',
+	'inv.error.generic': 'تعذّر إنشاء الدعوة. راجع القائمة ثم حاول مرة أخرى.'
+};

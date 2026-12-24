@@ -42,6 +42,9 @@ describe('the Admin directory grant profile', () => {
     expect(directory.slice(administration.length)).toEqual([
       `GRANT INSERT ON TABLE "admin_config_history" TO "${ROLE}"`,
       `GRANT UPDATE ("status", "source_version", "updated_at", "committed_at", "receipt_acknowledged_at") ON TABLE "admin_config_history" TO "${ROLE}"`,
+      // The fence a flow, screen or client write moves with its audit intent.
+      `GRANT INSERT ON TABLE "admin_coordination_state" TO "${ROLE}"`,
+      `GRANT UPDATE ("epoch_or_version", "value_json") ON TABLE "admin_coordination_state" TO "${ROLE}"`,
     ]);
   });
 

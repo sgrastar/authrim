@@ -27,7 +27,8 @@ const SQLITE_DB_NOW = "(CAST(strftime('%s','now') AS INTEGER)*1000)";
 /**
  * `type`: what the adapter reports; the AWS data ports accept only PostgreSQL connections. Since a
  * `postgres` adapter gets the log store's PostgreSQL clock expression, that one expression is
- * rewritten to SQLite's; nothing else is translated.
+ * rewritten to SQLite's, and the row lock of a batch's first SELECT is left out (SQLite's one
+ * writer holds the whole database); nothing else is translated.
  */
 export function sqliteAdapter(
   db: SQLiteDatabase,
@@ -37,7 +38,10 @@ export function sqliteAdapter(
   const sqlite = db;
   db = {
     exec: (sql: string) => sqlite.exec(sql),
-    prepare: (sql: string) => sqlite.prepare(sql.replaceAll(POSTGRES_DB_NOW, SQLITE_DB_NOW)),
+    prepare: (sql: string) =>
+      sqlite.prepare(
+        sql.replaceAll(POSTGRES_DB_NOW, SQLITE_DB_NOW).replace(/^(SELECT .*) FOR UPDATE$/u, '$1')
+      ),
   };
   const adapter = {
     async query(sql: string, params?: unknown[]) {

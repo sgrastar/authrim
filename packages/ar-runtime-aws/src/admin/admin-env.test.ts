@@ -106,6 +106,7 @@ describe('createAwsAdminEnv', () => {
           'ADMIN_DIRECTORY_AUDIT_CO_COMMIT',
           'ADMIN_HUMAN_VERIFICATION_SETTINGS_RESTRICTIONS',
           'ADMIN_SETTINGS_SAVE_GUARD',
+          'ADMIN_SIGN_IN_CHANGE_GUARD',
           'LOOKUP_ALIAS_DIRECTORY',
           'CLIENT_OWNED_CONFIGURATION',
         ].includes(key)
@@ -146,12 +147,14 @@ describe('createAwsAdminEnv', () => {
     );
   });
 
-  it('never carries a settings save guard into a composition that saves nothing', () => {
+  it('never carries a sign-in guard into a composition that saves nothing', () => {
     const carried = Object.freeze({
       ...tenantEnv(),
       ADMIN_SETTINGS_SAVE_GUARD: async () => null,
+      ADMIN_SIGN_IN_CHANGE_GUARD: async () => null,
     }) as unknown as Env;
     expect(derive({ tenantEnv: carried })).not.toHaveProperty('ADMIN_SETTINGS_SAVE_GUARD');
+    expect(derive({ tenantEnv: carried })).not.toHaveProperty('ADMIN_SIGN_IN_CHANGE_GUARD');
   });
 
   it('sets the admin bindings from the configuration', async () => {

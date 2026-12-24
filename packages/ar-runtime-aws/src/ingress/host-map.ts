@@ -2,10 +2,10 @@
  * The public hosts of an AWS environment and what each one answers.
  *
  * An environment has three public origins: the issuer, the login UI and the admin console. Any of
- * them may share a host, except that the login UI and the console may not share a host the
- * issuer is not on (the login UI calls the API through its own host, and a console-only host
- * forwards no tenant path). Hosts are looked up by their exact lower-case `host` (with the port,
- * if the origin has one); there is no suffix or wildcard match.
+ * them may share a host. A host the login UI and the console share without the issuer answers
+ * what each of them answers on a host of its own, and none of the issuer's own paths. Hosts are
+ * looked up by their exact lower-case `host` (with the port, if the origin has one); there is no
+ * suffix or wildcard match.
  */
 import type { AwsRuntimeStage } from '../stage';
 import { isAdminPath, isLoginUiPath, isServedApiPath, servedApiEntry } from './route-inventory';
@@ -43,9 +43,6 @@ export function buildAwsHostMap(layout: AwsHostLayout): ReadonlyMap<string, AwsP
   const issuer = canonicalOrigin(layout.issuerOrigin);
   const login = canonicalOrigin(layout.loginUiOrigin);
   const admin = canonicalOrigin(layout.adminUiOrigin);
-  if (login.host === admin.host && login.host !== issuer.host) {
-    throw new Error('aws_setup_guided_hosts_ui_without_issuer');
-  }
   const roles = new Map<string, { origin: string; roles: Set<AwsHostRole> }>();
   for (const [url, role] of [
     [issuer, 'issuer'],
@@ -78,7 +75,7 @@ export function lookupAwsPublicHost(
  * - admin paths go to the admin side, and only on a host with the admin role;
  * - login UI paths are never answered by the API;
  * - readiness goes to the tenant side on a host with the issuer role, and to the admin side on a
- *   console-only host (where it is the console's own readiness, as before);
+ *   console host without it (where it is the console's own readiness, as before);
  * - other tenant paths go to the tenant side when the stage serves them, on the issuer host, or
  *   on a login host for the API paths the login host forwards;
  * - anything else is not found.

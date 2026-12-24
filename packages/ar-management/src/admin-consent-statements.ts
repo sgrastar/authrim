@@ -6,7 +6,12 @@
  */
 
 import { Context } from 'hono';
-import type { DatabaseAdapter, Env, StatementConsentStores } from '@authrim/ar-lib-core';
+import type {
+  DatabaseAdapter,
+  Env,
+  PreparedStatement,
+  StatementConsentStores,
+} from '@authrim/ar-lib-core';
 import {
   createAuthContextFromHono,
   getTenantIdFromContext,
@@ -21,8 +26,9 @@ import {
 } from '@authrim/ar-lib-core';
 
 import { adminAccountCoreAdapter } from './admin-account-storage';
+import { runAuditedCoreBatch } from './admin-audited-core-batch';
 import { getAdminAuth } from './admin-tenant-access';
-import { tenantRBACStores } from './rbac-account-stores';
+import { tenantAccountCoreStores, tenantRBACStores } from './rbac-account-stores';
 
 type PublicLinkUrlValidation =
   | { valid: true; value: string | null }
@@ -77,6 +83,66 @@ function immutableLocalizationResponse(c: Context): Response {
   );
 }
 
+function statementNotFoundResponse(c: Context): Response {
+  return c.json({ error: 'not_found', error_description: 'Statement not found' }, 404);
+}
+
+/** Whether the tenant has the statement now: what a write that applied to no row found. */
+async function statementExists(
+  adapter: DatabaseAdapter,
+  tenantId: string,
+  statementId: string
+): Promise<boolean> {
+  const rows = await adapter.query(
+    `SELECT id FROM consent_statements WHERE id = ? AND tenant_id = ?`,
+    [statementId, tenantId]
+  );
+  return rows.length > 0;
+}
+
+/**
+ * The answer to a write of a draft version that applied to no row, from the version as it is now.
+ *
+ * Without the marker of the intent and outcome protocol (runAuditedCoreBatch), "applied to no row"
+ * can also be this very write: D1 runs a batch again when its answer was lost, and the second run
+ * finds the row already deleted, retired or published. The change is then answered as not applied
+ * and has no audit record. The same can happen to the screen and service flow writes that go
+ * through that helper.
+ */
+async function draftVersionNotWrittenResponse(
+  c: Context,
+  adapter: DatabaseAdapter,
+  tenantId: string,
+  versionId: string,
+  notDraft: string
+): Promise<Response> {
+  const rows = await adapter.query<{ status: string }>(
+    `SELECT status FROM consent_statement_versions WHERE id = ? AND tenant_id = ?`,
+    [versionId, tenantId]
+  );
+  if (rows.length === 0) {
+    return c.json({ error: 'not_found', error_description: 'Version not found' }, 404);
+  }
+  if (rows[0].status === 'draft') throw new Error('statement_consent_version_result_unknown');
+  return c.json({ error: 'invalid_request', error_description: notDraft }, 400);
+}
+
+/**
+ * Every account database of the tenant that may refer to a statement: from the runtime's account
+ * store port where it sets one, else from the registry. An empty or unreadable list throws, so a
+ * statement is never deleted on it.
+ */
+async function statementReferenceStores(
+  c: Context<{ Bindings: Env }>,
+  tenantId: string
+): Promise<DatabaseAdapter[]> {
+  const accounts = c.env.ACCOUNT_STORES
+    ? (await tenantAccountCoreStores(c.env, tenantId)).map((store) => store.adapter)
+    : (await tenantRBACStores(c, tenantId)).accounts;
+  if (!accounts.length) throw new Error('statement_consent_account_stores_unavailable');
+  return accounts;
+}
+
 interface DraftVersionLocalizationSnapshot {
   id: string;
   status: string;
@@ -93,6 +159,8 @@ async function mutateDraftVersionLocalizations(params: {
   apply: (
     current: ReturnType<typeof parseConsentVersionLocalizationsMap>
   ) => ReturnType<typeof parseConsentVersionLocalizationsMap>;
+  /** Commits one attempt with its audit record; answers whether it applied. */
+  commit: (statements: PreparedStatement[]) => Promise<boolean>;
 }): Promise<
   | { outcome: 'not_found' }
   | { outcome: 'immutable' }
@@ -115,7 +183,7 @@ async function mutateDraftVersionLocalizations(params: {
     const nextMap = params.apply({ ...currentMap });
     const expectedUpdatedAt = Number(rows[0].updated_at);
     const nextUpdatedAt = Math.max(params.now, expectedUpdatedAt + 1);
-    const results = await params.adapter.batch([
+    const applied = await params.commit([
       {
         sql: `UPDATE consent_statement_versions
                  SET localizations_json = ?,
@@ -133,14 +201,10 @@ async function mutateDraftVersionLocalizations(params: {
           params.tenantId,
           expectedUpdatedAt,
         ],
+        expectedRowsAffected: 1,
       },
     ]);
-    if (results.length !== 1 || !results[0].success) {
-      throw new Error('statement_consent_localization_result_unknown');
-    }
-    if (results[0].rowsAffected === 1) {
-      return { outcome: 'updated', localizations: nextMap };
-    }
+    if (applied) return { outcome: 'updated', localizations: nextMap };
   }
 
   const latest = await params.adapter.query<{ status: string }>(
@@ -295,30 +359,39 @@ export async function adminConsentStatementCreateHandler(c: Context<{ Bindings: 
       );
     }
 
-    await authCtx.coreAdapter.execute(
-      `INSERT INTO consent_statements
+    // An insert either adds its row or fails: there is no "not applied" to answer.
+    await runAuditedCoreBatch(c, {
+      action: 'consent_statement.created',
+      resourceId: id,
+      core: authCtx.coreAdapter,
+      statements: [
+        {
+          sql: `INSERT INTO consent_statements
        (id, tenant_id, slug, category, legal_basis, processing_purpose, display_order, is_active,
         record_retention_days, withdrawal_allowed, withdrawal_impact,
         reconsent_interval_days, created_at, updated_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)`,
-      [
-        id,
-        tenantId,
-        body.slug,
-        body.category ?? 'custom',
-        body.legal_basis ?? 'consent',
-        body.processing_purpose ?? null,
-        body.display_order ?? 0,
-        recordRetentionDays ?? null,
-        body.withdrawal_allowed === false ? 0 : 1,
-        typeof body.withdrawal_impact === 'string' && body.withdrawal_impact.trim()
-          ? body.withdrawal_impact.trim()
-          : null,
-        reconsentIntervalDays ?? null,
-        now,
-        now,
-      ]
-    );
+          params: [
+            id,
+            tenantId,
+            body.slug,
+            body.category ?? 'custom',
+            body.legal_basis ?? 'consent',
+            body.processing_purpose ?? null,
+            body.display_order ?? 0,
+            recordRetentionDays ?? null,
+            body.withdrawal_allowed === false ? 0 : 1,
+            typeof body.withdrawal_impact === 'string' && body.withdrawal_impact.trim()
+              ? body.withdrawal_impact.trim()
+              : null,
+            reconsentIntervalDays ?? null,
+            now,
+            now,
+          ],
+        },
+      ],
+      metadata: { slug: body.slug },
+    });
 
     const created = await authCtx.coreAdapter.query(
       `SELECT * FROM consent_statements WHERE id = ?`,
@@ -457,20 +530,28 @@ export async function adminConsentStatementUpdateHandler(c: Context<{ Bindings: 
       return c.json({ error: 'invalid_request', error_description: 'No fields to update' }, 400);
     }
 
+    const fields = sets.map((set) => set.slice(0, set.indexOf(' ')));
     sets.push('definition_generation = definition_generation + 1');
     if (body.is_active === false) sets.push('closed_generation = closed_generation + 1');
     sets.push('updated_at = ?');
     const now = Date.now();
     params.push(now, id, tenantId);
-    const result = await authCtx.coreAdapter.batch([
-      {
-        sql: `UPDATE consent_statements SET ${sets.join(', ')} WHERE id = ? AND tenant_id = ?`,
-        params,
-      },
-      enqueueStatementConsentProjection(tenantId, id, now),
-    ]);
-    if (result.length !== 2 || result.some((entry) => !entry.success))
-      throw new Error('statement_consent_definition_result_unknown');
+    const { applied } = await runAuditedCoreBatch(c, {
+      action: 'consent_statement.updated',
+      resourceId: id,
+      core: authCtx.coreAdapter,
+      statements: [
+        {
+          sql: `UPDATE consent_statements SET ${sets.join(', ')} WHERE id = ? AND tenant_id = ?`,
+          params,
+          expectedRowsAffected: 1,
+        },
+        enqueueStatementConsentProjection(tenantId, id, now),
+      ],
+      metadata: { fields },
+    });
+    // The update names nothing but the row: it was deleted since it was read.
+    if (!applied) return statementNotFoundResponse(c);
 
     const updated = await authCtx.coreAdapter.query(
       `SELECT * FROM consent_statements WHERE id = ?`,
@@ -493,8 +574,8 @@ export async function adminConsentStatementDeleteHandler(c: Context<{ Bindings: 
     const authCtx = createAuthContextFromHono(c, tenantId);
     const id = c.req.param('id')!;
 
-    const existing = await authCtx.coreAdapter.query(
-      `SELECT id FROM consent_statements WHERE id = ? AND tenant_id = ?`,
+    const existing = await authCtx.coreAdapter.query<{ slug: string }>(
+      `SELECT slug FROM consent_statements WHERE id = ? AND tenant_id = ?`,
       [id, tenantId]
     );
     if (existing.length === 0) {
@@ -511,12 +592,11 @@ export async function adminConsentStatementDeleteHandler(c: Context<{ Bindings: 
       [tenantId, id]
     );
     if (draft.length) {
-      const stores = await tenantRBACStores(c, tenantId);
-      if (!stores.accounts.length) throw new Error('statement_consent_account_stores_unavailable');
+      const accounts = await statementReferenceStores(c, tenantId);
       let referenced = false;
       // The registry bounds the store count. Each query counts at most one record/history row;
       // a routing/read failure aborts deletion, and legacy metadata evidence is checked as well.
-      for (const account of new Set([authCtx.coreAdapter, ...stores.accounts])) {
+      for (const account of new Set([authCtx.coreAdapter, ...accounts])) {
         const rows = await account.query<{ cnt: number | string }>(
           `SELECT COUNT(*) AS cnt FROM (
              SELECT id FROM user_consent_records WHERE tenant_id = ? AND statement_id = ? LIMIT 1
@@ -536,42 +616,60 @@ export async function adminConsentStatementDeleteHandler(c: Context<{ Bindings: 
           AND d.is_active = 0 AND d.definition_generation = 0 AND d.retired_at IS NULL
           AND NOT EXISTS (SELECT 1 FROM consent_statement_versions v WHERE v.tenant_id = d.tenant_id
             AND v.statement_id = d.id AND (v.status <> 'draft' OR v.content_hash IS NOT NULL)))`;
-        const result = await authCtx.coreAdapter.batch([
-          // Serialize with activation's parent-generation update before touching child bodies.
-          // PostgreSQL may abort a conflicting parent/version lock order; batch rollback keeps
-          // every body intact. Outer predicates are rechecked after a lock wait (EPQ).
-          {
-            sql: `UPDATE consent_statements SET updated_at=updated_at WHERE tenant_id = ? AND id = ?
+        const { applied } = await runAuditedCoreBatch(c, {
+          action: 'consent_statement.deleted',
+          resourceId: id,
+          core: authCtx.coreAdapter,
+          statements: [
+            // Serialize with activation's parent-generation update before touching child bodies.
+            // PostgreSQL may abort a conflicting parent/version lock order; batch rollback keeps
+            // every body intact. Outer predicates are rechecked after a lock wait (EPQ).
+            {
+              sql: `UPDATE consent_statements SET updated_at=updated_at WHERE tenant_id = ? AND id = ?
             AND is_active = 0 AND definition_generation = 0 AND retired_at IS NULL AND ${proof}`,
-            params: [tenantId, id, tenantId, id],
-          },
-          {
-            sql: `DELETE FROM consent_statement_versions WHERE tenant_id = ? AND statement_id = ? AND ${proof}`,
-            params: [tenantId, id, tenantId, id],
-          },
-          {
-            sql: `DELETE FROM consent_statements WHERE tenant_id = ? AND id = ? AND ${proof}`,
-            params: [tenantId, id, tenantId, id],
-          },
-        ]);
-        if (result.length !== 3 || result.some((entry) => !entry.success))
-          throw new Error('statement_consent_deletion_result_unknown');
-        if (result[2].rowsAffected === 1) return c.json({ success: true, disposition: 'deleted' });
+              params: [tenantId, id, tenantId, id],
+              expectedRowsAffected: 1,
+            },
+            {
+              sql: `DELETE FROM consent_statement_versions WHERE tenant_id = ? AND statement_id = ? AND ${proof}`,
+              params: [tenantId, id, tenantId, id],
+            },
+            {
+              sql: `DELETE FROM consent_statements WHERE tenant_id = ? AND id = ? AND ${proof}`,
+              params: [tenantId, id, tenantId, id],
+              expectedRowsAffected: 1,
+            },
+          ],
+          metadata: { slug: existing[0].slug },
+        });
+        if (applied) return c.json({ success: true, disposition: 'deleted' });
+        // No longer an untouched draft: it is retired below, its evidence kept.
       }
     }
 
     const now = Date.now();
-    const result = await authCtx.coreAdapter.batch([
-      {
-        sql: `UPDATE consent_statements SET is_active = 0, retired_at = COALESCE(retired_at, ?),
+    const { applied } = await runAuditedCoreBatch(c, {
+      action: 'consent_statement.retired',
+      resourceId: id,
+      core: authCtx.coreAdapter,
+      statements: [
+        {
+          sql: `UPDATE consent_statements SET is_active = 0, retired_at = COALESCE(retired_at, ?),
           definition_generation = definition_generation + 1, closed_generation = closed_generation + 1, updated_at = ?
           WHERE tenant_id = ? AND id = ? AND retired_at IS NULL`,
-        params: [now, now, tenantId, id],
-      },
-      enqueueStatementConsentProjection(tenantId, id, now),
-    ]);
-    if (result.length !== 2 || result.some((entry) => !entry.success))
-      throw new Error('statement_consent_retirement_result_unknown');
+          params: [now, now, tenantId, id],
+          expectedRowsAffected: 1,
+        },
+        enqueueStatementConsentProjection(tenantId, id, now),
+      ],
+      metadata: { slug: existing[0].slug },
+    });
+    if (!applied) {
+      if (!(await statementExists(authCtx.coreAdapter, tenantId, id)))
+        return statementNotFoundResponse(c);
+      // It was retired before: the answer is the same, and nothing changed again.
+      return c.json({ success: true, disposition: 'retired' });
+    }
     log.info('Retired consent statement; evidence retained', { action: 'retire', statementId: id });
     return c.json({ success: true, disposition: 'retired' });
   } catch (error) {
@@ -648,6 +746,9 @@ export async function adminConsentVersionCreateHandler(c: Context<{ Bindings: En
       );
     }
 
+    if (!(await statementExists(authCtx.coreAdapter, tenantId, sid)))
+      return statementNotFoundResponse(c);
+
     // Check uniqueness
     const existing = await authCtx.coreAdapter.query(
       `SELECT id FROM consent_statement_versions WHERE statement_id = ? AND tenant_id = ? AND version = ?`,
@@ -663,22 +764,31 @@ export async function adminConsentVersionCreateHandler(c: Context<{ Bindings: En
     const id = crypto.randomUUID();
     const now = Date.now();
 
-    await authCtx.coreAdapter.execute(
-      `INSERT INTO consent_statement_versions
+    // An insert either adds its row or fails (its statement deleted meanwhile included).
+    await runAuditedCoreBatch(c, {
+      action: 'consent_statement_version.created',
+      resourceId: id,
+      core: authCtx.coreAdapter,
+      statements: [
+        {
+          sql: `INSERT INTO consent_statement_versions
        (id, tenant_id, statement_id, version, content_type, effective_at, effective_until, is_current, status, created_at, updated_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, 0, 'draft', ?, ?)`,
-      [
-        id,
-        tenantId,
-        sid,
-        body.version,
-        body.content_type ?? 'url',
-        body.effective_at,
-        body.effective_until ?? null,
-        now,
-        now,
-      ]
-    );
+          params: [
+            id,
+            tenantId,
+            sid,
+            body.version,
+            body.content_type ?? 'url',
+            body.effective_at,
+            body.effective_until ?? null,
+            now,
+            now,
+          ],
+        },
+      ],
+      metadata: { statement_id: sid, version: body.version },
+    });
 
     const created = await authCtx.coreAdapter.query(
       `SELECT * FROM consent_statement_versions WHERE id = ?`,
@@ -736,8 +846,12 @@ export async function adminConsentVersionUpdateHandler(c: Context<{ Bindings: En
     }>();
 
     // Only allow editing draft versions
-    const existing = await authCtx.coreAdapter.query<{ status: string; effective_at: number }>(
-      `SELECT status, effective_at FROM consent_statement_versions WHERE id = ? AND tenant_id = ?`,
+    const existing = await authCtx.coreAdapter.query<{
+      statement_id: string;
+      status: string;
+      effective_at: number;
+    }>(
+      `SELECT statement_id, status, effective_at FROM consent_statement_versions WHERE id = ? AND tenant_id = ?`,
       [vid, tenantId]
     );
     if (existing.length === 0) {
@@ -793,14 +907,32 @@ export async function adminConsentVersionUpdateHandler(c: Context<{ Bindings: En
       return c.json({ error: 'invalid_request', error_description: 'No fields to update' }, 400);
     }
 
+    const fields = sets.map((set) => set.slice(0, set.indexOf(' ')));
     sets.push('updated_at = CASE WHEN updated_at >= ? THEN updated_at + 1 ELSE ? END');
     const now = Date.now();
     params.push(now, now, vid, tenantId);
 
-    await authCtx.coreAdapter.execute(
-      `UPDATE consent_statement_versions SET ${sets.join(', ')} WHERE id = ? AND tenant_id = ? AND status = 'draft'`,
-      params
-    );
+    const { applied } = await runAuditedCoreBatch(c, {
+      action: 'consent_statement_version.updated',
+      resourceId: vid,
+      core: authCtx.coreAdapter,
+      statements: [
+        {
+          sql: `UPDATE consent_statement_versions SET ${sets.join(', ')} WHERE id = ? AND tenant_id = ? AND status = 'draft'`,
+          params,
+          expectedRowsAffected: 1,
+        },
+      ],
+      metadata: { statement_id: existing[0].statement_id, fields },
+    });
+    if (!applied)
+      return await draftVersionNotWrittenResponse(
+        c,
+        authCtx.coreAdapter,
+        tenantId,
+        vid,
+        'Only draft versions can be edited'
+      );
 
     const updated = await authCtx.coreAdapter.query(
       `SELECT * FROM consent_statement_versions WHERE id = ?`,
@@ -832,8 +964,19 @@ export async function adminConsentVersionActivateHandler(c: Context<{ Bindings: 
       );
     }
 
+    const reconsent = body.reconsent !== false;
     await activateVersion(authCtx.coreAdapter, tenantId, sid, vid, {
-      reconsent: body.reconsent !== false,
+      reconsent,
+      commit: async (statements) =>
+        (
+          await runAuditedCoreBatch(c, {
+            action: 'consent_statement_version.activated',
+            resourceId: vid,
+            core: authCtx.coreAdapter,
+            statements,
+            metadata: { statement_id: sid, reconsent },
+          })
+        ).applied,
     });
 
     const activated = await authCtx.coreAdapter.query(
@@ -883,8 +1026,8 @@ export async function adminConsentVersionDeleteHandler(c: Context<{ Bindings: En
     const authCtx = createAuthContextFromHono(c, tenantId);
     const vid = c.req.param('vid')!;
 
-    const existing = await authCtx.coreAdapter.query<{ status: string }>(
-      `SELECT status FROM consent_statement_versions WHERE id = ? AND tenant_id = ?`,
+    const existing = await authCtx.coreAdapter.query<{ statement_id: string; status: string }>(
+      `SELECT statement_id, status FROM consent_statement_versions WHERE id = ? AND tenant_id = ?`,
       [vid, tenantId]
     );
     if (existing.length === 0) {
@@ -897,10 +1040,27 @@ export async function adminConsentVersionDeleteHandler(c: Context<{ Bindings: En
       );
     }
 
-    await authCtx.coreAdapter.execute(
-      `DELETE FROM consent_statement_versions WHERE id = ? AND tenant_id = ? AND status = 'draft'`,
-      [vid, tenantId]
-    );
+    const { applied } = await runAuditedCoreBatch(c, {
+      action: 'consent_statement_version.deleted',
+      resourceId: vid,
+      core: authCtx.coreAdapter,
+      statements: [
+        {
+          sql: `DELETE FROM consent_statement_versions WHERE id = ? AND tenant_id = ? AND status = 'draft'`,
+          params: [vid, tenantId],
+          expectedRowsAffected: 1,
+        },
+      ],
+      metadata: { statement_id: existing[0].statement_id },
+    });
+    if (!applied)
+      return await draftVersionNotWrittenResponse(
+        c,
+        authCtx.coreAdapter,
+        tenantId,
+        vid,
+        'Only draft versions can be deleted'
+      );
 
     log.info('Deleted draft version', { action: 'delete_version', versionId: vid });
     return c.json({ success: true });
@@ -997,6 +1157,16 @@ export async function adminConsentLocalizationUpsertHandler(c: Context<{ Binding
         };
         return map;
       },
+      commit: async (statements) =>
+        (
+          await runAuditedCoreBatch(c, {
+            action: 'consent_statement_localization.saved',
+            resourceId: vid,
+            core: authCtx.coreAdapter,
+            statements,
+            metadata: { statement_id: sid, language: lang },
+          })
+        ).applied,
     });
 
     if (mutation.outcome === 'not_found') {
@@ -1045,6 +1215,16 @@ export async function adminConsentLocalizationDeleteHandler(c: Context<{ Binding
         delete map[lang];
         return map;
       },
+      commit: async (statements) =>
+        (
+          await runAuditedCoreBatch(c, {
+            action: 'consent_statement_localization.deleted',
+            resourceId: vid,
+            core: authCtx.coreAdapter,
+            statements,
+            metadata: { statement_id: sid, language: lang },
+          })
+        ).applied,
     });
 
     if (mutation.outcome === 'not_found') {

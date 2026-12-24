@@ -2354,8 +2354,22 @@ paths:
           $ref: '#/components/responses/AdminClient'
         '400':
           $ref: '#/components/responses/ClientConfigurationRequiredToEnable'
+          description: >-
+            The client lacks configuration it needs to be enabled, or the request is invalid. On AWS
+            a change after which the tenant could no longer sign in is refused before any write and
+            any step-up with `invalid_request` (`aws_admin_change_would_stop_sign_in`, with the
+            failing check's code as `reason`, such as
+            `aws_tenant_identity_mapping_dependency_unavailable`, or
+            `aws_admin_change_guard_unavailable` when that cannot be told); a tenant whose sign-in
+            already fails can still be changed.
         '404':
           $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+          description: >-
+            On AWS when another change or settings save that may affect a sign-in was made, or
+            is still being made, at the same moment: nothing was written, and the request can be
+            sent again.
         '503':
           $ref: '#/components/responses/Error'
       description: >-
@@ -2417,10 +2431,21 @@ paths:
           $ref: '#/components/responses/AdminClientMutation'
         '400':
           $ref: '#/components/responses/ClientConfigurationRequiredToEnable'
+          description: >-
+            The client lacks configuration it needs to be enabled, or the request is invalid. On AWS
+            a change after which the tenant could no longer sign in is refused before any write and
+            any step-up with `invalid_request` (`aws_admin_change_would_stop_sign_in`, with the
+            failing check's code as `reason`, such as `aws_login_origin_unavailable`, or
+            `aws_admin_change_guard_unavailable` when that cannot be told); a tenant whose sign-in
+            already fails can still be changed.
         '404':
           $ref: '#/components/responses/Error'
         '409':
-          description: The client changed since expected_updated_at was read, or a concurrent Mapping Set update prevented saving.
+          description: >-
+            The client changed since expected_updated_at was read, or a concurrent Mapping Set
+            update prevented saving. On AWS also when another change or settings save that may
+            affect a sign-in was made, or is still being made, at the same moment: nothing was
+            written, and the request can be sent again.
           content:
             application/json:
               schema:
@@ -2497,6 +2522,20 @@ paths:
           $ref: '#/components/responses/AdminStepUpRequired'
         '200':
           $ref: '#/components/responses/AdminDeleteResult'
+        '400':
+          $ref: '#/components/responses/Error'
+          description: >-
+            On AWS a change after which the tenant could no longer sign in is refused before any
+            write and any step-up with `invalid_request` (`aws_admin_change_would_stop_sign_in`,
+            with the failing check's code as `reason`, such as `aws_login_client_unavailable`, or
+            `aws_admin_change_guard_unavailable` when that cannot be told); a tenant whose sign-in
+            already fails can still be changed.
+        '409':
+          $ref: '#/components/responses/Error'
+          description: >-
+            On AWS when another change or settings save that may affect a sign-in was made, or
+            is still being made, at the same moment: nothing was written, and the request can be
+            sent again.
       description: >-
         Delete Client in the Clients area. The operation changes tenant state and should be
         protected by client.trust.disable (L1), including bulk deletion.
@@ -2544,8 +2583,18 @@ paths:
           $ref: '#/components/responses/AdminClientRegeneratedSecret'
         '400':
           $ref: '#/components/responses/ClientConfigurationRequiredToEnable'
+          description: >-
+            The client lacks configuration it needs to be enabled, or the request is invalid. On AWS
+            a change after which the tenant could no longer sign in is refused before any write and
+            any step-up with `invalid_request` (`aws_admin_change_would_stop_sign_in`, with the
+            failing check's code as `reason`, such as `aws_login_client_unavailable`, or
+            `aws_admin_change_guard_unavailable` when that cannot be told); a tenant whose sign-in
+            already fails can still be changed.
         '409':
-          description: The client changed after the secret rotation read its configuration.
+          description: >-
+            The client changed after the secret rotation read its configuration. On AWS also when
+            another change or settings save that may affect a sign-in was made, or is still being
+            made, at the same moment: nothing was written, and the request can be sent again.
           content:
             application/json:
               schema:
@@ -11239,6 +11288,8 @@ paths:
         projection. Records, history, versions and bodies are retained. Replaces the former evidence
         cascade deletion. Physical deletion is limited to provably never-active drafts with zero
         record/history references across every account shard; unreadable shards abort deletion.
+        On AWS (`m6_tenants`) the closed projection reaches the account store at the next run of the
+        scheduled task (every 15 minutes).
       responses:
         '200':
           description: Retirement or removal of an unreferenced never-active draft.
@@ -11308,7 +11359,10 @@ paths:
         - Consent
       operationId: putApiAdminConsentStatementsById
       summary: Update a consent statement.
-      description: Updates mutable consent statement metadata. At least one field must be supplied. Retired statements cannot be reactivated (409).
+      description: >-
+        Updates mutable consent statement metadata. At least one field must be supplied. Retired
+        statements cannot be reactivated (409). On AWS (`m6_tenants`) the change reaches the account
+        store at the next run of the scheduled task (every 15 minutes).
       responses:
         '200':
           $ref: '#/components/responses/ConsentStatement'
@@ -11384,6 +11438,12 @@ paths:
           $ref: '#/components/responses/Error'
         '403':
           $ref: '#/components/responses/Error'
+        '404':
+          description: The tenant has no such consent statement.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '500':
           $ref: '#/components/responses/Error'
       parameters:
@@ -11521,7 +11581,8 @@ paths:
         version on (`required_consent_version`). With `reconsent: false` (a change that does not
         alter what people agreed to) they are not; the first version activated always becomes
         where agreement starts. A version older than the one agreement is required from can be activated
-        only with `reconsent: true` (400 otherwise).
+        only with `reconsent: true` (400 otherwise). On AWS (`m6_tenants`) the change reaches the
+        account store at the next run of the scheduled task (every 15 minutes).
       requestBody:
         required: false
         content:
@@ -18167,6 +18228,12 @@ paths:
                     additionalProperties: true
         '400':
           $ref: '#/components/responses/Error'
+          description: >-
+            Invalid request. On AWS a change after which the tenant could no longer sign in is
+            refused before any write and any step-up with `invalid_request`
+            (`aws_admin_change_would_stop_sign_in`, with the failing check's code as `reason`, such
+            as `aws_login_flow_profile_unsupported`, or `aws_admin_change_guard_unavailable` when
+            that cannot be told); a tenant whose sign-in already fails can still be changed.
         '401':
           $ref: '#/components/responses/Error'
         '403':
@@ -18174,7 +18241,10 @@ paths:
         '404':
           $ref: '#/components/responses/Error'
         '409':
-          description: ADMIN_CONFLICT with current_version when the version is stale.
+          description: >-
+            ADMIN_CONFLICT with current_version when the version is stale. On AWS also when another
+            change or settings save that may affect a sign-in was made, or is still being made, at
+            the same moment: nothing was written, and the request can be sent again.
           content:
             application/json:
               schema:
@@ -18221,6 +18291,12 @@ paths:
                     type: boolean
         '400':
           $ref: '#/components/responses/Error'
+          description: >-
+            Invalid request. On AWS a change after which the tenant could no longer sign in is
+            refused before any write and any step-up with `invalid_request`
+            (`aws_admin_change_would_stop_sign_in`, with the failing check's code as `reason`, such
+            as `aws_login_flow_profile_unsupported`, or `aws_admin_change_guard_unavailable` when
+            that cannot be told); a tenant whose sign-in already fails can still be changed.
         '401':
           $ref: '#/components/responses/Error'
         '403':
@@ -18230,8 +18306,10 @@ paths:
         '409':
           description: >-
             screen_in_use (with the usages) while flows or account pages use the screen,
-            screen_usage_unknown when where it is used could not be read in full, or
-            ADMIN_CONFLICT with current_version when If-Match names a stale version.
+            screen_usage_unknown when where it is used could not be read in full, or ADMIN_CONFLICT
+            with current_version when If-Match names a stale version. On AWS also when another
+            change or settings save that may affect a sign-in was made, or is still being made, at
+            the same moment: nothing was written, and the request can be sent again.
           content:
             application/json:
               schema:
@@ -18451,6 +18529,12 @@ paths:
           $ref: '#/components/responses/AdminFlow'
         '400':
           $ref: '#/components/responses/Error'
+          description: >-
+            Invalid request. On AWS a change after which the tenant could no longer sign in is
+            refused before any write and any step-up with `invalid_request`
+            (`aws_admin_change_would_stop_sign_in`, with the failing check's code as `reason`, such
+            as `aws_login_flow_assignment_missing`, or `aws_admin_change_guard_unavailable` when
+            that cannot be told); a tenant whose sign-in already fails can still be changed.
         '401':
           $ref: '#/components/responses/Error'
         '403':
@@ -18459,6 +18543,10 @@ paths:
           $ref: '#/components/responses/Error'
         '409':
           $ref: '#/components/responses/Error'
+          description: >-
+            The slug is taken, or the flow was protected or changed. On AWS also when another change
+            or settings save that may affect a sign-in was made, or is still being made, at the same
+            moment: nothing was written, and the request can be sent again.
         '500':
           $ref: '#/components/responses/Error'
       parameters:
@@ -18668,12 +18756,24 @@ paths:
           $ref: '#/components/responses/AdminFlowPublish'
         '400':
           $ref: '#/components/responses/Error'
+          description: >-
+            The flow has errors that block publishing. On AWS a change after which the tenant could
+            no longer sign in is refused before any write and any step-up with `invalid_request`
+            (`aws_admin_change_would_stop_sign_in`, with the failing check's code as `reason`, such
+            as `aws_login_flow_profile_unsupported`, or `aws_admin_change_guard_unavailable` when
+            that cannot be told); a tenant whose sign-in already fails can still be changed.
         '401':
           $ref: '#/components/responses/Error'
         '403':
           $ref: '#/components/responses/Error'
         '404':
           $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+          description: >-
+            The flow was protected or changed. On AWS also when another change or settings save that
+            may affect a sign-in was made, or is still being made, at the same moment: nothing was
+            written, and the request can be sent again.
         '500':
           $ref: '#/components/responses/Error'
       parameters:
@@ -18848,6 +18948,12 @@ paths:
                         type: boolean
         '400':
           $ref: '#/components/responses/Error'
+          description: >-
+            Invalid request or service flow. On AWS a change after which the tenant could no longer
+            sign in is refused before any write and any step-up with `invalid_request`
+            (`aws_admin_change_would_stop_sign_in`, with the failing check's code as `reason`, such
+            as `aws_login_flow_profile_unsupported`, or `aws_admin_change_guard_unavailable` when
+            that cannot be told); a tenant whose sign-in already fails can still be changed.
         '401':
           $ref: '#/components/responses/Error'
         '403':
@@ -18856,6 +18962,10 @@ paths:
           $ref: '#/components/responses/Error'
         '409':
           $ref: '#/components/responses/Error'
+          description: >-
+            The service flow changed since expected_version_id. On AWS also when another change or
+            settings save that may affect a sign-in was made, or is still being made, at the same
+            moment: nothing was written, and the request can be sent again.
         '500':
           $ref: '#/components/responses/Error'
   /api/admin/flow-assignments:
@@ -18906,12 +19016,24 @@ paths:
           $ref: '#/components/responses/AdminFlowAssignmentMutation'
         '400':
           $ref: '#/components/responses/Error'
+          description: >-
+            Invalid request. On AWS a change after which the tenant could no longer sign in is
+            refused before any write and any step-up with `invalid_request`
+            (`aws_admin_change_would_stop_sign_in`, with the failing check's code as `reason`, such
+            as `aws_login_flow_profile_unsupported`, or `aws_admin_change_guard_unavailable` when
+            that cannot be told); a tenant whose sign-in already fails can still be changed.
         '401':
           $ref: '#/components/responses/Error'
         '403':
           $ref: '#/components/responses/Error'
         '404':
           $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+          description: >-
+            On AWS when another change or settings save that may affect a sign-in was made, or
+            is still being made, at the same moment: nothing was written, and the request can be
+            sent again.
         '500':
           $ref: '#/components/responses/Error'
       requestBody:

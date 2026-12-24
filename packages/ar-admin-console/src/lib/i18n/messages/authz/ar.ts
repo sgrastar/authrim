@@ -441,6 +441,8 @@ export const arAuthz: Record<keyof typeof jaAuthz, string> = {
 	'az.keys.new.endsPast': 'يجب أن تكون نهاية المفتاح في المستقبل.',
 	'az.keys.op.subscribe': 'اشترك',
 	'az.keys.op.subscribe.desc': 'اتبع التغييرات على إجابات الإذن.',
+	'az.keys.op.resources': 'تسجيل الموارد',
+	'az.keys.op.resources.desc': 'يسجّل خادم التطبيق الموارد التي يحميها ويحدّثها ويحذفها.',
 	'az.keys.secret.copied': 'منقول. لم يعد السر محفوظا في هذه الصفحة.',
 	'az.keys.listDenied': 'يمكنك إنشاء مفاتيح هنا، ولكن لا يمكنك إدراج المفاتيح الموجودة.',
 	'az.keys.new.nameRequired': 'أدخل اسما.',

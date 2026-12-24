@@ -24,6 +24,7 @@
 		type OpForm
 	} from './connection-model';
 	import type { OpSettings } from './connection-settings';
+	import { isAppleId } from '#lib/pages/authentication/social/social-model.js';
 	import MetadataImport from './MetadataImport.svelte';
 	import OurDetails from './OurDetails.svelte';
 
@@ -192,37 +193,61 @@
 		placeholder="Acme Directory"
 		bind:value={op.name}
 	/>
-	<TextRow
-		label={t('sf.in.issuer')}
-		required={live}
-		placeholder="https://login.provider.example"
-		hint={t('sf.in.issuerHint')}
-		error={op.issuer ? httpsUrlProblem(op.issuer) : undefined}
-		bind:value={op.issuer}
-	/>
-	<div>
-		<Button
-			variant="secondary"
-			disabled={discovering || !op.issuer || !!httpsUrlProblem(op.issuer)}
-			loading={discovering}
-			onclick={discover}>{t('sf.in.readConfig')}</Button
-		>
-	</div>
-	{#if discoveryError}<Callout tone="danger" live>{discoveryError}</Callout>{/if}
-	{#if op.discovered && (!live || op.discovery)}
-		<Callout tone="info" title={t('sf.import.found')}>
-			<DetailList columns={1} size="sm">
-				<DetailItem label={t('sf.ours.authorizeUrl')}
-					>{live ? op.discovery?.authorization_endpoint : `${op.issuer}/authorize`}</DetailItem
-				>
-				<DetailItem label={t('sf.ours.tokenUrl')}
-					>{live ? op.discovery?.token_endpoint : `${op.issuer}/token`}</DetailItem
-				>
-				<DetailItem label={t('sf.ours.keys')}
-					>{live ? op.discovery?.jwks_uri : `${op.issuer}/jwks`}</DetailItem
-				>
-			</DetailList>
-		</Callout>
+	{#if op.protocol === 'oauth2'}
+		<TextRow
+			label={t('cs.row.authorizationEndpoint')}
+			required
+			dir="ltr"
+			error={op.authorizationEndpoint ? httpsUrlProblem(op.authorizationEndpoint) : undefined}
+			bind:value={op.authorizationEndpoint}
+		/>
+		<TextRow
+			label={t('cs.row.tokenEndpoint')}
+			required
+			dir="ltr"
+			error={op.tokenEndpoint ? httpsUrlProblem(op.tokenEndpoint) : undefined}
+			bind:value={op.tokenEndpoint}
+		/>
+		<TextRow
+			label={t('cs.row.userinfoEndpoint')}
+			required
+			dir="ltr"
+			error={op.userinfoEndpoint ? httpsUrlProblem(op.userinfoEndpoint) : undefined}
+			bind:value={op.userinfoEndpoint}
+		/>
+	{:else}
+		<TextRow
+			label={t('sf.in.issuer')}
+			required={live}
+			placeholder="https://login.provider.example"
+			hint={t('sf.in.issuerHint')}
+			error={op.issuer ? httpsUrlProblem(op.issuer) : undefined}
+			bind:value={op.issuer}
+		/>
+		<div>
+			<Button
+				variant="secondary"
+				disabled={discovering || !op.issuer || !!httpsUrlProblem(op.issuer)}
+				loading={discovering}
+				onclick={discover}>{t('sf.in.readConfig')}</Button
+			>
+		</div>
+		{#if discoveryError}<Callout tone="danger" live>{discoveryError}</Callout>{/if}
+		{#if op.discovered && (!live || op.discovery)}
+			<Callout tone="info" title={t('sf.import.found')}>
+				<DetailList columns={1} size="sm">
+					<DetailItem label={t('sf.ours.authorizeUrl')}
+						>{live ? op.discovery?.authorization_endpoint : `${op.issuer}/authorize`}</DetailItem
+					>
+					<DetailItem label={t('sf.ours.tokenUrl')}
+						>{live ? op.discovery?.token_endpoint : `${op.issuer}/token`}</DetailItem
+					>
+					<DetailItem label={t('sf.ours.keys')}
+						>{live ? op.discovery?.jwks_uri : `${op.issuer}/jwks`}</DetailItem
+					>
+				</DetailList>
+			</Callout>
+		{/if}
 	{/if}
 	<TextRow
 		required={live}
@@ -230,16 +255,44 @@
 		hint={t('sf.in.clientIdHint')}
 		bind:value={op.clientId}
 	/>
-	<FieldRow label={t('sf.in.clientSecret')} plain>
-		<SecretField
-			label={t('sf.in.clientSecret')}
-			mode="enter"
-			stored={live && hasSecret}
-			required={live && !hasSecret}
-			hideLabel
-			bind:value={op.clientSecret}
+	{#if op.signingKey}
+		<TextRow
+			label={t('soc.f.teamId')}
+			required
+			dir="ltr"
+			error={op.teamId && !isAppleId(op.teamId) ? t('soc.problem.appleId') : undefined}
+			bind:value={op.teamId}
 		/>
-	</FieldRow>
+		<TextRow
+			label={t('soc.f.keyId')}
+			required
+			dir="ltr"
+			error={op.keyId && !isAppleId(op.keyId) ? t('soc.problem.appleId') : undefined}
+			bind:value={op.keyId}
+		/>
+		<TextArea
+			label={t('soc.f.privateKey')}
+			required={op.signingKey === 'missing'}
+			mono
+			dir="ltr"
+			rows={4}
+			autocomplete="off"
+			spellcheck={false}
+			hint={op.signingKey === 'stored' ? t('soc.f.privateKey.stored') : undefined}
+			bind:value={op.privateKey}
+		/>
+	{:else}
+		<FieldRow label={t('sf.in.clientSecret')} plain>
+			<SecretField
+				label={t('sf.in.clientSecret')}
+				mode="enter"
+				stored={live && hasSecret}
+				required={live && !hasSecret}
+				hideLabel
+				bind:value={op.clientSecret}
+			/>
+		</FieldRow>
+	{/if}
 	{#if live}
 		<Disclosure title={t('sf.live.accountOptions')}>
 			<TextRow label={t('sf.row.scopes')} required bind:value={op.scopes} />

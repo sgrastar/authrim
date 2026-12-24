@@ -23,7 +23,8 @@ import {
 /**
  * SHA-256 of the JSON of each grant set as the code produced it before the `users` profile existed
  * (develop at the Admin `clients` profile). The `users` level must not change any of them: every
- * earlier profile keeps byte-identical grants and privilege lists.
+ * earlier profile keeps byte-identical grants and privilege lists. The Admin sets of `directory`
+ * and `clients` were taken again since: they also write the fence of the judged writes.
  */
 const BEFORE_USERS: Record<string, string> = {
   'admin.read_only': '49f58430503ab772d415da4488ab7165e09f9e588b40bc5bed9625d6860ea7f0',
@@ -47,14 +48,14 @@ const BEFORE_USERS: Record<string, string> = {
     'd3cf4878bcaae0d24895edb6018332a87d24748a10a9d54dc5cc9a26053068a3',
   'admin_privileges.administration':
     '3a645bd1c9ae29b6bec6b1e7b91c259cea855fde6f9d8273a0a408fdf10ced78',
-  'admin.directory': 'e7602bc3baa0011f7457422b4bbff87d378bea05aa382a6bb6de1445a5c4dbed',
+  'admin.directory': 'b15130e298f13393304d01a469d4ad5608eee9fd42d6f0cad75170548901cc83',
   'core_writer.directory': 'c2b9974eb4fb5e22e0c850c41f9ba23d516560212eb778be1953ecc69ac9f38f',
   'lookup_writer.directory': 'd3cf4878bcaae0d24895edb6018332a87d24748a10a9d54dc5cc9a26053068a3',
-  'admin_privileges.directory': '78fbc4bb6364fbdd7688fffcf2218f9e5bdcb658ae1e736199acdc8fb93a1fe3',
-  'admin.clients': 'e7602bc3baa0011f7457422b4bbff87d378bea05aa382a6bb6de1445a5c4dbed',
+  'admin_privileges.directory': '801b80e7db12b0a886f6bdb571e35f1b2aff1103d7ee61e3e6192561bdf28efe',
+  'admin.clients': 'b15130e298f13393304d01a469d4ad5608eee9fd42d6f0cad75170548901cc83',
   'core_writer.clients': '36c2630ae916443824f8edc4fc325f39aa8a7091f16c2a8ac0e41ed3c99cbabb',
   'lookup_writer.clients': '8e2f39bdb3128ed6f0dcc99e8738692ca2cc45f405350443ffe08a8b6ed6703f',
-  'admin_privileges.clients': '78fbc4bb6364fbdd7688fffcf2218f9e5bdcb658ae1e736199acdc8fb93a1fe3',
+  'admin_privileges.clients': '801b80e7db12b0a886f6bdb571e35f1b2aff1103d7ee61e3e6192561bdf28efe',
   core_reader: '910fa7da67dcb49ecda4c6a67798948f0a388bfe8e30f4586ba205d609853bc5',
   pii_reader: '13398795c59ed2b3050eb3dca5edd4dd8b8296ca44cdae3e3cb798f1244356a0',
   'core_writer_privileges.directory':

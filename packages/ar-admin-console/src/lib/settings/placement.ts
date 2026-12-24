@@ -278,6 +278,38 @@ export const TOKENS: SettingsPageDef = {
 	]
 };
 
+/** The settings every external provider shares, under the social connections list. */
+export const SOCIAL: SettingsPageDef = {
+	id: 'social',
+	nav: 'authentication/social',
+	title: 'nav.auth.social',
+	sections: [
+		{
+			id: 'social-provisioning',
+			title: 'set.section.socialProvisioning',
+			description: 'set.section.socialProvisioning.desc',
+			settings: [
+				{ key: 'external_idp.jit_provisioning_enabled', depth: 'primary' },
+				{ key: 'external_idp.jit_update_on_login', depth: 'primary' },
+				{ key: 'external_idp.jit_update_fields', depth: 'advanced' },
+				{ key: 'external_idp.jit_require_verified_email', depth: 'advanced' },
+				{ key: 'external_idp.jit_allowed_provider_ids', depth: 'advanced' },
+				{ key: 'external_idp.jit_default_role_id', depth: 'advanced' }
+			]
+		},
+		{
+			id: 'social-callbacks',
+			title: 'set.section.socialCallbacks',
+			settings: [{ key: 'external_idp.signed_request_max_age_seconds', depth: 'advanced' }]
+		},
+		{
+			id: 'social-revocation',
+			title: 'set.section.socialRevocation',
+			settings: [{ key: 'external_idp.token_revocation_timeout_ms', depth: 'advanced' }]
+		}
+	]
+};
+
 /**
  * Authentication → Attack protection: what keeps sign-in and sign-up from being abused. More of
  * the draft in `inventory.ts` (bot protection, API rate limits) moves here as it is built.
@@ -443,6 +475,31 @@ export const GENERAL: SettingsPageDef = {
 };
 
 /**
+ * Settings → Custom domains: which hosts, issuers and browser origins the tenant accepts, and
+ * whether other paths are handed to the service app behind the router. The domains themselves are
+ * not settings: they are listed above these on the page, from their own API.
+ */
+export const DOMAINS: SettingsPageDef = {
+	id: 'domains',
+	nav: 'settings/domains',
+	title: 'set.page.domains',
+	sections: [
+		{
+			id: 'domains-origins',
+			title: 'set.section.domainsOrigins',
+			description: 'set.section.domainsOrigins.desc',
+			advanced: 'set.section.domainsOrigins.advanced',
+			settings: [
+				{ key: 'tenant.allowed_domains', depth: 'primary' },
+				{ key: 'tenant.allowed_identifiers', depth: 'advanced' },
+				{ key: 'tenant.allowed_origins', depth: 'advanced' },
+				{ key: 'service-site.fallback_enabled', depth: 'advanced' }
+			]
+		}
+	]
+};
+
+/**
  * Settings → Authorization: what the end-user authorization engines take part in (ABAC rules,
  * relationships), the Check API (the audience of an end-user's own token here; whether the API
  * answers at all is the platform's), how long a dynamic group membership grants before it is
@@ -583,15 +640,128 @@ export const PLATFORM_STORAGE_TOPOLOGY: SettingsPageDef = {
 	]
 };
 
+/**
+ * Monitoring → Runtime / cache, settings part: conformance testing, one switch for the whole
+ * deployment. The cache mode and runtime profiles above it on the page have their own APIs.
+ */
+export const RUNTIME: SettingsPageDef = {
+	id: 'runtime',
+	nav: 'monitoring/runtime',
+	title: 'nav.set.runtime',
+	sections: [
+		{
+			id: 'conformance',
+			title: 'set.section.conformance',
+			description: 'set.section.conformance.desc',
+			level: 'platform',
+			settings: [{ key: 'feature.conformance_enabled', depth: 'advanced' }]
+		}
+	]
+};
+
+/**
+ * Users → Account lifecycle: how end-user accounts age and end. The guest accounts and applying
+ * the retention to existing ones are listed on the same page, from their own API.
+ */
+export const LIFECYCLE: SettingsPageDef = {
+	id: 'lifecycle',
+	nav: 'users/lifecycle',
+	title: 'nav.users.lifecycle',
+	sections: [
+		{
+			id: 'guest-accounts',
+			title: 'set.section.guests',
+			description: 'set.section.guests.desc',
+			settings: [
+				{ key: 'account-lifecycle.guest.deletion_enabled', depth: 'primary' },
+				{ key: 'account-lifecycle.guest.deletion_after_days', depth: 'primary' },
+				{ key: 'account-lifecycle.guest.upgrade_enabled', depth: 'primary' },
+				{ key: 'account-lifecycle.guest.upgrade_hold_minutes', depth: 'primary' }
+			]
+		},
+		{
+			id: 'unfinished-signups',
+			title: 'set.section.unfinishedSignups',
+			description: 'set.section.unfinishedSignups.desc',
+			advanced: 'set.section.unfinishedSignups.advanced',
+			settings: [
+				{ key: 'account-lifecycle.registration.cleanup_enabled', depth: 'primary' },
+				{ key: 'account-lifecycle.registration.pending_ttl_hours', depth: 'primary' },
+				{ key: 'account-lifecycle.registration.cleanup_max_per_run', depth: 'advanced' },
+				{ key: 'account-lifecycle.registration.cleanup_time_budget_seconds', depth: 'advanced' }
+			]
+		},
+		{
+			id: 'deleted-accounts',
+			title: 'set.section.deletedAccounts',
+			description: 'set.section.deletedAccounts.desc',
+			settings: [
+				{ key: 'account-lifecycle.deletion.tombstone_retention_days', depth: 'primary' },
+				{ key: 'account-lifecycle.deletion.block_reregistration', depth: 'primary' }
+			]
+		}
+	]
+};
+
+/**
+ * Users → Support actions: the links an administrator issues for a user to register a passkey, and
+ * who may approve and run the bulk actions that need approval. The page shows those actions above.
+ */
+export const SUPPORT: SettingsPageDef = {
+	id: 'support',
+	nav: 'users/support',
+	title: 'nav.users.support',
+	sections: [
+		{
+			id: 'passkey-links',
+			title: 'set.section.passkeyLinks',
+			description: 'set.section.passkeyLinks.desc',
+			advanced: 'set.section.passkeyLinks.advanced',
+			settings: [
+				{ key: 'credential-enrolment.link_ttl_seconds', depth: 'primary' },
+				{ key: 'credential-enrolment.min_issued_at_ms', depth: 'advanced' }
+			]
+		},
+		{
+			id: 'support-approvals',
+			title: 'set.section.supportApprovals',
+			settings: [
+				{ key: 'support_ops.allow_self_approval', depth: 'primary' },
+				{ key: 'support_ops.duty_separation', depth: 'primary' }
+			]
+		}
+	]
+};
+
+/** Integrations → Plugins: below the list of plugins. */
+export const PLUGINS: SettingsPageDef = {
+	id: 'plugins',
+	nav: 'integrations/plugins',
+	title: 'nav.int.plugins',
+	sections: [
+		{
+			id: 'external-plugins',
+			title: 'pl.external.title',
+			settings: [{ key: 'plugin.enabled', depth: 'primary' }]
+		}
+	]
+};
+
 export const SETTINGS_PAGES: readonly SettingsPageDef[] = [
 	LOGOUT,
 	PROTECTION,
+	SOCIAL,
 	ENTERPRISE_SAML,
 	SIGNING_KEYS,
 	TOKENS,
 	TEAM,
 	GENERAL,
+	DOMAINS,
 	AUTHORIZATION,
 	TENANT_DISCOVERY,
-	PLATFORM_STORAGE_TOPOLOGY
+	PLATFORM_STORAGE_TOPOLOGY,
+	RUNTIME,
+	LIFECYCLE,
+	SUPPORT,
+	PLUGINS
 ];

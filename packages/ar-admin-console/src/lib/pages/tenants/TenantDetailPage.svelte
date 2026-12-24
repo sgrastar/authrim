@@ -11,6 +11,7 @@
 		TenantsClient
 	} from '#lib/api/tenants.js';
 	import { t } from '#lib/i18n/i18n.svelte.js';
+	import DomainsCard from '#lib/pages/domains/DomainsCard.svelte';
 	import Callout from '#lib/ui/patterns/Callout.svelte';
 	import Card from '#lib/ui/patterns/Card.svelte';
 	import DangerZone from '#lib/ui/patterns/DangerZone.svelte';
@@ -27,7 +28,6 @@
 	import DateTime from '#lib/ui/time/DateTime.svelte';
 	import { toast } from '#lib/ui/toast/toast.svelte.js';
 	import TenantCopyFields from './TenantCopyFields.svelte';
-	import TenantDomainsCard from './TenantDomainsCard.svelte';
 	import TenantFields from './TenantFields.svelte';
 	import { tenantErrorDetail, tenantErrorKey } from './tenant-errors';
 	import {
@@ -304,7 +304,7 @@
 		{/if}
 
 		{#if tenant.lifecycleState !== 'deleting' && tenant.lifecycleState !== 'deleted'}
-			<TenantDomainsCard
+			<DomainsCard
 				client={domains}
 				tenantId={tenant.id}
 				canEdit={access.manage && tenant.lifecycleState === 'active'}

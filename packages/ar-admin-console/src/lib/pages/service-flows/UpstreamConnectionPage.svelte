@@ -48,6 +48,14 @@
 		labelOf
 	} from './connection-model';
 	import { idpConfig, opWriteInput } from './connection-creation';
+	import { opEditReady, opFormOf, opOwnChanges } from './op-provider';
+	import OAuthClaims from './OAuthClaims.svelte';
+	import OurDetails from './OurDetails.svelte';
+	import {
+		callbackUri,
+		isSocial,
+		socialKind
+	} from '#lib/pages/authentication/social/social-model.js';
 
 	let {
 		kind,
@@ -62,6 +70,7 @@
 		canReadMapping = canRead,
 		canEditMapping = canEdit,
 		inboundMapping = httpInboundMapping,
+		loadIssuer,
 		onback
 	}: {
 		kind: 'op' | 'idp';
@@ -76,6 +85,8 @@
 		canReadMapping?: boolean;
 		canEditMapping?: boolean;
 		inboundMapping?: InboundMappingClient;
+		/** The tenant's issuer, for the callback address to register at a social provider. */
+		loadIssuer?: () => Promise<string | null>;
 		onback: () => void;
 	} = $props();
 	let answers = $state(emptyAnswers(true));
@@ -84,11 +95,49 @@
 	const mappingSelected = $derived(current.startsWith('mapping-'));
 	let mappingStatus = $state<'loading' | 'configured' | 'unconfigured' | 'failed'>('loading');
 	let rightPanel = $state<HTMLElement | null>(null);
+	let oidc = $state<ExternalProvider | null>(null);
+	let saml = $state<SamlIdentityProvider | null>(null);
 	const role = $derived(kindRole(kind));
-	const blurb = $derived(t(kind === 'op' ? 'sf.blurb.op' : 'sf.blurb.idp'));
-	const mappingGroups = $derived(
-		FLOW_GROUPS[kind].filter((group) => canReadMapping && group.id === 'mapping')
+	/**
+	 * An OAuth 2.0 provider has no ID token to map: which field of its answer is what is a setting of
+	 * the provider itself, saved with the others, so the mapping editor (OpenID Connect and SAML
+	 * only, as is its API) is not used for it.
+	 */
+	const oauth2 = $derived(kind === 'op' && oidc?.providerType === 'oauth2');
+	const blurb = $derived(
+		t(kind === 'idp' ? 'sf.blurb.idp' : oauth2 ? 'sf.blurb.opOauth2' : 'sf.blurb.op')
 	);
+	const mappingGroups = $derived(
+		FLOW_GROUPS[kind]
+			.filter((group) => (canReadMapping || oauth2) && group.id === 'mapping')
+			.map((group) => (oauth2 ? { ...group, parts: ['mapping-sets'] } : group))
+	);
+	const shownStatus = $derived(oauth2 ? 'configured' : mappingStatus);
+	const social = $derived(kind === 'op' && oidc ? socialKind(oidc) : null);
+	const opFields = $derived(
+		OP_FIELDS.filter((field) => !oauth2 || field.key !== 'alwaysFetchUserinfo')
+	);
+	const settingsParts = $derived(
+		// Its addresses are among the details above.
+		SETTINGS_PARTS[kind].filter((part) => !oauth2 || part !== 'op-endpoints')
+	);
+	let issuer = $state('');
+	const redirectUri = $derived(
+		oidc && isSocial(oidc) ? callbackUri(issuer, oidc.slug || oidc.id) : ''
+	);
+	$effect(() => {
+		let current = true;
+		void loadIssuer?.().then(
+			(value) => {
+				if (current) issuer = value ?? '';
+			},
+			// Without it the address is not shown; the rest of the page still works.
+			() => {}
+		);
+		return () => {
+			current = false;
+		};
+	});
 	async function selectNode(id: string) {
 		current = id;
 		await tick();
@@ -97,8 +146,6 @@
 	let mappingDirty = $state(false);
 	let mappingPending = $state(false);
 	let settingsRevision = $state(0);
-	let oidc = $state<ExternalProvider | null>(null);
-	let saml = $state<SamlIdentityProvider | null>(null);
 	const name = $derived(
 		kind === 'op' ? oidc?.name || kindProtocol(kind) : saml?.name || kindProtocol(kind)
 	);
@@ -126,7 +173,8 @@
 		try {
 			if (kind === 'op') {
 				if (typeof oidc?.updatedAt !== 'number') return false;
-				opWriteInput(answers.op, oidc?.hasSecret);
+				opWriteInput(answers.op, oidc.hasSecret || !!answers.op.signingKey);
+				if (!opEditReady(answers.op, oidc)) return false;
 				if (
 					answers.op.issuer !== oidc?.issuer &&
 					(!answers.op.discovered || answers.op.discovery?.issuer !== answers.op.issuer.trim())
@@ -152,17 +200,7 @@
 		answers = emptyAnswers(true);
 		answers.direction = 'in';
 		answers.kind = 'op';
-		Object.assign(answers.op, {
-			name: provider.name,
-			issuer: provider.issuer,
-			clientId: provider.clientId,
-			clientSecret: '',
-			scopes: provider.scopes,
-			link: provider.autoLinkEmail ? 'verified-email' : 'manual',
-			requireEmailVerified: provider.requireEmailVerified,
-			trustEmail: provider.trustEmail,
-			jitProvisioning: provider.jitProvisioning
-		});
+		Object.assign(answers.op, opFormOf(provider));
 		enabled = provider.enabled;
 		revision++;
 		original = snapshot();
@@ -257,11 +295,15 @@
 				showOidc(
 					await externalProviders.update(id, {
 						...Object.fromEntries(
-							Object.entries({ ...opWriteInput(answers.op, oidc.hasSecret), enabled }).filter(
+							Object.entries({
+								...opWriteInput(answers.op, oidc.hasSecret || !!answers.op.signingKey),
+								enabled
+							}).filter(
 								([key, value]) =>
 									JSON.stringify(value) !== JSON.stringify(oidcBasicSource(loaded)[key])
 							)
 						),
+						...opOwnChanges($state.snapshot(answers.op), $state.snapshot(oidc)),
 						expected_updated_at: oidc.updatedAt,
 						...(Object.keys(advancedUpdate).length ? { advanced: advancedUpdate } : {})
 					})
@@ -326,10 +368,35 @@
 		metadataPending ||
 		mappingPending}
 />
+{#snippet saveActions()}
+	{#if canEdit}<Button
+			onclick={save}
+			loading={saving}
+			disabled={!dirty ||
+				!valid ||
+				saving ||
+				activating ||
+				discovering ||
+				metadataPending ||
+				mappingPending}>{t('common.save')}</Button
+		><Button
+			variant="secondary"
+			disabled={!dirty || saving || activating || discovering || metadataPending || mappingPending}
+			onclick={() => {
+				if (kind === 'op' && oidc) showOidc(oidc);
+				else if (saml) showSaml(saml);
+				saveFailed = '';
+				conflict = false;
+			}}>{t('common.discard')}</Button
+		>{/if}
+{/snippet}
+
 <Page withFlow>
 	<PageHeader title={name}>
 		{#snippet back()}<BackLink onclick={onback}>{t('sf.detail.back')}</BackLink>{/snippet}
-		{#snippet badges()}{#if ready}<Badge tone={persistedEnabled ? 'success' : 'neutral'}
+		{#snippet badges()}{#if ready}{#if social}<Badge
+						>{t('sf.protocol.social', { name: social })}</Badge
+					>{/if}<Badge tone={persistedEnabled ? 'success' : 'neutral'}
 					>{t(persistedEnabled ? 'sf.live.enabled' : 'sf.live.disabled')}</Badge
 				>{/if}{/snippet}
 	</PageHeader>
@@ -369,7 +436,7 @@
 							{#snippet step(id, { exiting })}
 								{@const group = mappingGroups.find((candidate) => candidate.id === id)}
 								{#if group}
-									{@const state = mappingStatus === 'configured' ? 'done' : 'todo'}
+									{@const state = shownStatus === 'configured' ? 'done' : 'todo'}
 									<FlowStepGroup
 										name={groupLabel(group)}
 										{state}
@@ -381,11 +448,11 @@
 											label: labelOf(part),
 											state,
 											status: t(
-												mappingStatus === 'loading'
+												shownStatus === 'loading'
 													? 'common.loading'
-													: mappingStatus === 'failed'
+													: shownStatus === 'failed'
 														? 'mc.loadFailed'
-														: mappingStatus === 'configured'
+														: shownStatus === 'configured'
 															? 'sf.status.done'
 															: 'sf.status.todo'
 											)
@@ -409,6 +476,14 @@
 					{#if kind === 'op' && typeof oidc?.updatedAt !== 'number'}<Callout tone="warning"
 							>{t('cs.live.versionMissing')}</Callout
 						>{/if}
+					{#if redirectUri}
+						<Card title={t('sf.part.share')}>
+							<OurDetails
+								partner="provider"
+								items={[{ label: t('sf.ours.redirectUri'), value: redirectUri }]}
+							/>
+						</Card>
+					{/if}
 					<Card title={t('sf.live.settings')}>
 						<fieldset
 							class="provider-fields"
@@ -435,7 +510,7 @@
 							{#if kind === 'idp' && !saml?.entityId}<Callout tone="info"
 									>{t('sf.draft.noMetadata')}</Callout
 								>{/if}
-							{#each SETTINGS_PARTS[kind] as part (part)}
+							{#each settingsParts as part (part)}
 								<Disclosure title={t(SETTINGS_LABELS[part])}>
 									{#if part === 'idp-certs'}<CertificateSummary
 											summary={saml?.certificateValidation}
@@ -445,14 +520,14 @@
 										>
 									{:else}<div class="provider-fields">
 											<LiveAdvancedFields
-												fields={(kind === 'op' ? OP_FIELDS : IDP_FIELDS).filter(
+												fields={(kind === 'op' ? opFields : IDP_FIELDS).filter(
 													(field) => field.part === part
 												)}
 												bind:values={advanced}
 												readonly={!canEdit}
 											/>
 										</div>{/if}
-									{#if part === 'op-request'}<Callout tone="info"
+									{#if part === 'op-request' && !oauth2}<Callout tone="info"
 											>{t('cs.live.protocolGap')}</Callout
 										>{/if}
 								</Disclosure>
@@ -462,31 +537,7 @@
 									bind:checked={enabled}
 								/>{/if}
 						</fieldset>
-						{#if canEdit}<Button
-								onclick={save}
-								loading={saving}
-								disabled={!dirty ||
-									!valid ||
-									saving ||
-									activating ||
-									discovering ||
-									metadataPending ||
-									mappingPending}>{t('common.save')}</Button
-							><Button
-								variant="secondary"
-								disabled={!dirty ||
-									saving ||
-									activating ||
-									discovering ||
-									metadataPending ||
-									mappingPending}
-								onclick={() => {
-									if (kind === 'op' && oidc) showOidc(oidc);
-									else if (saml) showSaml(saml);
-									saveFailed = '';
-									conflict = false;
-								}}>{t('common.discard')}</Button
-							>{/if}
+						{@render saveActions()}
 					</Card>
 					{#if kind === 'idp' && saml && metadata}
 						{#key metadataRevision}
@@ -530,7 +581,24 @@
 						/>
 					{/if}
 				</div>
-				{#if canReadMapping}<div class="detail__general" hidden={!mappingSelected}>
+				{#if oauth2 && answers.op.claims}
+					<div class="detail__general" hidden={!mappingSelected}>
+						<PanelHeader title={t('sf.group.mapping')}>
+							{#snippet back()}<BackLink onclick={() => selectNode('')}>{t('af.general')}</BackLink
+								>{/snippet}
+						</PanelHeader>
+						<Card title={t('sf.oauth.claims')} description={t('sf.oauth.claims.desc')}>
+							<fieldset class="provider-fields" disabled={!canEdit || saving}>
+								<legend class="sr-only">{t('sf.oauth.claims')}</legend>
+								<OAuthClaims
+									bind:claims={answers.op.claims}
+									savedUserId={oidc?.attributeMapping.sub ?? 'sub'}
+								/>
+							</fieldset>
+							{@render saveActions()}
+						</Card>
+					</div>
+				{:else if canReadMapping}<div class="detail__general" hidden={!mappingSelected}>
 						<PanelHeader title={t('sf.group.mapping')}>
 							{#snippet back()}<BackLink onclick={() => selectNode('')}>{t('af.general')}</BackLink
 								>{/snippet}

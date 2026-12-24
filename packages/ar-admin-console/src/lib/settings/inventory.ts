@@ -48,7 +48,11 @@ export const DRAFT_PAGES: readonly DraftPage[] = [
 		scope: 'tenant',
 		note: 'A built page: these are its settings not yet applied (still read from the older logout settings).'
 	},
-	{ id: 'authentication/social', scope: 'tenant' },
+	{
+		id: 'authentication/social',
+		scope: 'tenant',
+		note: 'A built page: these two are JSON lists (custom providers and where each is offered) that need their own UI.'
+	},
 	{
 		id: 'authentication/enterprise',
 		scope: 'tenant',
@@ -78,7 +82,6 @@ export const DRAFT_PAGES: readonly DraftPage[] = [
 		note: 'The default Mapping is also set by the platform (Settings API, platform scope); a tenant value none refuses it.'
 	},
 	{ id: 'users/lifecycle', scope: 'tenant' },
-	{ id: 'users/support', scope: 'tenant' },
 	{
 		id: 'customization/branding',
 		scope: 'tenant',
@@ -259,22 +262,6 @@ place('authentication/social', 'Providers', {
 		'authentication-methods.external_provider_usage'
 	]
 });
-place('authentication/social', 'Creating users on first sign-in', {
-	primary: ['external_idp.jit_provisioning_enabled', 'external_idp.jit_update_on_login'],
-	advanced: [
-		'external_idp.jit_update_fields',
-		'external_idp.jit_require_verified_email',
-		'external_idp.jit_allowed_provider_ids',
-		'external_idp.jit_default_role_id'
-	]
-});
-place('authentication/social', 'Provider callbacks', {
-	advanced: ['external_idp.signed_request_max_age_seconds']
-});
-place('authentication/social', 'Token revocation', {
-	advanced: ['external_idp.token_revocation_timeout_ms']
-});
-
 place('authentication/enterprise', 'SAML', {
 	advanced: ['tenant.saml_attribute_release_failure_message_mode'],
 	search: ['federation.saml_artifact_ttl', 'federation.saml_artifact_resolution_timeout']
@@ -499,41 +486,6 @@ place('access/schema-setting', 'Custom claims', {
 		'feature.enable_custom_claims'
 	],
 	search: ['limits.custom_claim_schemas_max_per_target', 'limits.max_custom_claims']
-});
-
-// ---------------------------------------------------------------------------------------------
-// Users
-
-place('users/lifecycle', 'Guest accounts', {
-	primary: [
-		'account-lifecycle.guest.deletion_enabled',
-		'account-lifecycle.guest.deletion_after_days',
-		'account-lifecycle.guest.upgrade_enabled',
-		'account-lifecycle.guest.upgrade_hold_minutes'
-	]
-});
-place('users/lifecycle', 'Unfinished sign-ups', {
-	primary: [
-		'account-lifecycle.registration.cleanup_enabled',
-		'account-lifecycle.registration.pending_ttl_hours'
-	],
-	advanced: [
-		'account-lifecycle.registration.cleanup_max_per_run',
-		'account-lifecycle.registration.cleanup_time_budget_seconds'
-	]
-});
-place('users/lifecycle', 'Deleted accounts', {
-	primary: [
-		'account-lifecycle.deletion.tombstone_retention_days',
-		'account-lifecycle.deletion.block_reregistration'
-	]
-});
-place('users/support', 'Passkey enrolment links', {
-	primary: ['credential-enrolment.link_ttl_seconds'],
-	advanced: ['credential-enrolment.min_issued_at_ms']
-});
-place('users/support', 'Approvals', {
-	primary: ['support_ops.allow_self_approval', 'support_ops.duty_separation']
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -803,16 +755,6 @@ place(
 	}
 );
 place(
-	'integrations/plugins',
-	'Plugins',
-	{ primary: ['plugin.enabled'] },
-	{
-		'plugin.enabled':
-			'Allows the code of external (custom) plugins to run. It does not switch the built-in email providers, CAPTCHA providers or TOTP: those are chosen under Email and under Sign-in methods.'
-	}
-);
-
-place(
 	'access/mapping-sets',
 	'Default Mapping',
 	{ primary: ['identity_mapping.oidc_default_set_id'] },
@@ -825,14 +767,6 @@ place(
 // ---------------------------------------------------------------------------------------------
 // Tenant settings
 
-place('settings/domains', 'Domains and origins', {
-	primary: ['tenant.allowed_domains'],
-	advanced: [
-		'tenant.allowed_identifiers',
-		'tenant.allowed_origins',
-		'service-site.fallback_enabled'
-	]
-});
 place('settings/compliance', 'Audit and data residency', {
 	primary: [
 		'tenant.audit_profile_id',
@@ -841,15 +775,6 @@ place('settings/compliance', 'Audit and data residency', {
 		'infra.default_residency_profile_id'
 	]
 });
-place(
-	'monitoring/runtime',
-	'Conformance testing',
-	{ advanced: ['feature.conformance_enabled'] },
-	{
-		'feature.conformance_enabled':
-			'OpenID certification runs only; should it be a platform-only switch?'
-	}
-);
 place('authentication/logout', 'Logout channels and webhook', {
 	advanced: [
 		'session.backchannel_enabled',

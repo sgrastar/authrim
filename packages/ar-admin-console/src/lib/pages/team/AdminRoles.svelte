@@ -42,9 +42,20 @@
 		onchanged: () => Promise<void>;
 		/** Override the zone times are typed in (tests; normally the admin's choice). */
 		zone?: TimeZoneMode;
+		/** Platform → Administrators: a role is given for every tenant, with no scope to choose. */
+		platform?: boolean;
 	}
 
-	let { client, admin, access, globalHere, groupHref, onchanged, zone }: Props = $props();
+	let {
+		client,
+		admin,
+		access,
+		globalHere,
+		groupHref,
+		onchanged,
+		zone,
+		platform = false
+	}: Props = $props();
 
 	// Times are typed in the zone fixed when the page opens (the fields say which).
 	const inZone = untrack(() => zone ?? timePreference.zone);
@@ -82,7 +93,7 @@
 	async function openGrant() {
 		error = '';
 		roleId = '';
-		scope = 'tenant';
+		scope = platform ? 'global' : 'tenant';
 		grantEnds = '';
 		grantEndsBad = false;
 		renewing = null;
@@ -209,9 +220,9 @@
 	// A role for every tenant: its end changes only with the authority to give one; it is
 	// removed with the roles' write permission from a global assignment (the API weighs rank).
 	const canChangeEnd = (role: HeldRole) =>
-		access.expiry && (role.scope_type !== 'global' || access.global);
+		access.expiry && !role.refuses?.expiry && (role.scope_type !== 'global' || access.global);
 	const canRemove = (role: HeldRole) =>
-		access.revoke && (role.scope_type !== 'global' || access.revokeGlobal);
+		access.revoke && !role.refuses?.remove && (role.scope_type !== 'global' || access.revokeGlobal);
 
 	const actionsOf = (role: HeldRole): MenuAction[] => [
 		...(canChangeEnd(role)
@@ -269,7 +280,7 @@
 
 <Card title={t('tm.d.roles')} description={t('tm.d.roles.desc')} flush>
 	{#snippet actions()}
-		{#if access.grant}
+		{#if access.grant && (!platform || globalHere)}
 			<Button size="sm" icon="plus" onclick={openGrant}>{t('tm.d.grant')}</Button>
 		{/if}
 	{/snippet}
@@ -295,7 +306,7 @@
 				{#if row.scope_type === 'global'}
 					<Badge tone="warning">{t('tm.d.scope.global')}</Badge>
 				{:else}
-					{t('tm.d.scope.tenant')}
+					{t(platform ? 'pa.scope.home' : 'tm.d.scope.tenant')}
 				{/if}
 			{:else if column.key === 'ends'}
 				{#if row.expires_at}
@@ -324,7 +335,7 @@
 <FormDialog
 	open={granting}
 	title={t('tm.d.grant.title')}
-	description={t('tm.d.grant.desc')}
+	description={t(platform ? 'pa.grant.desc' : 'tm.d.grant.desc')}
 	submitLabel={renewing && renewing.roleId === roleId
 		? t('tm.d.grant.renew')
 		: t('tm.d.grant.submit')}
@@ -341,7 +352,7 @@
 		hint={t('tm.new.roleHint')}
 		bind:value={roleId}
 	/>
-	{#if globalHere}
+	{#if globalHere && !platform}
 		<RadioGroup
 			label={t('tm.new.scope')}
 			options={scopeOptions}

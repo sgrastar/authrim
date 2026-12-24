@@ -5,7 +5,7 @@
 import { randomUUID } from 'node:crypto';
 import { expect, it } from 'vitest';
 import type { DatabaseAdapter } from '@authrim/ar-lib-core/db/adapter';
-import { buildLoginFlowEditor, defaultLoginFlowSpec } from '@authrim/ar-lib-core';
+import { passkeyLoginFlowDefinition } from '../tenant/passkey-login-flow-definition';
 import type { createAwsSamlRuntime } from '../http-runtime';
 import { createSoftwarePasskey } from './software-passkey';
 
@@ -184,7 +184,8 @@ export function testServiceFlowAndScreenPages(tenantId: string, context: () => P
         WHERE tenant_id = ? AND id = ?`,
       [tenantId, id]
     );
-  const editor = buildLoginFlowEditor(defaultLoginFlowSpec());
+  // One the environment signs in with: assigning any other to a tenant that can is refused.
+  const { editor } = passkeyLoginFlowDefinition();
   let flowId = '';
 
   it('creates, reads, updates and publishes a flow', async () => {

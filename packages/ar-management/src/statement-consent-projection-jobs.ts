@@ -14,7 +14,7 @@ const DEFAULT_PAGE_SIZE = 4;
 const DEFAULT_TENANT_PAGE_SIZE = 32;
 const CURSOR_KEY = 'jobs:statement-consent-projection:tenant-cursor';
 
-interface ProjectionStore {
+export interface ProjectionStore {
   bindingRef: string;
   adapter: DatabaseAdapter;
   /** Trusted registry identity, including physical route generations. */
@@ -45,13 +45,29 @@ function decodeTargetsValueJson(valueJson: string | null): string | null {
   }
 }
 
+export interface ProjectionJobPageOptions {
+  /**
+   * What happens to a finished job's row. `delete` (the default) removes it. `clear`, for a
+   * database role that may not delete from this table, empties the columns that make it a job: a
+   * row without `lease_owner` is no job, and without `correlation_id` it is not taken for a consent
+   * guard either (ensureStatementConsentTenantGuard). The next change of the statement fills the
+   * same row again (enqueueStatementConsentProjection).
+   */
+  completion?: 'delete' | 'clear';
+  /** Asked before each job: true leaves it, and the rest, for a later call. */
+  stop?: () => boolean;
+  /** Called before each job that is tried. */
+  onJob?: () => void;
+}
+
 /** Exposed for real multi-database fault tests; callers resolve stores from the trusted registry. */
 export async function projectStatementConsentJobPage(
   metadata: DatabaseAdapter,
   tenantId: string,
   stores: readonly ProjectionStore[],
-  pageSize: number
-): Promise<void> {
+  pageSize: number,
+  options: ProjectionJobPageOptions = {}
+): Promise<{ completed: number; stopped: boolean }> {
   if (
     !Number.isSafeInteger(pageSize) ||
     pageSize < 1 ||
@@ -66,6 +82,10 @@ export async function projectStatementConsentJobPage(
     ordered.map((store) => [store.bindingRef, store.identity ?? null])
   );
   const encodedTargets = encodeTargetsValueJson(targets);
+  // A deleted row takes no late write of another worker; a cleared one must refuse it by itself.
+  const clear = options.completion === 'clear';
+  const stillJob = clear ? '\n          AND lease_owner IS NOT NULL' : '';
+  let completed = 0;
   const jobs = await metadata.query<RawProjectionJobRow>(
     `SELECT state_key,
             lease_owner AS statement_id,
@@ -84,6 +104,8 @@ export async function projectStatementConsentJobPage(
     [tenantId, pageSize]
   );
   for (const raw of jobs) {
+    if (options.stop?.()) return { completed, stopped: true };
+    options.onJob?.();
     const job: StatementConsentProjection = {
       statement_id: raw.statement_id,
       definition_generation: Number(raw.definition_generation),
@@ -100,7 +122,7 @@ export async function projectStatementConsentJobPage(
           AND namespace = 'schema_metadata'
           AND state_key = ?
           AND epoch_or_version = ?
-          AND fencing_token = ?`,
+          AND fencing_token = ?${stillJob}`,
       [Date.now(), ...key]
     );
     if (touched.rowsAffected !== 1) continue;
@@ -116,7 +138,7 @@ export async function projectStatementConsentJobPage(
             AND state_key = ?
             AND epoch_or_version = ?
             AND fencing_token = ?
-            AND COALESCE(value_json, '') = ?`,
+            AND COALESCE(value_json, '') = ?${stillJob}`,
         [encodedTargets, ...key, raw.value_json ?? '']
       );
       if (reset.rowsAffected !== 1) continue;
@@ -137,26 +159,116 @@ export async function projectStatementConsentJobPage(
             AND epoch_or_version = ?
             AND fencing_token = ?
             AND value_json = ?
-            AND COALESCE(correlation_id, '') = ?`,
+            AND COALESCE(correlation_id, '') = ?${stillJob}`,
         [store.bindingRef, Date.now(), ...key, encodedTargets, cursor ?? '']
       );
-      if (acknowledged.rowsAffected !== 1) return;
+      if (acknowledged.rowsAffected !== 1) return { completed, stopped: false };
       cursor = store.bindingRef;
     }
     if (pending.length <= pageSize) {
-      await metadata.execute(
-        `DELETE FROM core_coordination_state
+      const finished = await metadata.execute(
+        `${
+          clear
+            ? `UPDATE core_coordination_state
+            SET lease_owner = NULL,
+                correlation_id = NULL,
+                value_json = NULL`
+            : 'DELETE FROM core_coordination_state'
+        }
           WHERE scope_id = ?
             AND namespace = 'schema_metadata'
             AND state_key = ?
             AND epoch_or_version = ?
             AND fencing_token = ?
             AND value_json = ?
-            AND COALESCE(correlation_id, '') = ?`,
+            AND COALESCE(correlation_id, '') = ?${stillJob}`,
         [...key, encodedTargets, cursor ?? '']
       );
+      completed += finished.rowsAffected;
     }
   }
+  return { completed, stopped: false };
+}
+
+/** A tenant a pass visits: its metadata database, and its account stores when they are needed. */
+export interface ProjectionTenant {
+  tenantId: string;
+  metadata: DatabaseAdapter;
+  stores(): Promise<ProjectionStore[]>;
+}
+
+export interface ProjectionPassInput {
+  /** Jobs per tenant. */
+  pageSize: number;
+  tenantPageSize: number;
+  /** The last tenant visited; empty: from the first. */
+  cursor: { get(): Promise<string | null>; put(value: string): Promise<unknown> };
+  /** One page of tenants in the order of their IDs, past `after`. */
+  tenants(after: string, limit: number): Promise<ProjectionTenant[]>;
+  /** Asked before each tenant and each job; a tenant it cuts short is visited again first. */
+  stop?: () => boolean;
+  /** Called before each job that is tried. */
+  onJob?: () => void;
+  completion?: ProjectionJobPageOptions['completion'];
+  log: { warn(message: string, meta?: Record<string, unknown>): void };
+}
+
+export interface ProjectionPassResult {
+  /** Jobs finished. */
+  completed: number;
+  /** Tenants whose jobs could not all be projected; they stay for a later pass. */
+  failed: number;
+  stopped: boolean;
+  /** The pass reached the last tenant: the next one starts from the first. */
+  lastPage: boolean;
+}
+
+/** One page of tenants, each on its own: one that fails does not hold up the others. */
+export async function runStatementConsentProjectionPass(
+  input: ProjectionPassInput
+): Promise<ProjectionPassResult> {
+  const after = (await input.cursor.get()) ?? '';
+  const tenants = await input.tenants(after, input.tenantPageSize);
+  let completed = 0;
+  let failed = 0;
+  let visited = after;
+  for (const tenant of tenants) {
+    let stopped = input.stop?.() ?? false;
+    if (!stopped) {
+      let stores: ProjectionStore[] | null = null;
+      try {
+        stores = await tenant.stores();
+        const page = await projectStatementConsentJobPage(
+          tenant.metadata,
+          tenant.tenantId,
+          stores,
+          input.pageSize,
+          { completion: input.completion, stop: input.stop, onJob: input.onJob }
+        );
+        completed += page.completed;
+        stopped = page.stopped;
+      } catch (error) {
+        failed += 1;
+        input.log.warn(
+          stores
+            ? 'Statement consent projection remains pending'
+            : 'Statement consent projection store resolution remains pending',
+          {
+            tenantId: tenant.tenantId,
+            errorType: error instanceof Error ? error.name : 'Unknown',
+          }
+        );
+      }
+    }
+    if (stopped) {
+      await input.cursor.put(visited);
+      return { completed, failed, stopped: true, lastPage: false };
+    }
+    visited = tenant.tenantId;
+  }
+  const lastPage = tenants.length !== input.tenantPageSize;
+  await input.cursor.put(lastPage ? '' : visited);
+  return { completed, failed, stopped: false, lastPage };
 }
 
 async function pageSize(env: Env, name: string, fallback: number): Promise<number> {
@@ -173,16 +285,6 @@ export async function processStatementConsentProjectionJobs(
   log: { warn(message: string, meta?: Record<string, unknown>): void }
 ): Promise<void> {
   const size = await pageSize(env, 'STATEMENT_CONSENT_PROJECTION_PAGE_SIZE', DEFAULT_PAGE_SIZE);
-  const run = async (metadata: DatabaseAdapter, tenantId: string, stores: ProjectionStore[]) => {
-    try {
-      await projectStatementConsentJobPage(metadata, tenantId, stores, size);
-    } catch (error) {
-      log.warn('Statement consent projection remains pending', {
-        tenantId,
-        errorType: error instanceof Error ? error.name : 'Unknown',
-      });
-    }
-  };
   const tenantPageSize = await pageSize(
     env,
     'STATEMENT_CONSENT_PROJECTION_TENANT_PAGE_SIZE',
@@ -190,53 +292,58 @@ export async function processStatementConsentProjectionJobs(
   );
   const cursorStore = env.AUTHRIM_CONFIG ?? env.KV;
   if (!cursorStore) throw new Error('statement_consent_projection_directory_unavailable');
-  const afterTenantId = (await cursorStore.get(CURSOR_KEY)) ?? '';
-  // Explicit nonrouted deployments keep every tenant in the one Core binding.
-  if (!env.TENANT_RUNTIME_REGISTRY) {
-    const metadata = ensureDatabaseAdapter(env.DB, 'statement-consent-projection-metadata');
-    const tenants = await metadata.query<{ tenant_id: string }>(
-      `SELECT DISTINCT scope_id AS tenant_id
+  await runStatementConsentProjectionPass({
+    pageSize: size,
+    tenantPageSize,
+    cursor: {
+      get: () => cursorStore.get(CURSOR_KEY),
+      put: (value) => cursorStore.put(CURSOR_KEY, value),
+    },
+    tenants: (after, limit) =>
+      env.TENANT_RUNTIME_REGISTRY
+        ? registryTenants(env, after, limit)
+        : // Explicit nonrouted deployments keep every tenant in the one Core binding.
+          pendingTenants(env, after, limit),
+    log,
+  });
+}
+
+async function pendingTenants(env: Env, after: string, limit: number): Promise<ProjectionTenant[]> {
+  const metadata = ensureDatabaseAdapter(env.DB, 'statement-consent-projection-metadata');
+  const tenants = await metadata.query<{ tenant_id: string }>(
+    `SELECT DISTINCT scope_id AS tenant_id
          FROM core_coordination_state
         WHERE namespace = 'schema_metadata'
           AND lease_owner IS NOT NULL
           AND scope_id > ?
         ORDER BY scope_id
         LIMIT ?`,
-      [afterTenantId, tenantPageSize]
-    );
-    for (const tenant of tenants)
-      await run(metadata, tenant.tenant_id, [{ bindingRef: 'tenant-default', adapter: metadata }]);
-    await cursorStore.put(
-      CURSOR_KEY,
-      tenants.length === tenantPageSize ? tenants[tenants.length - 1].tenant_id : ''
-    );
-    return;
-  }
+    [after, limit]
+  );
+  return tenants.map((tenant) => ({
+    tenantId: tenant.tenant_id,
+    metadata,
+    stores: async () => [{ bindingRef: 'tenant-default', adapter: metadata }],
+  }));
+}
+
+async function registryTenants(
+  env: Env,
+  after: string,
+  limit: number
+): Promise<ProjectionTenant[]> {
   // The directory takes an absent cursor as undefined; an empty string is an invalid cursor.
   const tenants = await listEnvironmentTenantDefaultStores(env, {
-    limit: tenantPageSize,
-    afterTenantId: afterTenantId || undefined,
+    limit,
+    afterTenantId: after || undefined,
   });
-  for (const tenant of tenants) {
-    const metadata = ensureDatabaseAdapter(
-      tenant.store.source,
-      'statement-consent-projection-metadata'
-    );
-    try {
-      const stores = await tenantCoreStores(env, tenant.tenantId, {
+  return tenants.map((tenant) => ({
+    tenantId: tenant.tenantId,
+    metadata: ensureDatabaseAdapter(tenant.store.source, 'statement-consent-projection-metadata'),
+    stores: () =>
+      tenantCoreStores(env, tenant.tenantId, {
         accountsOfRoutedTenant: true,
         purpose: 'statement-consent-projection',
-      });
-      await run(metadata, tenant.tenantId, stores);
-    } catch (error) {
-      log.warn('Statement consent projection store resolution remains pending', {
-        tenantId: tenant.tenantId,
-        errorType: error instanceof Error ? error.name : 'Unknown',
-      });
-    }
-  }
-  await cursorStore.put(
-    CURSOR_KEY,
-    tenants.length === tenantPageSize ? tenants[tenants.length - 1].tenantId : ''
-  );
+      }),
+  }));
 }

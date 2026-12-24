@@ -565,6 +565,22 @@ export const deServiceFlows: Record<keyof typeof jaServiceFlows, string> = {
 	// SAML federations (aggregate metadata) as connections
 	'sf.part.federation-source': 'Angaben zur Föderation',
 	'sf.protocol.federation': 'SAML-Föderation',
+	'sf.protocol.social': 'Sozial ({name})',
+	'sf.blurb.opOauth2': 'Ein Anbieter, über den sich Personen anmelden (OAuth 2.0)',
+	'sf.wizard.social': 'Sozialen Anbieter hinzufügen (Google, GitHub, Apple und weitere)',
+	'sf.oauth.claims': 'Übernommene Werte',
+	'sf.oauth.claims.desc':
+		'Welche Felder der Userinfo-Antwort des Anbieters verwendet werden. Verschachtelte Namen mit Punkt verbinden, z. B. data.id. Bleibt ein Feld leer, wird das Feld mit dem grau angezeigten Namen verwendet.',
+	'sf.oauth.userIdChanged':
+		'Nach einer Änderung gelten alle, die sich bisher über diesen Anbieter angemeldet haben, als andere Personen.',
+	'sf.oauth.claim.email': 'E-Mail-Adresse',
+	'sf.oauth.claim.email_verified': 'E-Mail verifiziert',
+	'sf.oauth.claim.name': 'Vollständiger Name',
+	'sf.oauth.claim.given_name': 'Vorname',
+	'sf.oauth.claim.family_name': 'Nachname',
+	'sf.oauth.claim.preferred_username': 'Benutzername',
+	'sf.oauth.claim.picture': 'Bild-URL',
+	'sf.oauth.claim.locale': 'Sprache und Region',
 	'sf.protocol.federationShort': 'SAML-Föderation',
 	'sf.role.fed.badge': 'Föderation',
 	'sf.name.newFederation': 'Neue Föderation',

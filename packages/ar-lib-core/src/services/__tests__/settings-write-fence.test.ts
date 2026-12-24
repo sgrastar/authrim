@@ -114,6 +114,42 @@ describe('the fence', () => {
     expect(rows()).toMatchObject([{ epoch_or_version: 4 }]);
   });
 
+  it('names a write of another database until another one is named', async () => {
+    const write = { intentId: 'intent-1', tenantId: 'tenant-a', requestedAt: 1_700_000_000_000 };
+    const [first, late] = [
+      await readSettingsWriteFence(database, KEY),
+      await readSettingsWriteFence(database, KEY),
+    ];
+    expect(first.namedWrite).toBeNull();
+    await database.batch([...first.statementsNaming(write)]);
+    // The other reader lost, whichever way it moves the fence, and names nothing.
+    await expect(
+      database.batch([...late.statementsNaming({ ...write, intentId: 'intent-2' })])
+    ).rejects.toThrow('database_batch_rows_affected_mismatch');
+    expect(await late.moved()).toBe(true);
+    expect((await readSettingsWriteFence(database, KEY)).namedWrite).toEqual(write);
+
+    // A move that names no write leaves the name: that write may still be open.
+    await move();
+    await moveSettingsWriteFence(database, KEY);
+    const read = await readSettingsWriteFence(database, KEY);
+    expect(read.namedWrite).toEqual(write);
+    const next = { ...write, intentId: 'intent-3' };
+    await database.batch([...read.statementsNaming(next)]);
+    expect((await readSettingsWriteFence(database, KEY)).namedWrite).toEqual(next);
+  });
+
+  it('is not read when what it names is not understood', async () => {
+    await move();
+    db.prepare('UPDATE admin_coordination_state SET value_json = ? WHERE state_key = ?').run(
+      JSON.stringify({ outside_write: { intentId: 'intent-1' } }),
+      'settings_fence:example'
+    );
+    await expect(readSettingsWriteFence(database, KEY)).rejects.toThrow(
+      'settings_write_fence_invalid'
+    );
+  });
+
   it('reads a counter the driver answers as a string', async () => {
     const fence = await readSettingsWriteFence(
       { queryOne: async () => ({ epoch: '7' }) as never, execute: database.execute },

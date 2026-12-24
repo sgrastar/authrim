@@ -80,7 +80,10 @@ export const TENANT_AREAS: readonly NavArea[] = [
 			{
 				id: 'apis',
 				label: 'nav.access.protectedResources',
-				group: 'nav.access.group.protected'
+				group: 'nav.access.group.protected',
+				platform: 'tenant',
+				requires: { permission: 'admin:roles:read' },
+				details: true
 			},
 			{
 				id: 'roles',
@@ -94,7 +97,10 @@ export const TENANT_AREAS: readonly NavArea[] = [
 			{
 				id: 'role-rules',
 				label: 'nav.access.roleRules',
-				group: 'nav.access.group.grants'
+				group: 'nav.access.group.grants',
+				platform: 'tenant',
+				requires: { permission: 'admin:roles:read' },
+				details: true
 			},
 			{
 				id: 'relationships',
@@ -341,7 +347,8 @@ export const TENANT_AREAS: readonly NavArea[] = [
 		children: [
 			{
 				id: 'plugins',
-				label: 'nav.int.plugins'
+				label: 'nav.int.plugins',
+				details: true
 			},
 			{
 				id: 'notifications',
@@ -469,11 +476,13 @@ export const PLATFORM_AREAS: readonly NavArea[] = [
 		children: [
 			{
 				id: 'users',
-				label: 'nav.pa.users'
+				label: 'nav.pa.users',
+				details: true
 			},
 			{
 				id: 'roles',
-				label: 'nav.pa.roles'
+				label: 'nav.pa.roles',
+				details: true
 			},
 			{
 				id: 'sign-in',
@@ -526,11 +535,13 @@ export const PLATFORM_AREAS: readonly NavArea[] = [
 			},
 			{
 				id: 'backup',
-				label: 'nav.pi.backup'
+				label: 'nav.pi.backup',
+				details: true
 			},
 			{
 				id: 'jobs',
-				label: 'nav.pi.jobs'
+				label: 'nav.pi.jobs',
+				details: true
 			}
 		]
 	},
@@ -539,12 +550,11 @@ export const PLATFORM_AREAS: readonly NavArea[] = [
 		label: 'nav.platArea.approvals',
 		icon: 'check',
 		scope: 'platform',
-		badge: '3',
 		children: [
 			{
 				id: 'queue',
 				label: 'nav.pv.queue',
-				badge: '3'
+				details: true
 			},
 			{
 				id: 'elevations',

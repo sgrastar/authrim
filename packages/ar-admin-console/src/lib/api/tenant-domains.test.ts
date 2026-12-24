@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { fakeTenantDomains } from './fake/tenant-domains-fake';
 import {
 	hostnameValid,
+	httpOwnTenantDomains,
 	httpTenantDomains,
 	normalizeHostname,
 	tenantDomainFromRow,
@@ -143,5 +144,36 @@ describe('the fake', () => {
 		});
 		const plain = fakeTenantDomains();
 		await expect(plain.makePrimary('dom_id')).rejects.toMatchObject({ status: 400 });
+	});
+});
+
+describe('a tenant’s own domains', () => {
+	it('uses the tenant routes with the tenant header, and names no tenant in the body', async () => {
+		const calls: { url: string; init: RequestInit }[] = [];
+		vi.stubGlobal(
+			'fetch',
+			vi.fn(async (url: string, init: RequestInit) => {
+				calls.push({ url: String(url), init });
+				if (String(url).includes('api-surface')) return json({ error: 'not_found' }, 404);
+				if (init.method === 'POST') return json({ domain: row() }, 201);
+				return json({ domains: [row(), row({ id: 'd2', status: 'deleted' })] });
+			})
+		);
+		const client = httpOwnTenantDomains('acme');
+		const list = await client.list('acme');
+		expect(list.domains.map((domain) => domain.id)).toEqual(['d1']);
+		await client.add('acme', 'Login.Acme.Example.', true);
+		const sent = calls.filter((call) => call.url.includes('tenant-vanity-domains'));
+		expect(sent.map((call) => new URL(call.url, 'http://x').pathname)).toEqual([
+			'/api/admin/tenant-vanity-domains',
+			'/api/admin/tenant-vanity-domains'
+		]);
+		for (const call of sent) {
+			expect(new Headers(call.init.headers).get('X-Tenant-Id')).toBe('acme');
+		}
+		expect(JSON.parse(String(sent[1].init.body))).toEqual({
+			hostname: 'login.acme.example',
+			is_primary: true
+		});
 	});
 });

@@ -24,11 +24,16 @@ import { enLogPlatform } from './log-platform/en';
 import { enStorageTopology } from './storage-topology/en';
 import { enTeam } from './team/en';
 import { enAuthz } from './authz/en';
+import { enProtectedResources } from './protected-resources/en';
+import { enRoleRules } from './role-rules/en';
 import { enIpAllowlist } from './ip-allowlist/en';
 import { enCredentialIssuance } from './credential-issuance/en';
 import { enAccountPages } from './account-pages/en';
 import { enMachineAccess } from './machine-access/en';
 import { enTenants } from './tenants/en';
+import { enPlatformAdmins } from './platform-admins/en';
+import { enDomains } from './domains/en';
+import { enInvitations } from './invitations/en';
 import { enTenantDiscovery } from './tenant-discovery/en';
 import { enAuthMethods } from './auth-methods/en';
 import { enSessionProfiles } from './session-profiles/en';
@@ -37,6 +42,14 @@ import { enPlatformProfiles } from './platform-profiles/en';
 import { enLaunchers } from './launchers/en';
 import { enUsers } from './users/en';
 import { enSamlLocal } from './saml-local/en';
+import { enSocial } from './social/en';
+import { enRuntime } from './runtime/en';
+import { enPlatformInfra } from './platform-infra/en';
+import { enAllSettings } from './all-settings/en';
+import { enLifecycle } from './lifecycle/en';
+import { enPlugins } from './plugins/en';
+import { enSupport } from './support/en';
+import { enApprovals } from './approvals/en';
 
 export const en = {
 	'highlight.title': 'Highlight changes',
@@ -77,11 +90,16 @@ export const en = {
 	...enStorageTopology,
 	...enTeam,
 	...enAuthz,
+	...enProtectedResources,
+	...enRoleRules,
 	...enIpAllowlist,
 	...enCredentialIssuance,
 	...enAccountPages,
 	...enMachineAccess,
 	...enTenants,
+	...enPlatformAdmins,
+	...enDomains,
+	...enInvitations,
 	...enTenantDiscovery,
 	...enAuthMethods,
 	...enSessionProfiles,
@@ -90,6 +108,14 @@ export const en = {
 	...enLaunchers,
 	...enUsers,
 	...enSamlLocal,
+	...enSocial,
+	...enRuntime,
+	...enPlatformInfra,
+	...enAllSettings,
+	...enLifecycle,
+	...enPlugins,
+	...enSupport,
+	...enApprovals,
 	'app.adminLabel': 'Admin',
 	'app.env.dev': 'Development',
 	'app.env.prod': 'Production',

@@ -9,6 +9,7 @@ const mocks = vi.hoisted(() => ({
   activateVersion: vi.fn(),
   withdraw: vi.fn(),
   logger: { info: vi.fn(), error: vi.fn() },
+  audit: vi.fn(),
 }));
 
 vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
@@ -26,6 +27,7 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
   };
 });
 
+vi.mock('../admin-operation-audit', () => ({ recordAdminOperationAudit: mocks.audit }));
 vi.mock('../admin-account-storage', () => ({ adminAccountCoreAdapter: mocks.resolveAccount }));
 
 import {
@@ -149,14 +151,13 @@ describe('admin consent statement lifecycle', () => {
     mocks.adapter.query.mockResolvedValueOnce([]).mockResolvedValueOnce([{ id: 'created' }]);
     const response = await adminConsentStatementCreateHandler(context({ body }));
     expect(response.status).toBe(201);
-    expect(mocks.adapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('INSERT INTO consent_statements'),
-      expect.arrayContaining(['tenant-a', body.slug])
-    );
+    const [insert] = mocks.adapter.batch.mock.calls[0][0] as PreparedStatement[];
+    expect(insert.sql).toContain('INSERT INTO consent_statements');
+    expect(insert.params).toEqual(expect.arrayContaining(['tenant-a', body.slug]));
   });
 
   it('normalizes blank optional withdrawal impact and handles create errors', async () => {
-    mocks.adapter.execute.mockRejectedValueOnce(new Error('failure'));
+    mocks.adapter.batch.mockRejectedValueOnce(new Error('failure'));
     expect(
       (
         await adminConsentStatementCreateHandler(
@@ -256,7 +257,9 @@ describe('admin consent statement lifecycle', () => {
   });
 
   it('rejects duplicate versions', async () => {
-    mocks.adapter.query.mockResolvedValueOnce([{ id: 'existing' }]);
+    mocks.adapter.query
+      .mockResolvedValueOnce([{ id: 'sid' }])
+      .mockResolvedValueOnce([{ id: 'existing' }]);
     expect(
       (
         await adminConsentVersionCreateHandler(
@@ -267,7 +270,10 @@ describe('admin consent statement lifecycle', () => {
   });
 
   it.each([false, true])('creates version with optional end=%s', async (withEnd) => {
-    mocks.adapter.query.mockResolvedValueOnce([]).mockResolvedValueOnce([{ id: 'version-1' }]);
+    mocks.adapter.query
+      .mockResolvedValueOnce([{ id: 'sid' }])
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([{ id: 'version-1' }]);
     const body = {
       version: '20260101',
       effective_at: 100,
@@ -343,6 +349,7 @@ describe('admin consent statement lifecycle', () => {
     // People who agreed to an earlier version are asked again by default.
     expect(mocks.activateVersion).toHaveBeenCalledWith(mocks.adapter, 'tenant-a', 'sid', 'vid', {
       reconsent: true,
+      commit: expect.any(Function) as unknown,
     });
   });
 
@@ -355,6 +362,7 @@ describe('admin consent statement lifecycle', () => {
     expect((await adminConsentVersionActivateHandler(context({ body }))).status).toBe(200);
     expect(mocks.activateVersion).toHaveBeenCalledWith(mocks.adapter, 'tenant-a', 'sid', 'vid', {
       reconsent,
+      commit: expect.any(Function) as unknown,
     });
   });
 
@@ -365,6 +373,7 @@ describe('admin consent statement lifecycle', () => {
     );
     expect(mocks.activateVersion).toHaveBeenCalledWith(mocks.adapter, 'tenant-a', 'sid', 'vid', {
       reconsent: true,
+      commit: expect.any(Function) as unknown,
     });
   });
 

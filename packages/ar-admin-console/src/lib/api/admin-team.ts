@@ -26,6 +26,13 @@ export interface TeamAdmin {
 	/** Locked after failed sign-ins until then (ms), when in the future. */
 	locked_until: number | null;
 	created_at: number;
+	/** Platform pages only: the roles held for every tenant, for the list. */
+	global_roles?: { name: string; display_name: string | null }[];
+	/**
+	 * Platform pages only: the last platform administrator, whom the API refuses to suspend or
+	 * delete (409 `last_platform_admin`), so neither is offered.
+	 */
+	last_platform_admin?: boolean;
 }
 
 /** One role the admin holds: given to them (`direct`) or through an admin group (`group`). */
@@ -41,6 +48,8 @@ export interface HeldRole {
 	group: { id: string; name: string | null } | null;
 	assigned_at: number;
 	expires_at: number | null;
+	/** Platform pages only: what the API is known to refuse for this assignment, not offered. */
+	refuses?: { remove: boolean; expiry: boolean };
 }
 
 export interface AdminGroupMembership {
@@ -158,6 +167,20 @@ export interface InvitationCreated {
 	delivered: boolean;
 }
 
+/** An administrator with a role for every tenant who does not belong to the default tenant. */
+export interface CrossTenantAdmin {
+	id: string;
+	email: string;
+	tenant_id: string;
+}
+
+export interface CrossTenantAdmins {
+	/** The deployment's default tenant, where platform administrators belong. */
+	defaultTenantId: string;
+	/** Older ones homed elsewhere (new ones cannot be made). */
+	elsewhere: CrossTenantAdmin[];
+}
+
 export interface AdminTeamClient {
 	listAdmins(query: AdminListQuery, signal?: AbortSignal): Promise<AdminListPage>;
 	getAdmin(adminId: string, signal?: AbortSignal): Promise<AdminDetail>;
@@ -200,6 +223,8 @@ export interface AdminTeamClient {
 	 * from the cross-tenant administrators' list, which states it; null when it cannot be read.
 	 */
 	defaultTenantId(signal?: AbortSignal): Promise<string | null>;
+	/** The default tenant and the platform administrators outside it; fails when unreadable. */
+	crossTenantAdmins(signal?: AbortSignal): Promise<CrossTenantAdmins>;
 }
 
 type Row = Record<string, unknown>;
@@ -510,6 +535,18 @@ export function httpAdminTeam(tenantId: string): AdminTeamClient {
 			} catch {
 				return null;
 			}
+		},
+		async crossTenantAdmins(signal) {
+			const body = await readJson(await get(`${admins}/cross-tenant-exceptions`, signal));
+			const defaultTenantId = textOrNull(body.default_tenant_id);
+			if (!defaultTenantId) throw new Error('The API did not name the default tenant');
+			return {
+				defaultTenantId,
+				elsewhere: rows(body.items).map((item) => {
+					const row = record(item);
+					return { id: text(row.id), email: text(row.email), tenant_id: text(row.tenant_id) };
+				})
+			};
 		}
 	};
 }

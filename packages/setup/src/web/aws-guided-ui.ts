@@ -186,7 +186,6 @@ export function getAwsGuidedMarkup(): string {
           ${field('aws-host', 'awsGuided.q.host', { error: 'awsGuided.invalid.host', placeholder: 'console.example.com' })}
           ${field('aws-issuer-host', 'awsWeb.hosts.issuer', { help: 'awsWeb.hosts.sameAsConsole', error: 'awsGuided.invalid.host', placeholder: 'auth.example.com' })}
           ${field('aws-login-host', 'awsWeb.hosts.login', { help: 'awsWeb.hosts.sameAsIssuer', error: 'awsGuided.invalid.host', placeholder: 'login.example.com' })}
-          <span id="aws-hosts-layout-error" class="field-error" role="alert" ${i18n('awsGuided.invalid.hostLayout')}</span>
           <div id="aws-hosts-warning" class="alert">
             <div class="a-head" ${i18n('awsWeb.hosts.title')}</div>
             <p ${i18n('awsGuided.hosts.permanent')}</p>
@@ -726,8 +725,7 @@ export const AWS_GUIDED_SCRIPT = String.raw`
     }
     /**
      * The three hosts of the host page, each checked: an empty issuer host is the console host, an empty
-     * login screen host the issuer host. Null when one is malformed or the engine would refuse the
-     * layout (the login screen on the console host without the issuer).
+     * login screen host the issuer host. Null when one is malformed.
      */
     function awsReadHosts() {
       const read = (id) => awsEl(id).value.trim().toLowerCase();
@@ -739,13 +737,9 @@ export const AWS_GUIDED_SCRIPT = String.raw`
         awsFieldError('aws-issuer-host', issuerHost !== '' && !awsRule('host', issuerHost)),
         awsFieldError('aws-login-host', loginHost !== '' && !awsRule('host', loginHost)),
       ];
-      if (valid.includes(false)) { awsShow('aws-hosts-layout-error', false); return null; }
+      if (valid.includes(false)) return null;
       const issuer = issuerHost || host;
       const login = loginHost || issuer;
-      const layoutRefused = login === host && login !== issuer;
-      awsEl('aws-hosts-layout-error').style.display = layoutRefused ? 'block' : 'none';
-      awsEl('aws-login-host').setAttribute('aria-invalid', layoutRefused ? 'true' : 'false');
-      if (layoutRefused) return null;
       return { host, issuerHost: issuer === host ? '' : issuer, loginHost: login === issuer ? '' : login };
     }
     /** The hosts as one value: a change to any of them needs a new check. */

@@ -699,6 +699,15 @@ describe('AWS Admin API M6 service flow and screen surface', () => {
     ['GET', '/api/admin/consent-statements/statement-1'],
     ['GET', '/api/admin/consent-statements/statement-1/versions'],
     ['GET', '/api/admin/consent-statements/statement-1/versions/version-1/localizations'],
+    ['POST', '/api/admin/consent-statements'],
+    ['PUT', '/api/admin/consent-statements/statement-1'],
+    ['DELETE', '/api/admin/consent-statements/statement-1'],
+    ['POST', '/api/admin/consent-statements/statement-1/versions'],
+    ['PUT', '/api/admin/consent-statements/statement-1/versions/version-1'],
+    ['DELETE', '/api/admin/consent-statements/statement-1/versions/version-1'],
+    ['POST', '/api/admin/consent-statements/statement-1/versions/version-1/activate'],
+    ['PUT', '/api/admin/consent-statements/statement-1/versions/version-1/localizations/en-US'],
+    ['DELETE', '/api/admin/consent-statements/statement-1/versions/version-1/localizations/en'],
     ['GET', '/api/admin/custom-claims'],
     // A screen's records
     ['GET', '/api/admin/screens/screen-1/responses'],
@@ -826,17 +835,28 @@ describe('AWS Admin API M6 service flow and screen surface', () => {
         ['PUT', `/api/admin/${collection}/profile%2D1`],
       ]
     ),
-    // Writes and further reads of what the pages choose from
-    ['POST', '/api/admin/consent-statements'],
-    ['PUT', '/api/admin/consent-statements/statement-1'],
-    ['DELETE', '/api/admin/consent-statements/statement-1'],
+    // Consent statements: the static segments beside an id, and what no page calls
     ['GET', '/api/admin/consent-statements/reference-audit'],
+    ...['usage', 'reference-audit'].flatMap(
+      (name): Array<[string, string]> => [
+        ['PUT', `/api/admin/consent-statements/${name}`],
+        ['DELETE', `/api/admin/consent-statements/${name}`],
+        ['POST', `/api/admin/consent-statements/${name}/versions`],
+        ['PUT', `/api/admin/consent-statements/${name}/versions/version-1`],
+        ['DELETE', `/api/admin/consent-statements/${name}/versions/version-1`],
+        ['POST', `/api/admin/consent-statements/${name}/versions/version-1/activate`],
+        ['PUT', `/api/admin/consent-statements/${name}/versions/version-1/localizations/en`],
+        ['DELETE', `/api/admin/consent-statements/${name}/versions/version-1/localizations/en`],
+      ]
+    ),
+    ['PATCH', '/api/admin/consent-statements/statement-1'],
+    ['PUT', '/api/admin/consent-statements/statement%2D1'],
+    ['POST', '/api/admin/consent-statements/statement-1/versions/version-1/localizations'],
     ['GET', '/api/admin/consent-statements/usage/versions'],
     ['GET', '/api/admin/consent-statements/reference-audit/versions'],
     ['GET', '/api/admin/consent-statements/usage/versions/version-1/localizations'],
-    ['POST', '/api/admin/consent-statements/statement-1/versions'],
     ['GET', '/api/admin/consent-statements/statement-1/versions/version-1'],
-    ['PUT', '/api/admin/consent-statements/statement-1/versions/version-1/localizations/en'],
+    // Writes and further reads of what the pages choose from
     ['POST', '/api/admin/custom-claims'],
     ['GET', '/api/admin/custom-claims/claim-1'],
     ['GET', '/api/admin/custom-claims/presets'],

@@ -5,11 +5,13 @@ import {
   parseConsentVersionLocalizationsMap,
   type DatabaseAdapter,
 } from '@authrim/ar-lib-core';
+import { holdBatchRowExpectations } from './helpers/batch-row-expectations';
 import { openCoreStore } from './helpers/core-schema-sqlite';
 
 const state = vi.hoisted(() => ({
   metadata: null as DatabaseAdapter | null,
   accounts: [] as DatabaseAdapter[],
+  audit: vi.fn(),
 }));
 vi.mock('@authrim/ar-lib-core', async (original) => ({
   ...(await original<typeof import('@authrim/ar-lib-core')>()),
@@ -17,6 +19,7 @@ vi.mock('@authrim/ar-lib-core', async (original) => ({
   createAuthContextFromHono: () => ({ coreAdapter: state.metadata }),
   getLogger: () => ({ module: () => ({ info: vi.fn(), error: vi.fn() }) }),
 }));
+vi.mock('../admin-operation-audit', () => ({ recordAdminOperationAudit: state.audit }));
 vi.mock('../rbac-account-stores', () => ({
   tenantRBACStores: async () => ({ accounts: state.accounts }),
 }));
@@ -35,6 +38,7 @@ afterEach(() => {
 function setup(status = 'active') {
   const store = openCoreStore();
   stores.push(store);
+  holdBatchRowExpectations(store, 'after_commit');
   state.metadata = store.adapter;
   state.accounts = [store.adapter];
   const initialLocalizations = JSON.stringify({

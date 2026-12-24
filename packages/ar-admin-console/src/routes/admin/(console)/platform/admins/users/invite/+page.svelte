@@ -1,0 +1,38 @@
+<script lang="ts">
+	import { goto } from '$app/navigation';
+	import { adminAccess } from '#lib/access/admin-access.svelte.js';
+	import { httpAdminRoles } from '#lib/api/admin-roles.js';
+	import { httpAdminTeam } from '#lib/api/admin-team.js';
+	import { tenantScope } from '#lib/auth/tenant-scope.svelte.js';
+	import { t } from '#lib/i18n/i18n.svelte.js';
+	import PlatformHome from '#lib/pages/platform-admins/PlatformHome.svelte';
+	import { platformAdminsAccess } from '#lib/pages/platform-admins/platform-admin-model.js';
+	import { platformAdminTeam } from '#lib/pages/platform-admins/platform-admin-team.js';
+	import InvitePage from '#lib/pages/team/InvitePage.svelte';
+
+	const BASE = '/admin/platform/admins/users';
+	const access = $derived(platformAdminsAccess(adminAccess.current));
+	const teamOf = (tenantId: string) =>
+		platformAdminTeam(httpAdminTeam(tenantId), httpAdminRoles(tenantId));
+</script>
+
+<svelte:head><title>{t('tm.new.title')} — {t('app.brand')}</title></svelte:head>
+
+{#if tenantScope.tenantId}
+	<PlatformHome
+		client={httpAdminTeam(tenantScope.tenantId)}
+		allowed={access.read}
+		title={t('tm.new.title')}
+	>
+		{#snippet children(home)}
+			<InvitePage
+				client={teamOf(home.defaultTenantId)}
+				{access}
+				tenantId={home.defaultTenantId}
+				listHref={BASE}
+				onsent={() => void goto(`${BASE}?tab=invitations`)}
+				platform
+			/>
+		{/snippet}
+	</PlatformHome>
+{/if}
