@@ -31942,10 +31942,16 @@ paths:
         - Approvals
       operationId: postApiAdminApprovalsByRequestIdCancel
       summary: Cancel approval request
-      description: Cancels pending or approved steps and marks the approval request as cancelled.
+      description: >-
+        Cancels pending or approved steps and marks the approval request as cancelled. A request
+        that is already denied or expired is refused with 409
+        (`approval_request_not_cancellable`). Cancelling a cancelled request succeeds and ends any
+        grant still active.
       responses:
         '200':
           $ref: '#/components/responses/AdminApproval'
+        '409':
+          $ref: '#/components/responses/Error'
         default:
           $ref: '#/components/responses/Error'
       parameters:
@@ -32080,7 +32086,11 @@ paths:
         - Approvals
       operationId: postApiAdminApprovalsByRequestIdStepsByApprovalIdApprove
       summary: Approve approval step
-      description: Approves a pending approval step and updates the request workflow state.
+      description: >-
+        Approves a pending approval step and updates the request workflow state. Each step is
+        approved by a different approver: an approver who has approved another step of the same
+        request is refused with 409 (`approver_already_approved`), and an approver named on
+        another step is refused on an unnamed one (`approver_named_on_other_step`).
       responses:
         '200':
           $ref: '#/components/responses/AdminApproval'

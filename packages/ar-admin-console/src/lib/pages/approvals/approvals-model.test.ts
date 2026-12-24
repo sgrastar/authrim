@@ -85,6 +85,27 @@ describe('approvals model', () => {
 		});
 	});
 
+	it('gives each step to another administrator', () => {
+		const two = request({
+			approvals: [
+				approvalStepRow({ id: 'step_1' }),
+				approvalStepRow({ id: 'step_2', subject_id: 'adm_1' })
+			]
+		});
+		// The step that names them, not the one anybody could take.
+		expect(approvalChoice(two, 'adm_1', NOW, false)).toMatchObject({ step: { id: 'step_2' } });
+		expect(approvalChoice(two, 'adm_2', NOW, false)).toMatchObject({ step: { id: 'step_1' } });
+		const half = request({
+			status: 'partially_approved',
+			approvals: [
+				approvalStepRow({ id: 'step_1', status: 'approved', subject_id: 'adm_1' }),
+				approvalStepRow({ id: 'step_2' })
+			]
+		});
+		expect(approvalChoice(half, 'adm_1', NOW, false)).toEqual({ blocked: 'alreadyApproved' });
+		expect(approvalChoice(half, 'adm_2', NOW, false)).toMatchObject({ step: { id: 'step_2' } });
+	});
+
 	it('lets the requester approve a support operation only where the tenant allows it', () => {
 		expect(approvalChoice(support(), 'adm_3', NOW, false)).toEqual({ blocked: 'own' });
 		expect(approvalChoice(support(), 'adm_3', NOW, true)).toHaveProperty('step');
