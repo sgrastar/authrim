@@ -960,6 +960,8 @@ export {
   batchWasRolledBack,
   moveSettingsWriteFence,
   readSettingsWriteFence,
+  type FencedOutsideWrite,
+  type OutsideWriteFence,
   type SettingsWriteFence,
   type SettingsWriteFenceKey,
 } from './services/settings-write-fence';

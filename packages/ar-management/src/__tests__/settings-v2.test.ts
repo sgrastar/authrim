@@ -1229,7 +1229,10 @@ describe('Settings API v2', () => {
           expect(await read(ctx, AUTHENTICATION_METHODS_URL)).toEqual(before);
           // Asked once, with what the save would leave (without the key it rejects).
           expect(guard).toHaveBeenCalledTimes(1);
-          expect(guard).toHaveBeenCalledWith(expect.anything(), { dryRun: false });
+          expect(guard).toHaveBeenCalledWith(
+            expect.anything(),
+            expect.objectContaining({ dryRun: false })
+          );
           expect(asked).toEqual([
             {
               category: 'authentication-methods',

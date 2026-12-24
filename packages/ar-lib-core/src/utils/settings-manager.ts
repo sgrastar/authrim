@@ -74,7 +74,8 @@ export interface SettingsReadOptions {
 /** The document of the save was changed by another one. */
 const DOCUMENT_MOVED = 'Settings were updated by someone else. Please refresh.';
 /** The document is as it was, but another save moved the fence this one was decided under. */
-const FENCE_MOVED = 'Other settings were updated at the same moment. Please try again.';
+export const SETTINGS_FENCE_MOVED =
+  'Other settings were updated at the same moment. Please try again.';
 
 /** Options of `SettingsManager.patch`. */
 export interface SettingsPatchOptions extends SettingsReadOptions {
@@ -1240,7 +1241,7 @@ export class SettingsManager {
               currentVersion: latest?.version ?? item.currentVersion,
             });
         }
-        throw new ConflictError(fence ? FENCE_MOVED : DOCUMENT_MOVED, {
+        throw new ConflictError(fence ? SETTINGS_FENCE_MOVED : DOCUMENT_MOVED, {
           currentVersion: changed[0].currentVersion,
         });
       }
@@ -1475,7 +1476,9 @@ export class SettingsManager {
         const latest = await this.canonicalStore.load(category, scope);
         const currentVersion = latest?.version ?? expectedVersion;
         throw new ConflictError(
-          coCommit?.fence && currentVersion === expectedVersion ? FENCE_MOVED : DOCUMENT_MOVED,
+          coCommit?.fence && currentVersion === expectedVersion
+            ? SETTINGS_FENCE_MOVED
+            : DOCUMENT_MOVED,
           { currentVersion }
         );
       }

@@ -22,6 +22,7 @@ import {
   SCREEN_RESERVED_EXITS,
 } from '@authrim/ar-lib-core';
 import type {
+  AdminSignInRowChange,
   Env,
   ScreenAnswerTarget,
   ScreenConsentDisplay,
@@ -45,6 +46,7 @@ import {
 } from '@authrim/ar-lib-core';
 import { collectScreenUsages, usageCounts } from './admin-screen-usage';
 import { runAuditedCoreBatch } from './admin-audited-core-batch';
+import { changeWouldStopSignInBody, judgeSignInChange } from './aws-admin-settings-save-guard';
 
 type AdminContext = Context<{ Bindings: Env }>;
 type Row = Record<string, unknown>;
@@ -2861,7 +2863,52 @@ function toResponse(row: Row): ScreenResponse {
 }
 
 export async function ensureDefaultScreens(c: AdminContext, tenantId: string): Promise<void> {
-  await ensureDefaultScreensIn(createAuthContextFromHono(c, tenantId).coreAdapter, tenantId);
+  const { coreAdapter } = createAuthContextFromHono(c, tenantId);
+  if (c.env.ADMIN_SIGN_IN_CHANGE_GUARD === undefined)
+    return ensureDefaultScreensIn(coreAdapter, tenantId);
+  // Where a sign-in is judged by these rows, what there is to write is one recorded write like any
+  // other of a screen. While another one stands in its way it is left to the next request.
+  const statements: Array<{ sql: string; params: unknown[] }> = [];
+  await ensureDefaultScreensIn(
+    {
+      queryOne: (sql: string, params?: unknown[]) => coreAdapter.queryOne(sql, params),
+      execute: async (sql: string, params: unknown[] = []) => {
+        statements.push({ sql, params });
+        return { rowsAffected: 1 };
+      },
+    } as unknown as typeof coreAdapter,
+    tenantId
+  );
+  if (statements.length === 0) return;
+  const judged = await judgeSignInChange(c.env, tenantId, () =>
+    statements.map((statement) => defaultScreenChange(tenantId, statement))
+  );
+  if (judged.refusal || judged.conflict) return;
+  await runAuditedCoreBatch(c, {
+    fence: judged.fence,
+    action: 'screen.defaults_updated',
+    resourceId: tenantId,
+    core: coreAdapter,
+    statements,
+    metadata: { statements: statements.length },
+  });
+}
+
+/** What a statement of `ensureDefaultScreensIn` changes, read off its own text. */
+function defaultScreenChange(
+  tenantId: string,
+  { sql, params }: { sql: string; params: unknown[] }
+): AdminSignInRowChange {
+  const columns = /^\s*INSERT INTO screens\s*\(([^)]+)\)/u.exec(sql)?.[1];
+  if (columns) {
+    const row = columns.split(',').map((column, index) => [column.trim(), params[index] ?? null]);
+    return { table: 'screens', insert: Object.fromEntries(row) as Record<string, string> };
+  }
+  const set = /^\s*UPDATE screens\s+SET (\w+) = (\?|0),/u.exec(sql);
+  if (!set?.[1]) throw new Error('default_screen_statement_unknown');
+  const value = set[2] === '0' ? 0 : (params[0] as string);
+  const where = { tenant_id: tenantId, id: params.at(-1) as string };
+  return { table: 'screens', where, set: { [set[1]]: value } };
 }
 
 /** The tenant's built-in screens, in its core store (`ensureDefaultScreens`, or a new tenant's). */
@@ -3253,10 +3300,23 @@ async function adminScreenUpdateUnguarded(c: AdminContext) {
       );
       if (selfWritable) return attributeDecidesPolicyRuleGroup(c, selfWritable);
     }
+    // Every column written, each `sets` entry being `<column> = ?` with its own parameter.
+    const judged = await judgeSignInChange(c.env, tenantId, () => [
+      {
+        table: 'screens',
+        where: { tenant_id: tenantId, id, screen_key: String(existing.screen_key) },
+        set: Object.fromEntries(
+          sets.map((text, index) => [text.split(' ')[0], params[index]])
+        ) as Record<string, string | number | null>,
+      },
+    ]);
+    if (judged.refusal) return c.json(changeWouldStopSignInBody(judged.refusal), 400);
+    if (judged.conflict) return conflict(c, expected);
     sets.push('updated_at = ?', 'version = version + 1');
     params.push(nowMs(), tenantId, id, expected);
     // The version named in If-Match must still be the row's: a change saved in between wins.
     const { applied } = await runAuditedCoreBatch(c, {
+      fence: judged.fence,
       action: 'screen.updated',
       resourceId: id,
       core: authCtx.coreAdapter,
@@ -3338,7 +3398,17 @@ async function adminScreenDeleteUnguarded(c: AdminContext) {
         409
       );
     }
+    const judged = await judgeSignInChange(c.env, tenantId, () => [
+      {
+        table: 'screens',
+        where: { tenant_id: tenantId, id, screen_key: screen.screen_key },
+        delete: true,
+      },
+    ]);
+    if (judged.refusal) return c.json(changeWouldStopSignInBody(judged.refusal), 400);
+    if (judged.conflict) return conflict(c, readVersion(existing));
     const { applied } = await runAuditedCoreBatch(c, {
+      fence: judged.fence,
       action: 'screen.deleted',
       resourceId: id,
       core: authCtx.coreAdapter,

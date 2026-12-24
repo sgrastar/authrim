@@ -39,7 +39,12 @@ import type {
   ExternalIdpAccountProvisioningServiceBinding,
 } from '../services/account-provisioning';
 import type { SettingScope } from '../utils/settings-manager';
-import type { SettingsWriteFence } from '../services/settings-write-fence';
+import type { DatabaseAdapter } from '../db/adapter';
+import type {
+  FencedOutsideWrite,
+  OutsideWriteFence,
+  SettingsWriteFence,
+} from '../services/settings-write-fence';
 import type { ExternalIdpAdminServiceBinding } from '../services/external-idp-token-revocation';
 
 export interface KeyManagerPublicServiceBinding {
@@ -463,18 +468,63 @@ export interface AdminSettingsSaveCandidate {
 }
 
 /**
+ * Whether a Core database write the fence names is decided: committed, or never to be. Given by the
+ * caller of a guard, the side that makes such writes, and asked with the guard's own connection.
+ */
+export type AdminOutsideWriteDecided = (
+  write: FencedOutsideWrite,
+  core: DatabaseAdapter
+) => Promise<boolean>;
+
+/**
  * Asked by the Settings API before it writes anything, with every document the save would leave
  * (more than one where they are saved together). Answers:
  *
  * - `refusal`: the code of what would stop a tenant's sign-in, or of why that could not be told;
  * - `commitWith`: the save may go ahead, but only together with this fence, in its own batch:
  *   another judged save that commits first moves the fence, and this one must then save nothing;
+ * - `conflict`: a judged change of the Core database (AdminSignInChangeGuard) is still being made,
+ *   so nothing can be judged yet: answered as a conflict, to be tried again;
  * - null: nothing to judge, or a `dryRun` (which saves nothing) that would not be refused.
  */
 export type AdminSettingsSaveGuard = (
   candidates: readonly AdminSettingsSaveCandidate[],
-  options?: { dryRun?: boolean }
-) => Promise<{ refusal: string } | { commitWith: SettingsWriteFence } | null>;
+  options?: { dryRun?: boolean; writeDecided?: AdminOutsideWriteDecided }
+) => Promise<{ refusal: string } | { conflict: true } | { commitWith: SettingsWriteFence } | null>;
+
+type AdminSignInRowValues = Readonly<Record<string, string | number | null>>;
+
+/** The Core tables whose rows decide whether a tenant's sign-in can be served. */
+export type AdminSignInTable =
+  | 'flow_assignments'
+  | 'flows'
+  | 'flow_versions'
+  | 'screens'
+  | 'oauth_clients'
+  | 'web_origin_registry';
+
+/**
+ * One change a write makes to a Core table, in the values the columns store: a row added, or the
+ * rows whose columns equal `where` (null: IS NULL) set or deleted.
+ */
+export type AdminSignInRowChange = { readonly table: AdminSignInTable } & (
+  | { readonly insert: AdminSignInRowValues }
+  | { readonly where: AdminSignInRowValues; readonly set: AdminSignInRowValues }
+  | { readonly where: AdminSignInRowValues; readonly delete: true }
+);
+
+/**
+ * Asked by the Admin API before a write of the Core database that may touch what a tenant signs in
+ * with, with the changes it would make, in order. Answers as AdminSettingsSaveGuard does, except
+ * that the fence must commit with the write's audit intent, naming it (`statementsNaming`), before
+ * the write itself is made. It does for a change that can only bring a sign-in back, too, which is
+ * not judged; null: the changes touch nothing a sign-in is judged by.
+ */
+export type AdminSignInChangeGuard = (input: {
+  tenantId: string;
+  changes: readonly AdminSignInRowChange[];
+  writeDecided: AdminOutsideWriteDecided;
+}) => Promise<{ refusal: string } | { conflict: true } | { commitWith: OutsideWriteFence } | null>;
 
 /**
  * Resolves a tenant's canonical issuer origin for the Admin API's read-only tenant info display
@@ -1004,6 +1054,12 @@ export interface Env extends LogIcebergSettingsEnv {
    * (AdminSettingsSaveGuard). Unset (Cloudflare): no such refusal.
    */
   ADMIN_SETTINGS_SAVE_GUARD?: AdminSettingsSaveGuard;
+  /**
+   * Deployment composition only (set beside ADMIN_SETTINGS_SAVE_GUARD, whose fence it shares):
+   * asked before a write of a service flow, its assignment, a screen or an app, refuses one that
+   * would stop a tenant's sign-in (AdminSignInChangeGuard). Unset (Cloudflare): no such refusal.
+   */
+  ADMIN_SIGN_IN_CHANGE_GUARD?: AdminSignInChangeGuard;
   /**
    * Deployment composition only (never KV; set per request by the AWS Admin API ingress): the
    * moment (epoch milliseconds) by which work a request starts in the background must hand over.

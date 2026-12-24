@@ -21,6 +21,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
   createLookupAliasIndex,
   createSqlLookupAliasDirectory,
+  readSettingsWriteFence,
   type DatabaseAdapter,
 } from '@authrim/ar-lib-core';
 import { renderPortableMigrationSql } from '../../../ar-lib-core/src/migrations/sql-portability';
@@ -47,6 +48,7 @@ import {
   assertAwsFreshLookupWriterGrantsReady,
   createAwsFreshAdminRuntime,
 } from './admin-fresh-env';
+import { AWS_SIGN_IN_SETTINGS_FENCE } from './admin-settings-save-guard';
 
 const REPO_ROOT = resolve(__dirname, '../../../..');
 const migrationsOf = (family: 'admin' | 'core' | 'lookup') =>
@@ -633,6 +635,26 @@ const newClient = (name: string) => ({
       cookie = /authrim_admin_session=[^;]+/u.exec(verified.cookie ?? '')?.[0];
       expect(cookie).toBeDefined();
     }, 120_000);
+
+    it('lets the Admin role move the fence of the judged writes, one of two at a time', async () => {
+      const [first, second] = await Promise.all(
+        [RUNTIME, RUNTIME_B].map((url) =>
+          readSettingsWriteFence(adapters[url], AWS_SIGN_IN_SETTINGS_FENCE)
+        )
+      );
+      const write = { intentId: 'intent-1', tenantId: 'default', requestedAt: Date.now() };
+      await adapters[RUNTIME].batch([...first.statementsNaming(write)]);
+      await expect(adapters[RUNTIME_B].batch([...second.statements])).rejects.toThrow(
+        'database_batch_rows_affected_mismatch'
+      );
+      expect(await second.moved()).toBe(true);
+      const read = await readSettingsWriteFence(adapters[RUNTIME_B], AWS_SIGN_IN_SETTINGS_FENCE);
+      expect(read.namedWrite).toEqual(write);
+      // No such write exists, so the judged writes below must not find it named.
+      await adapters[OWNER].execute(
+        "DELETE FROM admin_coordination_state WHERE state_key LIKE 'settings_fence:%'"
+      );
+    }, 60_000);
 
     it('creates and deletes a client, each with an intent, its marker, one outcome and its alias', async () => {
       const created = await send('/api/admin/clients', { body: newClient('PG App') });

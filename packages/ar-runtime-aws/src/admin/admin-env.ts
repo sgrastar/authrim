@@ -5,7 +5,7 @@
  * binding. What the admin side may do is decided here by composition (the configured profile and
  * mode), not by runtime checks in shared code.
  */
-import type { AdminSettingsSaveGuard, Env } from '@authrim/ar-lib-core';
+import type { Env } from '@authrim/ar-lib-core';
 import { createSqlLookupAliasDirectory } from '@authrim/ar-lib-core/services/lookup-directory/tenant-alias-directory';
 import type { TenantAliasRouteProjection } from '@authrim/ar-lib-core/services/control-plane/control-plane-contracts';
 import type { DatabaseAdapter } from '@authrim/ar-lib-core/db/adapter';
@@ -39,6 +39,7 @@ import {
   type AwsAdminDatabaseOptions,
 } from './admin-database';
 import { createAdminSetupClosedCheck } from './admin-setup-state';
+import type { AwsAdminSignInGuards } from './admin-settings-save-guard';
 import type { RateLimitStore } from '../storage/state-ports';
 import {
   createAwsAdminWebAuthnChallengeStore,
@@ -64,6 +65,7 @@ export const AWS_ADMIN_ENV_KEYS = [
   'ADMIN_HUMAN_VERIFICATION_SETTINGS_RESTRICTIONS',
   // Set under every composition that writes and has a sign-in side only.
   'ADMIN_SETTINGS_SAVE_GUARD',
+  'ADMIN_SIGN_IN_CHANGE_GUARD',
   // Set under a profile that writes the Lookup database (`m4_clients`) only; removed otherwise.
   'LOOKUP_ALIAS_DIRECTORY',
   'CLIENT_OWNED_CONFIGURATION',
@@ -243,11 +245,11 @@ export interface ComposeAwsAdminEnvInput {
    */
   auditStore?: AwsAdminAuditLogStore;
   /**
-   * Asked before each settings save whether it would stop a tenant's sign-in
-   * (admin-settings-save-guard.ts); only a composition that writes gets it. Absent where the
+   * Asked before each settings save, and each change of the rows a tenant signs in with, whether
+   * it would stop a tenant's sign-in (admin-settings-save-guard.ts); only a composition that writes gets it. Absent where the
    * environment has no sign-in side.
    */
-  settingsSaveGuard?: AdminSettingsSaveGuard;
+  signInGuards?: AwsAdminSignInGuards;
   /** Optional pre-composed log store / S3 Iceberg archive bindings overriding the hot-only default. */
   auditStoreEnv?: Readonly<Record<string, unknown>>;
 }
@@ -303,7 +305,10 @@ export function composeAwsAdminEnv(
       ? 'refuse_changes'
       : undefined,
     ADMIN_SETTINGS_SAVE_GUARD: awsAdminApiComposesWrites(config)
-      ? input.settingsSaveGuard
+      ? input.signInGuards?.settingsSave
+      : undefined,
+    ADMIN_SIGN_IN_CHANGE_GUARD: awsAdminApiComposesWrites(config)
+      ? input.signInGuards?.change
       : undefined,
     // The clients' discovery aliases, in the Lookup database through its writer role, and the
     // client-owned configuration check of a client delete. Composed from the route profile only.
@@ -346,6 +351,7 @@ export function composeAwsAdminEnv(
   if (env.ADMIN_HUMAN_VERIFICATION_SETTINGS_RESTRICTIONS === undefined)
     delete env.ADMIN_HUMAN_VERIFICATION_SETTINGS_RESTRICTIONS;
   if (env.ADMIN_SETTINGS_SAVE_GUARD === undefined) delete env.ADMIN_SETTINGS_SAVE_GUARD;
+  if (env.ADMIN_SIGN_IN_CHANGE_GUARD === undefined) delete env.ADMIN_SIGN_IN_CHANGE_GUARD;
   if (env.LOOKUP_ALIAS_DIRECTORY === undefined) delete env.LOOKUP_ALIAS_DIRECTORY;
   if (env.CLIENT_OWNED_CONFIGURATION === undefined) delete env.CLIENT_OWNED_CONFIGURATION;
   return env as unknown as Env;

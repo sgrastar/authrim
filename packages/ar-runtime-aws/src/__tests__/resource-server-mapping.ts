@@ -1,6 +1,7 @@
 // The mapping rows of an app that asks for introspection: its Resource Server profile and the
 // introspection mapping releasing an email address into it, written through an Admin adapter of
-// either engine. Not a test file itself.
+// either engine; and a mapping an app may choose that needs a salt nobody imported. Not a test file
+// itself.
 import type { DatabaseAdapter } from '@authrim/ar-lib-core/db/adapter';
 import type { SQLiteDatabase } from './sqlite-adapter';
 
@@ -86,7 +87,49 @@ export async function addResourceServerMapping(
     scope: { protocol: 'introspection', role: 'authorization_server', clientId },
     profiles: [profileId],
   });
-  for (const [table, rowId] of mappingRows(id)) {
+  await copyRows(source, admin, mappingRows(id));
+}
+
+/**
+ * Adds a mapping of the tenant that makes an identifier with an imported salt the tenant does not
+ * have: an app may choose it (its set ID is answered), and no sign-in can be served with it.
+ */
+export async function addSaltedMapping(
+  admin: DatabaseAdapter,
+  { id, tenantId }: Omit<ResourceServerMapping, 'clientId'>
+): Promise<string> {
+  const seeds = await loadMappingSeeds();
+  const source = seeds.openAdminDatabase();
+  const profileId = `profile-${id}`;
+  seeds.seedMapping(source, { owner: tenantId, id, profiles: [profileId] });
+  seeds.seedDestinationProfile(source, { owner: tenantId, id: profileId });
+  const stored = source
+    .prepare('SELECT authoring_graph_json AS graph FROM field_mapping_versions WHERE id = ?')
+    .get(`ver-${id}`) as { graph: string };
+  const graph = JSON.parse(stored.graph) as { rules: Array<{ steps: object[] }> };
+  Object.assign(graph.rules[0]?.steps[0] ?? {}, {
+    operation: 'persistent_identifier',
+    parameters_json:
+      '{"input":"account","format":"plain","algorithm":"authrim_sha256","salt":"imported"}',
+    inputs: [],
+  });
+  source
+    .prepare('UPDATE field_mapping_versions SET authoring_graph_json = ? WHERE id = ?')
+    .run(JSON.stringify(graph), `ver-${id}`);
+  await copyRows(source, admin, [
+    ['mapping_profiles', profileId],
+    ['mapping_profile_versions', `${profileId}-v1`],
+    ...mappingRows(id),
+  ]);
+  return `set-${id}`;
+}
+
+async function copyRows(
+  source: SQLiteDatabase,
+  admin: DatabaseAdapter,
+  rows: ReadonlyArray<readonly [table: string, id: string]>
+): Promise<void> {
+  for (const [table, rowId] of rows) {
     const row = source.prepare(`SELECT * FROM ${table} WHERE id = ?`).get(rowId) as Record<
       string,
       unknown
