@@ -934,8 +934,9 @@ export function parseCertificate(der: Bytes, options?: ParseCertificateOptions):
     // A commonName that could not be read as text counts as another attribute.
     subjectHasOtherAttributes: subjectAttributes.some(
       ([oid, text]) =>
-        (isMdocProfile ? oid !== OID_COMMON_NAME && oid !== OID_COUNTRY : oid !== OID_COMMON_NAME) ||
-        text === null
+        (isMdocProfile
+          ? oid !== OID_COMMON_NAME && oid !== OID_COUNTRY
+          : oid !== OID_COMMON_NAME) || text === null
     ),
     hasBasicConstraints,
     basicConstraintsCritical,
