@@ -163,23 +163,6 @@
 							: 'nav.data.mappingSets'
 		)
 	);
-	const description = $derived(
-		t(
-			location.page === 'app'
-				? location.tab === 'test'
-					? 'mc.ex.desc'
-					: location.tab === 'history'
-						? 'mc.hist.appDesc'
-						: 'mc.app.desc'
-				: location.page === 'set'
-					? 'mc.ch.desc'
-					: location.page === 'tenant'
-						? 'mc.hist.desc'
-						: location.page === 'tenants'
-							? 'mc.nav.tenantsDescription'
-							: 'mc.page.setsDesc'
-		)
-	);
 	function goBack() {
 		const previous = trail.at(-1);
 		if (previous) move(previous, true);
@@ -210,7 +193,7 @@
 	{#if trail.length > 0}<div>
 			<Button variant="ghost" disabled={busy} onclick={goBack}>{t('mc.nav.back')}</Button>
 		</div>{/if}
-	<PageHeader title={heading} {description}>
+	<PageHeader title={heading}>
 		{#snippet eyebrow()}{context}{/snippet}
 	</PageHeader>
 	{#if visitedTenants}

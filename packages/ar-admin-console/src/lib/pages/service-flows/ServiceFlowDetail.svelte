@@ -352,12 +352,7 @@
 			servicePending)}
 />
 <SaveScope subject={saveSubject(t('nav.apps.all'), name)} {draft} onsave={save}>
-	<PageHeader
-		title={name}
-		description={blurb}
-		back={onback ? backToList : undefined}
-		bind:titleElement
-	>
+	<PageHeader title={name} back={onback ? backToList : undefined} bind:titleElement>
 		{#snippet badges()}
 			<Badge>{KIND_MARK[kind]}</Badge>
 			<Badge tone="info">{role.badge}</Badge>

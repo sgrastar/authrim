@@ -2,9 +2,7 @@ import type { jaSettings } from './ja';
 
 export const deSettings: Record<keyof typeof jaSettings, string> = {
 	'set.page.team': 'Administratoren',
-	'set.page.team.desc': 'Wie sich Administratoren bei dieser Konsole anmelden.',
 	'set.page.general': 'Allgemein',
-	'set.page.general.desc': 'Wie der Mandant heißt und welche Adressen er bereitstellt.',
 	'set.section.environmentBanner': 'Umgebungshinweis',
 	'set.section.environmentBanner.desc':
 		'Ein Hinweis zu dieser Umgebung oben auf den Anmeldeseiten und in dieser Konsole. Er gilt für alle Mandanten und kann nur von Plattformadministratoren geändert werden.',
@@ -114,8 +112,6 @@ export const deSettings: Record<keyof typeof jaSettings, string> = {
 	'set.section.adminSignIn.desc':
 		'Wie lange die Administratoren dieses Mandanten angemeldet bleiben und welche Prüfungen vor einem Vorgang verlangt werden.',
 	'set.section.adminSecondFactorPlatform': 'Zweite Faktoren für Administratoren in allen Tenants',
-	'set.section.adminSecondFactorPlatform.desc':
-		'Welche Arten zweiter Faktoren Administratoren in jedem Tenant nutzen dürfen, der keine eigene Liste hat. Erlaubt man hier Authenticator-Apps (TOTP), stehen sie in allen Tenants zur Verfügung.',
 	'set.section.adminSignInPlatform': 'Anmeldung der Administratoren für alle Mandanten',
 	'set.section.adminSignInPlatform.desc':
 		'Gilt für die Administratoren aller Mandanten. Nur Plattform-Administratoren können es ändern.',
@@ -176,13 +172,8 @@ export const deSettings: Record<keyof typeof jaSettings, string> = {
 		'Wie lange ein Administrator nach der Notfallwiederherstellung, die seine zweiten Faktoren widerrufen hat, allein mit einem Passkey wieder einen ersten registrieren darf.',
 	'settings.json.object': 'Geben Sie ein JSON-Objekt ein (in geschweiften Klammern { }).',
 	'set.page.sessionProfiles': 'Sitzungsprofile',
-	'set.page.sessionProfiles.desc':
-		'Wie lange jemand nach der Anmeldung angemeldet bleibt, und Single Sign-on.',
-	'set.page.logout.desc':
-		'Wie Apps erfahren, dass sich jemand abgemeldet hat. Die Abmeldeadressen jeder App gehören zur App.',
 	'set.page.logout': 'Abmeldung',
 	'set.page.signingKeys': 'Signaturschlüssel',
-	'set.page.signingKeys.desc': 'Wie dieser Mandant seine Tokens signiert.',
 	'set.section.idTokenSigning': 'Signatur von ID-Tokens',
 	'set.section.idTokenSigning.desc':
 		'Der Algorithmus, mit dem ID-Tokens signiert werden, und ob Apps ihren eigenen wählen dürfen.',
@@ -238,8 +229,6 @@ export const deSettings: Record<keyof typeof jaSettings, string> = {
 	'set.k.security.fapi_enabled.desc':
 		'Das FAPI-2.0-Sicherheitsprofil auf alle Apps des Mandanten anwenden.',
 	'set.page.tokens': 'Token und Protokolle',
-	'set.page.tokens.desc':
-		'Wie lange die Token der Apps gelten, was jede App erfüllen muss, und die Protokollvorgaben. Jede App kann sie überschreiben (eine Anforderung lässt sich nicht aufheben).',
 	'set.section.authRequests': 'Autorisierungsanfragen',
 	'set.section.authRequests.desc': 'Was die Anmeldeanfrage einer App enthalten muss.',
 	'set.section.authRequests.advanced': 'Signierte und verschlüsselte Request Objects',
@@ -309,8 +298,6 @@ export const deSettings: Record<keyof typeof jaSettings, string> = {
 	'set.k.tokens.exchange_impersonation_enabled.desc':
 		'Eine App kann ein Token erhalten, das als die Person selbst handelt. Solange dies aus ist, wird Apps im Modus Identitätsübernahme der Token-Austausch verweigert. Es hat große Sicherheitsauswirkungen: nur bei Bedarf einschalten.',
 	'set.page.protection': 'Angriffsschutz',
-	'set.page.protection.desc':
-		'Schützt E-Mails und Authenticator-App-Codes zu Anmeldung und Registrierung vor Missbrauch.',
 	'set.section.emailSending': 'Sendelimit für E-Mails',
 	'set.section.emailSending.desc':
 		'Begrenzt, wie oft E-Mails wie Anmeldecodes hintereinander an denselben Empfänger gesendet werden können, damit sie nicht für Spam missbraucht werden.',
@@ -363,8 +350,6 @@ export const deSettings: Record<keyof typeof jaSettings, string> = {
 	'set.page.enterprise': 'SAML',
 	'set.saml.tab.general': 'SAML allgemein',
 	'set.saml.tab.tenant': 'SAML dieses Mandanten',
-	'set.page.enterprise.desc':
-		'Legt fest, ob dieser Mandant überhaupt auf SAML antwortet, wie lange SAML-Assertions und -Anfragen gültig bleiben und womit neue SAML-Anbieter beginnen. Anbieter (IdPs und SPs) werden vorerst noch auf der SAML-Seite der bisherigen Verwaltungsoberfläche registriert.',
 	'set.section.samlService': 'SAML-Dienst',
 	'set.section.samlService.desc':
 		'Wenn ausgeschaltet, weist dieser Mandant jede SAML-Anfrage ab und veröffentlicht seine SAML-Metadaten nicht. Registrierte Anbieter bleiben erhalten.',

@@ -44,11 +44,16 @@
 		await expect(canvas.getByRole('heading', { level: 1 })).toHaveTextContent(
 			t('mc.page.appTitle')
 		);
-		await expect(canvas.getByText(t('mc.app.desc'))).toBeVisible();
 		await userEvent.click(canvas.getByRole('tab', { name: t('mc.nav.test') }));
-		await expect(canvas.getByText(t('mc.ex.desc'))).toBeVisible();
+		await expect(canvas.getByRole('tab', { name: t('mc.nav.test') })).toHaveAttribute(
+			'aria-selected',
+			'true'
+		);
 		await userEvent.click(canvas.getByRole('tab', { name: t('mc.nav.history') }));
-		await expect(canvas.getByText(t('mc.hist.appDesc'))).toBeVisible();
+		await expect(canvas.getByRole('tab', { name: t('mc.nav.history') })).toHaveAttribute(
+			'aria-selected',
+			'true'
+		);
 	}}
 >
 	{#snippet template()}<MappingPageContent
@@ -114,7 +119,6 @@
 		const canvas = within(canvasElement);
 		await canvas.findByRole('table', { name: t('mc.hist.title') });
 		await expect(canvas.getByRole('heading', { level: 1 })).toHaveTextContent(t('mc.hist.title'));
-		await expect(canvas.getByText(t('mc.hist.desc'))).toBeVisible();
 	}}
 >
 	{#snippet template()}<MappingPageContent
@@ -307,14 +311,12 @@
 	name="Set details stay inside the mapping sets destination (MAP-05)"
 	play={async ({ canvasElement }) => {
 		const canvas = within(canvasElement);
-		await waitFor(() => expect(canvas.getByText(t('mc.page.setsDesc'))).toBeVisible());
 		await userEvent.click(await canvas.findByRole('button', { name: 'Aster campus claims' }));
 		await canvas.findByRole('button', { name: t('mc.ch.check') });
 		expect(canvas.queryByRole('navigation')).toBeNull();
 		await expect(canvas.getByRole('heading', { level: 1 })).toHaveTextContent(
 			t('mc.page.setTitle')
 		);
-		await waitFor(() => expect(canvas.getByText(t('mc.ch.desc'))).toBeVisible());
 		await userEvent.click(canvas.getByRole('button', { name: t('mc.nav.back') }));
 		await canvas.findByRole('textbox', { name: t('mc.nav.searchSets') });
 	}}

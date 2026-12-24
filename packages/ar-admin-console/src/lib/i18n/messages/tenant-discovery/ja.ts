@@ -3,9 +3,6 @@
  * 設定項目そのものの名前は `settings/ja.ts`（`set.k.login-entry.*`、`set.k.tenant-discovery-ui.*`）。
  */
 export const jaTenantDiscovery = {
-	'td.page.desc':
-		'リクエストがどのテナントのものかをどう判定するか、そして判定できないときに共通の入口で人にどうテナントを探させるかです。',
-
 	'td.order.title': '判定の順序',
 	'td.order.desc': 'ホスト名を上から順に調べ、最初に当たった規則で決まります。',
 	'td.order.step.ui_host.title': '共通のログイン画面のホスト',

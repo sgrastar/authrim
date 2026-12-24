@@ -1,8 +1,6 @@
 import type { jaCredentialIssuance } from './ja';
 
 export const arCredentialIssuance: Record<keyof typeof jaCredentialIssuance, string> = {
-	'ci.page.desc':
-		'حدّد ما إذا كان يمكن إصدار بيانات اعتماد هوية للمستخدمين النهائيين، وأي الأدوار يمكنها ذلك، وأدنى مستوى لتخزين المفاتيح يجب أن توفره المحفظة. لا يؤثر ذلك في إصدار بيانات اعتماد المسؤول.',
 	'ci.noAccess': 'ليست لديك صلاحية عرض إعدادات إصدار بيانات الاعتماد.',
 	'ci.loadFailed': 'تعذّر تحميل الإعدادات.',
 	'ci.unreadable.title': 'تعذّرت قراءة الإعداد',

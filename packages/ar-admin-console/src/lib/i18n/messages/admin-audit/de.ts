@@ -2,7 +2,6 @@ import type { jaAdminAudit } from './ja';
 
 /** Monitoring → Admin activity: the admin audit log. Spread into `../de.ts`. */
 export const deAdminAudit: Record<keyof typeof jaAdminAudit, string> = {
-	'aud.page.desc': 'Was Administratoren in diesem Mandanten getan haben.',
 	'aud.filter.range': 'Zeitraum',
 	'aud.filter.action': 'Vorgang',
 	'aud.filter.action.all': 'Alle Vorgänge',

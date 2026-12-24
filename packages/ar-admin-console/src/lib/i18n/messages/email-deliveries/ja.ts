@@ -1,7 +1,5 @@
 /** Monitoring → Email deliveries: whether the mails Authrim sent went out. Spread into `../ja.ts`. */
 export const jaEmailDeliveries = {
-	'edel.page.desc':
-		'Authrim が送信を依頼したメールの記録です。「配信済み」はプロバイダが到達を報告したもので、「受理」はプロバイダが送信要求を受け付けた段階です。本文や認証コードは含まれません。',
 	'edel.filter.status': 'ステータス',
 	'edel.filter.status.all': 'すべてのステータス',
 	'edel.filter.limit': '表示件数',

@@ -46,7 +46,7 @@
 </script>
 
 <Page>
-	<PageHeader title={t(`pp.title.${kind}`)} description={t(`pp.desc.${kind}`)}>
+	<PageHeader title={t(`pp.title.${kind}`)}>
 		{#snippet badges()}<Badge tone="info">{t('pl.platform')}</Badge>{/snippet}
 	</PageHeader>
 	<Tabs

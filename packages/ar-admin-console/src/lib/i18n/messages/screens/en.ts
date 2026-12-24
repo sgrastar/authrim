@@ -2,8 +2,6 @@ import type { jaScreens } from './ja';
 
 export const enScreens: Record<keyof typeof jaScreens, string> = {
 	'sc.list.create': 'Create screen',
-	'sc.create.intro':
-		'Choose a template, then name your screen. You can edit its parts after creation.',
 	'sc.create.choose': 'Choose a template',
 	'sc.create.chooseDesc': 'Choose a category and preview a screen template.',
 	'sc.create.details': 'Enter details',

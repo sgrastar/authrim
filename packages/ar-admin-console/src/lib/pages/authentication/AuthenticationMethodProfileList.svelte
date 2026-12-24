@@ -147,7 +147,7 @@
 </script>
 
 <Page>
-	<PageHeader title={t('am.list.title')} description={t('am.list.description')}>
+	<PageHeader title={t('am.list.title')}>
 		{#snippet actions()}
 			{#if canWrite}<Button variant="primary" icon="plus" href={hrefOf('new')}
 					>{t('am.list.create')}</Button

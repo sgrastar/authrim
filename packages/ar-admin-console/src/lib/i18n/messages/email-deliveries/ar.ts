@@ -2,8 +2,6 @@ import type { jaEmailDeliveries } from './ja';
 
 /** Monitoring → Email deliveries. Spread into `../ar.ts`. */
 export const arEmailDeliveries: Record<keyof typeof jaEmailDeliveries, string> = {
-	'edel.page.desc':
-		'الرسائل التي طلب Authrim من المزوّد إرسالها. «تم التسليم» يعني أن المزوّد أبلغ بالوصول؛ «مقبول» يعني أنه قبل الطلب. لا تُعرض المحتويات ولا الرموز أبدًا.',
 	'edel.filter.status': 'الحالة',
 	'edel.filter.status.all': 'كل الحالات',
 	'edel.filter.limit': 'عرض',

@@ -28,7 +28,7 @@
 <Story name="Settings">
 	{#snippet template()}
 		<Page>
-			<PageHeader title={sample('authMethodsTitle')} description={sample('authMethodsDesc')} />
+			<PageHeader title={sample('authMethodsTitle')} />
 			<SaveModelDemo />
 		</Page>
 	{/snippet}
@@ -37,7 +37,7 @@
 <Story name="List">
 	{#snippet template()}
 		<Page>
-			<PageHeader title={sample('usersTitle')} description={sample('usersDesc')}>
+			<PageHeader title={sample('usersTitle')}>
 				{#snippet actions()}<Button variant="primary" icon="plus">{sample('createUser')}</Button
 					>{/snippet}
 			</PageHeader>
@@ -59,7 +59,7 @@
 >
 	{#snippet template()}
 		<Page withFlow>
-			<PageHeader title={sample('authMethodsTitle')} description={sample('authMethodsDesc')} />
+			<PageHeader title={sample('authMethodsTitle')} />
 			<SaveModelDemo />
 		</Page>
 	{/snippet}

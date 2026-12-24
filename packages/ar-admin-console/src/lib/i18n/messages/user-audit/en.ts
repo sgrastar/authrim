@@ -2,7 +2,6 @@ import type { jaUserAudit } from './ja';
 
 /** Monitoring → Audit logs: the end-user event log. Spread into `../en.ts`. */
 export const enUserAudit: Record<keyof typeof jaUserAudit, string> = {
-	'uaud.page.desc': 'Sign-ins, sessions, consents, account changes and other events of users.',
 	'uaud.adminLink': 'Administrator operations are in Admin activity',
 	'uaud.filter.range': 'Period',
 	'uaud.filter.event': 'Event',

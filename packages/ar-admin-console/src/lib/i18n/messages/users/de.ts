@@ -2,7 +2,6 @@ import type { jaUsers } from './ja';
 
 /** Users → All users: the end-user list, "Add user" and one user's page. Spread into `../de.ts`. */
 export const deUsers: Record<keyof typeof jaUsers, string> = {
-	'usr.page.desc': 'Die Endbenutzer dieses Mandanten.',
 	'usr.back': 'Zurück zu den Benutzern',
 	'usr.add': 'Benutzer hinzufügen',
 	'usr.search': 'E-Mail-Adresse oder Benutzer-ID',
@@ -243,8 +242,6 @@ export const deUsers: Record<keyof typeof jaUsers, string> = {
 	'usr.d.edit.noFields': 'Es ist kein bearbeitbares Attributschema eingerichtet.',
 	'usr.d.edit.emailNotice':
 		'Eine geänderte E-Mail-Adresse ist zunächst unbestätigt. Beim Ersetzen einer bestehenden Adresse werden auch die Anmeldesitzungen beendet.',
-	'sess.page.desc':
-		'Die Sitzungen der Endnutzer, die in diesem Mandanten angemeldet sind. Beenden lassen sie sich auf der Seite des Nutzers.',
 	'sess.list.title': 'Sitzungen',
 	'sess.search': 'Nutzer-ID',
 	'sess.search.exact': 'Die Suche findet nur die genaue Nutzer-ID. Eingeben und Enter drücken.',

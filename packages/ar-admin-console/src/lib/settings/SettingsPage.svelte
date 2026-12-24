@@ -336,7 +336,7 @@
 
 {#if framed}
 	<Page>
-		<PageHeader title={t(page.title)} description={t(page.description)} />
+		<PageHeader title={t(page.title)} />
 		{@render settings()}
 	</Page>
 {:else}

@@ -10,7 +10,6 @@ export const PLATFORM_ADMIN_SIGN_IN: SettingsPageDef = {
 	id: 'platform-admin-sign-in',
 	nav: 'plat-admins/sign-in',
 	title: 'nav.pa.signIn',
-	description: 'set.section.adminSecondFactorPlatform.desc',
 	sections: [
 		{
 			id: 'admin-sign-in-methods',

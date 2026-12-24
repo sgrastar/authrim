@@ -3,8 +3,6 @@
  * `log-storage` の設定名。`../ja.ts` に展開する。
  */
 export const jaStorageTopology = {
-	'stor.page.desc':
-		'プラットフォームがデータをどこに置いているかを示します。いまはログのアーカイブだけです。',
 	'stor.logArchive.title': 'ログアーカイブ',
 	'stor.logArchive.desc':
 		'監査ログとセキュリティログを D1 にどれだけ置き、R2 のアーカイブを管理画面がどう読むかを決めます。全テナントに適用されます。',

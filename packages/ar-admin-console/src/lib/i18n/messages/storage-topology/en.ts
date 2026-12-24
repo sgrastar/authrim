@@ -2,7 +2,6 @@ import type { jaStorageTopology } from './ja';
 
 /** Platform → Infrastructure → Storage topology. Spread into `../en.ts`. */
 export const enStorageTopology: Record<keyof typeof jaStorageTopology, string> = {
-	'stor.page.desc': 'Where the platform keeps its data. For now, the log archive only.',
 	'stor.logArchive.title': 'Log archive',
 	'stor.logArchive.desc':
 		'How long audit and security log rows stay in D1, and how the admin log screens read the archive in R2. Applies to every tenant.',

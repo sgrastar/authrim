@@ -78,6 +78,5 @@ export const jaTenantGeneral = {
 	'tg.notFound': 'このテナントは見つかりません。',
 	'tg.unavailable':
 		'設定を読み込めないため、アドレスを表示できません。しばらくしてから再試行してください。',
-	'tg.page': '基本情報',
-	'tg.page.desc': 'このテナントの名前と、アプリや連携先に伝えるアドレスの一覧です。'
+	'tg.page': '基本情報'
 } as const;

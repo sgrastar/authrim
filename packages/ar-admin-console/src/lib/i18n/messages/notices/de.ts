@@ -2,8 +2,6 @@ import type { jaNotices } from './ja';
 
 export const deNotices: Record<keyof typeof jaNotices, string> = {
 	'nt.page': 'Benachrichtigungen',
-	'nt.page.desc':
-		'Betriebsereignisse und Hinweise anderer Admins. Was Handlungsbedarf hat, wird nach der Prüfung mit „Als erledigt markieren“ geschlossen.',
 	'nt.open.title': 'Offene Benachrichtigungen',
 	'nt.open.info':
 		'Informationen verschwinden nur auf Ihrem Bildschirm. Kritische, wichtige und Warnhinweise verschwinden für alle, sobald jemand sie als erledigt markiert.',

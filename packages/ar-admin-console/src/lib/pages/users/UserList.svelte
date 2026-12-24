@@ -167,7 +167,7 @@
 </script>
 
 <Page>
-	<PageHeader title={t('nav.users.all')} description={t('usr.page.desc')}>
+	<PageHeader title={t('nav.users.all')}>
 		{#snippet actions()}
 			{#if canRead && canWrite}
 				<Button variant="primary" icon="plus" onclick={openAdd}>{t('usr.add')}</Button>

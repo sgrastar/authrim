@@ -78,7 +78,5 @@ export const deTenantGeneral: Record<keyof typeof jaTenantGeneral, string> = {
 	'tg.notFound': 'Dieser Mandant wurde nicht gefunden.',
 	'tg.unavailable':
 		'Die Einstellungen konnten nicht gelesen werden, daher können die Adressen nicht angezeigt werden. Versuchen Sie es gleich noch einmal.',
-	'tg.page': 'Basisdaten',
-	'tg.page.desc':
-		'Der Name dieses Mandanten und die Adressen, die Sie an Apps und Partner weitergeben.'
+	'tg.page': 'Basisdaten'
 };

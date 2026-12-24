@@ -27,7 +27,6 @@
 		id: 'notices',
 		nav: 'authentication/signing-keys',
 		title: 'set.k.oauth.id_token_signing_alg',
-		description: 'set.k.oauth.id_token_signing_alg.desc',
 		sections: [
 			{
 				id: 'signing',

@@ -2,7 +2,6 @@ import type { jaLogPlatform } from './ja';
 
 /** Monitoring → Log platform: is the log platform healthy. Spread into `../ar.ts`. */
 export const arLogPlatform: Record<keyof typeof jaLogPlatform, string> = {
-	'lplat.page.desc': 'هل تُحفظ السجلات ويمكن قراءتها.',
 	'lplat.asOf': 'حالة حتى',
 	'lplat.period': 'أرقام التسليم تغطي آخر 24 ساعة؛ ويعرض الأرشيف مجاميعه الحالية.',
 	'lplat.refresh': 'تحديث',

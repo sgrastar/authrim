@@ -22,8 +22,6 @@ export const enTenants: Record<keyof typeof jaTenants, string> = {
 	'tn.advanced': 'Advanced settings',
 	'tn.default': 'Default',
 
-	'tn.list.intro':
-		'Every tenant of this installation. Open a row to see the tenant, copy it or delete it.',
 	'tn.list.title': 'Tenants',
 	'tn.list.noAccess': 'You do not have access to tenants',
 	'tn.list.loadFailed': 'The tenants could not be loaded',

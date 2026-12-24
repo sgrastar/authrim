@@ -22,7 +22,6 @@ export const arTenants: Record<keyof typeof jaTenants, string> = {
 	'tn.advanced': 'إعدادات متقدمة',
 	'tn.default': 'افتراضي',
 
-	'tn.list.intro': 'كل المستأجرين في هذا التثبيت. افتح صفًا لعرض المستأجر أو نسخه أو حذفه.',
 	'tn.list.title': 'المستأجرون',
 	'tn.list.noAccess': 'ليست لديك صلاحية الوصول إلى المستأجرين',
 	'tn.list.loadFailed': 'تعذّر تحميل المستأجرين',

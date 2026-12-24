@@ -1,8 +1,6 @@
 import type { jaMachineAccess } from './ja';
 
 export const arMachineAccess: Record<keyof typeof jaMachineAccess, string> = {
-	'mc.page.desc':
-		'سجّل هنا الأتمتة والأنظمة، لا الأشخاص، لاستخدام واجهة الإدارة البرمجية في Authrim. يسجّل النظام دخوله بالتوقيع بمفتاحه الخاص (private_key_jwt)، ويحتفظ Authrim بالمفتاح العام فقط.',
 	'mc.create': 'جديد',
 	'mc.advanced': 'إعدادات متقدمة',
 

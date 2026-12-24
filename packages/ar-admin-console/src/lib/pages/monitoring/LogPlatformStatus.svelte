@@ -255,7 +255,7 @@
 {/snippet}
 
 <Page>
-	<PageHeader title={t('nav.mon.logPlatform')} description={t('lplat.page.desc')}>
+	<PageHeader title={t('nav.mon.logPlatform')}>
 		{#snippet actions()}
 			{#if phase === 'ready'}
 				<Button variant="secondary" size="sm" icon="reset" onclick={load}>

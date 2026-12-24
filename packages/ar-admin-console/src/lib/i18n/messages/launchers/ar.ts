@@ -2,7 +2,6 @@ import type { jaLaunchers } from './ja';
 
 export const arLaunchers: { [K in keyof typeof jaLaunchers]: string } = {
 	'ln.list.title': 'نقاط الدخول',
-	'ln.list.description': 'أدر نقاط الدخول إلى التطبيقات التي تعرضها صفحة الحساب.',
 	'ln.list.create': 'إنشاء نقطة دخول',
 	'ln.list.info':
 		'تعرضها صفحة الحساب بهذا الترتيب، من الأعلى إلى الأسفل. عند نقل نقطة دخول بالأسهم يُحفظ الترتيب الجديد فورًا.',
@@ -220,8 +219,6 @@ export const arLaunchers: { [K in keyof typeof jaLaunchers]: string } = {
 	'ln.shared.reverted': 'تم الرجوع إلى مشغّل المنصة.',
 	'ln.shared.revertFailed': 'تعذّر الرجوع. حاول مرة أخرى.',
 	'ln.platform.title': 'المشغّلات المشتركة',
-	'ln.platform.description':
-		'المشغّلات المعروضة في صفحة الحساب لجميع المستأجرين أو للمستأجرين الذين تختارهم.',
 	'ln.platform.info': 'ترتيب المنصة. يمكن لكل مستأجر إعادة ترتيبها بين مشغّلاته الخاصة.',
 	'ln.platform.intro':
 		'مشغّلات المنصة روابط URL تُعرض لجميع المستخدمين، في صفحة الحساب للمستأجرين الذين تُشارك معهم.'

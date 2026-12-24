@@ -2,8 +2,6 @@ import type { jaSystemLog } from './ja';
 
 /** Monitoring → System logs: events of the platform itself. Spread into `../ar.ts`. */
 export const arSystemLog: Record<keyof typeof jaSystemLog, string> = {
-	'slog.page.desc':
-		'ما قام به Authrim نفسه: المهام المجدولة، وقوائم الانتظار، والتسليمات، وتحديثات البيانات الوصفية، ونبضات الموصّلات. أحداث لا يقف خلفها مسؤول ولا مستخدم، حسب المصدر.',
 	'slog.otherLogs': 'ما قام به المستخدمون في سجلات التدقيق، وما قام به المسؤولون في نشاط المسؤولين',
 	'slog.filter.range': 'الفترة',
 	'slog.filter.source': 'المصدر',

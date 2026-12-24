@@ -260,7 +260,7 @@
 </script>
 
 <Page>
-	<PageHeader title={t('nav.mon.audit')} description={t('uaud.page.desc')} />
+	<PageHeader title={t('nav.mon.audit')} />
 
 	{#if phase === 'forbidden'}
 		<EmptyState icon="lock" title={t('uaud.noAccess')} />

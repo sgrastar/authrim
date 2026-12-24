@@ -2,7 +2,6 @@ import type { jaLogPlatform } from './ja';
 
 /** Monitoring → Log platform: is the log platform healthy. Spread into `../en.ts`. */
 export const enLogPlatform: Record<keyof typeof jaLogPlatform, string> = {
-	'lplat.page.desc': 'Whether logs are being stored and can be read.',
 	'lplat.asOf': 'Status as of',
 	'lplat.period': 'Delivery counts cover the last 24 hours; the archive shows its current totals.',
 	'lplat.refresh': 'Refresh',

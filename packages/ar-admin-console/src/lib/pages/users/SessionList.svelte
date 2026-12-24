@@ -139,7 +139,7 @@
 </script>
 
 <Page>
-	<PageHeader title={t('nav.users.sessions')} description={t('sess.page.desc')} />
+	<PageHeader title={t('nav.users.sessions')} />
 
 	{#if phase === 'forbidden'}
 		<EmptyState icon="lock" title={t('sess.noAccess')} />

@@ -5,8 +5,6 @@ export const deCustomization: Record<keyof typeof jaCustomization, string> = {
 	'th.desc':
 		'Entscheiden Sie, wie die Anmeldebildschirme aussehen. Was Sie auswählen, wird in der Vorschau angezeigt.',
 	'th.status.published': 'Veröffentlicht',
-	'th.list.desc':
-		'Speichern Sie das Aussehen der Anmeldeseiten als Themes. Das angewendete Theme zeigen die Anmeldeseiten.',
 	'th.list.create': 'Theme erstellen',
 	'th.list.title': 'Gespeicherte Themes',
 	'th.list.col.name': 'Name',
@@ -349,8 +347,6 @@ export const deCustomization: Record<keyof typeof jaCustomization, string> = {
 	'th.bg.img.library-walnut-desk-evening-wide': 'Bibliothek mit Nussbaumtisch, Abend (breit)',
 	'th.bg.img.sunlit-library-desk': 'Sonniger Bibliothekstisch',
 	'lu.page': 'Anmeldeoberfläche',
-	'lu.page.desc':
-		'Die Sprachen, die die Anmeldeseiten anbieten. Das Aussehen (Vorlage, Farben, Bilder, Texte) gehört zum Design und wird unter „Branding“ bearbeitet.',
 	'lu.shown': 'Angezeigte Sprachen',
 	'lu.shown.desc':
 		'Die Sprachen, die auf den Anmeldeseiten zur Auswahl stehen. Ein Browser mit einer dieser Sprachen sieht die Seiten darin.',

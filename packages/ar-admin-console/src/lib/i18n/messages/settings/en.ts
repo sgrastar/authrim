@@ -2,9 +2,7 @@ import type { jaSettings } from './ja';
 
 export const enSettings: Record<keyof typeof jaSettings, string> = {
 	'set.page.team': 'Administrators',
-	'set.page.team.desc': 'How administrators sign in to this console.',
 	'set.page.general': 'General',
-	'set.page.general.desc': 'What the tenant is called and the addresses it gives out.',
 	'set.section.environmentBanner': 'Environment banner',
 	'set.section.environmentBanner.desc':
 		'A notice about this environment at the top of the sign-in screens and this console. It applies to every tenant, and only platform administrators can change it.',
@@ -109,8 +107,6 @@ export const enSettings: Record<keyof typeof jaSettings, string> = {
 	'set.section.adminSignIn.desc':
 		'How long this tenant’s administrators stay signed in, and the checks asked before an operation.',
 	'set.section.adminSecondFactorPlatform': 'Admin second factors for every tenant',
-	'set.section.adminSecondFactorPlatform.desc':
-		'The kinds of second factor admins may use in every tenant that sets none of its own. Allowing authenticator apps (TOTP) here makes them available in all tenants.',
 	'set.section.adminSignInPlatform': 'Admin sign-in for every tenant',
 	'set.section.adminSignInPlatform.desc':
 		'Applies to the administrators of every tenant. Only platform administrators can change it.',
@@ -168,13 +164,8 @@ export const enSettings: Record<keyof typeof jaSettings, string> = {
 		"After the last-resort recovery revoked an administrator's second factors, how long they may register a first one again with a passkey alone.",
 	'settings.json.object': 'Enter a JSON object (in braces { }).',
 	'set.page.sessionProfiles': 'Session profiles',
-	'set.page.sessionProfiles.desc':
-		'How long a person stays signed in once they sign in, and single sign-on.',
-	'set.page.logout.desc':
-		'How apps are told that a person signed out. Each app’s own logout addresses are the app’s.',
 	'set.page.logout': 'Logout',
 	'set.page.signingKeys': 'Signing keys',
-	'set.page.signingKeys.desc': 'How this tenant signs its tokens.',
 	'set.section.idTokenSigning': 'ID token signing',
 	'set.section.idTokenSigning.desc':
 		'The algorithm ID tokens are signed with, and whether apps may choose their own.',
@@ -229,8 +220,6 @@ export const enSettings: Record<keyof typeof jaSettings, string> = {
 	'set.k.security.fapi_enabled.desc':
 		'Apply the FAPI 2.0 Security Profile to every app of the tenant.',
 	'set.page.tokens': 'Tokens and protocols',
-	'set.page.tokens.desc':
-		'How long the tokens apps get last, and what every app must meet and the protocol defaults. Each app can override them (a requirement cannot be waived).',
 	'set.section.authRequests': 'Authorization requests',
 	'set.section.authRequests.desc': 'What an app’s sign-in request must carry.',
 	'set.section.authRequests.advanced': 'Signed and encrypted request objects',
@@ -300,8 +289,6 @@ export const enSettings: Record<keyof typeof jaSettings, string> = {
 	'set.k.tokens.exchange_impersonation_enabled.desc':
 		'An app can obtain a token that acts as the person themselves. While this is off, apps in impersonation mode are refused token exchange. It has a large security impact: turn it on only where needed.',
 	'set.page.protection': 'Attack protection',
-	'set.page.protection.desc':
-		'Keeps sign-in and sign-up emails and authenticator-app codes from being abused.',
 	'set.section.emailSending': 'Email sending limit',
 	'set.section.emailSending.desc':
 		'Limits how many times emails such as sign-in codes can be sent to the same recipient in a row, so they cannot be used to send spam.',
@@ -353,8 +340,6 @@ export const enSettings: Record<keyof typeof jaSettings, string> = {
 	'set.page.enterprise': 'SAML',
 	'set.saml.tab.general': 'SAML in general',
 	'set.saml.tab.tenant': 'This tenant’s SAML',
-	'set.page.enterprise.desc':
-		'Decides whether this tenant answers SAML at all, how long SAML assertions and requests stay valid, and what new SAML providers start with. Registering providers (IdPs and SPs) is still done on the SAML page of the previous admin screens.',
 	'set.section.samlService': 'SAML service',
 	'set.section.samlService.desc':
 		'When off, this tenant refuses every SAML request and does not publish its SAML metadata. Registered providers are kept.',

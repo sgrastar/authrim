@@ -1,8 +1,6 @@
 import type { jaCredentialIssuance } from './ja';
 
 export const deCredentialIssuance: Record<keyof typeof jaCredentialIssuance, string> = {
-	'ci.page.desc':
-		'Legen Sie fest, ob Endnutzern ein Identitätsnachweis ausgestellt werden kann, welche Rollen dafür infrage kommen und welche Schlüsselspeicherung ein Wallet mindestens bieten muss. Die Ausstellung des Administrator-Nachweises bleibt unberührt.',
 	'ci.noAccess':
 		'Sie haben keine Berechtigung, die Einstellungen zur Nachweisausstellung anzuzeigen.',
 	'ci.loadFailed': 'Die Einstellungen konnten nicht geladen werden.',

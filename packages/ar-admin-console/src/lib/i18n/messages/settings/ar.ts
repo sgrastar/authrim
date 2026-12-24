@@ -2,9 +2,7 @@ import type { jaSettings } from './ja';
 
 export const arSettings: Record<keyof typeof jaSettings, string> = {
 	'set.page.team': 'المسؤولون',
-	'set.page.team.desc': 'كيف يسجّل المسؤولون الدخول إلى وحدة التحكم هذه.',
 	'set.page.general': 'عام',
-	'set.page.general.desc': 'اسم المستأجر والعناوين التي يوفّرها.',
 	'set.section.environmentBanner': 'شريط تنبيه البيئة',
 	'set.section.environmentBanner.desc':
 		'تنبيه حول هذه البيئة يظهر أعلى شاشات تسجيل الدخول ووحدة التحكم هذه. ينطبق على جميع المستأجرين، ولا يمكن تغييره إلا لمسؤولي المنصّة.',
@@ -108,8 +106,6 @@ export const arSettings: Record<keyof typeof jaSettings, string> = {
 	'set.section.adminSignIn.desc':
 		'المدة التي يبقى فيها مسؤولو هذا المستأجر مسجّلين، والتحققات المطلوبة قبل أي عملية.',
 	'set.section.adminSecondFactorPlatform': 'العوامل الثانية للمسؤولين في كل المستأجرين',
-	'set.section.adminSecondFactorPlatform.desc':
-		'أنواع العامل الثاني التي يجوز للمسؤولين استخدامها في كل مستأجر لا يحدد قائمته الخاصة. السماح بتطبيقات المصادقة (TOTP) هنا يجعلها متاحة في كل المستأجرين.',
 	'set.section.adminSignInPlatform': 'تسجيل دخول المسؤولين لكل المستأجرين',
 	'set.section.adminSignInPlatform.desc':
 		'ينطبق على مسؤولي كل المستأجرين. لا يغيّره إلا مسؤولو المنصة.',
@@ -167,13 +163,8 @@ export const arSettings: Record<keyof typeof jaSettings, string> = {
 		'بعد أن يلغي الاسترداد الأخير العوامل الثانية للمسؤول، المدة التي يمكنه خلالها تسجيل عامل أول من جديد باستخدام مفتاح المرور وحده.',
 	'settings.json.object': 'أدخل كائن JSON (بين القوسين { }).',
 	'set.page.sessionProfiles': 'ملفات تعريف الجلسة',
-	'set.page.sessionProfiles.desc':
-		'المدة التي يبقى فيها الشخص مسجلاً للدخول بعد تسجيل دخوله، وتسجيل الدخول الموحد.',
-	'set.page.logout.desc':
-		'كيف تُبلَّغ التطبيقات بأن شخصاً ما سجّل خروجه. عناوين تسجيل الخروج الخاصة بكل تطبيق تتبع التطبيق نفسه.',
 	'set.page.logout': 'تسجيل الخروج',
 	'set.page.signingKeys': 'مفاتيح التوقيع',
-	'set.page.signingKeys.desc': 'كيف يوقّع هذا المستأجر رموزه.',
 	'set.section.idTokenSigning': 'توقيع رموز الهوية',
 	'set.section.idTokenSigning.desc':
 		'الخوارزمية التي تُوقَّع بها رموز الهوية، وهل يمكن للتطبيقات اختيار خوارزميتها.',
@@ -228,8 +219,6 @@ export const arSettings: Record<keyof typeof jaSettings, string> = {
 	'set.k.security.fapi_enabled': 'تطبيق FAPI 2.0',
 	'set.k.security.fapi_enabled.desc': 'تطبيق ملف أمان FAPI 2.0 على كل تطبيقات المستأجر.',
 	'set.page.tokens': 'الرموز المميزة والبروتوكولات',
-	'set.page.tokens.desc':
-		'مدة صلاحية الرموز المميزة التي تحصل عليها التطبيقات، وما يجب أن يستوفيه كل تطبيق، والإعدادات الافتراضية للبروتوكولات. يمكن لكل تطبيق تجاوزها (ولا يمكن التنازل عن أي متطلب).',
 	'set.section.authRequests': 'طلبات التفويض',
 	'set.section.authRequests.desc': 'ما يجب أن يتضمنه طلب تسجيل الدخول من التطبيق.',
 	'set.section.authRequests.advanced': 'كائنات الطلب الموقّعة والمشفّرة',
@@ -296,8 +285,6 @@ export const arSettings: Record<keyof typeof jaSettings, string> = {
 	'set.k.tokens.exchange_impersonation_enabled.desc':
 		'يمكن للتطبيق الحصول على رمز يتصرف بصفته الشخص نفسه. ما دام هذا الخيار متوقفًا، تُرفض عملية تبادل الرموز للتطبيقات في وضع انتحال الهوية. له أثر أمني كبير، فلا تفعّله إلا عند الحاجة.',
 	'set.page.protection': 'الحماية من الهجمات',
-	'set.page.protection.desc':
-		'تمنع إساءة استخدام رسائل البريد الإلكتروني ورموز تطبيق المصادقة الخاصة بتسجيل الدخول والتسجيل.',
 	'set.section.emailSending': 'حد إرسال البريد الإلكتروني',
 	'set.section.emailSending.desc':
 		'يحدّ من عدد مرات إرسال رسائل مثل رموز تسجيل الدخول إلى المستلم نفسه تباعًا، حتى لا تُستخدم في إرسال رسائل مزعجة.',
@@ -348,8 +335,6 @@ export const arSettings: Record<keyof typeof jaSettings, string> = {
 	'set.page.enterprise': 'SAML',
 	'set.saml.tab.general': 'SAML عامة',
 	'set.saml.tab.tenant': 'SAML لهذا المستأجر',
-	'set.page.enterprise.desc':
-		'يحدد ما إذا كان هذا المستأجر يستجيب لـ SAML أصلًا، ومدة صلاحية تأكيدات SAML وطلباته، وما تبدأ به مزودات SAML الجديدة. تسجيل المزودات (IdP وSP) ما زال يتم حاليًا من صفحة SAML في واجهة الإدارة السابقة.',
 	'set.section.samlService': 'خدمة SAML',
 	'set.section.samlService.desc':
 		'عند الإيقاف يرفض هذا المستأجر كل طلبات SAML ولا ينشر بيانات SAML الوصفية. تبقى المزودات المسجلة محفوظة.',
