@@ -148,6 +148,31 @@ export function testServiceFlowAndScreenPages(tenantId: string, context: () => P
     ).length;
   }
 
+  const receipts = async (idPrefix: string) =>
+    (
+      await context().admin.query<{ id: string }>(
+        `SELECT id FROM admin_audit_log
+          WHERE event_kind = 'receipt' AND tenant_id = ? AND id LIKE ?`,
+        [tenantId, `${idPrefix}%`]
+      )
+    ).map((row) => row.id);
+
+  /**
+   * Runs `call` and checks that it left one intent record of the action code, and the outcome
+   * record that carries the same UUID.
+   */
+  async function recorded<T>(code: string, call: () => Promise<T>): Promise<T> {
+    const intentPrefix = `admin-directory-intent-${code}-`;
+    const before = new Set(await receipts(intentPrefix));
+    const result = await call();
+    const added = (await receipts(intentPrefix)).filter((id) => !before.has(id));
+    expect(added, code).toHaveLength(1);
+    const uuid = (added[0] ?? '').slice(intentPrefix.length);
+    const outcome = `admin-directory-outcome-${code}-${uuid}`;
+    expect(await receipts(outcome), code).toEqual([outcome]);
+    return result;
+  }
+
   const flowRow = (id: string) =>
     context().core.queryOne<{
       display_name: string;
@@ -176,13 +201,15 @@ export function testServiceFlowAndScreenPages(tenantId: string, context: () => P
       status: 'draft',
       editor,
     });
-    await ok(path, { method: 'PATCH', body: { display_name: 'Staff sign-in 2', editor } });
+    await recorded('flow-update', () =>
+      ok(path, { method: 'PATCH', body: { display_name: 'Staff sign-in 2', editor } })
+    );
     // Every other property the update takes, each a column of its own.
     await ok(path, {
       method: 'PATCH',
       body: { slug: 'staff-sign-in', description: 'Staff', template_id: null, kind: 'login' },
     });
-    await ok(`${path}/publish`, { method: 'POST' });
+    await recorded('flow-publish', () => ok(`${path}/publish`, { method: 'POST' }));
 
     const row = await flowRow(flowId);
     expect(row).toMatchObject({ display_name: 'Staff sign-in 2', status: 'published' });
@@ -217,7 +244,7 @@ export function testServiceFlowAndScreenPages(tenantId: string, context: () => P
       });
     // Twice: the second one replaces a row the first one wrote.
     await assign();
-    await assign();
+    await recorded('flow-assignment-upsert', assign);
     const { assignments } = await ok('/api/admin/flow-assignments');
     expect(
       (assignments as Json[]).filter(
@@ -253,7 +280,7 @@ export function testServiceFlowAndScreenPages(tenantId: string, context: () => P
     await save(null);
     const first = (await read())?.version_id ?? null;
     expect(first).toEqual(expect.any(String));
-    await save(first);
+    await recorded('rp-service-flow-save', () => save(first));
     const second = await read();
     expect(second?.editor).toEqual(editor);
     expect(second?.version_id).not.toBe(first);
@@ -287,10 +314,8 @@ export function testServiceFlowAndScreenPages(tenantId: string, context: () => P
       settings: {},
       is_active: true,
     };
-    const created = await ok(
-      '/api/admin/screens',
-      { body: { ...input, screen_key: 'staff_details' } },
-      201
+    const created = await recorded('screen-created', () =>
+      ok('/api/admin/screens', { body: { ...input, screen_key: 'staff_details' } }, 201)
     );
     const { id, version } = created.screen as { id: string; version: number };
     const path = `/api/admin/screens/${id}`;
@@ -300,11 +325,20 @@ export function testServiceFlowAndScreenPages(tenantId: string, context: () => P
     expect((await ok(path)).screen).toMatchObject({ id, version, display_name: 'Staff details' });
 
     const change = { ...input, display_name: 'Staff details 2' };
-    const updated = await ok(path, { method: 'PUT', body: change, headers: at(version) });
+    const updated = await recorded('screen-updated', () =>
+      ok(path, { method: 'PUT', body: change, headers: at(version) })
+    );
     expect(updated.screen).toMatchObject({ version: version + 1, display_name: 'Staff details 2' });
-    await ok(path, { method: 'PUT', body: change, headers: at(version) }, 409);
+    const stale = { ...input, display_name: 'Stale change' };
+    await ok(path, { method: 'PUT', body: stale, headers: at(version) }, 409);
+    expect((await ok(path)).screen).toMatchObject({
+      version: version + 1,
+      display_name: 'Staff details 2',
+    });
     await ok(path, { method: 'DELETE', headers: at(version) }, 409);
-    const deleted = await send(path, { method: 'DELETE', headers: at(version + 1) });
+    const deleted = await recorded('screen-deleted', () =>
+      send(path, { method: 'DELETE', headers: at(version + 1) })
+    );
     expect([200, 204], JSON.stringify(deleted.body)).toContain(deleted.status);
     await ok(path, {}, 404);
     for (const action of ['screen.created', 'screen.updated', 'screen.deleted'])

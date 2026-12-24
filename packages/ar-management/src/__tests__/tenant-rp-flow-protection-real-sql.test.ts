@@ -5,7 +5,12 @@ import {
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Hono } from 'hono';
 import type { AdminAuthContext, DatabaseAdapter, Env } from '@authrim/ar-lib-core';
-import { ClientRepository, buildLoginFlowEditor, defaultLoginFlowSpec } from '@authrim/ar-lib-core';
+import {
+  AuditLogDeliveryError,
+  ClientRepository,
+  buildLoginFlowEditor,
+  defaultLoginFlowSpec,
+} from '@authrim/ar-lib-core';
 import { openCoreStore } from './helpers/core-schema-sqlite';
 import { adminTenantFlowPresetsHandler } from '../tenant-service-flow-presets';
 import { ensureDefaultScreensIn } from '../admin-screens';
@@ -19,6 +24,7 @@ import type { SQLiteDatabase } from './test-sqlite';
 const context = vi.hoisted(() => ({
   db: undefined as DatabaseAdapter | undefined,
   beforeBatch: undefined as (() => Promise<void>) | undefined,
+  auditFailure: undefined as Error | undefined,
 }));
 // Only external context/audit/compatibility boundaries are replaced. Handlers, permissions,
 // validation, publication, CAS and rollback all use the migrated SQLite schema.
@@ -28,7 +34,11 @@ vi.mock('@authrim/ar-lib-core', async (original) => ({
   createAuthContextFromHono: () => ({ coreAdapter: context.db }),
   getTenantMetadataContextFromHono: () => ({ tenantId: 'target', coreDb: context.db }),
 }));
-vi.mock('../admin-operation-audit', () => ({ recordAdminOperationAudit: async () => undefined }));
+vi.mock('../admin-operation-audit', () => ({
+  recordAdminOperationAudit: async () => {
+    if (context.auditFailure) throw context.auditFailure;
+  },
+}));
 vi.mock('../lite-mode-guard', () => ({
   runLiteGuardedWrite: async (_c: unknown, _id: unknown, input: { write(): Promise<Response> }) =>
     input.write(),
@@ -37,6 +47,7 @@ const opened: SQLiteDatabase[] = [];
 afterEach(() => {
   for (const db of opened.splice(0)) db.close();
   context.beforeBatch = undefined;
+  context.auditFailure = undefined;
 });
 async function setup() {
   const { db, adapter } = openCoreStore('target');
@@ -75,14 +86,18 @@ async function setup() {
   app.put('/clients/:id/service-flow', (c) => adminRpServiceFlowPutHandler(c as never));
   app.patch('/flows/:id/protection', (c) => adminFlowProtectionHandler(c as never));
   const send = (path: string, method: string, body?: unknown, tenantOnly = false) =>
-    app.request(path, {
-      method,
-      headers: {
-        'Content-Type': 'application/json',
-        ...(tenantOnly ? { 'X-Tenant-Only': '1' } : {}),
+    app.request(
+      path,
+      {
+        method,
+        headers: {
+          'Content-Type': 'application/json',
+          ...(tenantOnly ? { 'X-Tenant-Only': '1' } : {}),
+        },
+        ...(body ? { body: JSON.stringify(body) } : {}),
       },
-      ...(body ? { body: JSON.stringify(body) } : {}),
-    });
+      {}
+    );
   return { db, adapter, send };
 }
 describe('protected RP flow HTTP contract on real SQL', () => {
@@ -123,6 +138,19 @@ describe('protected RP flow HTTP contract on real SQL', () => {
     ).json<{ service_flow: { version_id: string; read_only: boolean } }>();
     expect(read.service_flow.version_id).toBe(signup.service_flow.version_id);
     expect(read.service_flow.read_only).toBe(true);
+  });
+  it('answers a server error, not a stale save, when a saved flow cannot be recorded', async () => {
+    const { send } = await setup();
+    context.auditFailure = new AuditLogDeliveryError(
+      'admin_audit_write_failed',
+      'rp_service_flow_save',
+      'target'
+    );
+    const response = await send('/clients/new-rp/service-flow', 'PUT', {
+      editor: buildLoginFlowEditor(defaultLoginFlowSpec()),
+      expected_version_id: null,
+    });
+    expect(response.status).toBe(500);
   });
   it('publishes an RP definition, locks it, refuses tenant unlock and editing, then lets the platform unlock and save', async () => {
     const { send, adapter } = await setup();

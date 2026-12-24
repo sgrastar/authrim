@@ -44,28 +44,10 @@ import {
   screenChangeSelfWritablePolicyField,
 } from '@authrim/ar-lib-core';
 import { collectScreenUsages, usageCounts } from './admin-screen-usage';
-import { recordAdminOperationAudit } from './admin-operation-audit';
+import { runAuditedCoreBatch } from './admin-audited-core-batch';
 
 type AdminContext = Context<{ Bindings: Env }>;
 type Row = Record<string, unknown>;
-
-/**
- * Records a screen change. A failure is the caller's failure: the handler answers an error rather
- * than a success no audit record stands behind.
- */
-async function recordScreenAudit(
-  c: AdminContext,
-  event: string,
-  screenId: string,
-  metadata: Record<string, unknown>
-): Promise<void> {
-  await recordAdminOperationAudit(c, {
-    action: event,
-    resourceType: 'screen',
-    resourceId: screenId,
-    metadata: metadata,
-  });
-}
 
 const SCREEN_KINDS = new Set<ScreenKind>([
   'registration',
@@ -3101,46 +3083,60 @@ async function adminScreenCreateUnguarded(c: AdminContext) {
 
     const now = nowMs();
     const id = crypto.randomUUID();
-    const inserted = await authCtx.coreAdapter
-      .execute(
-        `INSERT INTO screens
+    const inserted = await runAuditedCoreBatch(c, {
+      action: 'screen.created',
+      resourceId: id,
+      core: authCtx.coreAdapter,
+      statements: [
+        {
+          sql: `INSERT INTO screens
        (id, tenant_id, screen_key, display_name, description, screen_kind, fields_json,
         localizations_json, settings_json, is_active, is_system, created_at, updated_at, version)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
-        [
-          id,
-          tenantId,
-          screenKey,
-          displayName,
-          readTrimmed(body.description),
-          screenKind,
-          serializeJson(fields),
-          serializeJson(normalizeLocalizations(body.localizations)),
-          serializeJson(normalizeSettings(body.settings)),
-          readBoolean(body.is_active, true) ? 1 : 0,
-          0,
-          now,
-          now,
-        ]
-      )
-      .then(
-        () => true,
-        (error: unknown) => {
-          // Another request took the key in between: the unique index refuses the second.
-          if (isUniqueViolation(error)) return false;
-          throw error;
-        }
-      );
+          params: [
+            id,
+            tenantId,
+            screenKey,
+            displayName,
+            readTrimmed(body.description),
+            screenKind,
+            serializeJson(fields),
+            serializeJson(normalizeLocalizations(body.localizations)),
+            serializeJson(normalizeSettings(body.settings)),
+            readBoolean(body.is_active, true) ? 1 : 0,
+            0,
+            now,
+            now,
+          ],
+        },
+      ],
+      metadata: {
+        screen_key: screenKey,
+        screen_kind: screenKind,
+        base_preset_key: normalizeSettings(body.settings).base_preset_key ?? null,
+      },
+    }).then(
+      () => true,
+      async (error: unknown) => {
+        // Another request took the key in between: the unique index refuses the second. The key
+        // is read again, since the batch may hold other unique rows than the screen's (its audit
+        // marker): a violation without a screen under this key is not "key taken".
+        if (
+          isUniqueViolation(error) &&
+          (await authCtx.coreAdapter.queryOne<Row>(
+            'SELECT id FROM screens WHERE tenant_id = ? AND screen_key = ?',
+            [tenantId, screenKey]
+          ))
+        )
+          return false;
+        throw error;
+      }
+    );
     if (!inserted) return screenKeyTaken(c);
     const row = await authCtx.coreAdapter.queryOne<Row>(
       'SELECT * FROM screens WHERE tenant_id = ? AND id = ?',
       [tenantId, id]
     );
-    await recordScreenAudit(c, 'screen.created', id, {
-      screen_key: screenKey,
-      screen_kind: screenKind,
-      base_preset_key: normalizeSettings(body.settings).base_preset_key ?? null,
-    });
     setEtag(c, 1);
     return c.json({ screen: row ? toResponse(row) : null }, 201);
   } catch (error) {
@@ -3260,24 +3256,32 @@ async function adminScreenUpdateUnguarded(c: AdminContext) {
     sets.push('updated_at = ?', 'version = version + 1');
     params.push(nowMs(), tenantId, id, expected);
     // The version named in If-Match must still be the row's: a change saved in between wins.
-    const result = await authCtx.coreAdapter.execute(
-      `UPDATE screens SET ${sets.join(', ')}
+    const { applied } = await runAuditedCoreBatch(c, {
+      action: 'screen.updated',
+      resourceId: id,
+      core: authCtx.coreAdapter,
+      statements: [
+        {
+          sql: `UPDATE screens SET ${sets.join(', ')}
         WHERE tenant_id = ? AND id = ? AND version = ?`,
-      params
-    );
+          params,
+          expectedRowsAffected: 1,
+        },
+      ],
+      metadata: {
+        changed_fields: Object.keys(body).sort(),
+        base_preset_key: normalizeSettings(body.settings).base_preset_key ?? null,
+        version: expected + 1,
+      },
+    });
     const row = await authCtx.coreAdapter.queryOne<Row>(
       'SELECT * FROM screens WHERE tenant_id = ? AND id = ?',
       [tenantId, id]
     );
-    if (!(result.rowsAffected > 0)) {
+    if (!applied) {
       if (!row) return notFound(c, 'Screen not found');
       return conflict(c, readVersion(row));
     }
-    await recordScreenAudit(c, 'screen.updated', id, {
-      changed_fields: Object.keys(body).sort(),
-      base_preset_key: normalizeSettings(body.settings).base_preset_key ?? null,
-      version: expected + 1,
-    });
     // The row as read after the change: its content and its version belong together (another
     // change may already have followed, and then both are that change's).
     const screen = row ? toResponse(row) : null;
@@ -3334,12 +3338,21 @@ async function adminScreenDeleteUnguarded(c: AdminContext) {
         409
       );
     }
-    const result = await authCtx.coreAdapter.execute(
-      `DELETE FROM screens
+    const { applied } = await runAuditedCoreBatch(c, {
+      action: 'screen.deleted',
+      resourceId: id,
+      core: authCtx.coreAdapter,
+      statements: [
+        {
+          sql: `DELETE FROM screens
         WHERE tenant_id = ? AND id = ?${expected === null ? '' : ' AND version = ?'}`,
-      expected === null ? [tenantId, id] : [tenantId, id, expected]
-    );
-    if (!(result.rowsAffected > 0)) {
+          params: expected === null ? [tenantId, id] : [tenantId, id, expected],
+          expectedRowsAffected: 1,
+        },
+      ],
+      metadata: { screen_key: screen.screen_key },
+    });
+    if (!applied) {
       const current = await authCtx.coreAdapter.queryOne<Row>(
         'SELECT version FROM screens WHERE tenant_id = ? AND id = ?',
         [tenantId, id]
@@ -3347,7 +3360,6 @@ async function adminScreenDeleteUnguarded(c: AdminContext) {
       if (!current) return notFound(c, 'Screen not found');
       return conflict(c, readVersion(current));
     }
-    await recordScreenAudit(c, 'screen.deleted', id, { screen_key: screen.screen_key });
     return c.json({ success: true });
   } catch (error) {
     log.error('Failed to delete screen', { action: 'delete' }, error as Error);
