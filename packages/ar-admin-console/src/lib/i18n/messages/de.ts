@@ -24,6 +24,8 @@ import { deLogPlatform } from './log-platform/de';
 import { deStorageTopology } from './storage-topology/de';
 import { deTeam } from './team/de';
 import { deAuthz } from './authz/de';
+import { deProtectedResources } from './protected-resources/de';
+import { deRoleRules } from './role-rules/de';
 import { deIpAllowlist } from './ip-allowlist/de';
 import { deCredentialIssuance } from './credential-issuance/de';
 import { deAccountPages } from './account-pages/de';
@@ -31,6 +33,7 @@ import { deMachineAccess } from './machine-access/de';
 import { deTenants } from './tenants/de';
 import { dePlatformAdmins } from './platform-admins/de';
 import { deDomains } from './domains/de';
+import { deInvitations } from './invitations/de';
 import { deTenantDiscovery } from './tenant-discovery/de';
 import { deAuthMethods } from './auth-methods/de';
 import { deSessionProfiles } from './session-profiles/de';
@@ -42,6 +45,8 @@ import { deSamlLocal } from './saml-local/de';
 import { deSocial } from './social/de';
 import { deRuntime } from './runtime/de';
 import { deAllSettings } from './all-settings/de';
+import { deLifecycle } from './lifecycle/de';
+import { deSupport } from './support/de';
 
 export const de = {
 	'highlight.title': 'Änderungen hervorheben',
@@ -82,6 +87,8 @@ export const de = {
 	...deStorageTopology,
 	...deTeam,
 	...deAuthz,
+	...deProtectedResources,
+	...deRoleRules,
 	...deIpAllowlist,
 	...deCredentialIssuance,
 	...deAccountPages,
@@ -89,6 +96,7 @@ export const de = {
 	...deTenants,
 	...dePlatformAdmins,
 	...deDomains,
+	...deInvitations,
 	...deTenantDiscovery,
 	...deAuthMethods,
 	...deSessionProfiles,
@@ -100,6 +108,8 @@ export const de = {
 	...deSocial,
 	...deRuntime,
 	...deAllSettings,
+	...deLifecycle,
+	...deSupport,
 	'app.adminLabel': 'Verwaltungskonsole',
 	'app.env.dev': 'Entwicklung',
 	'app.env.prod': 'Produktion',

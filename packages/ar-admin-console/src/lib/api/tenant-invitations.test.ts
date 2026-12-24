@@ -49,4 +49,36 @@ describe('tenant invitations', () => {
 		answer({ error: 'access_denied' }, 403);
 		await expect(httpTenantInvitations.cancel('acme', 'i')).rejects.toBeInstanceOf(ApiError);
 	});
+
+	it('makes one, -1 for no limit, and reads the link it gives once', async () => {
+		const fetchMock = answer(
+			{ id: 'i', invite_url: 'https://acme.example.com/discover?x=1', expires_at: 20 },
+			201
+		);
+		await expect(
+			httpTenantInvitations.create('acme', {
+				email: null,
+				roleId: 'role_a',
+				groupId: null,
+				maxUses: null,
+				expiresInHours: 24
+			})
+		).resolves.toEqual({
+			id: 'i',
+			inviteUrl: 'https://acme.example.com/discover?x=1',
+			expiresAt: 20_000,
+			emailSent: false
+		});
+		const [url, init] = lastCall(fetchMock);
+		expect(url).toBe('/api/admin/tenants/acme/invitations');
+		expect(init.method).toBe('POST');
+		expect(new Headers(init.headers).get('Idempotency-Key')).toBeTruthy();
+		expect(JSON.parse(init.body as string)).toEqual({
+			invited_email: null,
+			role_id: 'role_a',
+			group_id: null,
+			max_uses: -1,
+			expires_in_hours: 24
+		});
+	});
 });

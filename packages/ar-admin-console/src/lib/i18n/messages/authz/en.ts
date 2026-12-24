@@ -443,6 +443,9 @@ export const enAuthz: Record<keyof typeof jaAuthz, string> = {
 	'az.keys.new.endsPast': 'The key’s end must be in the future.',
 	'az.keys.op.subscribe': 'Subscribe',
 	'az.keys.op.subscribe.desc': 'Follow changes to permission answers.',
+	'az.keys.op.resources': 'Register resources',
+	'az.keys.op.resources.desc':
+		"The application's server registers, updates and removes the resources it protects.",
 	'az.keys.secret.copied': 'Copied. The secret is no longer kept on this page.',
 	'az.keys.listDenied': 'You may create keys here, but not list the existing ones.',
 	'az.keys.new.nameRequired': 'Enter a name.',

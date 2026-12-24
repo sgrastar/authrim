@@ -4,33 +4,21 @@
 	import { ApiError, isUnexposedRouteError } from '#lib/api/api-error.js';
 	import type { TenantInvitation, TenantInvitationsClient } from '#lib/api/tenant-invitations.js';
 	import type { Tenant, TenantsClient } from '#lib/api/tenants.js';
-	import { t, type MessageKey } from '#lib/i18n/i18n.svelte.js';
-	import { teamErrorKey } from '#lib/pages/team/team-errors.js';
+	import { t } from '#lib/i18n/i18n.svelte.js';
+	import InvitationCancelDialog from '#lib/pages/invitations/InvitationCancelDialog.svelte';
+	import InvitationTable from '#lib/pages/invitations/InvitationTable.svelte';
 	import Callout from '#lib/ui/patterns/Callout.svelte';
 	import Card from '#lib/ui/patterns/Card.svelte';
-	import CellText from '#lib/ui/patterns/CellText.svelte';
-	import ConfirmDialog from '#lib/ui/patterns/ConfirmDialog.svelte';
-	import DataTable from '#lib/ui/patterns/DataTable.svelte';
 	import EmptyState from '#lib/ui/patterns/EmptyState.svelte';
 	import FilterBar from '#lib/ui/patterns/FilterBar.svelte';
 	import LoadingState from '#lib/ui/patterns/LoadingState.svelte';
 	import PageHeader from '#lib/ui/patterns/PageHeader.svelte';
 	import Pagination from '#lib/ui/patterns/Pagination.svelte';
-	import ActionMenu from '#lib/ui/primitives/ActionMenu.svelte';
-	import Badge from '#lib/ui/primitives/Badge.svelte';
 	import Button from '#lib/ui/primitives/Button.svelte';
 	import Checkbox from '#lib/ui/primitives/Checkbox.svelte';
-	import Link from '#lib/ui/primitives/Link.svelte';
 	import Select from '#lib/ui/primitives/Select.svelte';
 	import Page from '#lib/ui/templates/Page.svelte';
-	import DateTime from '#lib/ui/time/DateTime.svelte';
-	import { toast } from '#lib/ui/toast/toast.svelte.js';
-	import {
-		ALL_TENANTS_LIMIT,
-		hasInvitations,
-		tenantInvitationState,
-		type TenantInvitationState
-	} from './tenant-invitation-model';
+	import { ALL_TENANTS_LIMIT, hasInvitations } from './tenant-invitation-model';
 
 	/**
 	 * Platform → Tenants → Tenant invitations: the links that let people sign up to a tenant,
@@ -63,7 +51,6 @@
 	let page = $state(1);
 	let pageSize = $state(50);
 	let pending = $state<TenantInvitation | null>(null);
-	let busy = $state(false);
 	let request = 0;
 
 	/** Role names per tenant, read once for a tenant that has an invitation with a role. */
@@ -138,31 +125,6 @@
 		void load();
 	}
 
-	async function cancel() {
-		if (!pending) return;
-		const invitation = pending;
-		busy = true;
-		try {
-			await client.cancel(invitation.tenantId, invitation.id);
-			toast.success(t('pi.cancelled'));
-			await load();
-		} catch (error) {
-			toast.error(t(teamErrorKey(error)));
-		} finally {
-			pending = null;
-			busy = false;
-		}
-	}
-
-	const STATE: Record<
-		TenantInvitationState,
-		{ key: MessageKey; tone: 'info' | 'success' | 'warning' }
-	> = {
-		open: { key: 'pi.state.open', tone: 'info' },
-		used: { key: 'pi.state.used', tone: 'success' },
-		expired: { key: 'pi.state.expired', tone: 'warning' }
-	};
-	const invitee = (invitation: TenantInvitation) => invitation.email ?? t('pi.anyone');
 	const tenantOptions = $derived([
 		...(canListAll ? [{ value: '', label: t('pi.tenant.all') }] : []),
 		...(directory ?? []).map((tenant) => ({
@@ -171,24 +133,6 @@
 		}))
 	]);
 	const shown = $derived(invitations.slice((page - 1) * pageSize, page * pageSize));
-	const columns = $derived([
-		{ key: 'invitee', label: t('pi.col.invitee') },
-		{ key: 'tenant', label: t('pi.col.tenant'), width: '18%' },
-		{ key: 'gives', label: t('pi.col.gives'), width: '16%' },
-		{ key: 'state', label: t('pi.col.state'), width: '12%' },
-		{ key: 'uses', label: t('pi.col.uses'), width: '10%' },
-		{ key: 'expires', label: t('pi.col.expires'), width: '16%' },
-		...(access.manage
-			? [
-					{
-						key: 'actions',
-						label: t('pi.col.actions', { name: '' }),
-						width: '56px',
-						hideLabel: true
-					}
-				]
-			: [])
-	]);
 </script>
 
 <Page>
@@ -245,50 +189,17 @@
 					{/snippet}
 				</EmptyState>
 			{:else}
-				<DataTable caption={t('pi.title')} {columns} rows={shown} rowKey={(row) => row.id}>
-					{#snippet cell(row, column)}
-						{@const state = tenantInvitationState(row)}
-						{#if column.key === 'invitee'}
-							{invitee(row)}
-						{:else if column.key === 'tenant'}
-							<Link href={tenantHref(row.tenantId)}>{nameOf(row.tenantId)}</Link>
-						{:else if column.key === 'gives'}
-							{#if row.roleId}
-								<CellText
-									title={roleNames[row.tenantId]?.[row.roleId] ?? row.roleId}
-									description={row.groupId ? t('pi.group', { id: row.groupId }) : undefined}
-								/>
-							{:else}
-								{row.groupId ? t('pi.group', { id: row.groupId }) : t('pi.nothing')}
-							{/if}
-						{:else if column.key === 'state'}
-							<Badge tone={STATE[state].tone} dot>{t(STATE[state].key)}</Badge>
-						{:else if column.key === 'uses'}
-							{row.maxUses === null
-								? t('pi.uses.unlimited', { count: row.useCount })
-								: `${row.useCount} / ${row.maxUses}`}
-						{:else if column.key === 'expires'}
-							<DateTime value={row.expiresAt} stacked />
-						{:else if state === 'open'}
-							<ActionMenu
-								size="sm"
-								label={t('pi.col.actions', { name: invitee(row) })}
-								actions={[
-									{
-										label: t('pi.cancel'),
-										icon: 'trash',
-										danger: true,
-										disabled: busy,
-										onselect: () => (pending = row)
-									}
-								]}
-							/>
-						{/if}
-					{/snippet}
-					{#snippet empty()}
-						<EmptyState icon="mail" title={t('pi.empty')} />
-					{/snippet}
-				</DataTable>
+				<InvitationTable
+					rows={shown}
+					caption={t('pi.title')}
+					canCancel={access.manage}
+					roleName={(row) =>
+						row.roleId ? (roleNames[row.tenantId]?.[row.roleId] ?? row.roleId) : null}
+					groupName={(row) => row.groupId}
+					tenant={{ name: nameOf, href: tenantHref }}
+					emptyTitle={t('pi.empty')}
+					oncancel={(row) => (pending = row)}
+				/>
 			{/if}
 		</Card>
 	{/if}
@@ -307,13 +218,10 @@
 	/>
 {/snippet}
 
-<ConfirmDialog
-	open={pending !== null}
-	title={t('pi.cancel.title', { name: pending ? invitee(pending) : '' })}
+<InvitationCancelDialog
+	{client}
+	invitation={pending}
 	body={t('pi.cancel.body', { tenant: pending ? nameOf(pending.tenantId) : '' })}
-	confirmLabel={t('pi.cancel')}
-	tone="danger"
-	{busy}
-	onconfirm={cancel}
-	oncancel={() => (pending = null)}
+	oncancelled={load}
+	onclose={() => (pending = null)}
 />

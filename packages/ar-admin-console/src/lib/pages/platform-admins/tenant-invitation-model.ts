@@ -1,20 +1,5 @@
-/** Rules of the tenant invitations page, kept out of the component so they can be tested. */
-import type { TenantInvitation } from '#lib/api/tenant-invitations.js';
+/** Rules of the platform's tenant invitations page, kept out of the component so they can be tested. */
 import type { TenantLifecycleState } from '#lib/api/tenants.js';
-
-export type TenantInvitationState = 'open' | 'used' | 'expired';
-
-/**
- * What the API keeps about an invitation: its uses and its end. "Used" (every use taken) comes
- * before "expired", since it says what became of it.
- */
-export function tenantInvitationState(
-	invitation: Pick<TenantInvitation, 'maxUses' | 'useCount' | 'expiresAt'>,
-	now = Date.now()
-): TenantInvitationState {
-	if (invitation.maxUses !== null && invitation.useCount >= invitation.maxUses) return 'used';
-	return invitation.expiresAt > now ? 'open' : 'expired';
-}
 
 /** More tenants than this are read one at a time: the API has no list across tenants. */
 export const ALL_TENANTS_LIMIT = 50;

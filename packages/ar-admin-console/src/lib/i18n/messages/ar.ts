@@ -24,6 +24,8 @@ import { arLogPlatform } from './log-platform/ar';
 import { arStorageTopology } from './storage-topology/ar';
 import { arTeam } from './team/ar';
 import { arAuthz } from './authz/ar';
+import { arProtectedResources } from './protected-resources/ar';
+import { arRoleRules } from './role-rules/ar';
 import { arIpAllowlist } from './ip-allowlist/ar';
 import { arCredentialIssuance } from './credential-issuance/ar';
 import { arAccountPages } from './account-pages/ar';
@@ -31,6 +33,7 @@ import { arMachineAccess } from './machine-access/ar';
 import { arTenants } from './tenants/ar';
 import { arPlatformAdmins } from './platform-admins/ar';
 import { arDomains } from './domains/ar';
+import { arInvitations } from './invitations/ar';
 import { arTenantDiscovery } from './tenant-discovery/ar';
 import { arAuthMethods } from './auth-methods/ar';
 import { arSessionProfiles } from './session-profiles/ar';
@@ -42,6 +45,8 @@ import { arSamlLocal } from './saml-local/ar';
 import { arSocial } from './social/ar';
 import { arRuntime } from './runtime/ar';
 import { arAllSettings } from './all-settings/ar';
+import { arLifecycle } from './lifecycle/ar';
+import { arSupport } from './support/ar';
 
 export const ar = {
 	'highlight.title': 'تمييز التغييرات',
@@ -82,6 +87,8 @@ export const ar = {
 	...arStorageTopology,
 	...arTeam,
 	...arAuthz,
+	...arProtectedResources,
+	...arRoleRules,
 	...arIpAllowlist,
 	...arCredentialIssuance,
 	...arAccountPages,
@@ -89,6 +96,7 @@ export const ar = {
 	...arTenants,
 	...arPlatformAdmins,
 	...arDomains,
+	...arInvitations,
 	...arTenantDiscovery,
 	...arAuthMethods,
 	...arSessionProfiles,
@@ -100,6 +108,8 @@ export const ar = {
 	...arSocial,
 	...arRuntime,
 	...arAllSettings,
+	...arLifecycle,
+	...arSupport,
 	'app.adminLabel': 'وحدة التحكم الإدارية',
 	'app.env.dev': 'التطوير',
 	'app.env.prod': 'الإنتاج',

@@ -82,7 +82,6 @@ export const DRAFT_PAGES: readonly DraftPage[] = [
 		note: 'The default Mapping is also set by the platform (Settings API, platform scope); a tenant value none refuses it.'
 	},
 	{ id: 'users/lifecycle', scope: 'tenant' },
-	{ id: 'users/support', scope: 'tenant' },
 	{
 		id: 'customization/branding',
 		scope: 'tenant',
@@ -487,41 +486,6 @@ place('access/schema-setting', 'Custom claims', {
 		'feature.enable_custom_claims'
 	],
 	search: ['limits.custom_claim_schemas_max_per_target', 'limits.max_custom_claims']
-});
-
-// ---------------------------------------------------------------------------------------------
-// Users
-
-place('users/lifecycle', 'Guest accounts', {
-	primary: [
-		'account-lifecycle.guest.deletion_enabled',
-		'account-lifecycle.guest.deletion_after_days',
-		'account-lifecycle.guest.upgrade_enabled',
-		'account-lifecycle.guest.upgrade_hold_minutes'
-	]
-});
-place('users/lifecycle', 'Unfinished sign-ups', {
-	primary: [
-		'account-lifecycle.registration.cleanup_enabled',
-		'account-lifecycle.registration.pending_ttl_hours'
-	],
-	advanced: [
-		'account-lifecycle.registration.cleanup_max_per_run',
-		'account-lifecycle.registration.cleanup_time_budget_seconds'
-	]
-});
-place('users/lifecycle', 'Deleted accounts', {
-	primary: [
-		'account-lifecycle.deletion.tombstone_retention_days',
-		'account-lifecycle.deletion.block_reregistration'
-	]
-});
-place('users/support', 'Passkey enrolment links', {
-	primary: ['credential-enrolment.link_ttl_seconds'],
-	advanced: ['credential-enrolment.min_issued_at_ms']
-});
-place('users/support', 'Approvals', {
-	primary: ['support_ops.allow_self_approval', 'support_ops.duty_separation']
 });
 
 // ---------------------------------------------------------------------------------------------
