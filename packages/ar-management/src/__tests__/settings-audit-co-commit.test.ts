@@ -484,7 +484,10 @@ describe("a save that would stop a tenant's sign-in", () => {
       kind: 'state',
       code: 'aws_admin_settings_would_stop_sign_in',
     });
-    expect(guard).toHaveBeenCalledWith(expect.anything(), { dryRun: true });
+    expect(guard).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ dryRun: true })
+    );
     expect(documents()).toBe(0);
     expect(mocks.recordAdminOperationAudit).not.toHaveBeenCalled();
   });

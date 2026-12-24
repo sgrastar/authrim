@@ -1,7 +1,12 @@
 // The admin side's check of a settings save against what the tenant runtime of the deployment can
 // serve: over the canonical settings documents and the Core tenants, on SQLite stand-ins.
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import type { AdminSettingsSaveCandidate } from '@authrim/ar-lib-core';
+import type {
+  AdminSettingsSaveCandidate,
+  AdminSignInRowChange,
+  FencedOutsideWrite,
+} from '@authrim/ar-lib-core';
+import { isAwsAdminApiRoute } from '@authrim/ar-management/aws-admin-api';
 import type { DatabaseAdapter } from '@authrim/ar-lib-core/db/adapter';
 import { DatabaseSettingsCanonicalStore } from '@authrim/ar-lib-core/services/settings-canonical-store';
 import { generateVersion } from '@authrim/ar-lib-core/utils/settings-manager';
@@ -20,12 +25,22 @@ import {
 } from '../__tests__/resource-server-mapping';
 import { createKeyStateStore } from '../keys/key-state-store';
 import { createKmsProbe } from '../keys/kms-probe';
-import { assertAwsFreshTenantReady } from '../tenant/tenant-readiness';
+import {
+  assertAwsFreshTenantReady,
+  assertAwsTenantLoginFlowReady,
+} from '../tenant/tenant-readiness';
 import {
   AWS_SIGN_IN_SETTINGS_CATEGORIES,
   createAwsAdminSettingsSaveGuard,
+  createAwsAdminSignInGuards,
   moveAwsSignInSettingsFence,
 } from './admin-settings-save-guard';
+import {
+  AWS_SIGN_IN_CORE_TABLES,
+  SIGN_IN_COLUMNS,
+  coreAfterChanges,
+  signInChecksOf,
+} from './admin-sign-in-rows';
 
 type Json = Record<string, unknown>;
 const METHODS = 'authentication-methods';
@@ -513,6 +528,195 @@ describe('a save that changes what the identity mapping check reads', () => {
   });
 });
 
+/** What `default` signs in with besides its settings. */
+async function prepareSignIn() {
+  await databases.prepare();
+  databases.publishPasskeyOnlyLoginFlow();
+  databases.coreDb.exec(
+    `INSERT INTO oauth_clients (client_id, tenant_id, client_name, redirect_uris, grant_types,
+       response_types, application_type, allowed_channels, created_at, updated_at)
+     VALUES ('login-ui', 'default', 'Login UI', '[]', '["authorization_code"]', '["code"]',
+       'web', '["direct","browser"]', 1, 1);
+     INSERT INTO web_origin_registry (id, tenant_id, client_id, origin, handoff_allowed,
+       is_active, created_at, updated_at)
+     VALUES ('origin-1', 'default', 'login-ui', '${LOGIN}', 1, 1, 1, 1)`
+  );
+}
+
+describe('a change of the rows a tenant signs in with', () => {
+  beforeEach(prepareSignIn);
+
+  const tenant_id = 'default';
+  const loginUi = { tenant_id, client_id: 'login-ui' };
+  const assignment = { tenant_id, target_type: 'tenant', target_id: null, flow_kind: 'login' };
+  const without: AdminSignInRowChange = {
+    table: 'flow_assignments',
+    where: assignment,
+    delete: true,
+  };
+  const decided = vi.fn(async (_write: FencedOutsideWrite) => true);
+  const ask = (
+    changes: AdminSignInRowChange[],
+    overrides: Partial<Parameters<typeof createAwsAdminSignInGuards>[0]> = {}
+  ) =>
+    createAwsAdminSignInGuards({
+      admin,
+      core,
+      dataPorts: freshTenantRuntime(databases).runtime.env.RUNTIME_DATA_PORTS,
+      issuerOrigin: ISSUER,
+      loginUiOrigin: LOGIN,
+      provisionsAccounts: true,
+      ...overrides,
+    }).change({ tenantId: tenant_id, changes, writeDecided: decided });
+  const goesThrough = { commitWith: expect.anything() as unknown };
+
+  it.each<[string, AdminSignInRowChange]>([
+    ['aws_login_flow_assignment_missing', without],
+    [
+      'aws_login_flow_assignment_missing',
+      { table: 'flows', where: { tenant_id }, set: { status: 'disabled' } },
+    ],
+    [
+      'aws_login_flow_assignment_missing',
+      { table: 'flows', where: { tenant_id }, set: { deleted_at: 1 } },
+    ],
+    [
+      'aws_login_flow_version_missing',
+      { table: 'flows', where: { tenant_id }, set: { published_version_id: 'no-such-version' } },
+    ],
+    [
+      'aws_login_flow_profile_unsupported',
+      { table: 'screens', where: { tenant_id }, set: { is_active: 0 } },
+    ],
+    [
+      'aws_login_flow_profile_unsupported',
+      { table: 'screens', where: { tenant_id }, delete: true },
+    ],
+    ['aws_login_client_unavailable', { table: 'oauth_clients', where: loginUi, delete: true }],
+    [
+      'aws_login_client_unavailable',
+      { table: 'oauth_clients', where: loginUi, set: { client_secret_hash: 'hash' } },
+    ],
+    [
+      'aws_login_client_channel_unavailable',
+      { table: 'oauth_clients', where: loginUi, set: { allowed_channels: null } },
+    ],
+    [
+      'aws_login_origin_unavailable',
+      { table: 'web_origin_registry', where: loginUi, delete: true },
+    ],
+  ])('is refused with the code of the check it would fail: %s', async (refusal, change) => {
+    expect(await ask([change])).toEqual({ refusal });
+    // Judged by the rows alone: none was touched, and a tenant that already fails is let be.
+    expect(
+      await ask([{ table: 'flows', where: { tenant_id }, set: { status: 'published' } }])
+    ).toEqual(goesThrough);
+    databases.coreDb.exec("UPDATE web_origin_registry SET is_active = 0 WHERE id = 'origin-1'");
+    expect(await ask([change])).toEqual(goesThrough);
+  });
+
+  it('is judged with every change made, in their order', async () => {
+    const { flow_id } = databases.coreDb
+      .prepare("SELECT flow_id FROM flow_assignments WHERE tenant_id = 'default' AND enabled = 1")
+      .get() as { flow_id: string };
+    const row = { ...assignment, flow_id, enabled: 1 };
+    const again: AdminSignInRowChange = { table: 'flow_assignments', insert: row };
+    expect(await ask([without, again])).toEqual(goesThrough);
+    expect(await ask([again, without])).toEqual({ refusal: 'aws_login_flow_assignment_missing' });
+    expect(
+      await ask([without, { table: 'flow_assignments', insert: { ...row, enabled: 0 } }])
+    ).toEqual({ refusal: 'aws_login_flow_assignment_missing' });
+  });
+
+  it('takes no part where no check reads what it writes', async () => {
+    const silent = failing(admin, () => true);
+    const other = { tenant_id, client_id: 'another-app' };
+    const harmless: AdminSignInRowChange[] = [
+      {
+        table: 'flow_assignments',
+        where: { ...assignment, target_type: 'oidc_client' },
+        delete: true,
+      },
+      { table: 'flows', insert: { tenant_id, id: 'draft', status: 'draft' } },
+      { table: 'flows', where: { tenant_id, id: 'flow' }, set: { display_name: 'Renamed' } },
+      { table: 'oauth_clients', where: other, set: { enabled: 0, client_secret_hash: 'hash' } },
+      { table: 'web_origin_registry', where: other, delete: true },
+      {
+        table: 'screens',
+        where: { tenant_id, screen_key: 'spare' },
+        set: { is_active: 0, fields_json: '[]' },
+      },
+      { table: 'screens', insert: { tenant_id, id: 'new', screen_key: 'spare', is_active: 1 } },
+    ];
+    for (const change of harmless)
+      expect(await ask([change], { admin: silent, core: silent })).toBeNull();
+  });
+
+  it('commits with the fence, not judged, where it can only bring a sign-in back', async () => {
+    // Nothing but the fence is read: neither a setting nor a Core row.
+    const fenceOnly = {
+      admin: failing(admin, (sql) => !sql.includes('admin_coordination_state')),
+      core: failing(core, () => true),
+    };
+    const other = { tenant_id, client_id: 'another-app' };
+    const login = { tenant_id, id: 'screen', screen_key: 'login' };
+    const repairs: AdminSignInRowChange[] = [
+      { table: 'oauth_clients', where: other, delete: true },
+      { table: 'oauth_clients', insert: { ...other, identity_mapping: null } },
+      { table: 'screens', where: login, set: { fields_json: '[]' } },
+      { table: 'screens', insert: { ...login, is_active: 1 } },
+      { table: 'screens', insert: { ...login, screen_key: 'login_template', is_active: 1 } },
+      { table: 'flows', insert: { tenant_id, id: 'own', status: 'published' } },
+    ];
+    decided.mockClear();
+    for (const change of repairs) expect(await ask([change], fenceOnly)).toEqual(goesThrough);
+    const answer = await ask(repairs.slice(0, 1), fenceOnly);
+    if (!answer || !('commitWith' in answer)) throw new Error('takes no part');
+    const write = { intentId: 'intent-2', tenantId: tenant_id, requestedAt: 5 };
+    await admin.batch([...answer.commitWith.statementsNaming(write)]);
+    decided.mockResolvedValueOnce(false);
+    expect(await ask(repairs.slice(0, 1), fenceOnly)).toEqual({ conflict: true });
+  });
+
+  it('is refused when it cannot be judged', async () => {
+    const refusal = 'aws_admin_change_guard_unavailable';
+    for (const overrides of [
+      { admin: failing(admin, () => true) },
+      { admin: failing(admin, (sql) => sql.includes('settings_documents')) },
+      { core: failing(core, (sql) => sql.includes('flow_assignments')) },
+      { core: failing(core, (sql) => sql.includes('web_origin_registry')) },
+    ])
+      expect(await ask([without], overrides)).toEqual({ refusal });
+    // A row that does not say all a check reads is no answer either.
+    const partial = { ...assignment, flow_id: 'flow' };
+    expect(await ask([{ table: 'flow_assignments', insert: partial }])).toEqual({ refusal });
+  });
+
+  it('waits for the change the fence names, as a settings save does', async () => {
+    const answer = await ask([
+      without,
+      { table: 'flow_assignments', insert: { ...assignment, flow_id: 'x', enabled: 0 } },
+    ]);
+    expect(answer).toEqual({ refusal: 'aws_login_flow_assignment_missing' });
+    const passing = await ask([
+      { table: 'flows', where: { tenant_id }, set: { deleted_at: null } },
+    ]);
+    if (!passing || !('commitWith' in passing)) throw new Error('not judged');
+    const write = { intentId: 'intent-1', tenantId: tenant_id, requestedAt: 5 };
+    await admin.batch([...passing.commitWith.statementsNaming(write)]);
+
+    decided.mockClear().mockResolvedValue(false);
+    expect(await ask([without])).toEqual({ conflict: true });
+    expect(decided).toHaveBeenCalledWith(write, core);
+    const save = forTenant('default', 'security', { 'security.pkce_required': true });
+    expect(await compose()([save], { writeDecided: decided })).toEqual({ conflict: true });
+    // A dry run commits nothing, so it waits for nothing.
+    expect(await compose()([save], { writeDecided: decided, dryRun: true })).toBeNull();
+    decided.mockResolvedValue(true);
+    expect(await ask([without])).toEqual({ refusal: 'aws_login_flow_assignment_missing' });
+  });
+});
+
 describe('the documents judged', () => {
   /** Records the settings documents read over a connection, whoever reads them. */
   const recordingReads = (database: DatabaseAdapter, read: Set<string>) =>
@@ -529,17 +733,7 @@ describe('the documents judged', () => {
   ].sort();
 
   it('are every document the whole readiness check of a tenant reads', async () => {
-    await databases.prepare();
-    databases.publishPasskeyOnlyLoginFlow();
-    databases.coreDb.exec(
-      `INSERT INTO oauth_clients (client_id, tenant_id, client_name, redirect_uris, grant_types,
-         response_types, application_type, allowed_channels, created_at, updated_at)
-       VALUES ('login-ui', 'default', 'Login UI', '[]', '["authorization_code"]', '["code"]',
-         'web', '["direct","browser"]', 1, 1);
-       INSERT INTO web_origin_registry (id, tenant_id, client_id, origin, handoff_allowed,
-         is_active, created_at, updated_at)
-       VALUES ('origin-1', 'default', 'login-ui', '${LOGIN}', 1, 1, 1, 1)`
-    );
+    await prepareSignIn();
     // On, so that the branch only it opens is read too.
     await databases.saveSettings('tokens', { 'tokens.introspection_extended_claims': true });
     await addResourceServerMapping(admin, {
@@ -550,8 +744,20 @@ describe('the documents judged', () => {
 
     const keys = new Set<string>();
     const rows = new Set<string>();
+    const statements: string[] = [];
+    const screensRead: unknown[] = [];
+    // With no `login` screen, its own or the system's, the tenant is drawn with the template.
+    databases.coreDb.exec(
+      "DELETE FROM screens WHERE screen_key = 'login_template'; UPDATE screens SET screen_key = 'login_template', is_system = 1 WHERE screen_key = 'login'"
+    );
+    const recordingTables = (database: DatabaseAdapter) =>
+      failing(database, (sql, params) => {
+        statements.push(sql);
+        if (sql.includes('FROM screens')) screensRead.push(...params.slice(1));
+        return false;
+      });
     const watched = {
-      coreEndUserDb: recordingReads(databases.coreEndUser, rows),
+      coreEndUserDb: recordingTables(recordingReads(databases.coreEndUser, rows)),
       settingsReaderDb: recordingReads(databases.settingsReader, rows),
       piiEndUserDb: recordingReads(databases.piiEndUser, rows),
       coreEndUserPublicationDb: recordingReads(databases.coreEndUserPublication, rows),
@@ -588,6 +794,83 @@ describe('the documents judged', () => {
     expect([...keys].sort()).toEqual(judgedDocuments);
     // Nothing reads a settings document past the settings store.
     expect(rows.size).toBe(keys.size);
+
+    // And the Core tables it reads are the ones whose writers are listed.
+    const read = new Set(
+      statements.flatMap((sql) =>
+        [...sql.matchAll(/\b(?:FROM|JOIN)\s+([a-z_]+)/gu)].map(([, table]) => table)
+      )
+    );
+    expect([...read].sort()).toEqual([...Object.keys(AWS_SIGN_IN_CORE_TABLES)].sort());
+    // Every screen it looks for is one whose writes take part.
+    expect([...new Set(screensRead)].sort()).toEqual(['login', 'login_template']);
+  });
+
+  it('are read by no more columns than a write is told to take part by', async () => {
+    await prepareSignIn();
+    const { flow_id } = databases.coreDb
+      .prepare("SELECT flow_id FROM flow_assignments WHERE tenant_id = 'default' AND enabled = 1")
+      .get() as { flow_id: string };
+    // What identifies the rows a sign-in of `default` reads.
+    const where = {
+      flow_assignments: { tenant_id: 'default', target_type: 'tenant', flow_kind: 'login' },
+      flows: { tenant_id: 'default', id: flow_id },
+      flow_versions: { tenant_id: 'default', flow_id },
+      screens: { tenant_id: 'default', screen_key: 'login' },
+      oauth_clients: { tenant_id: 'default', client_id: 'login-ui' },
+      web_origin_registry: { tenant_id: 'default', client_id: 'login-ui' },
+    };
+    const tables = Object.keys(where) as Array<keyof typeof where>;
+    expect(tables.sort()).toEqual(
+      Object.entries(AWS_SIGN_IN_CORE_TABLES)
+        .filter(([, routes]) => routes.length > 0)
+        .map(([table]) => table)
+        .sort()
+    );
+    // A reader with those columns alone answers the checks: another column is an error there.
+    const narrow = coreAfterChanges(
+      core,
+      tables.map((table) => ({ table, where: where[table], set: {} }))
+    );
+    await expect(
+      assertAwsTenantLoginFlowReady({
+        coreDb: narrow,
+        tenantId: 'default',
+        loginUiOrigin: LOGIN,
+      })
+    ).resolves.toBeUndefined();
+    await expect(
+      narrow.query('SELECT client_id, identity_mapping FROM oauth_clients', [])
+    ).resolves.toHaveLength(1);
+    await expect(narrow.query('SELECT client_name FROM oauth_clients', [])).rejects.toThrow();
+    for (const table of tables)
+      for (const column of Object.keys(SIGN_IN_COLUMNS[table]))
+        expect(
+          signInChecksOf({ table, where: where[table], set: { [column]: null } }).takesPart,
+          `${table}.${column}`
+        ).toBe(true);
+  });
+
+  it('are changed in the Core database only by routes that are served and take part', () => {
+    const served = (route: string) => {
+      const [method = '', path = ''] = route.split(' ');
+      return isAwsAdminApiRoute(method, path.replace(':id', 'some-id'), 'm6_tenants');
+    };
+    for (const route of Object.values(AWS_SIGN_IN_CORE_TABLES).flat())
+      expect(served(route), route).toBe(true);
+    // Nothing changes the webhooks, and these would change the others without asking.
+    for (const route of [
+      'POST /api/admin/webhooks',
+      'PUT /api/admin/webhooks/:id',
+      'PATCH /api/admin/webhooks/:id',
+      'DELETE /api/admin/webhooks/:id',
+      'DELETE /api/admin/flows/:id',
+      'DELETE /api/admin/flow-assignments/:id',
+      'POST /api/admin/flows/import',
+      'POST /api/admin/clients/bulk',
+      'DELETE /api/admin/clients/bulk',
+    ])
+      expect(served(route), route).toBe(false);
   });
 
   it('are the ones the guard itself reads to judge a save', async () => {

@@ -16,6 +16,7 @@ import {
   sendAdminRequest,
 } from '../__tests__/service-flow-screen-pages';
 import { fencedCommits, testSettingsAndProfilePages } from '../__tests__/settings-profile-pages';
+import { testSignInChanges } from '../__tests__/sign-in-change-pages';
 import { openSqlite, sqliteAdapter } from '../__tests__/sqlite-adapter';
 import { createAwsSamlRuntime } from '../http-runtime';
 import { createPostgresAuditRuntimePorts } from '../storage/postgres-audit';
@@ -179,4 +180,5 @@ describe('settings and profile saves of a fresh environment at m6_tenants', () =
   describe.each(['default', 'acme'])('for the tenant %s', (tenantId) => {
     testSettingsAndProfilePages(tenantId, context);
   });
+  describe('changes of what a tenant signs in with', () => testSignInChanges(context));
 });

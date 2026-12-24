@@ -13,6 +13,14 @@
  * exported or restored with a tenant, and losing a row loses nothing. No lease column is used: a
  * fence is held by nobody and never expires.
  *
+ * A decision may also cover a write of another database, which no batch can hold together with the
+ * fence. Such a writer moves the fence in the batch that records its intent, before the write is
+ * made, and names the intent in the fence (`statementsNaming`). The write is then still open: it
+ * may commit later, or never. So a writer that reads a fence naming a write (`namedWrite`) must
+ * know that write to be decided before it reads anything its own decision rests on. At most one
+ * write is ever open: nobody moves the fence under a decision without having looked at the one it
+ * names, and a move that names none leaves the name in place.
+ *
  * It relies on the adapter rolling the whole batch back when `expectedRowsAffected` does not hold,
  * as the PostgreSQL adapter does (the D1 adapter reports the mismatch after its batch committed).
  */
@@ -40,18 +48,47 @@ export interface SettingsWriteFence {
   moved(this: void): Promise<boolean>;
 }
 
+/** A write of another database, made after the batch that moved the fence. */
+export interface FencedOutsideWrite {
+  /** The ID of the audit record of the write's intent, committed with the fence. */
+  readonly intentId: string;
+  readonly tenantId: string;
+  /** When the intent was made (epoch milliseconds). */
+  readonly requestedAt: number;
+}
+
+/** A fence that can also be moved for a write of another database. */
+export interface OutsideWriteFence extends SettingsWriteFence {
+  /** The last write of another database the fence was moved for: perhaps still open. */
+  readonly namedWrite: FencedOutsideWrite | null;
+  /** `statements`, also naming the write that follows the batch they are in. */
+  statementsNaming(this: void, write: FencedOutsideWrite): readonly PreparedStatement[];
+}
+
 type Database = Pick<DatabaseAdapter, 'queryOne' | 'execute'>;
+
+function namedWriteOf(json: string | null): FencedOutsideWrite | null {
+  if (json === null) return null;
+  const named = (JSON.parse(json) as { outside_write?: Partial<FencedOutsideWrite> }).outside_write;
+  if (
+    typeof named?.intentId !== 'string' ||
+    typeof named.tenantId !== 'string' ||
+    !Number.isSafeInteger(named.requestedAt)
+  )
+    throw new Error('settings_write_fence_invalid');
+  return named as FencedOutsideWrite;
+}
 
 /** Reads the fence, making its row the first time. */
 export async function readSettingsWriteFence(
   database: Database,
   { scopeId, name }: SettingsWriteFenceKey,
   now: number = Date.now()
-): Promise<SettingsWriteFence> {
+): Promise<OutsideWriteFence> {
   const key = [scopeId, FENCE_NAMESPACE, `settings_fence:${name}`];
-  const read = async (): Promise<number | null> => {
-    const row = await database.queryOne<{ epoch: number | string }>(
-      `SELECT epoch_or_version AS epoch FROM admin_coordination_state
+  const read = async (): Promise<{ epoch: number; named: string | null } | null> => {
+    const row = await database.queryOne<{ epoch: number | string; named: string | null }>(
+      `SELECT epoch_or_version AS epoch, value_json AS named FROM admin_coordination_state
         WHERE scope_id = ? AND namespace = ? AND state_key = ?`,
       key,
       { consistencyClass: 'primary_required' }
@@ -59,10 +96,10 @@ export async function readSettingsWriteFence(
     if (!row) return null;
     const epoch = Number(row.epoch);
     if (!Number.isSafeInteger(epoch) || epoch < 0) throw new Error('settings_write_fence_invalid');
-    return epoch;
+    return { epoch, named: row.named ?? null };
   };
-  let epoch = await read();
-  if (epoch === null) {
+  let found = await read();
+  if (found === null) {
     await database.execute(
       `INSERT INTO admin_coordination_state
          (scope_id, namespace, state_key, epoch_or_version, updated_at)
@@ -70,10 +107,12 @@ export async function readSettingsWriteFence(
        ON CONFLICT (scope_id, namespace, state_key) DO NOTHING`,
       [...key, now]
     );
-    epoch = await read();
-    if (epoch === null) throw new Error('settings_write_fence_missing');
+    found = await read();
+    if (found === null) throw new Error('settings_write_fence_missing');
   }
+  const { epoch } = found;
   return {
+    namedWrite: namedWriteOf(found.named),
     statements: [
       {
         sql: `UPDATE admin_coordination_state SET epoch_or_version = epoch_or_version + 1
@@ -82,7 +121,15 @@ export async function readSettingsWriteFence(
         expectedRowsAffected: 1,
       },
     ],
-    moved: async () => (await read()) !== epoch,
+    statementsNaming: (write) => [
+      {
+        sql: `UPDATE admin_coordination_state SET epoch_or_version = epoch_or_version + 1, value_json = ?
+               WHERE scope_id = ? AND namespace = ? AND state_key = ? AND epoch_or_version = ?`,
+        params: [JSON.stringify({ outside_write: write }), ...key, epoch],
+        expectedRowsAffected: 1,
+      },
+    ],
+    moved: async () => (await read())?.epoch !== epoch,
   };
 }
 

@@ -16,6 +16,7 @@ import { Context } from 'hono';
 import type {
   Env,
   AdminAuthContext,
+  AdminSignInRowChange,
   DatabaseAdapter,
   FlowAssignmentTargetType,
   FlowEditorState,
@@ -55,6 +56,7 @@ import {
   type ScreenField,
 } from '@authrim/ar-lib-core';
 import { runAuditedCoreBatch } from './admin-audited-core-batch';
+import { changeWouldStopSignInBody, judgeSignInChange } from './aws-admin-settings-save-guard';
 
 type AdminContext = Context<{ Bindings: Env; Variables: { adminAuth?: AdminAuthContext } }>;
 type BaseContext = Context<{ Bindings: Env }>;
@@ -1300,11 +1302,30 @@ export async function adminFlowUpdateHandler(c: AdminContext) {
       return c.json({ success: true });
     }
 
+    const changed = () =>
+      c.json(
+        {
+          error: 'conflict',
+          error_description: 'Service flow is protected or changed; reload before saving',
+        },
+        409
+      );
+    const { status } = body;
+    const judged =
+      status === undefined
+        ? {}
+        : await judgeSignInChange(c.env, tenantId, () => [
+            { table: 'flows', where: { tenant_id: tenantId, id: flowId }, set: { status } },
+          ]);
+    if (judged.refusal) return c.json(changeWouldStopSignInBody(judged.refusal), 400);
+    if (judged.conflict) return changed();
+
     const now = nowSeconds();
     const adminUserId = getAdminUserId(c);
     updates.push('updated_by = ?', 'updated_at = ?');
     params.push(adminUserId, now, tenantId, flowId);
     const { applied } = await runAuditedCoreBatch(asBaseContext(c), {
+      fence: judged.fence,
       action: 'flow_update',
       resourceId: flowId,
       core: db,
@@ -1319,14 +1340,7 @@ export async function adminFlowUpdateHandler(c: AdminContext) {
         fields: Object.keys(body),
       },
     });
-    if (!applied)
-      return c.json(
-        {
-          error: 'conflict',
-          error_description: 'Service flow is protected or changed; reload before saving',
-        },
-        409
-      );
+    if (!applied) return changed();
 
     const updated = await getFlowRow(db, tenantId, flowId);
     return c.json({ flow: updated ? rowToFlow(updated) : null });
@@ -1438,6 +1452,35 @@ export async function adminFlowValidateHandler(c: AdminContext) {
   }
 }
 
+/** The rows a tenant signs in with, as publishing `runtime` as the flow's version changes them. */
+function publishedVersionChanges(input: {
+  tenantId: string;
+  flowId: string;
+  versionId: string;
+  runtime: unknown;
+  editor: FlowEditorState;
+  /** The flow is made by the same write. */
+  newFlow?: boolean;
+}): AdminSignInRowChange[] {
+  const { tenantId, flowId, versionId } = input;
+  const published = { status: 'published', deleted_at: null, published_version_id: versionId };
+  return [
+    {
+      table: 'flow_versions',
+      insert: {
+        id: versionId,
+        tenant_id: tenantId,
+        flow_id: flowId,
+        runtime_snapshot_json: JSON.stringify(input.runtime),
+        editor_snapshot_json: JSON.stringify(input.editor),
+      },
+    },
+    input.newFlow
+      ? { table: 'flows', insert: { tenant_id: tenantId, id: flowId, ...published } }
+      : { table: 'flows', where: { tenant_id: tenantId, id: flowId }, set: published },
+  ];
+}
+
 async function adminFlowPublishUnguarded(c: AdminContext) {
   try {
     const tenantId = getTenantIdFromContext(asBaseContext(c));
@@ -1496,7 +1539,22 @@ async function adminFlowPublishUnguarded(c: AdminContext) {
     const now = nowSeconds();
     const adminUserId = getAdminUserId(c);
 
+    const changed = () =>
+      c.json(
+        {
+          error: 'conflict',
+          error_description: 'Service flow is protected or changed; reload before publishing',
+        },
+        409
+      );
+    const judged = await judgeSignInChange(c.env, tenantId, () =>
+      publishedVersionChanges({ tenantId, flowId, versionId, runtime, editor })
+    );
+    if (judged.refusal) return c.json(changeWouldStopSignInBody(judged.refusal), 400);
+    if (judged.conflict) return changed();
+
     const { applied } = await runAuditedCoreBatch(asBaseContext(c), {
+      fence: judged.fence,
       action: 'flow_publish',
       resourceId: flowId,
       core: db,
@@ -1536,14 +1594,7 @@ async function adminFlowPublishUnguarded(c: AdminContext) {
         version_number: nextVersion,
       },
     });
-    if (!applied)
-      return c.json(
-        {
-          error: 'conflict',
-          error_description: 'Service flow is protected or changed; reload before publishing',
-        },
-        409
-      );
+    if (!applied) return changed();
 
     return c.json({
       version: {
@@ -1885,6 +1936,27 @@ export async function adminRpServiceFlowPutHandler(c: AdminContext) {
         const editorJson = JSON.stringify(body.editor),
           runtimeJson = JSON.stringify(runtime);
         const expected = body.expected_version_id;
+        const changed = () =>
+          c.json(
+            {
+              error: 'conflict',
+              error_description: 'The service flow changed; reload before saving',
+            },
+            409
+          );
+        // The client's own flow may also be the one the tenant signs in with, once it exists.
+        const judged = await judgeSignInChange(c.env, tenantId, () =>
+          publishedVersionChanges({
+            tenantId,
+            flowId,
+            versionId,
+            runtime,
+            editor: body.editor,
+            newFlow: !owned,
+          })
+        );
+        if (judged.refusal) return c.json(changeWouldStopSignInBody(judged.refusal), 400);
+        if (judged.conflict) return changed();
         const assignmentPredicate =
           expected === null
             ? `NOT EXISTS (SELECT 1 FROM flow_assignments WHERE tenant_id = ? AND target_type = 'oidc_client' AND target_id = ? AND flow_kind = ${kindSql})`
@@ -1962,13 +2034,15 @@ export async function adminRpServiceFlowPutHandler(c: AdminContext) {
           },
         ];
         try {
-          await runAuditedCoreBatch(asBaseContext(c), {
+          const { applied } = await runAuditedCoreBatch(asBaseContext(c), {
+            fence: judged.fence,
             action: 'rp_service_flow_save',
             resourceId: clientId,
             core: db,
             statements,
             metadata: { flow_id: flowId, flow_version_id: versionId },
           });
+          if (!applied) return changed();
         } catch (error) {
           // The save committed and only its record failed: not a stale save.
           if (error instanceof AuditLogDeliveryError) throw error;
@@ -1981,14 +2055,7 @@ export async function adminRpServiceFlowPutHandler(c: AdminContext) {
               },
               403
             );
-          if ((read?.published_version_id ?? null) !== expected)
-            return c.json(
-              {
-                error: 'conflict',
-                error_description: 'The service flow changed; reload before saving',
-              },
-              409
-            );
+          if ((read?.published_version_id ?? null) !== expected) return changed();
           throw error;
         }
         return c.json({
@@ -2101,8 +2168,30 @@ async function adminFlowAssignmentUpsertUnguarded(c: AdminContext) {
     const now = nowSeconds();
     const enabled = body.enabled !== false ? 1 : 0;
 
+    const changed = () =>
+      c.json(
+        {
+          error: 'conflict',
+          error_description: 'Service flows changed at the same moment; try again',
+        },
+        409
+      );
+    const target = {
+      tenant_id: tenantId,
+      target_type: body.target_type,
+      target_id: targetId,
+      flow_kind: body.flow_kind,
+    };
+    const judged = await judgeSignInChange(c.env, tenantId, () => [
+      { table: 'flow_assignments', where: target, delete: true },
+      { table: 'flow_assignments', insert: { ...target, flow_id: body.flow_id, enabled } },
+    ]);
+    if (judged.refusal) return c.json(changeWouldStopSignInBody(judged.refusal), 400);
+    if (judged.conflict) return changed();
+
     // Replacing an override is one atomic write: a failed insert must retain the old assignment.
-    await runAuditedCoreBatch(asBaseContext(c), {
+    const { applied } = await runAuditedCoreBatch(asBaseContext(c), {
+      fence: judged.fence,
       action: 'flow_assignment_upsert',
       resourceId: body.flow_id,
       core: db,
@@ -2143,6 +2232,7 @@ async function adminFlowAssignmentUpsertUnguarded(c: AdminContext) {
         enabled: enabled === 1,
       },
     });
+    if (!applied) return changed();
 
     return c.json({ success: true });
   } catch (error) {

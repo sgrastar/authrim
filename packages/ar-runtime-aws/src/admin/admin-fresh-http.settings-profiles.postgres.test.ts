@@ -11,7 +11,11 @@ import { readFile, readdir } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { Client, Pool } from 'pg';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { NamedProfileRepository, type DatabaseAdapter } from '@authrim/ar-lib-core';
+import {
+  FLOW_RUNTIME_CONTRACT_SCHEMA_VERSION,
+  NamedProfileRepository,
+  type DatabaseAdapter,
+} from '@authrim/ar-lib-core';
 import { renderPortableMigrationSql } from '../../../ar-lib-core/src/migrations/sql-portability';
 import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import { memoryKms } from '../__tests__/fresh-tenant-fixture';
@@ -23,6 +27,7 @@ import {
   sendAdminRequest,
 } from '../__tests__/service-flow-screen-pages';
 import { fencedCommits, testSettingsAndProfilePages } from '../__tests__/settings-profile-pages';
+import { testSignInChanges } from '../__tests__/sign-in-change-pages';
 import { openSqlite, sqliteAdapter } from '../__tests__/sqlite-adapter';
 import { createAuthRuntimePorts } from '../auth-runtime';
 import { createAwsSamlRuntime } from '../http-runtime';
@@ -35,7 +40,11 @@ import {
 import { freshInstallMigrationFiles } from '../migrations/fresh-install-files';
 import { createAwsStateStores } from '../storage/create-state-stores';
 import { createPostgresAuditRuntimePorts } from '../storage/postgres-audit';
-import { writeTenantRuntimeSettings } from '../tenant/tenant-seed-writes';
+import {
+  passkeyLoginFlowDefinition,
+  PASSKEY_LOGIN_FLOW_ID,
+} from '../tenant/passkey-login-flow-definition';
+import { writeTenantLoginClient, writeTenantRuntimeSettings } from '../tenant/tenant-seed-writes';
 import { awsAdminAuditLogStoreEnv, generateAwsAdminAuditLogStore } from './admin-audit-store';
 import { createAwsAdminDatabaseAdapter, type AwsAdminDatabaseOptions } from './admin-database';
 import { createAwsFreshAdminRuntime } from './admin-fresh-env';
@@ -309,6 +318,58 @@ function controlStandIn() {
       await coreOwner.execute("UPDATE tenants SET lifecycle_state = 'active' WHERE id = ?", [id]);
     }
 
+    /** The login flow, the login client and its origin of a tenant `createTenant` made. */
+    async function completeTenant(id: string) {
+      const { editor, runtime } = passkeyLoginFlowDefinition();
+      const flowId = `${PASSKEY_LOGIN_FLOW_ID}-${id}`;
+      const json = [JSON.stringify(editor), JSON.stringify(runtime)] as const;
+      const now = Math.floor(Date.now() / 1000);
+      await coreOwner.batch([
+        {
+          sql: `INSERT INTO flows (
+                  id, tenant_id, profile_id, name, graph_definition, compiled_plan, version,
+                  is_active, is_builtin, created_at, updated_at, slug, display_name, kind, status,
+                  draft_editor_json, draft_runtime_base_json, published_version_id
+                ) VALUES (?, ?, 'human-basic', 'Passkey Login', ?, ?, '1.0.0', 1, 0, ?, ?,
+                  'passkey-login', 'Passkey Login', 'login', 'published', ?, ?, ?)`,
+          params: [flowId, id, ...json, now, now, ...json, `${flowId}-v1`],
+        },
+        {
+          sql: `INSERT INTO flow_versions (
+                  id, tenant_id, flow_id, version_number, schema_version, editor_snapshot_json,
+                  runtime_snapshot_json, validation_result_json, published_by, published_at,
+                  created_at
+                ) VALUES (?, ?, ?, 1, ?, ?, ?, '{}', 'system', ?, ?)`,
+          params: [
+            `${flowId}-v1`,
+            id,
+            flowId,
+            FLOW_RUNTIME_CONTRACT_SCHEMA_VERSION,
+            ...json,
+            now,
+            now,
+          ],
+        },
+        {
+          sql: `INSERT INTO flow_assignments (
+                  id, tenant_id, target_type, target_id, flow_kind, flow_id, enabled, created_at,
+                  updated_at
+                ) VALUES (?, ?, 'tenant', NULL, 'login', ?, 1, ?, ?)`,
+          params: [`assignment-${id}`, id, flowId, now, now],
+        },
+      ]);
+      await writeTenantLoginClient(
+        {
+          tenantId: id,
+          adminOwner,
+          coreOwner,
+          adminAuditLogEnv: { ...awsAdminAuditLogStoreEnv(store), DB: coreOwner },
+          now: () => Date.now(),
+        },
+        `https://${id}.id.example.test`
+      );
+    }
+
     testSettingsAndProfilePages('default', () => ({
       app: served.app,
       cookie,
@@ -317,6 +378,18 @@ function controlStandIn() {
       commits: served.commits,
       createTenant,
     }));
+
+    describe('changes of what a tenant signs in with', () => {
+      testSignInChanges(() => ({
+        app: served.app,
+        cookie,
+        admin: adminOwner,
+        core: coreOwner,
+        commits: served.commits,
+        createTenant,
+        completeTenant,
+      }));
+    });
 
     it('lets one of two creates at 49 profiles commit, over two connections', async () => {
       const second = runtime('m6_tenants');

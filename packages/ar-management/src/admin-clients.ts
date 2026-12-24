@@ -21,7 +21,7 @@ import { runLiteGuardedWrite } from './lite-mode-guard';
 import { validatePairwiseClientMetadata } from './pairwise-client-validation';
 import { samlDrAll } from '@authrim/ar-lib-core/services/tenant-portability/saml-dr-writer';
 import { Context } from 'hono';
-import type { Env } from '@authrim/ar-lib-core';
+import type { AdminSignInRowChange, Env } from '@authrim/ar-lib-core';
 import {
   getTenantIdFromContext,
   createAuthContextFromHono,
@@ -101,10 +101,53 @@ import { requireAdminStepUp } from './admin-step-up-gate';
 import { isSystemManagedClient } from './system-managed-clients';
 import { recordAdminOperationAudit } from './admin-operation-audit';
 import {
+  AdminDirectoryFenceLostError,
   adminDirectoryAuditCoCommitEnabled,
   runAdminDirectoryAuditedWrite,
   type AdminDirectoryMarker,
 } from './admin-directory-audited-mutation';
+import { changeWouldStopSignInBody, judgeSignInChange } from './aws-admin-settings-save-guard';
+
+/** Another judged write was made at the same moment, so this one was not: it may be sent again. */
+const SIGN_IN_CHANGE_CONFLICT = { error: 'conflict', reason: 'version_conflict' } as const;
+
+/** The rows a tenant signs in with, as a client update changes them. */
+function clientUpdateSignInChanges(input: {
+  tenantId: string;
+  clientId: string;
+  update: UpdateClientInput;
+  mappingChanged: boolean;
+  origins: ReturnType<typeof normalizeRegistryInput> | undefined;
+}): AdminSignInRowChange[] {
+  const { update, origins } = input;
+  const where = { tenant_id: input.tenantId, client_id: input.clientId };
+  const json = (value: unknown) => (value ? JSON.stringify(value) : null);
+  const set = {
+    ...(update.enabled === undefined ? {} : { enabled: update.enabled ? 1 : 0 }),
+    ...(update.application_type === undefined ? {} : { application_type: update.application_type }),
+    ...(update.allowed_channels === undefined
+      ? {}
+      : { allowed_channels: json(update.allowed_channels) }),
+    ...(input.mappingChanged ? { identity_mapping: json(update.identity_mapping) } : {}),
+  };
+  return [
+    ...(Object.keys(set).length ? [{ table: 'oauth_clients' as const, where, set }] : []),
+    ...(origins === undefined
+      ? []
+      : [
+          { table: 'web_origin_registry' as const, where, delete: true as const },
+          ...origins.map((entry) => ({
+            table: 'web_origin_registry' as const,
+            insert: {
+              ...where,
+              origin: entry.origin,
+              handoff_allowed: entry.handoff_allowed === false ? 0 : 1,
+              is_active: 1,
+            },
+          })),
+        ]),
+  ];
+}
 
 /** The adapter's answer when a batch statement's `expectedRowsAffected` did not hold (rolled back). */
 const BATCH_ROWS_AFFECTED_MISMATCH = 'database_batch_rows_affected_mismatch';
@@ -1703,6 +1746,23 @@ export async function adminClientCreateHandler(c: Context<{ Bindings: Env }>) {
       aliasValue: newClientId,
     });
     await assertTenantDiscoveryAliasDirectoryWritable(c.env);
+    const judged = await judgeSignInChange(c.env, tenantId, () => [
+      {
+        table: 'oauth_clients',
+        insert: {
+          tenant_id: tenantId,
+          client_id: newClientId,
+          application_type: approvalInput.application_type,
+          allowed_channels: approvalInput.allowed_channels,
+          client_secret_hash: _generatedSecret,
+          enabled: approvalInput.enabled ? 1 : 0,
+          identity_mapping: approvalInput.identity_mapping ?? null,
+        },
+      },
+    ]);
+    if (judged.refusal || judged.conflict) markIdempotentResponseRetryable(c);
+    if (judged.refusal) return c.json(changeWouldStopSignInBody(judged.refusal), 400);
+    if (judged.conflict) return c.json(SIGN_IN_CHANGE_CONFLICT, 409);
     const refused = await requireClientTrustStepUp(c, {
       tenantId,
       level: createInput.enabled ? 'L2' : 'L0',
@@ -1737,6 +1797,7 @@ export async function adminClientCreateHandler(c: Context<{ Bindings: Env }>) {
         action: 'client.created',
         resourceId: newClientId,
         intentUuid: newClientId,
+        fence: judged.fence,
         core: authCtx.coreAdapter,
         intentMetadata: { client_name: body.client_name },
         change: async (marker) => {
@@ -2027,6 +2088,10 @@ export async function adminClientCreateHandler(c: Context<{ Bindings: Env }>) {
       201
     );
   } catch (error) {
+    if (error instanceof AdminDirectoryFenceLostError) {
+      markIdempotentResponseRetryable(c);
+      return c.json(SIGN_IN_CHANGE_CONFLICT, 409);
+    }
     const propagating = clientStored ? null : lookupRegistryPropagationError(error);
     if (propagating) {
       // No client was written, so the same Idempotency-Key must reach the handler again instead
@@ -3236,6 +3301,24 @@ async function executeAdminClientUpdate(
       );
       if (keyError) return c.json({ error: 'invalid_request', error_description: keyError }, 400);
     }
+    const mappingChanged =
+      identityMappingValidation.value !== undefined &&
+      !identityMappingLevelHistoryChoicesEqual(
+        'client',
+        existingClient.identity_mapping,
+        identityMappingValidation.value
+      );
+    const judged = await judgeSignInChange(c.env, tenantId, () =>
+      clientUpdateSignInChanges({
+        tenantId,
+        clientId,
+        update: updateInput,
+        mappingChanged,
+        origins: webOriginRegistryPayload === undefined ? undefined : afterRegistry.origins,
+      })
+    );
+    if (judged.refusal) return c.json(changeWouldStopSignInBody(judged.refusal), 400);
+    if (judged.conflict) return c.json(SIGN_IN_CHANGE_CONFLICT, 409);
     const refused = await requireClientTrustStepUp(c, {
       tenantId,
       targetIds: [clientId],
@@ -3264,13 +3347,6 @@ async function executeAdminClientUpdate(
       },
     });
     if (refused) return refused;
-    const mappingChanged =
-      identityMappingValidation.value !== undefined &&
-      !identityMappingLevelHistoryChoicesEqual(
-        'client',
-        existingClient.identity_mapping,
-        identityMappingValidation.value
-      );
     const expectedUpdatedAt =
       internal.expectedUpdatedAt ?? agentExpectedUpdatedAt ?? existingClient.updated_at;
     if (
@@ -3384,6 +3460,7 @@ async function executeAdminClientUpdate(
           await runAdminDirectoryAuditedWrite(c, {
             action: 'client.updated',
             resourceId: clientId,
+            fence: judged.fence,
             core: authCtx.coreAdapter,
             intentMetadata: {
               ...(Object.keys(advanced).length ? { advanced_fields: Object.keys(advanced) } : {}),
@@ -3430,7 +3507,13 @@ async function executeAdminClientUpdate(
           await abortIdentityMappingLevelHistory(historyAdmin, history.id, tenantId);
         }
       }
-    } catch {
+    } catch (error) {
+      if (error instanceof AdminDirectoryFenceLostError) {
+        // The update was never attempted: its prepared history says so.
+        if (history && historyAdmin)
+          await abortIdentityMappingLevelHistory(historyAdmin, history.id, tenantId);
+        return c.json(SIGN_IN_CHANGE_CONFLICT, 409);
+      }
       // The Core RPC may have committed before its response was lost. Keep the pending row and
       // its non-expiring receipt for reconciliation; never repeat the client update here.
       return c.json(
@@ -3606,6 +3689,13 @@ export async function adminClientDeleteHandler(c: Context<{ Bindings: Env }>) {
     const authCtx = createAuthContextFromHono(c, tenantId);
     if (!(await authCtx.repositories.client.exists(clientId)))
       return c.json({ error: 'not_found' }, 404);
+    const where = { tenant_id: tenantId, client_id: clientId };
+    const judged = await judgeSignInChange(c.env, tenantId, () => [
+      { table: 'oauth_clients', where, delete: true },
+      { table: 'web_origin_registry', where, delete: true },
+    ]);
+    if (judged.refusal) return c.json(changeWouldStopSignInBody(judged.refusal), 400);
+    if (judged.conflict) return c.json(SIGN_IN_CHANGE_CONFLICT, 409);
     const refused = await requireClientTrustStepUp(c, {
       tenantId,
       targetIds: [clientId],
@@ -3624,6 +3714,7 @@ export async function adminClientDeleteHandler(c: Context<{ Bindings: Env }>) {
         await runAdminDirectoryAuditedWrite(c, {
           action: 'client.deleted',
           resourceId: clientId,
+          fence: judged.fence,
           core: authCtx.coreAdapter,
           change: (marker) => deleteClientWithDirectoryMarker(c, tenantId, clientId, marker),
         })
@@ -3678,6 +3769,7 @@ export async function adminClientDeleteHandler(c: Context<{ Bindings: Env }>) {
       message: 'Client deleted successfully',
     });
   } catch (error) {
+    if (error instanceof AdminDirectoryFenceLostError) return c.json(SIGN_IN_CHANGE_CONFLICT, 409);
     logSanitizedError('Admin client delete error', error);
     return c.json(
       {
@@ -3850,6 +3942,18 @@ export async function adminClientRegenerateSecretHandler(c: Context<{ Bindings: 
       if (keyError) return c.json({ error: 'invalid_request', error_description: keyError }, 400);
     }
 
+    // The login client has no secret: with one it could not sign anyone in.
+    const judged = await judgeSignInChange(c.env, tenantId, () => [
+      {
+        table: 'oauth_clients',
+        where: { tenant_id: tenantId, client_id: clientId },
+        set: { client_secret_hash: 'replacement' },
+      },
+    ]);
+    if (judged.refusal || judged.conflict) markIdempotentResponseRetryable(c);
+    if (judged.refusal) return c.json(changeWouldStopSignInBody(judged.refusal), 400);
+    if (judged.conflict) return c.json(SIGN_IN_CHANGE_CONFLICT, 409);
+
     const refused = await requireAdminStepUp(
       c as unknown as Parameters<typeof requireAdminStepUp>[0],
       {
@@ -3921,6 +4025,7 @@ export async function adminClientRegenerateSecretHandler(c: Context<{ Bindings: 
       ({ rotated } = await runAdminDirectoryAuditedWrite(c, {
         action: 'client.secret_regenerated',
         resourceId: clientId,
+        fence: judged.fence,
         core: adapter,
         intentMetadata: {
           grace_period_hours: gracePeriodHours,
@@ -4004,6 +4109,10 @@ export async function adminClientRegenerateSecretHandler(c: Context<{ Bindings: 
       revoked_tokens: revokedTokens,
     });
   } catch (error) {
+    if (error instanceof AdminDirectoryFenceLostError) {
+      markIdempotentResponseRetryable(c);
+      return c.json(SIGN_IN_CHANGE_CONFLICT, 409);
+    }
     logSanitizedError('Admin client regenerate secret error', error);
     return createErrorResponse(c, AR_ERROR_CODES.INTERNAL_ERROR);
   }

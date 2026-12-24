@@ -11,6 +11,9 @@
  * protected, or changed in between), which the caller answers as a conflict. With the protocol it
  * is recorded as a failed attempt.
  *
+ * A batch that carries a fence whose move was lost to another judged write is "not applied" too:
+ * nothing was written, not even the attempt.
+ *
  * The protocol's marker is written unconditionally, so it relies on the adapter rolling the whole
  * batch back on such a mismatch (PostgreSQL and the SQLite adapter do). The D1 adapter reports the
  * mismatch only after its batch has committed: callers therefore put `expectedRowsAffected` only
@@ -18,9 +21,15 @@
  * protocol correct there, and the protocol must not be enabled over D1 as it stands.
  */
 import type { Context } from 'hono';
-import type { DatabaseAdapter, Env, PreparedStatement } from '@authrim/ar-lib-core';
+import type {
+  DatabaseAdapter,
+  Env,
+  OutsideWriteFence,
+  PreparedStatement,
+} from '@authrim/ar-lib-core';
 import {
   ADMIN_DIRECTORY_ACTIONS,
+  AdminDirectoryFenceLostError,
   adminDirectoryAuditCoCommitEnabled,
   runAdminDirectoryAuditedWrite,
   type AdminDirectoryAction,
@@ -38,6 +47,8 @@ export interface AuditedCoreBatchInput {
   core: DatabaseAdapter;
   statements: PreparedStatement[];
   metadata: Record<string, unknown>;
+  /** From `judgeSignInChange`: given only where the protocol is on. */
+  fence?: OutsideWriteFence;
 }
 
 /**
@@ -59,6 +70,7 @@ export async function runAuditedCoreBatch(
   };
   if (adminDirectoryAuditCoCommitEnabled(c.env)) {
     const applied = await runAdminDirectoryAuditedWrite(c, {
+      fence: input.fence,
       action: input.action,
       resourceId: input.resourceId,
       core: input.core,
@@ -67,6 +79,9 @@ export async function runAuditedCoreBatch(
         const done = await batch([...input.statements, marker().statement]);
         return { value: done, applied: done, metadata: input.metadata };
       },
+    }).catch((error: unknown) => {
+      if (error instanceof AdminDirectoryFenceLostError) return false;
+      throw error;
     });
     return { applied };
   }
