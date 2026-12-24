@@ -1434,6 +1434,83 @@ test('separate issuer and login hosts: certificates, the edge, the login UI, eve
     if (call.input.DomainName) assert.ok([HOST, ISSUER, LOGIN].includes(call.input.DomainName));
 });
 
+test('the login UI on the console host, the issuer apart: two hosts, one login distribution for both UIs', async (t) => {
+  const ISSUER = 'auth.example.test';
+  const { fake, command, answersPath, read, calls, changeSet } = await environment(
+    t,
+    {},
+    { issuerOrigin: `https://${ISSUER}`, loginUiOrigin: CONSOLE }
+  );
+  const configured = await command(['configure', '--answers', answersPath]);
+  assert.deepEqual(configured.hosts, [
+    { host: HOST, roles: ['admin', 'login'], mode: 'route53', hostedZoneId: ZONE_ID },
+    { host: ISSUER, roles: ['issuer'], mode: 'route53', hostedZoneId: ZONE_ID },
+  ]);
+  assert.deepEqual(
+    calls('acm/request-certificate').map((call) => call.input.DomainName),
+    [HOST, HOST, ISSUER, ISSUER]
+  );
+  const { oidc } = (await read('config.json')).freshEnvironment;
+  assert.deepEqual(Object.keys(oidc.certificates).sort(), ['admin', 'issuer']);
+  // The login UI calls the API on its own host, which the console shares.
+  assert.deepEqual(fake.world.loginPackaged, [
+    {
+      PUBLIC_LOGIN_UI_CLIENT_ID: 'login-ui',
+      PUBLIC_AUTHRIM_ISSUER: `https://${ISSUER}`,
+      PUBLIC_API_BASE_URL: CONSOLE,
+    },
+  ]);
+
+  assert.equal((await command(['run', '--name', NAME])).status, 'complete');
+  const parameters = (kind) =>
+    Object.fromEntries(
+      changeSet(kind)[0].Parameters.map((p) => [p.ParameterKey, p.ParameterValue])
+    );
+  // One custom domain for the shared host on the serving API: the console host's.
+  const workload = parameters('workload');
+  assert.equal(workload.IssuerHost, ISSUER);
+  assert.equal(workload.AdminHost, HOST);
+  assert.equal(workload.AdminCertificateArn, oidc.certificates.admin.regional);
+  assert.ok(!workload.LoginHost);
+  assert.ok(!workload.LoginCertificateArn);
+  assert.equal(fake.parameters(`${NAME}-bootstrap-task`).AdminHost, HOST);
+  assert.ok(!fake.parameters(`${NAME}-bootstrap-task`).LoginHost);
+  // The login distribution's slot carries the console host's certificate and custom domain.
+  const edge = parameters('edge');
+  assert.equal(edge.IssuerHost, ISSUER);
+  assert.equal(edge.LoginHost, HOST);
+  assert.equal(edge.AdminHost, HOST);
+  assert.equal(edge.LoginCertificateArn, oidc.certificates.admin.global);
+  assert.equal(edge.LoginApiDomainName, `d-admin1.execute-api.${REGION}.amazonaws.com`);
+  const login = parameters('login');
+  assert.equal(login.LoginHost, HOST);
+  assert.equal(login.IssuerOrigin, `https://${ISSUER}`);
+  const aliases = fake.world.zone.records
+    .filter((record) => record.Type === 'A')
+    .map((record) => [record.Name, record.AliasTarget.DNSName]);
+  assert.deepEqual(aliases, [
+    [`${HOST}.`, `${LOGIN_DISTRIBUTION}.`],
+    [`${ISSUER}.`, `${DISTRIBUTION}.`],
+    [`*.${ISSUER}.`, `${TENANT_DISTRIBUTION}.`],
+  ]);
+  assert.deepEqual(
+    [...new Set(fake.world.readyRequests)],
+    [
+      `${CONSOLE}/health/ready`,
+      `https://${ISSUER}/health/ready`,
+      `https://${ISSUER}/.well-known/jwks.json`,
+    ]
+  );
+  const domainStatus = await command(['domain-status', '--name', NAME]);
+  assert.deepEqual(
+    domainStatus.hosts.map((item) => [item.host, item.distribution, item.pending]),
+    [
+      [HOST, LOGIN_DISTRIBUTION, undefined],
+      [ISSUER, DISTRIBUTION, undefined],
+    ]
+  );
+});
+
 test('a console host of its own needs the admin task roles stack, which carries its domain right', async (t) => {
   const ISSUER = 'auth.example.test';
   const { fake, command, refused, answersPath, directory, read } = await environment(
@@ -1709,14 +1786,27 @@ test('derive with issuer and login hosts: each host looked up in its own scope, 
       hostedZone: { id: ZONE_ID, name: 'example.test' },
     },
   ]);
-  // Without the console host, or with a layout the host map refuses.
+  // The login host named as the console host, the issuer apart.
+  const shared = await env.command([
+    ...base,
+    '--console-host',
+    HOST,
+    '--issuer-host',
+    'auth.example.test',
+    '--login-host',
+    HOST,
+  ]);
+  assert.deepEqual(
+    shared.hosts.map((item) => [item.host, item.roles]),
+    [
+      [HOST, ['admin', 'login']],
+      ['auth.example.test', ['issuer']],
+    ]
+  );
+  // Without the console host.
   await env.refused(
     [...base, '--issuer-host', 'auth.example.test'],
     'aws_setup_guided_arguments_invalid'
-  );
-  await env.refused(
-    [...base, '--console-host', HOST, '--issuer-host', 'auth.example.test', '--login-host', HOST],
-    'aws_setup_guided_hosts_ui_without_issuer'
   );
   assert.deepEqual(
     await readdir(env.home).then((names) => names.filter((n) => n !== 'answers.json')),

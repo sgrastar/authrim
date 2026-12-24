@@ -13,7 +13,6 @@ import {
   certificatesIssued,
   deriveArguments,
   GUIDED_ENVIRONMENT_NAME,
-  guidedHostLayoutError,
   guidedHostRoles,
   guidedManualHosts,
   GUIDED_PROFILE,
@@ -263,6 +262,20 @@ describe('guided AWS setup: shared steps', () => {
         issuerHost: 'console.example.com',
       })
     ).not.toContain('--issuer-host');
+    expect(
+      deriveArguments('admin', undefined, 'console.example.com', {
+        issuerHost: 'console.example.com',
+        loginHost: 'console.example.com',
+      })
+    ).not.toContain('--login-host');
+    // With the issuer elsewhere the engine's default login host is the issuer's: the console host
+    // is named.
+    expect(
+      deriveArguments('admin', undefined, 'console.example.com', {
+        issuerHost: 'auth.example.com',
+        loginHost: 'console.example.com',
+      }).slice(-4)
+    ).toEqual(['--issuer-host', 'auth.example.com', '--login-host', 'console.example.com']);
     expect(deriveArguments('admin', undefined, undefined, { issuerHost: 'a.example.com' })).toEqual(
       ['--bootstrap-profile', 'admin']
     );
@@ -274,7 +287,7 @@ describe('guided AWS setup: shared steps', () => {
     expect(guidedDnsFacts({})).toEqual({ dns: 'unknown' });
   });
 
-  it('resolves the host layout with its defaults and refuses what the engine refuses', () => {
+  it('resolves the host layout with its defaults and names the roles of every layout', () => {
     expect(resolveGuidedHosts({ host: 'c.example.com' })).toEqual({
       consoleHost: 'c.example.com',
       issuerHost: 'c.example.com',
@@ -286,23 +299,26 @@ describe('guided AWS setup: shared steps', () => {
       loginHost: 'i.example.com',
     });
     const layout = (issuerHost: string, loginHost: string) =>
-      guidedHostLayoutError({ consoleHost: 'c.example.com', issuerHost, loginHost });
-    expect(layout('c.example.com', 'c.example.com')).toBeUndefined();
-    expect(layout('c.example.com', 'l.example.com')).toBeUndefined();
-    expect(layout('i.example.com', 'i.example.com')).toBeUndefined();
-    expect(layout('i.example.com', 'l.example.com')).toBeUndefined();
-    expect(layout('i.example.com', 'c.example.com')).toBe(
-      'aws_setup_guided_hosts_ui_without_issuer'
-    );
-    expect(
-      guidedHostRoles({
-        consoleHost: 'c.example.com',
-        issuerHost: 'i.example.com',
-        loginHost: 'i.example.com',
-      })
-    ).toEqual([
+      guidedHostRoles({ consoleHost: 'c.example.com', issuerHost, loginHost });
+    expect(layout('c.example.com', 'c.example.com')).toEqual([
+      { host: 'c.example.com', roles: ['admin', 'issuer', 'login'] },
+    ]);
+    expect(layout('c.example.com', 'l.example.com')).toEqual([
+      { host: 'c.example.com', roles: ['admin', 'issuer'] },
+      { host: 'l.example.com', roles: ['login'] },
+    ]);
+    expect(layout('i.example.com', 'i.example.com')).toEqual([
       { host: 'c.example.com', roles: ['admin'] },
       { host: 'i.example.com', roles: ['issuer', 'login'] },
+    ]);
+    expect(layout('i.example.com', 'l.example.com')).toEqual([
+      { host: 'c.example.com', roles: ['admin'] },
+      { host: 'i.example.com', roles: ['issuer'] },
+      { host: 'l.example.com', roles: ['login'] },
+    ]);
+    expect(layout('i.example.com', 'c.example.com')).toEqual([
+      { host: 'c.example.com', roles: ['admin', 'login'] },
+      { host: 'i.example.com', roles: ['issuer'] },
     ]);
     // A saved environment's hosts: its origins, the defaults for an older answers file.
     const facts = (answers: Record<string, unknown>) => savedGuidedFacts(answers, {}, progress());
@@ -314,6 +330,17 @@ describe('guided AWS setup: shared steps', () => {
         loginUiOrigin: 'https://i.example.com',
       })
     ).toMatchObject({ host: 'c.example.com', issuerHost: 'i.example.com' });
+    expect(
+      facts({
+        consoleOrigin: 'https://c.example.com',
+        issuerOrigin: 'https://i.example.com',
+        loginUiOrigin: 'https://c.example.com',
+      })
+    ).toMatchObject({
+      host: 'c.example.com',
+      issuerHost: 'i.example.com',
+      loginHost: 'c.example.com',
+    });
   });
 
   it('reads every host of a domain result: certificates, manual records, the later login host', () => {
@@ -427,11 +454,7 @@ describe('guided AWS setup: shared steps', () => {
   });
 
   it('names the host layout, the pre-sign-in environment and the sign-in side refusals', () => {
-    for (const code of [
-      'aws_setup_guided_hosts_ui_without_issuer',
-      'aws_setup_guided_multi_tenant_unsupported',
-    ])
-      expect(guidedBlockedGroup(code)).toBe('hostLayout');
+    expect(guidedBlockedGroup('aws_setup_guided_multi_tenant_unsupported')).toBe('hostLayout');
     expect(guidedBlockedGroup('aws_setup_guided_environment_predates_oidc')).toBe('predatesOidc');
     for (const code of [
       'aws_tenant_bootstrap_conflict',

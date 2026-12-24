@@ -18,6 +18,7 @@ const LAYOUTS: Record<string, AwsHostLayout> = {
   allEqual: { issuerOrigin: ISSUER, loginUiOrigin: ISSUER, adminUiOrigin: ISSUER },
   issuerIsLogin: { issuerOrigin: ISSUER, loginUiOrigin: ISSUER, adminUiOrigin: ADMIN },
   issuerIsAdmin: { issuerOrigin: ISSUER, loginUiOrigin: LOGIN, adminUiOrigin: ISSUER },
+  loginIsAdmin: { issuerOrigin: ISSUER, loginUiOrigin: LOGIN, adminUiOrigin: LOGIN },
   allSeparate: { issuerOrigin: ISSUER, loginUiOrigin: LOGIN, adminUiOrigin: ADMIN },
 };
 
@@ -26,7 +27,7 @@ function roles(host: AwsPublicHost | undefined): AwsHostRole[] {
 }
 
 describe('host map', () => {
-  it('builds the four allowed layouts', () => {
+  it('builds the five layouts', () => {
     const allEqual = buildAwsHostMap(LAYOUTS.allEqual);
     expect([...allEqual.keys()]).toEqual(['id.example.test']);
     expect(roles(allEqual.get('id.example.test'))).toEqual(['admin', 'issuer', 'login']);
@@ -39,15 +40,14 @@ describe('host map', () => {
     expect(roles(issuerIsAdmin.get('id.example.test'))).toEqual(['admin', 'issuer']);
     expect(roles(issuerIsAdmin.get('login.example.test'))).toEqual(['login']);
 
+    const loginIsAdmin = buildAwsHostMap(LAYOUTS.loginIsAdmin);
+    expect(loginIsAdmin.size).toBe(2);
+    expect(roles(loginIsAdmin.get('id.example.test'))).toEqual(['issuer']);
+    expect(roles(loginIsAdmin.get('login.example.test'))).toEqual(['admin', 'login']);
+
     const allSeparate = buildAwsHostMap(LAYOUTS.allSeparate);
     expect(allSeparate.size).toBe(3);
     expect(allSeparate.get('login.example.test')?.origin).toBe(LOGIN);
-  });
-
-  it('refuses the login UI and the console on one host without the issuer', () => {
-    expect(() =>
-      buildAwsHostMap({ issuerOrigin: ISSUER, loginUiOrigin: LOGIN, adminUiOrigin: LOGIN })
-    ).toThrow('aws_setup_guided_hosts_ui_without_issuer');
   });
 
   it('refuses origins that are not exact https origins', () => {
@@ -147,5 +147,47 @@ describe('dispatch sweep', () => {
     expect(dispatchAwsRequest(login, 'POST', '/api/auth/passkey/verify', 'C')).toBe('tenant');
     // The login UI's own API path is never the API's.
     expect(dispatchAwsRequest(issuer, 'POST', '/api/set-language', 'D')).toBe('not_found');
+  });
+
+  it('answers the console and the login API, and no issuer path, on a host they share', () => {
+    const hosts = buildAwsHostMap(LAYOUTS.loginIsAdmin);
+    const side = (name: string, method: string, path: string) => {
+      const host = hosts.get(name);
+      if (!host) throw new Error(`no host ${name}`);
+      return dispatchAwsRequest(host, method, path, 'D');
+    };
+    for (const [method, path] of [
+      ['GET', '/api/admin/users'],
+      ['GET', '/health/ready'],
+    ])
+      expect(side('login.example.test', method, path), path).toBe('admin');
+    for (const [method, path] of [
+      ['POST', '/api/auth/passkey/verify'],
+      ['GET', '/api/auth/tenant-status'],
+      ['GET', '/authorize'],
+      ['GET', '/auth/login-challenge'],
+      ['POST', '/logout'],
+    ])
+      expect(side('login.example.test', method, path), path).toBe('tenant');
+    for (const [method, path] of [
+      ['GET', '/.well-known/openid-configuration'],
+      ['GET', '/.well-known/oauth-authorization-server'],
+      ['GET', '/.well-known/jwks.json'],
+      ['GET', '/.well-known/webfinger'],
+      ['POST', '/token'],
+      ['GET', '/userinfo'],
+      ['POST', '/revoke'],
+      ['POST', '/introspect'],
+      ['GET', '/me/devices'],
+    ]) {
+      expect(side('login.example.test', method, path), path).toBe('not_found');
+      expect(side('id.example.test', method, path), path).toBe('tenant');
+    }
+    // The UIs' own pages are CloudFront's to route: the API answers none of them as the tenant.
+    expect(side('login.example.test', 'GET', '/login')).toBe('not_found');
+    expect(side('login.example.test', 'POST', '/api/set-language')).toBe('not_found');
+    // The issuer host has neither the console nor its readiness.
+    expect(side('id.example.test', 'GET', '/api/admin/users')).toBe('not_found');
+    expect(side('id.example.test', 'GET', '/health/ready')).toBe('tenant');
   });
 });
