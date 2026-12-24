@@ -45,7 +45,6 @@ import {
   DNS_POLL_MS,
   factHosts,
   GUIDED_CONSOLE_READY_STAGE,
-  guidedHostLayoutError,
   guidedManualHosts,
   manualRecordRows,
   resolveGuidedHosts,
@@ -698,8 +697,7 @@ class Flow {
 
   /**
    * The issuer and login screen hosts: the flags, else asked (Enter keeps the default: the issuer
-   * on the console host, the login screen on the issuer host). A layout the engine refuses is
-   * refused here first, with its reason.
+   * on the console host, the login screen on the issuer host).
    */
   private async askHosts(consoleHost: string, saved: Record<string, unknown>) {
     const text = (value: unknown) =>
@@ -711,41 +709,23 @@ class Flow {
       if (!valid(host)) throw new GuidedStop('failed', undefined, t('awsGuided.invalid.host'));
       return host;
     };
-    const ask = async (
-      message: string,
-      fallback: string,
-      other: (value: string) => { issuerHost?: string; loginHost?: string }
-    ) =>
+    const ask = async (message: string, fallback: string) =>
       (
         await this.io.prompts.input({
           message,
           default: fallback,
-          validate: (value) => {
-            const host = value.trim().toLowerCase();
-            if (!valid(host)) return t('awsGuided.invalid.host');
-            return guidedHostLayoutError(resolveGuidedHosts({ host: consoleHost, ...other(host) }))
-              ? t('awsGuided.invalid.hostLayout')
-              : true;
-          },
+          validate: (value) => valid(value.trim().toLowerCase()) || t('awsGuided.invalid.host'),
         })
       )
         .trim()
         .toLowerCase();
     const issuerHost =
       flag(this.options.issuerHost) ??
-      (await ask(t('awsGuided.q.issuerHost'), text(saved.issuerOrigin) ?? consoleHost, (value) => ({
-        issuerHost: value,
-      })));
+      (await ask(t('awsGuided.q.issuerHost'), text(saved.issuerOrigin) ?? consoleHost));
     const loginHost =
       flag(this.options.loginHost) ??
-      (await ask(t('awsGuided.q.loginHost'), text(saved.loginUiOrigin) ?? issuerHost, (value) => ({
-        issuerHost,
-        loginHost: value,
-      })));
-    const layout = resolveGuidedHosts({ host: consoleHost, issuerHost, loginHost });
-    if (guidedHostLayoutError(layout))
-      throw new GuidedStop('failed', undefined, t('awsGuided.invalid.hostLayout'));
-    return layout;
+      (await ask(t('awsGuided.q.loginHost'), text(saved.loginUiOrigin) ?? issuerHost));
+    return resolveGuidedHosts({ host: consoleHost, issuerHost, loginHost });
   }
 
   /** The CA bundle: the file named with --ca-bundle, else the downloaded (or saved) AWS bundle. */

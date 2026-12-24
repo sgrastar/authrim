@@ -401,7 +401,42 @@ test('separate hosts: the issuer host carries the workload domain, the console h
   );
 });
 
-test('hosts in the answers: defaults, refused layouts, one tenant only', () => {
+test('the login UI on the console host, the issuer apart: two hosts, the console certificates for both', () => {
+  const issuer = {
+    regional: `arn:aws:acm:${region}:${account}:certificate/aaa-111`,
+    global: `arn:aws:acm:us-east-1:${account}:certificate/bbb-222`,
+  };
+  const build = (hosts) =>
+    guidedConfiguration(
+      normalizeGuidedAnswers({
+        ...answers,
+        issuerOrigin: 'https://id.example.test',
+        loginUiOrigin: answers.consoleOrigin,
+      }),
+      derived,
+      secret,
+      certificates,
+      '/tmp/x/config.json',
+      consoleInputs,
+      { ...oidcInputs, hosts },
+      loginUiInputs
+    );
+  const config = build({ issuer });
+  assert.equal(config.freshEnvironment.certificateArn, issuer.regional);
+  assert.equal(config.freshEnvironment.console.certificateArn, certificates.global);
+  assert.deepEqual(config.freshEnvironment.oidc, {
+    issuerOrigin: 'https://id.example.test',
+    loginUiOrigin: answers.consoleOrigin,
+    adminUiOrigin: answers.consoleOrigin,
+    tokenFamilyId: oidcInputs.tokenFamilyId,
+    certificates: { issuer, admin: certificates },
+  });
+  // A certificate pair for a login host the layout does not have, or none for the issuer's.
+  assert.throws(() => build({ issuer, login: issuer }), { code: 'aws_setup_config_invalid' });
+  assert.throws(() => build({}), { code: 'aws_setup_config_invalid' });
+});
+
+test('hosts in the answers: defaults, the login UI on the console host, one tenant only', () => {
   const defaults = normalizeGuidedAnswers(answers);
   assert.equal(defaults.issuerOrigin, answers.consoleOrigin);
   assert.equal(defaults.loginUiOrigin, answers.consoleOrigin);
@@ -412,15 +447,13 @@ test('hosts in the answers: defaults, refused layouts, one tenant only', () => {
   // The login UI defaults to the issuer origin, not the console's.
   assert.equal(issuerOnly.loginUiOrigin, 'https://id.example.test');
   // The console and the login UI on one host that is not the issuer's.
-  assert.throws(
-    () =>
-      normalizeGuidedAnswers({
-        ...answers,
-        issuerOrigin: 'https://id.example.test',
-        loginUiOrigin: answers.consoleOrigin,
-      }),
-    { code: 'aws_setup_guided_hosts_ui_without_issuer' }
-  );
+  const shared = normalizeGuidedAnswers({
+    ...answers,
+    issuerOrigin: 'https://id.example.test',
+    loginUiOrigin: answers.consoleOrigin,
+  });
+  assert.equal(shared.issuerOrigin, 'https://id.example.test');
+  assert.equal(shared.loginUiOrigin, answers.consoleOrigin);
   for (const bad of [
     { ...answers, tenants: ['a', 'b'] },
     { ...answers, tenantId: 'other' },

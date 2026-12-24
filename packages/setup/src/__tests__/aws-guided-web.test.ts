@@ -1466,7 +1466,7 @@ describe('AWS web: the public hosts and the sign-in side', () => {
     finalized: 'complete',
   };
 
-  it('validates the issuer and login screen hosts, and refuses a layout the engine refuses', async () => {
+  it('validates the issuer and login screen hosts, and takes the login screen on the console host', async () => {
     const runner = {
       snapshot: vi.fn(() => ({}) as AwsGuidedSnapshot),
       derive: vi.fn(async () => ({}) as never),
@@ -1488,23 +1488,17 @@ describe('AWS web: the public hosts and the sign-in side', () => {
       expect(response.status, field).toBe(400);
       expect(await response.json()).toMatchObject({ code: 'aws_web_input_invalid', field });
     }
-    // The login screen on the console host while the issuer is elsewhere.
-    const layout = await request('/review', {
-      ...NEW,
-      issuerHost: 'auth.example.com',
-      loginHost: NEW.host,
-    });
-    expect(layout.status).toBe(400);
-    expect(await layout.json()).toMatchObject({
-      code: 'aws_web_input_invalid',
-      field: 'loginHost',
-    });
     // Hosts without the console host they default to.
     const alone = await request('/derive', { profile: 'admin', issuerHost: 'auth.example.com' });
     expect(alone.status).toBe(400);
     expect(await alone.json()).toMatchObject({ code: 'aws_web_input_invalid', field: 'host' });
     expect(runner.review).not.toHaveBeenCalled();
     expect(runner.derive).not.toHaveBeenCalled();
+
+    // The login screen on the console host while the issuer is elsewhere.
+    const shared = { ...NEW, issuerHost: 'auth.example.com', loginHost: NEW.host };
+    expect((await request('/review', shared)).status).toBe(200);
+    expect(runner.review).toHaveBeenCalledWith(expect.objectContaining(shared));
 
     expect((await request('/start', { ...NEW, ...HOSTS })).status).toBe(202);
     expect(runner.startNew).toHaveBeenCalledWith({

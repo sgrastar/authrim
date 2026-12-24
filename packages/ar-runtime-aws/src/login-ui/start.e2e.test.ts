@@ -18,6 +18,11 @@ const LAYOUTS: Record<string, AwsHostLayout> = {
     loginUiOrigin: 'https://login.example.test',
     adminUiOrigin: 'https://console.example.test',
   },
+  withConsole: {
+    issuerOrigin: 'https://id.example.test',
+    loginUiOrigin: 'https://login.example.test',
+    adminUiOrigin: 'https://login.example.test',
+  },
   shared: {
     issuerOrigin: 'https://id.example.test',
     loginUiOrigin: 'https://id.example.test',

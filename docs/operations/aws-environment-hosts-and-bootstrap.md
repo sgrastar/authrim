@@ -24,11 +24,26 @@ for any other host is answered with 404 `not_found`.
 | All three on one host                       | 1     |
 | Issuer and login UI together, console apart | 2     |
 | Issuer and console together, login UI apart | 2     |
+| Login UI and console together, issuer apart | 2     |
 | All three on separate hosts                 | 3     |
 
-One layout is refused: the login UI and the console sharing a host that the issuer is not on
-(`aws_setup_guided_hosts_ui_without_issuer`). The login UI calls the API through its own host,
-and a console-only host forwards no tenant paths, so that combination cannot work.
+Every combination is allowed. When the login UI and the console share a host that the issuer is
+not on, that host answers what each of them answers on a host of its own:
+
+- the console's pages (`/admin`, `/setup/...`) and the Admin API (`/api/admin/...`);
+- the login UI's pages, and the API paths the login UI calls through its own host (see
+  [A separate login host](#a-separate-login-host)). `/` and any path neither of them has go to
+  the login UI;
+- `/health/ready`, which reports the console only.
+
+The issuer's own routes (discovery, keys, WebFinger, and the token, userinfo, revocation and
+introspection endpoints) stay on the issuer host. Setup gives the shared host one pair of
+certificates, one custom domain on the API and one CloudFront distribution.
+
+The login UI and the console then share a browser origin, as they do when all three are on one
+host: cookies set for the host reach both, and passkeys of end users and of administrators are
+registered for the same host name. Give the console a host of its own when you want them kept
+apart.
 
 ### The choice is permanent
 
@@ -44,7 +59,8 @@ before you run setup.
 
 When the login UI has a host of its own, setup prepares its DNS and two certificates (one for
 CloudFront, one in the environment's Region for the API's custom domain on that host), and
-gives it a CloudFront distribution of its own.
+gives it a CloudFront distribution of its own. If the console is on the login host too, there is
+one set of these for both, and the host also serves the console.
 That host serves the login UI and forwards the login UI's public reads to the API: the
 authentication methods (`/api/auth/authentication-methods`), the tenant status
 (`/api/auth/tenant-status`), the tenant discovery entry (`GET /api/auth/discovery`) and a
@@ -173,7 +189,8 @@ material.
 ## What `/health/ready` reports
 
 `GET /health/ready` on a host that has the issuer role reports the console first, then the
-tenant. The body never says why something is not ready.
+tenant. The body never says why something is not ready. On a console host without the issuer,
+shared with the login UI or not, it reports the console only.
 
 | Tenant phase                       | Status | Body                                                         |
 | ---------------------------------- | ------ | ------------------------------------------------------------ |

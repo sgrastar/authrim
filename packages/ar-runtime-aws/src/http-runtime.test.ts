@@ -1005,12 +1005,30 @@ describe('AWS fresh environment ingress', () => {
         freshIngress: { layout: SEPARATE, loginUiProxySecret: PROXY },
       })
     ).toThrow('aws_tenant_environment_conflict');
-    expect(() =>
-      runtime({
-        issuerOrigin: ISSUER,
-        loginUiOrigin: 'https://ui.example.test',
-        adminUiOrigin: 'https://ui.example.test',
-      })
-    ).toThrow('aws_setup_guided_hosts_ui_without_issuer');
+  });
+
+  it('answers the console and its readiness, and none of the issuer paths, on a host the login UI shares', async () => {
+    const UI = 'https://ui.example.test';
+    const readiness = vi.fn<AwsFreshReadiness>(async () => Response.json({ side: 'tenant' }));
+    const { app } = runtime(
+      { issuerOrigin: ISSUER, loginUiOrigin: UI, adminUiOrigin: UI },
+      { readiness }
+    );
+    expect((await app.request(`${UI}/api/admin/users`, { headers: HOP })).status).toBe(200);
+    expect(fetchAwsAdminApi).toHaveBeenCalledTimes(1);
+    // The console's own readiness, not the tenant's.
+    expect((await app.request(`${UI}/health/ready`, { headers: HOP })).status).toBe(200);
+    expect(readiness).not.toHaveBeenCalled();
+    for (const path of ['/.well-known/openid-configuration', '/.well-known/jwks.json', '/token']) {
+      const response = await app.request(`${UI}${path}`, { headers: HOP });
+      expect(response.status, path).toBe(404);
+      expect(await response.json()).toEqual({ error: 'not_found' });
+    }
+    expect(fetchAwsDiscovery).not.toHaveBeenCalled();
+    // The issuer host has no console.
+    expect((await app.request(`${ISSUER}/api/admin/users`, { headers: HOP })).status).toBe(404);
+    expect(await (await app.request(`${ISSUER}/health/ready`, { headers: HOP })).json()).toEqual({
+      side: 'tenant',
+    });
   });
 });
