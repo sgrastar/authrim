@@ -33,6 +33,7 @@ import { jaDirectoryAuth } from './directory-auth/ja';
 import { jaConsoleAgents } from './console-agents/ja';
 import { jaDatabaseConnections } from './database-connections/ja';
 import { jaPlatformScale } from './platform-scale/ja';
+import { jaPlatformScaleOps } from './platform-scale-ops/ja';
 import { jaAdminPolicies } from './admin-policies/ja';
 import { jaAdminRelationships } from './admin-relationships/ja';
 import { jaAdminAttributes } from './admin-attributes/ja';
@@ -111,6 +112,7 @@ export const ja = {
 	...jaConsoleAgents,
 	...jaDatabaseConnections,
 	...jaPlatformScale,
+	...jaPlatformScaleOps,
 	...jaAdminPolicies,
 	...jaAdminRelationships,
 	...jaAdminAttributes,

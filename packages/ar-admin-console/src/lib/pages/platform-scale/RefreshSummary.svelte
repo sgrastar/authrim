@@ -12,10 +12,10 @@
 	import DetailList from '#lib/ui/patterns/DetailList.svelte';
 	import LoadingState from '#lib/ui/patterns/LoadingState.svelte';
 
-	/** The open tenant's refresh token sharding and token counts, read only. */
+	/** The open tenant's refresh token generations and token counts, read only. */
 	interface Props {
 		client: PlatformScaleClient;
-		/** The configuration, read by the page (the authorization code card needs it too). */
+		/** The configuration, read by the page (the system scale sets it too). */
 		sharding: RefreshSharding | null;
 		failed: boolean;
 	}
