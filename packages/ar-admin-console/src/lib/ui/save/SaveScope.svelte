@@ -15,6 +15,7 @@
 	import { SvelteSet } from 'svelte/reactivity';
 	import { beforeNavigate, goto } from '$app/navigation';
 	import { StepUpCancelledError } from '#lib/api/admin-step-up.js';
+	import { signInRefusalKey } from '#lib/api/sign-in-refusal.js';
 	import { t } from '#lib/i18n/i18n.svelte.js';
 	import { provideBusy } from '../busy/busy';
 	import SaveBar from '../patterns/SaveBar.svelte';
@@ -138,6 +139,11 @@
 			if (error instanceof SaveStopped) return;
 			if (error instanceof StepUpCancelledError) {
 				toast.error(t('settings.stepUpCancelled'));
+				return;
+			}
+			const refused = signInRefusalKey(error);
+			if (refused) {
+				toast.error(t(refused), { duration: 0 });
 				return;
 			}
 			toast.error(error instanceof Error && error.message ? error.message : t('common.saveFailed'));

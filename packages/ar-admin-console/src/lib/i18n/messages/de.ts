@@ -38,6 +38,7 @@ import { deTenantDiscovery } from './tenant-discovery/de';
 import { deAuthMethods } from './auth-methods/de';
 import { deSessionProfiles } from './session-profiles/de';
 import { deProfileLayer } from './profile-layer/de';
+import { deSignInRefusal } from './sign-in-refusal/de';
 import { dePlatformProfiles } from './platform-profiles/de';
 import { deLaunchers } from './launchers/de';
 import { deUsers } from './users/de';
@@ -104,6 +105,7 @@ export const de = {
 	...deAuthMethods,
 	...deSessionProfiles,
 	...deProfileLayer,
+	...deSignInRefusal,
 	...dePlatformProfiles,
 	...deLaunchers,
 	...deUsers,
