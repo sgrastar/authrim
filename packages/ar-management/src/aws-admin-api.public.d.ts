@@ -124,6 +124,16 @@ export interface AwsAdminTaskTickInput {
   platformMaintenance?: AwsAdminTaskPlatformMaintenanceHooks;
 }
 
+export type AwsAdminTaskStageName =
+  | 'prune'
+  | 'recovery'
+  | 'credential-publication'
+  | 'routing'
+  | 'settlement'
+  | 'consent-projection'
+  | 'state-sweep'
+  | 'platform-maintenance';
+
 export interface AwsAdminTaskStageResult {
   units: number;
   failed: number;
@@ -141,6 +151,14 @@ export interface AwsAdminTaskTickResult {
   'state-sweep': AwsAdminTaskStageResult;
   'platform-maintenance': AwsAdminTaskStageResult;
   unfinished_repeats: number;
+  /** The stages this tick does not have (their counts are zero because they never run). */
+  absent_stages: AwsAdminTaskStageName[];
+  /** The stage that took the first place of this tick; null when none was waiting. */
+  first_stage: AwsAdminTaskStageName | null;
+  /** The stages still waiting for a turn, the longest first. */
+  waiting_stages: AwsAdminTaskStageName[];
+  /** Whether that list was saved; when not, the next tick follows the list the store still holds. */
+  waiting_stages_saved: boolean;
 }
 
 export declare function runAwsScheduledPlatformMaintenance(input: {
