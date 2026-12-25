@@ -105,6 +105,8 @@ export const enApprovals: Record<keyof typeof jaApprovals, string> = {
 		'You cannot approve your own request. Another administrator has to approve it.',
 	'apv.blocked.own.setting': 'Settings for approving support operations',
 	'apv.blocked.notApprover': 'Only the named approvers can approve this request.',
+	'apv.blocked.alreadyApproved':
+		'You have already approved another step of this request. A different admin must approve this one.',
 	'apv.blocked.noPermission': 'You are not allowed to decide on requests.',
 	'apv.changed':
 		'The request changed after it was shown, so nothing was sent. Check its current state.',

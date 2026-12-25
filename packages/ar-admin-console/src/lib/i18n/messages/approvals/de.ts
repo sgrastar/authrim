@@ -107,6 +107,8 @@ export const deApprovals: Record<keyof typeof jaApprovals, string> = {
 		'Sie können Ihre eigene Anfrage nicht freigeben. Das muss eine andere Person aus der Administration tun.',
 	'apv.blocked.own.setting': 'Einstellungen zur Freigabe von Support-Vorgängen',
 	'apv.blocked.notApprover': 'Nur die benannten Personen können diese Anfrage freigeben.',
+	'apv.blocked.alreadyApproved':
+		'Sie haben bereits einen anderen Schritt dieser Anfrage freigegeben. Diesen Schritt muss eine andere Person freigeben.',
 	'apv.blocked.noPermission': 'Sie dürfen nicht über Anfragen entscheiden.',
 	'apv.changed':
 		'Die Anfrage hat sich seit der Anzeige geändert, deshalb wurde nichts gesendet. Prüfen Sie den aktuellen Stand.',

@@ -592,6 +592,274 @@ describe('a request with several steps', () => {
   });
 });
 
+describe('each step of a request is another person’s approval', () => {
+  const statusOf = (db: SQLiteDatabase, id: string) =>
+    (db.prepare('SELECT status FROM approval_requests WHERE id = ?').get(id) as { status: string })
+      .status;
+
+  it('refuses a second step from the admin who approved the first', async () => {
+    const { db, adapter, call, grantCount } = setup();
+    const requester = signIn(db);
+    const approver = signIn(db);
+    const { request, steps } = await seed(adapter, { requester: requester.userId, steps: 2 });
+    const base = `/${request.public_request_id}/steps`;
+
+    expect((await call(approver.cookie, 'POST', `${base}/${steps[0].id}/approve`)).status).toBe(
+      200
+    );
+    const second = await call(approver.cookie, 'POST', `${base}/${steps[1].id}/approve`);
+
+    expect(second.status).toBe(409);
+    expect(second.json.error).toBe('approver_already_approved');
+    expect(statusOf(db, request.id)).toBe('partially_approved');
+    expect(grantCount(request.id)).toBe(0);
+  });
+
+  it('refuses one of two steps the same admin approves together', async () => {
+    const { db, adapter, call, grantCount, hooks } = setup();
+    const requester = signIn(db);
+    const approver = signIn(db);
+    const { request, steps } = await seed(adapter, { requester: requester.userId, steps: 2 });
+    const base = `/${request.public_request_id}/steps`;
+    // The checks on the first step have passed; before its write lands, the same admin's
+    // approval of the other step is written.
+    hooks.beforeExecute = {
+      match: /^\s*UPDATE approval_requests\s+SET approvals_json\s*=/,
+      run: async () => {
+        await call(approver.cookie, 'POST', `${base}/${steps[1].id}/approve`);
+      },
+    };
+
+    const res = await call(approver.cookie, 'POST', `${base}/${steps[0].id}/approve`);
+
+    expect(hooks.beforeExecute).toBeUndefined();
+    expect(res.status).toBe(409);
+    expect(res.json.error).toBe('approver_already_approved');
+    expect(statusOf(db, request.id)).toBe('partially_approved');
+    expect(grantCount(request.id)).toBe(0);
+  });
+
+  it('still lets the admin who approved one step deny another', async () => {
+    const { db, adapter, call } = setup();
+    const requester = signIn(db);
+    const approver = signIn(db);
+    const { request, steps } = await seed(adapter, { requester: requester.userId, steps: 2 });
+    const base = `/${request.public_request_id}/steps`;
+
+    await call(approver.cookie, 'POST', `${base}/${steps[0].id}/approve`);
+    const denied = await call(approver.cookie, 'POST', `${base}/${steps[1].id}/deny`);
+
+    expect(denied.status).toBe(200);
+    expect(statusOf(db, request.id)).toBe('denied');
+  });
+
+  it('keeps the approver a step names off an unnamed step, so both can be taken', async () => {
+    const { db, adapter, call, grantCount } = setup();
+    const requester = signIn(db);
+    const named = signIn(db);
+    const other = signIn(db);
+    const { request, steps } = await seed(adapter, { requester: requester.userId, steps: 2 });
+    await new ApprovalRequestApprovalRepository(adapter).updateApproval(steps[1].id, {
+      subject_id: named.userId,
+    });
+    const base = `/${request.public_request_id}/steps`;
+
+    const wrong = await call(named.cookie, 'POST', `${base}/${steps[0].id}/approve`);
+    expect(wrong.status).toBe(409);
+    expect(wrong.json.error).toBe('approver_named_on_other_step');
+
+    expect((await call(named.cookie, 'POST', `${base}/${steps[1].id}/approve`)).status).toBe(200);
+    expect((await call(other.cookie, 'POST', `${base}/${steps[0].id}/approve`)).json.status).toBe(
+      'approved'
+    );
+    expect(grantCount(request.id)).toBe(1);
+  });
+
+  it('refuses a request that names one approver on two steps', async () => {
+    const { db, call } = setup();
+    const admin = signIn(db);
+    const other = signIn(db);
+    const step = (key: string) => ({
+      step_key: key,
+      side: 'admin_operator',
+      subject_type: 'admin_user',
+      subject_id: other.userId,
+    });
+
+    const res = await call(
+      admin.cookie,
+      'POST',
+      '',
+      createBody({ approvals: [step('operator-1'), step('operator-2')] })
+    );
+
+    expect(res.status).toBe(409);
+    expect(db.prepare('SELECT count(*) AS n FROM approval_requests').get()).toEqual({ n: 0 });
+  });
+
+  it('refuses an unnamed admin step that is not an admin’s', async () => {
+    const { db, call } = setup();
+    const admin = signIn(db);
+
+    const res = await call(
+      admin.cookie,
+      'POST',
+      '',
+      createBody({
+        approvals: [
+          { step_key: 'operator-1', side: 'admin_operator', subject_type: 'service_principal' },
+        ],
+      })
+    );
+
+    expect(res.status).toBe(409);
+  });
+});
+
+describe('cancelling a request', () => {
+  const statusOf = (db: SQLiteDatabase, id: string) =>
+    (db.prepare('SELECT status FROM approval_requests WHERE id = ?').get(id) as { status: string })
+      .status;
+  const stepStatuses = (db: SQLiteDatabase, id: string) =>
+    (
+      JSON.parse(
+        (
+          db.prepare('SELECT approvals_json FROM approval_requests WHERE id = ?').get(id) as {
+            approvals_json: string;
+          }
+        ).approvals_json
+      ) as Array<{ status: string }>
+    ).map((step) => step.status);
+
+  it('cancels an open request and its steps', async () => {
+    const { db, adapter, call } = setup();
+    const requester = signIn(db);
+    const approver = signIn(db);
+    const { request, steps } = await seed(adapter, { requester: requester.userId, steps: 2 });
+    await call(
+      approver.cookie,
+      'POST',
+      `/${request.public_request_id}/steps/${steps[0].id}/approve`
+    );
+
+    const res = await call(requester.cookie, 'POST', `/${request.public_request_id}/cancel`);
+
+    expect(res.status).toBe(200);
+    expect(res.json.status).toBe('cancelled');
+    expect(stepStatuses(db, request.id)).toEqual(['cancelled', 'cancelled']);
+  });
+
+  it('cancels an approved request and ends its grant', async () => {
+    const { db, adapter, call } = setup();
+    const requester = signIn(db);
+    const approver = signIn(db);
+    const { request, steps } = await seed(adapter, { requester: requester.userId });
+    await call(
+      approver.cookie,
+      'POST',
+      `/${request.public_request_id}/steps/${steps[0].id}/approve`
+    );
+
+    const res = await call(requester.cookie, 'POST', `/${request.public_request_id}/cancel`);
+
+    expect(res.status).toBe(200);
+    expect(
+      db
+        .prepare('SELECT status FROM elevation_grants WHERE approval_request_id = ?')
+        .all(request.id)
+    ).toEqual([{ status: 'revoked' }]);
+  });
+
+  it('leaves a denied request denied', async () => {
+    const { db, adapter, call } = setup();
+    const requester = signIn(db);
+    const approver = signIn(db);
+    const { request, steps } = await seed(adapter, { requester: requester.userId, steps: 2 });
+    await call(approver.cookie, 'POST', `/${request.public_request_id}/steps/${steps[0].id}/deny`);
+
+    const res = await call(requester.cookie, 'POST', `/${request.public_request_id}/cancel`);
+
+    expect(res.status).toBe(409);
+    expect(res.json.error).toBe('approval_request_not_cancellable');
+    expect(statusOf(db, request.id)).toBe('denied');
+    expect(stepStatuses(db, request.id)).toEqual(['denied', 'pending']);
+  });
+
+  it('leaves a request that is already expired as it is', async () => {
+    const { db, adapter, call } = setup();
+    const requester = signIn(db);
+    const { request } = await seed(adapter, { requester: requester.userId });
+    db.prepare("UPDATE approval_requests SET status = 'expired' WHERE id = ?").run(request.id);
+
+    const res = await call(requester.cookie, 'POST', `/${request.public_request_id}/cancel`);
+
+    expect(res.status).toBe(409);
+    expect(statusOf(db, request.id)).toBe('expired');
+    expect(stepStatuses(db, request.id)).toEqual(['pending']);
+  });
+
+  it('ends a grant that an earlier cancellation left active, when asked again', async () => {
+    const { db, adapter, call } = setup();
+    const requester = signIn(db);
+    const approver = signIn(db);
+    const { request, steps } = await seed(adapter, { requester: requester.userId });
+    await call(
+      approver.cookie,
+      'POST',
+      `/${request.public_request_id}/steps/${steps[0].id}/approve`
+    );
+    // The request was cancelled, and the cancellation stopped before its grant was ended.
+    await new ApprovalRequestRepository(adapter).cancelApprovalRequest(request.id, Date.now(), {
+      subject_type: 'admin_user',
+      subject_id: approver.userId,
+      reason_code: 'no_longer_needed',
+      reason_note: null,
+    });
+    // Asking again does not change who cancelled it.
+    expect(
+      await new ApprovalRequestRepository(adapter).getApprovalRequestCancellation(request.id)
+    ).toMatchObject({ subject_id: approver.userId, reason_code: 'no_longer_needed' });
+    const grantStatuses = () =>
+      db
+        .prepare('SELECT status FROM elevation_grants WHERE approval_request_id = ?')
+        .all(request.id);
+    expect(grantStatuses()).toEqual([{ status: 'active' }]);
+
+    const res = await call(requester.cookie, 'POST', `/${request.public_request_id}/cancel`);
+
+    expect(res.status).toBe(200);
+    expect(res.json.status).toBe('cancelled');
+    expect(grantStatuses()).toEqual([{ status: 'revoked' }]);
+    expect(
+      await new ApprovalRequestRepository(adapter).getApprovalRequestCancellation(request.id)
+    ).toMatchObject({ subject_id: approver.userId, reason_code: 'no_longer_needed' });
+  });
+
+  it('does not overwrite a denial that lands under the cancellation', async () => {
+    const { db, adapter, call, hooks } = setup();
+    const requester = signIn(db);
+    const approver = signIn(db);
+    const { request, steps } = await seed(adapter, { requester: requester.userId, steps: 2 });
+    hooks.beforeExecute = {
+      match: /^\s*UPDATE approval_requests\s+SET approvals_json\s*=/,
+      run: async () => {
+        await call(
+          approver.cookie,
+          'POST',
+          `/${request.public_request_id}/steps/${steps[0].id}/deny`
+        );
+      },
+    };
+
+    const res = await call(requester.cookie, 'POST', `/${request.public_request_id}/cancel`);
+
+    expect(hooks.beforeExecute).toBeUndefined();
+    expect(res.status).toBe(409);
+    expect(statusOf(db, request.id)).toBe('denied');
+    expect(stepStatuses(db, request.id)).toEqual(['denied', 'pending']);
+  });
+});
+
 describe('an approval names its approver', () => {
   it('refuses an approval from nobody in particular (a portal step with no approver)', async () => {
     const { db, adapter } = setup();

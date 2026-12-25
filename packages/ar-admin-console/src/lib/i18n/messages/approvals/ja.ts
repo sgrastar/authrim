@@ -102,6 +102,8 @@ export const jaApprovals = {
 	'apv.blocked.own': '自分の申請は承認できません。別の管理者が承認する必要があります。',
 	'apv.blocked.own.setting': 'サポート操作の承認の設定',
 	'apv.blocked.notApprover': 'この申請を承認できるのは、指定された承認者だけです。',
+	'apv.blocked.alreadyApproved':
+		'この申請の別の段をすでに承認しています。この段は別の管理者が承認する必要があります。',
 	'apv.blocked.noPermission': '申請を承認する権限がありません。',
 	'apv.changed':
 		'表示した後に申請の内容または状態が変わったため、送信しませんでした。最新の内容を確認してください。',

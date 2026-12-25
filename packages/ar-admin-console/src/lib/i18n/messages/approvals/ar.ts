@@ -102,6 +102,8 @@ export const arApprovals: Record<keyof typeof jaApprovals, string> = {
 	'apv.blocked.own': 'لا يمكنك الموافقة على طلبك. يجب أن يوافق عليه مسؤول آخر.',
 	'apv.blocked.own.setting': 'إعدادات الموافقة على عمليات الدعم',
 	'apv.blocked.notApprover': 'لا يمكن الموافقة على هذا الطلب إلا من الموافقين المحددين.',
+	'apv.blocked.alreadyApproved':
+		'لقد وافقت بالفعل على خطوة أخرى في هذا الطلب. يجب أن يوافق مسؤول آخر على هذه الخطوة.',
 	'apv.blocked.noPermission': 'لا يُسمح لك باتخاذ قرار بشأن الطلبات.',
 	'apv.changed': 'تغيّر الطلب بعد عرضه، لذلك لم يُرسل شيء. تحقق من حالته الحالية.',
 	'apv.maybeExpired': 'ربما انتهت المهلة. الخادم هو من يقرر ما إذا كان الإجراء لا يزال مقبولاً.',
