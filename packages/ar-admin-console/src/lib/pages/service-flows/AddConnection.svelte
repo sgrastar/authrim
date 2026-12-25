@@ -2,6 +2,7 @@
 	import { tick, untrack } from 'svelte';
 	import { StepUpCancelledError } from '#lib/api/admin-step-up.js';
 	import { ApiError } from '#lib/api/api-error.js';
+	import { signInRefusalKey } from '#lib/api/sign-in-refusal.js';
 	import { t } from '#lib/i18n/i18n.svelte.js';
 	import { provideBusy } from '#lib/ui/busy/busy.js';
 	import Button from '#lib/ui/primitives/Button.svelte';
@@ -248,8 +249,10 @@
 		try {
 			created = await live.create(answers, serviceName);
 		} catch (error) {
-			failure =
-				error instanceof StepUpCancelledError
+			const refused = signInRefusalKey(error);
+			failure = refused
+				? t(refused)
+				: error instanceof StepUpCancelledError
 					? t('settings.stepUpCancelled')
 					: error instanceof ApiError && isRedirectHttpsOnlyPolicyError(error)
 						? t('sf.error.redirectHttpsOnly')
