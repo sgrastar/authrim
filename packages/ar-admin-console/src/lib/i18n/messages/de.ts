@@ -342,6 +342,8 @@ export const de = {
 		'Zu viele Anfragen. Warten Sie etwa {seconds} Sekunden und versuchen Sie es erneut.',
 	'common.serviceUnavailable':
 		'Der Server ist vorübergehend nicht erreichbar. Warten Sie einen Moment und versuchen Sie es erneut.',
+	'common.apiSurfaceWidened':
+		'Diese Umgebung lässt jetzt mehr Vorgänge zu. Laden Sie die Seite neu, um alle zu sehen.',
 	'common.releasePaused':
 		'Diese Umgebung wird gerade aktualisiert. Bis die Aktualisierung abgeschlossen ist, können keine Änderungen gespeichert werden. Warten Sie einen Moment und versuchen Sie es erneut.',
 	'common.moreInfo': 'Weitere Informationen',

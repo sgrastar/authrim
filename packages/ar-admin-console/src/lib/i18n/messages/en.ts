@@ -338,6 +338,8 @@ export const en = {
 	'common.rateLimitedRetryIn': 'Too many requests. Wait about {seconds} seconds, then try again.',
 	'common.serviceUnavailable':
 		'The server is temporarily unavailable. Wait a moment, then try again.',
+	'common.apiSurfaceWidened':
+		'This environment now accepts more operations. Reload the page to see them all.',
 	'common.releasePaused':
 		'This environment is being updated. Changes cannot be saved until the update is finished. Wait a moment, then try again.',
 	'common.moreInfo': 'More information',

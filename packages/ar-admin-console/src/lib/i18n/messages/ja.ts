@@ -341,6 +341,8 @@ export const ja = {
 		'リクエストが多すぎます。{seconds}秒ほど待ってからもう一度お試しください。',
 	'common.serviceUnavailable':
 		'サーバーが一時的に応答できません。少し待ってからもう一度お試しください。',
+	'common.apiSurfaceWidened':
+		'この環境で使える操作が増えました。ページを再読み込みすると、すべて表示されます。',
 	'common.releasePaused':
 		'環境を更新しています。更新が終わるまで変更は保存できません。少し待ってからもう一度お試しください。',
 	'common.moreInfo': '詳しい説明',
