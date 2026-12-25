@@ -27544,6 +27544,8 @@ paths:
       summary: Update tenant directory connectors
       description: >-
         Updates Wordwarden Directory Connector configuration for a tenant.
+        A save also removes the Authrim-managed relay secret of every connector that the new document no longer has, or that no longer points at one (`secret_ref` other than `managed:…`): the relay holding that secret is refused from then on. A connector that starts to point at a managed secret (added under an ID used before, changed back to `managed:…`, or given another `connector_id` under the same ID) never takes up a secret left under its ID; issue a secret for it afterwards. These secrets are removed before the document is written, and the save answers 500 without writing the document if one cannot be removed. Rotating the secret of a connector that does not point at a managed secret keeps no previous key.
+
         While the platform has the `directory_connectors` capability off, a save may only take connectors away, switch directory sign-in off or turn automatic provisioning off, keeping every remaining connector exactly as stored; any other save answers 403 `capability_disabled` (see `CapabilityDisabled`). When the switch cannot be read every save answers 503 `temporarily_unavailable`. Callers with global platform authority are exempt. This is decided by the handler, not by the route table, so the operation carries no `x-authrim-capability` tag.
       responses:
         '200':
