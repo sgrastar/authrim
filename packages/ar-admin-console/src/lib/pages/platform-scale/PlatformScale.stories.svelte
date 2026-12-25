@@ -1,6 +1,6 @@
 <script module lang="ts">
 	import { defineMeta } from '@storybook/sveltekit';
-	import { expect, fireEvent } from 'storybook/test';
+	import { expect, fireEvent, waitFor } from 'storybook/test';
 	import { fakePlatformCapacity } from '#lib/api/fake/platform-capacity-fake.js';
 	import { fakePlatformReplication } from '#lib/api/fake/platform-replication-fake.js';
 	import { fakePlatformScale } from '#lib/api/fake/platform-scale-fake.js';
@@ -163,8 +163,9 @@
 		await userEvent.click(await canvas.findByRole('button', { name: t('psc.uneven.align') }));
 		await canvas.findByRole('dialog', { name: t('psc.confirm.title') });
 		await userEvent.click(canvas.getByRole('button', { name: t('common.save') }));
-		await canvas.findByText(t('psc.toast.saved'));
-		await expect(saves).toEqual(['revocation', 'session', 'challenge', 'region']);
+		// Not the toast: one left by a story before this one would match as well.
+		await waitFor(() => expect(saves).toEqual(['revocation', 'session', 'challenge', 'region']));
+		await expect((await canvas.findAllByText(t('psc.toast.saved'))).length).toBeGreaterThan(0);
 	}}
 >
 	{#snippet template()}
