@@ -38,6 +38,7 @@ import { deTenantDiscovery } from './tenant-discovery/de';
 import { deAuthMethods } from './auth-methods/de';
 import { deSessionProfiles } from './session-profiles/de';
 import { deProfileLayer } from './profile-layer/de';
+import { deSignInRefusal } from './sign-in-refusal/de';
 import { dePlatformProfiles } from './platform-profiles/de';
 import { deLaunchers } from './launchers/de';
 import { deUsers } from './users/de';
@@ -104,6 +105,7 @@ export const de = {
 	...deAuthMethods,
 	...deSessionProfiles,
 	...deProfileLayer,
+	...deSignInRefusal,
 	...dePlatformProfiles,
 	...deLaunchers,
 	...deUsers,
@@ -342,6 +344,8 @@ export const de = {
 		'Zu viele Anfragen. Warten Sie etwa {seconds} Sekunden und versuchen Sie es erneut.',
 	'common.serviceUnavailable':
 		'Der Server ist vorübergehend nicht erreichbar. Warten Sie einen Moment und versuchen Sie es erneut.',
+	'common.apiSurfaceWidened':
+		'Diese Umgebung lässt jetzt mehr Vorgänge zu. Laden Sie die Seite neu, um alle zu sehen.',
 	'common.releasePaused':
 		'Diese Umgebung wird gerade aktualisiert. Bis die Aktualisierung abgeschlossen ist, können keine Änderungen gespeichert werden. Warten Sie einen Moment und versuchen Sie es erneut.',
 	'common.moreInfo': 'Weitere Informationen',

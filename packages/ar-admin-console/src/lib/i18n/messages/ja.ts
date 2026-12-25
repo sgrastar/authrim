@@ -37,6 +37,7 @@ import { jaTenantDiscovery } from './tenant-discovery/ja';
 import { jaAuthMethods } from './auth-methods/ja';
 import { jaSessionProfiles } from './session-profiles/ja';
 import { jaProfileLayer } from './profile-layer/ja';
+import { jaSignInRefusal } from './sign-in-refusal/ja';
 import { jaPlatformProfiles } from './platform-profiles/ja';
 import { jaLaunchers } from './launchers/ja';
 import { jaUsers } from './users/ja';
@@ -106,6 +107,7 @@ export const ja = {
 	...jaAuthMethods,
 	...jaSessionProfiles,
 	...jaProfileLayer,
+	...jaSignInRefusal,
 	...jaPlatformProfiles,
 	...jaLaunchers,
 	...jaUsers,
@@ -341,6 +343,8 @@ export const ja = {
 		'リクエストが多すぎます。{seconds}秒ほど待ってからもう一度お試しください。',
 	'common.serviceUnavailable':
 		'サーバーが一時的に応答できません。少し待ってからもう一度お試しください。',
+	'common.apiSurfaceWidened':
+		'この環境で使える操作が増えました。ページを再読み込みすると、すべて表示されます。',
 	'common.releasePaused':
 		'環境を更新しています。更新が終わるまで変更は保存できません。少し待ってからもう一度お試しください。',
 	'common.moreInfo': '詳しい説明',

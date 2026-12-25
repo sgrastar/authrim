@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
 	import { ApiError } from '#lib/api/api-error.js';
+	import { signInRefusalKey } from '#lib/api/sign-in-refusal.js';
 	import type {
 		AuthenticationMethodProfile,
 		AuthenticationMethodProfilesClient
@@ -74,8 +75,10 @@
 			profiles = profiles.map((item) => (item.id === updated.id ? updated : item));
 			reverting = null;
 			toast.success(t('pl.revertSuccess'));
-		} catch {
-			toast.error(t('pl.revertFailed'));
+		} catch (error) {
+			const refused = signInRefusalKey(error);
+			// Long enough to need reading: it stays until it is closed.
+			toast.error(t(refused ?? 'pl.revertFailed'), refused ? { duration: 0 } : undefined);
 		} finally {
 			busy = false;
 		}

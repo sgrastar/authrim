@@ -38,6 +38,7 @@ import { enTenantDiscovery } from './tenant-discovery/en';
 import { enAuthMethods } from './auth-methods/en';
 import { enSessionProfiles } from './session-profiles/en';
 import { enProfileLayer } from './profile-layer/en';
+import { enSignInRefusal } from './sign-in-refusal/en';
 import { enPlatformProfiles } from './platform-profiles/en';
 import { enLaunchers } from './launchers/en';
 import { enUsers } from './users/en';
@@ -104,6 +105,7 @@ export const en = {
 	...enAuthMethods,
 	...enSessionProfiles,
 	...enProfileLayer,
+	...enSignInRefusal,
 	...enPlatformProfiles,
 	...enLaunchers,
 	...enUsers,
@@ -338,6 +340,8 @@ export const en = {
 	'common.rateLimitedRetryIn': 'Too many requests. Wait about {seconds} seconds, then try again.',
 	'common.serviceUnavailable':
 		'The server is temporarily unavailable. Wait a moment, then try again.',
+	'common.apiSurfaceWidened':
+		'This environment now accepts more operations. Reload the page to see them all.',
 	'common.releasePaused':
 		'This environment is being updated. Changes cannot be saved until the update is finished. Wait a moment, then try again.',
 	'common.moreInfo': 'More information',

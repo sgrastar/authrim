@@ -2,6 +2,7 @@
 	import { untrack } from 'svelte';
 	import type { ClientDetail } from '#lib/api/clients.js';
 	import { ApiError } from '#lib/api/api-error.js';
+	import { signInRefusalKey } from '#lib/api/sign-in-refusal.js';
 	import { StepUpCancelledError } from '#lib/api/admin-step-up.js';
 	import { t } from '#lib/i18n/i18n.svelte.js';
 	import { clientMissingLabel } from './client-missing-label';
@@ -76,7 +77,7 @@
 						? 'settings.stepUpCancelled'
 						: conflict
 							? 'sf.live.conflict'
-							: 'sf.live.activationFailed'
+							: (signInRefusalKey(error) ?? 'sf.live.activationFailed')
 			);
 		} finally {
 			pending = false;

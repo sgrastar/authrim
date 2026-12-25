@@ -1,9 +1,12 @@
 /** What to tell the admin when an account page change is refused. */
 import { ApiError } from '#lib/api/api-error.js';
+import { signInRefusalKey } from '#lib/api/sign-in-refusal.js';
 import type { MessageKey } from '#lib/i18n/i18n.svelte.js';
 import type { PublishProblem } from './account-page-model';
 
 export function pagesErrorKey(failure: unknown): MessageKey {
+	const refused = signInRefusalKey(failure);
+	if (refused) return refused;
 	if (failure instanceof ApiError) {
 		// Someone else saved first (the settings version moved on).
 		if (failure.status === 409) return 'ap.err.conflict';

@@ -5,11 +5,14 @@
 	import { adminAccess } from '#lib/access/admin-access.svelte.js';
 	import { adminSession } from '#lib/auth/session.svelte.js';
 	import { isWorkable, tenantScope } from '#lib/auth/tenant-scope.svelte.js';
+	import { onApiSurfaceWidened } from '#lib/api/api-surface.js';
+	import { apiSurfaceWidened } from '#lib/api/api-surface-widened.svelte.js';
 	import { identifierMaterialsClient } from '#lib/api/identifier-materials.js';
 	import { t } from '#lib/i18n/i18n.svelte.js';
 	import OnboardingGuide from '#lib/onboarding/OnboardingGuide.svelte';
 	import AppShell from '#lib/shell/AppShell.svelte';
 	import EnvironmentBanner from '#lib/shell/EnvironmentBanner.svelte';
+	import ApiSurfaceWidenedBanner from '#lib/shell/ApiSurfaceWidenedBanner.svelte';
 	import ReleasePauseBanner from '#lib/shell/ReleasePauseBanner.svelte';
 	import StepUpDialog from '#lib/shell/StepUpDialog.svelte';
 	import { noticeInbox } from '#lib/shell/notice-inbox.js';
@@ -76,6 +79,9 @@
 		return noticeInbox.start();
 	});
 
+	// Parts of a page that hid themselves for want of a route stay hidden until it is loaded again.
+	$effect(() => onApiSurfaceWidened(() => apiSurfaceWidened.report()));
+
 	const environmentBanner = $derived(adminSession.current?.environment_banner ?? null);
 	const standalone = $derived(isStandalonePath(page.url.pathname));
 	const location = $derived(resolveNavPath(page.url.pathname) ?? resolveNavPath('/admin')!);
@@ -123,6 +129,7 @@
 		/>
 	{/if}
 	<ReleasePauseBanner />
+	<ApiSurfaceWidenedBanner />
 {/snippet}
 
 {#if !ready}
