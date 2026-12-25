@@ -148,12 +148,59 @@ export const decisionBasis = (request: ApprovalRequest): string =>
 		request.steps.map((step) => [step.id, step.status, step.subjectId, step.expiresAt])
 	]);
 
+const isRow = (value: unknown): value is Record<string, unknown> =>
+	typeof value === 'object' && value !== null && !Array.isArray(value);
+
+/** A time is given in epoch ms; shown as a date so it can be read. */
+function conditionValue(field: string, value: unknown): string {
+	if (Array.isArray(value)) return value.map((entry) => conditionValue(field, entry)).join(', ');
+	if (typeof value === 'number' && field.endsWith('_at') && Number.isFinite(value)) {
+		const date = new Date(value);
+		// A time the date cannot say exactly (a fraction of a ms, out of range) stays a number.
+		return date.getTime() === value ? date.toISOString() : String(value);
+	}
+	return typeof value === 'string' ? value : JSON.stringify(value);
+}
+
+/** One condition in the API's words; a group inside a group as the API wrote it. */
+function conditionLine(condition: unknown): string {
+	if (
+		!isRow(condition) ||
+		typeof condition.field !== 'string' ||
+		typeof condition.op !== 'string'
+	) {
+		return JSON.stringify(condition);
+	}
+	const { field, op } = condition;
+	return 'value' in condition
+		? `${field} ${op} ${conditionValue(field, condition.value)}`
+		: `${field} ${op}`;
+}
+
+/**
+ * By which conditions the accounts of a support operation were chosen, a line each (all of them
+ * must hold). No line: no condition. Null where the API does not say, as for a request made before
+ * it did.
+ */
+export function selectorLines(request: ApprovalRequest): string[] | null {
+	const selector = request.attributes.selector;
+	if (!isRow(selector)) return null;
+	const keys = Object.keys(selector);
+	if (keys.length === 0) return [];
+	const conditions = keys.length === 1 && Array.isArray(selector.all) ? selector.all : [selector];
+	return conditions.map(conditionLine);
+}
+
 /**
  * What the API does not tell an approver about the operation. A field named `…_hash` stands for
  * content it keeps to itself.
  */
 export function unseenPart(request: ApprovalRequest): MessageKey | null {
-	if (request.surface === 'support_ops') return 'apv.unseen.support_ops';
+	if (request.surface === 'support_ops') {
+		return selectorLines(request) === null
+			? 'apv.unseen.support_ops'
+			: 'apv.unseen.support_ops.accounts';
+	}
 	if (request.surface === 'agent_mcp') return 'apv.unseen.agent_mcp';
 	return Object.keys(request.attributes).some((key) => key.endsWith('_hash'))
 		? 'apv.unseen.hash'

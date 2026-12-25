@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { ApiError } from '#lib/api/api-error.js';
+	import { ApiError, ConflictError } from '#lib/api/api-error.js';
 	import type { CheckResourcesClient } from '#lib/api/check-resources.js';
 	import { t } from '#lib/i18n/i18n.svelte.js';
 	import FormDialog from '#lib/ui/patterns/FormDialog.svelte';
@@ -55,22 +55,23 @@
 		const resourceType = name.trim();
 		busy = true;
 		let taken = false;
-		// The API has no create-only write, so until it takes a precondition a race of one request
-		// remains: a type made between this check and the PUT is replaced with an empty one.
+		// Says "already exists" before the step-up prompt; the PUT itself is create-only (`null`:
+		// no such type yet), so a type made after this check is not replaced.
 		const lastCheck = async () => {
 			taken = await exists(resourceType);
 			if (taken) throw new SaveStopped();
 		};
 		try {
-			const saved = await client.putType(resourceType, {}, lastCheck);
+			const saved = await client.putType(resourceType, {}, lastCheck, null);
 			if (replacedExisting(saved))
 				toast.error(t('res.type.toast.replaced', { name: resourceType }));
 			else toast.success(t('res.type.toast.created', { name: resourceType }));
 			oncreated(resourceType);
 		} catch (failure) {
-			error = taken
-				? t('res.type.exists', { name: resourceType })
-				: resourceRefusalText(failure, 'type', t);
+			error =
+				taken || failure instanceof ConflictError
+					? t('res.type.exists', { name: resourceType })
+					: resourceRefusalText(failure, 'type', t);
 		} finally {
 			busy = false;
 		}

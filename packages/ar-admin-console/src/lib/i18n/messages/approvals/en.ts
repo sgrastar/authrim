@@ -50,6 +50,8 @@ export const enApprovals: Record<keyof typeof jaApprovals, string> = {
 	'apv.unseen.title': 'Part of this operation cannot be shown here',
 	'apv.unseen.support_ops':
 		'Which accounts are affected, and by which conditions they were chosen, is not given: only their number and a hash of the conditions. Ask the requester before you approve.',
+	'apv.unseen.support_ops.accounts':
+		'Which accounts are affected is not given: only the conditions they were chosen by and their number. Ask the requester before you approve if that is not enough.',
 	'apv.unseen.agent_mcp':
 		'The values the agent will send are not given: only the action, a summary and a hash of the values. Ask the requester before you approve.',
 	'apv.unseen.hash': 'Some of it is given only as a hash. Ask the requester before you approve.',
@@ -72,6 +74,8 @@ export const enApprovals: Record<keyof typeof jaApprovals, string> = {
 	'apv.f.matched': 'Accounts that meet the conditions',
 	'apv.f.actionable': 'Accounts it would change',
 	'apv.f.blocked': 'Accounts it cannot change',
+	'apv.f.conditions': 'Conditions the accounts were chosen by',
+	'apv.f.conditions.none': 'No conditions',
 	'apv.f.noReason': 'No reason given',
 	'apv.f.ticket': 'Related case',
 	'apv.f.reference': 'Reference',

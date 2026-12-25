@@ -49,6 +49,8 @@ export const arApprovals: Record<keyof typeof jaApprovals, string> = {
 	'apv.unseen.title': 'لا يمكن عرض جزء من هذه العملية هنا',
 	'apv.unseen.support_ops':
 		'لا يُذكر أي الحسابات مشمولة ولا الشروط التي اختيرت بها، بل عددها وقيمة تجزئة للشروط فقط. اسأل مقدم الطلب قبل الموافقة.',
+	'apv.unseen.support_ops.accounts':
+		'لا يُذكر أي الحسابات مشمولة، بل الشروط التي اختيرت بها وعددها فقط. إن لم يكفِ ذلك فاسأل مقدم الطلب قبل الموافقة.',
 	'apv.unseen.agent_mcp':
 		'لا تُذكر القيم التي سيرسلها الوكيل، بل الإجراء وملخص وقيمة تجزئة للقيم فقط. اسأل مقدم الطلب قبل الموافقة.',
 	'apv.unseen.hash': 'بعض المحتوى مذكور كقيمة تجزئة فقط. اسأل مقدم الطلب قبل الموافقة.',
@@ -71,6 +73,8 @@ export const arApprovals: Record<keyof typeof jaApprovals, string> = {
 	'apv.f.matched': 'الحسابات التي تستوفي الشروط',
 	'apv.f.actionable': 'الحسابات التي ستتغير',
 	'apv.f.blocked': 'الحسابات التي لا يمكن تغييرها',
+	'apv.f.conditions': 'الشروط التي اختيرت بها الحسابات',
+	'apv.f.conditions.none': 'بلا شروط',
 	'apv.f.noReason': 'لم يُذكر سبب',
 	'apv.f.ticket': 'الحالة ذات الصلة',
 	'apv.f.reference': 'المرجع',

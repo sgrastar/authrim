@@ -147,8 +147,8 @@
 			throw new SaveStopped();
 		}
 		const loaded = found;
-		// The API takes no precondition, so until it does a race of one request remains: a change
-		// made between this check and the PUT is overwritten.
+		// Stops a stale save before the step-up prompt; the revision sent with the PUT makes the
+		// server refuse a change that lands after this check.
 		const lastCheck = async () => {
 			const now = await client.getType(resourceType);
 			if (now.updated_at !== loaded.updated_at || !sameRelations(now.relations, loaded.relations)) {
@@ -157,7 +157,14 @@
 			}
 		};
 		try {
-			show(await client.putType(resourceType, relationsOf(value), lastCheck));
+			show(
+				await client.putType(
+					resourceType,
+					relationsOf(value),
+					lastCheck,
+					loaded.revision_token ?? undefined
+				)
+			);
 			toast.success(t('res.type.toast.saved'));
 		} catch (failure) {
 			if (failure instanceof SaveStopped) throw failure;
@@ -174,7 +181,7 @@
 
 	async function remove() {
 		try {
-			await client.removeType(resourceType);
+			await client.removeType(resourceType, found?.revision_token);
 		} catch (failure) {
 			toast.error(resourceRefusalText(failure, 'type', t));
 			return;

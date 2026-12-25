@@ -183,6 +183,33 @@ describe('Token Claim Evaluator Service', () => {
 
       expect(result.claims_to_add).toEqual({ profile_access: true });
     });
+
+    it('reads scope_contains as scope names, not as a part of the scope string', async () => {
+      const rule = (value: string) => ({
+        id: `rule-scope-${value}`,
+        tenant_id: 'default',
+        name: `Scope ${value}`,
+        token_type: 'access',
+        conditions_json: JSON.stringify({ field: 'scope_contains', operator: 'contains', value }),
+        actions_json: JSON.stringify([
+          { type: 'add_claim', claim_name: `has_${value}`, claim_value: true },
+        ]),
+        priority: 100,
+        is_active: 1,
+        stop_processing: 0,
+        created_at: 1700000000,
+        updated_at: 1700000000,
+      });
+      mockD1.all.mockResolvedValue({ results: [rule('read'), rule('readwrite'), rule('open')] });
+
+      const result = await evaluator.evaluate(
+        { ...baseContext, scope: 'openid  readwrite' },
+        'access'
+      );
+
+      // "read" and "open" are parts of granted names, not granted names.
+      expect(result.claims_to_add).toEqual({ has_readwrite: true });
+    });
   });
 
   describe('Compound Conditions', () => {

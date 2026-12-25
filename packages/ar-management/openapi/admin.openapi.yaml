@@ -9992,8 +9992,8 @@ paths:
         the object id = the resource id), decided as for any check: direct tuples, group usersets
         and the tenant's relation definitions (computed relations, declared tuple-to-userset
         paths, exclusion); a membership it cannot confirm denies, uncached. Actions and relations are [a-z][a-z0-9_]* (at most 64
-        characters, at most 64 actions); anything else, or a key other than relations, is
-        refused with 400. Needs admin:roles:write and a tenant administrator role. The change is
+        characters, at most 64 actions); anything else, or a key other than relations and
+        expected_revision_token, is refused with 400. Needs admin:roles:write and a tenant administrator role. The change is
         recorded in the Admin audit log first (permission.check_resource_type.created or
         .updated, with the map it replaces and the map it writes; fail closed: when it cannot be
         recorded, the request fails with 500 and nothing is written), then written conditionally
@@ -10003,7 +10003,10 @@ paths:
         that reports no change while the row already holds this request's change (a retried
         write) succeeds; a write that fails answers 500 after a best-effort aborted record with
         reason error. An audit record may therefore exist for an aborted write, never a write without
-        one. created_at and updated_at are milliseconds.
+        one. created_at and updated_at are milliseconds. The answer carries revision_token; a
+        save that sends it back as expected_revision_token (null: no such type yet) is refused
+        with 409 check_resource_type_conflict, before anything is recorded, when the stored type
+        is another revision.
       requestBody:
         $ref: '#/components/requestBodies/AdminCheckResourceTypePut'
       responses:
@@ -10047,7 +10050,8 @@ paths:
         since, with a best-effort permission.check_resource_type.aborted record (reason
         conflict). When the row is already gone (a retried deletion that had landed) it is a
         success; a deletion that fails answers 500 after a best-effort aborted record (reason
-        error).
+        error). With the expected_revision_token query parameter, only the revision that was read
+        is deleted (409 check_resource_type_conflict otherwise, before anything is recorded).
       responses:
         '200':
           $ref: '#/components/responses/AdminCheckResourceTypeDelete'
@@ -10072,6 +10076,13 @@ paths:
             pattern: '^[a-z][a-z0-9_]*$'
             maxLength: 64
           description: The resource type ([a-z][a-z0-9_]*, at most 64 characters).
+        - name: expected_revision_token
+          in: query
+          required: false
+          schema:
+            type: string
+            maxLength: 128
+          description: The revision_token that was read; the deletion is refused with 409 when the stored type is another revision.
       security:
         - adminBearer: []
         - adminSessionCookie: []
@@ -19153,7 +19164,9 @@ paths:
       description: >-
         Lists tenant admin jobs with cursor-based pagination. The handler rejects page/page_size,
         validates limit, cursor, sort, and status/job_type filters, and returns data plus has_more
-        and next_cursor metadata.
+        and next_cursor metadata. A job belongs to the tenant it was requested from: a
+        `tenants/delete` job is listed under the tenant whose admin asked for the deletion, not
+        under the tenant being deleted, whose own records the job removes.
       parameters:
         - name: limit
           in: query
@@ -19183,7 +19196,9 @@ paths:
           in: query
           schema:
             type: string
-          description: 'Comma-separated filters for status and job_type, for example status:pending.'
+          description: >-
+            Comma-separated `field=value` pairs on `status` and `job_type`, for example
+            `status=pending,job_type=users/import`. Another field is refused with 400.
       responses:
         '200':
           $ref: '#/components/responses/AdminJobList'
@@ -22805,7 +22820,11 @@ paths:
       summary: Update tenant plugin configuration.
       description: >-
         Validate and store tenant plugin configuration. Secret fields are encrypted when a
-        key-encryption key is configured, and the response returns masked values.
+        key-encryption key is configured, and the response returns masked values. With
+        expected_config_revision (the config_revision of a read), the save is refused with 409
+        (reason version_conflict) when the stored configuration changed since. The store has no
+        conditional write, so this stops a save made from a stale read; it does not order two
+        saves sent at the same moment.
         While the platform has the `email_provider_config` capability off, changing the tenant e-mail provider settings or the configuration of a built-in e-mail notifier plugin answers 403 `capability_disabled` (see `CapabilityDisabled`), and 503 `temporarily_unavailable` when the switch cannot be read; callers with global platform authority are exempt.
       responses:
         '503':
@@ -22819,6 +22838,8 @@ paths:
         '403':
           $ref: '#/components/responses/Error'
         '404':
+          $ref: '#/components/responses/Error'
+        '409':
           $ref: '#/components/responses/Error'
         '500':
           $ref: '#/components/responses/Error'
@@ -22842,7 +22863,8 @@ paths:
       description: >-
         Remove the current tenant override, return to inherited platform configuration, and
         automatically schedule durable reprojection for built-in notification and human-verification
-        providers.
+        providers. With the expected_config_revision query parameter, the reset is refused with
+        409 (reason version_conflict) when the stored configuration changed since it was read.
         While the platform has the `email_provider_config` capability off, changing the tenant e-mail provider settings or the configuration of a built-in e-mail notifier plugin answers 403 `capability_disabled` (see `CapabilityDisabled`), and 503 `temporarily_unavailable` when the switch cannot be read; callers with global platform authority are exempt.
       responses:
         '503':
@@ -22855,6 +22877,10 @@ paths:
           $ref: '#/components/responses/Error'
         '404':
           $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+        '400':
+          $ref: '#/components/responses/Error'
         '500':
           $ref: '#/components/responses/Error'
       parameters:
@@ -22864,6 +22890,13 @@ paths:
           schema:
             type: string
           description: Plugin identifier.
+        - name: expected_config_revision
+          in: query
+          required: false
+          schema:
+            type: string
+            maxLength: 64
+          description: The config_revision that was read.
       security:
         - adminBearer: []
         - adminSessionCookie: []
@@ -24073,11 +24106,18 @@ paths:
       summary: Delete role assignment rule
       description: >-
         Deletes a tenant-scoped role assignment rule by id and invalidates the cached rule set when
-        cache storage is available.
+        cache storage is available. With the expected_updated_at query parameter (the updated_at
+        that was read, Unix seconds), only that revision is deleted: 409 (reason version_conflict)
+        when the rule changed since. The identity-mapping provisioning rules kept in the same
+        table are not reachable here (404).
       responses:
         '200':
           $ref: '#/components/responses/Success'
+        '400':
+          $ref: '#/components/responses/Error'
         '401':
+          $ref: '#/components/responses/Error'
+        '409':
           $ref: '#/components/responses/Error'
         '403':
           $ref: '#/components/responses/Error'
@@ -24091,6 +24131,14 @@ paths:
           required: true
           schema:
             type: string
+        - name: expected_updated_at
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int64
+            minimum: 0
+          description: The updated_at that was read (Unix seconds).
       security:
         - adminBearer: []
         - adminSessionCookie: []
@@ -24129,13 +24177,18 @@ paths:
       summary: Update role assignment rule
       description: >-
         Partially updates mutable fields of a tenant-scoped role assignment rule. Omitted fields
-        keep their current values.
+        keep their current values. The write applies only to the rule as the server read it; with
+        expected_updated_at it also applies only to the revision the caller read. Either way a
+        rule changed in between answers 409 (reason version_conflict). updated_at moves forward
+        on every write. is_active in the answer is the stored flag.
       responses:
         '200':
           $ref: '#/components/responses/AdminRoleAssignmentRule'
         '400':
           $ref: '#/components/responses/Error'
         '401':
+          $ref: '#/components/responses/Error'
+        '409':
           $ref: '#/components/responses/Error'
         '403':
           $ref: '#/components/responses/Error'
@@ -65291,6 +65344,15 @@ components:
       required:
         - relations
       properties:
+        expected_revision_token:
+          type:
+            - string
+            - 'null'
+          maxLength: 128
+          description: >-
+            The revision_token the caller read: the save is refused with 409 when the stored type
+            is another revision (or was deleted, or deleted and made again). null means there is
+            no such type yet (create only). Left out, the save applies to whatever is stored.
         relations:
           type: object
           maxProperties: 64
@@ -65311,6 +65373,13 @@ components:
         - created_at
         - updated_at
       properties:
+        revision_token:
+          type:
+            - string
+            - 'null'
+          description: >-
+            Stands for this revision of the type; changes with every write. Sent back as
+            expected_revision_token to save or delete only the type that was read.
         resource_type:
           type: string
         relations:
@@ -76033,6 +76102,11 @@ components:
         - configSchema
         - disclaimer
       properties:
+        config_revision:
+          type: string
+          description: >-
+            Stands for the stored configuration as this tenant sees it; sent back as
+            expected_config_revision with a save or a reset.
         plugin:
           $ref: '#/components/schemas/AdminPluginEntry'
         status:
@@ -76060,6 +76134,11 @@ components:
         - missingRequiredFields
         - hasTenantOverride
       properties:
+        config_revision:
+          type: string
+          description: >-
+            Stands for the stored configuration as this tenant sees it; sent back as
+            expected_config_revision with a save or a reset.
         pluginId:
           type: string
         tenantId:
@@ -76093,6 +76172,12 @@ components:
       required:
         - config
       properties:
+        expected_config_revision:
+          type: string
+          maxLength: 64
+          description: >-
+            The config_revision the caller read: the save is refused with 409 when the stored
+            configuration is no longer that one. Left out, the save applies to whatever is stored.
         config:
           type: object
           additionalProperties: true
@@ -76119,6 +76204,11 @@ components:
         - config
         - encryptedFields
       properties:
+        config_revision:
+          type: string
+          description: >-
+            Stands for the stored configuration as this tenant sees it; sent back as
+            expected_config_revision with a save or a reset.
         success:
           type: boolean
           enum:
@@ -88386,6 +88476,13 @@ components:
       type: object
       additionalProperties: false
       properties:
+        expected_updated_at:
+          type: integer
+          format: int64
+          minimum: 0
+          description: >-
+            The updated_at the caller read (Unix seconds): the change is refused with 409 when the
+            stored rule has another. Left out, the change applies to whatever is stored.
         name:
           type: string
         description:

@@ -195,6 +195,101 @@ describe('check resource types', () => {
   });
 });
 
+describe('saving or deleting only the type that was read (expected_revision_token)', () => {
+  const url = '/api/admin/check-resource-types/documents';
+  const token = async () => String((await call('GET', url)).body.revision_token);
+
+  it('answers a token with every read and write, and it changes with every write', async () => {
+    const created = await call('PUT', url, { relations: { read: 'viewer' } });
+    const first = String(created.body.revision_token);
+    expect(first).toMatch(/^.+:0$/);
+    expect(await token()).toBe(first);
+    const listed = await call('GET', '/api/admin/check-resource-types');
+    expect((listed.body.resource_types?.[0] as Json).revision_token).toBe(first);
+
+    const replaced = await call('PUT', url, { relations: { read: 'reader' } });
+    expect(replaced.body.revision_token).not.toBe(first);
+    expect(await token()).toBe(String(replaced.body.revision_token));
+  });
+
+  it('refuses a save made from an older read, recording and writing nothing', async () => {
+    await call('PUT', url, { relations: { read: 'viewer' } });
+    const stale = await token();
+    await call('PUT', url, { relations: { read: 'reader' } });
+    mocks.audit.mockClear();
+
+    const refused = await call('PUT', url, {
+      relations: { read: 'owner' },
+      expected_revision_token: stale,
+    });
+    expect(refused.status).toBe(409);
+    expect(refused.body.error).toBe('check_resource_type_conflict');
+    expect(mocks.audit).not.toHaveBeenCalled();
+    expect((await call('GET', url)).body.relations).toEqual({ read: 'reader' });
+
+    const saved = await call('PUT', url, {
+      relations: { read: 'owner' },
+      expected_revision_token: await token(),
+    });
+    expect(saved.status).toBe(200);
+    expect(saved.body.relations).toEqual({ read: 'owner' });
+  });
+
+  it('creates only when there is no such type yet (null)', async () => {
+    const created = await call('PUT', url, { relations: {}, expected_revision_token: null });
+    expect(created.status).toBe(200);
+    await call('PUT', url, { relations: { read: 'viewer' } });
+
+    const again = await call('PUT', url, { relations: {}, expected_revision_token: null });
+    expect(again.status).toBe(409);
+    expect((await call('GET', url)).body.relations).toEqual({ read: 'viewer' });
+  });
+
+  it('refuses the token of a type that was deleted, also after it was made again', async () => {
+    await call('PUT', url, { relations: { read: 'viewer' } });
+    const old = await token();
+    await call('DELETE', url);
+
+    // Gone: a save that expected the old type does not make it again.
+    const gone = await call('PUT', url, { relations: {}, expected_revision_token: old });
+    expect(gone.status).toBe(409);
+    expect((await call('GET', url)).status).toBe(404);
+
+    // Made again by someone else: its write count starts over, its token is another.
+    await call('PUT', url, { relations: { read: 'reader' } });
+    expect(await token()).not.toBe(old);
+    const refused = await call('PUT', url, { relations: {}, expected_revision_token: old });
+    expect(refused.status).toBe(409);
+  });
+
+  it('deletes only the revision that was read', async () => {
+    await call('PUT', url, { relations: { read: 'viewer' } });
+    const stale = await token();
+    await call('PUT', url, { relations: { read: 'reader' } });
+    mocks.audit.mockClear();
+
+    const refused = await call('DELETE', `${url}?expected_revision_token=${stale}`);
+    expect(refused.status).toBe(409);
+    expect(mocks.audit).not.toHaveBeenCalled();
+    expect((await call('GET', url)).status).toBe(200);
+
+    const removed = await call(
+      'DELETE',
+      `${url}?expected_revision_token=${encodeURIComponent(await token())}`
+    );
+    expect(removed.status).toBe(200);
+    expect((await call('GET', url)).status).toBe(404);
+  });
+
+  it('refuses a token that is not one', async () => {
+    for (const expected of [5, '', {}, 'x'.repeat(129)]) {
+      const response = await call('PUT', url, { relations: {}, expected_revision_token: expected });
+      expect(response.status).toBe(400);
+    }
+    expect((await call('GET', url)).status).toBe(404);
+  });
+});
+
 describe('check resource type writes and their audit records (audit first)', () => {
   const typeRow = () =>
     store.db

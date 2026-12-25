@@ -118,8 +118,10 @@
 	async function setEnabled(rule: RoleRule, enabled: boolean) {
 		switching = [...switching, rule.id];
 		try {
-			await client.update(rule.id, { enabled });
-			rules = rules.map((entry) => (entry.id === rule.id ? { ...entry, enabled } : entry));
+			const { updated_at } = await client.update(rule.id, { enabled }, rule.updated_at);
+			rules = rules.map((entry) =>
+				entry.id === rule.id ? { ...entry, enabled, updated_at } : entry
+			);
 			toast.success(t(enabled ? 'rr.toast.enabled' : 'rr.toast.disabled', { name: rule.name }));
 		} catch (failure) {
 			// The switch goes back to what is saved.

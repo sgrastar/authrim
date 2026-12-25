@@ -427,7 +427,7 @@ export class BuiltinPolicyInfra implements IPolicyInfra {
     // Load from database
     const rules = await this.getStorage().adapter.query<RuleRow>(
       `SELECT * FROM role_assignment_rules
-       WHERE tenant_id = ? AND is_active = 1
+       WHERE tenant_id = ? AND rule_kind = 'rbac' AND is_active = 1
        AND (valid_from IS NULL OR valid_from <= ?)
        AND (valid_until IS NULL OR valid_until > ?)
        ORDER BY priority ASC`,

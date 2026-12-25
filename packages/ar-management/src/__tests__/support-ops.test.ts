@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { Hono } from 'hono';
-import type { DatabaseAdapter, Env } from '@authrim/ar-lib-core';
+import type { DatabaseAdapter, Env, SupportOpsSelector } from '@authrim/ar-lib-core';
 
 const { mockAdapter, mockAdminAdapter, mockGetTenantSettings, mockListTenantStores } = vi.hoisted(
   () => ({
@@ -206,6 +206,7 @@ import { ADMIN_PERMISSIONS, compileSupportOpsSelector } from '@authrim/ar-lib-co
 import {
   processPendingSupportOpsSnapshotJobs as processPendingSupportOpsSnapshotJobsImpl,
   supportOpsRouter,
+  supportOpsSelectorForApprover,
 } from '../support-ops';
 
 function processPendingSupportOpsSnapshotJobs(env: Env) {
@@ -773,11 +774,41 @@ describe('support operations admin router', () => {
     expect(payload.error).toBe('action_mismatch');
   });
 
+  it('shows an approver only what the resource allows of a selector', () => {
+    const shown = (selector: unknown) =>
+      supportOpsSelectorForApprover('User', selector as SupportOpsSelector);
+    expect(shown(undefined)).toEqual({});
+    expect(shown({ field: 'status', op: 'in', value: ['locked', 'suspended'] })).toEqual({
+      field: 'status',
+      op: 'in',
+      value: ['locked', 'suspended'],
+    });
+    expect(
+      shown({ any: [{ field: 'created_at', op: 'gte', value: '2026-01-01T00:00:00.000Z' }] })
+    ).toEqual({ any: [{ field: 'created_at', op: 'gte', value: 1767225600000 }] });
+    // A value the condition does not use, and a property a selector does not have, stay behind.
+    expect(
+      shown({ field: 'created_at', op: 'exists', value: 'alice@example.com', note: 'alice' })
+    ).toEqual({ field: 'created_at', op: 'exists' });
+    // Free text where a time belongs, or a field that is not offered: nothing is shown at all.
+    expect(shown({ field: 'created_at', op: 'gte', value: 'alice@example.com' })).toBeUndefined();
+    expect(
+      shown({
+        all: [
+          { field: 'status', op: 'eq', value: 'active' },
+          { field: 'email', op: 'eq', value: 'alice@example.com' },
+        ],
+      })
+    ).toBeUndefined();
+  });
+
   it('creates a linked approval request when requesting an action', async () => {
+    const selector = { all: [{ field: 'status', op: 'eq', value: 'locked' }] };
     mockAdapter.queryOne.mockResolvedValueOnce({
       id: 'cohort-1',
       resource: 'User',
       intended_action: 'suspend',
+      selector_json: JSON.stringify(selector),
       selector_hash: 'sha256:test',
       matched_count: 12,
       actionable_count: 12,
@@ -815,6 +846,17 @@ describe('support operations admin router', () => {
     expect(payload.approval_url).toContain('/admin/approvals/');
     expect(coreSql.some((sql) => sql.includes('approval_request_id'))).toBe(true);
     expect(adminSql.some((sql) => sql.includes('INSERT INTO approval_requests'))).toBe(true);
+    // Whoever approves is told how the accounts were chosen, not only a hash of it.
+    const scopes = mockAdminAdapter.execute.mock.calls
+      .filter((call) => String(call[0]).includes('INSERT INTO approval_requests'))
+      .flatMap((call) => (call[1] as unknown[]).filter((value) => typeof value === 'string'))
+      .filter((value) => value.startsWith('{') && value.includes('"attributes"'))
+      .map((value) => JSON.parse(value) as { attributes: Record<string, unknown> });
+    expect(scopes.length).toBeGreaterThan(0);
+    for (const scope of scopes) {
+      expect(scope.attributes.selector).toEqual(selector);
+      expect(scope.attributes.selector_hash).toBe('sha256:test');
+    }
     expect(
       adminSql.some((sql) => sql.includes('UPDATE approval_requests SET approvals_json ='))
     ).toBe(true);

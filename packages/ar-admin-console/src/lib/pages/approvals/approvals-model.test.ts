@@ -22,6 +22,7 @@ import {
 	refusalText,
 	rejectionStep,
 	requestHref,
+	selectorLines,
 	unseenPart,
 	usesGrant
 } from './approvals-model';
@@ -131,8 +132,35 @@ describe('approvals model', () => {
 		expect(decisionBasis(support({ scope_json: scope }))).not.toBe(shown);
 	});
 
+	it('reads the conditions a support operation chose its accounts by', () => {
+		expect(selectorLines(support())).toEqual([
+			'created_at gte 2025-12-01T00:00:00.000Z',
+			'email_verified eq false'
+		]);
+		const scoped = (selector: unknown) => {
+			const scope = supportRow(1).scope_json as { attributes: object };
+			return support({ scope_json: { ...scope, attributes: { ...scope.attributes, selector } } });
+		};
+		expect(selectorLines(scoped({}))).toEqual([]);
+		expect(selectorLines(scoped(undefined))).toBeNull();
+		expect(
+			selectorLines(scoped({ field: 'status', op: 'in', value: ['locked', 'suspended'] }))
+		).toEqual(['status in locked, suspended']);
+		expect(selectorLines(scoped({ field: 'updated_at', op: 'exists' }))).toEqual([
+			'updated_at exists'
+		]);
+		expect(
+			selectorLines(scoped({ field: 'created_at', op: 'gte', value: 1767225600000.5 }))
+		).toEqual(['created_at gte 1767225600000.5']);
+		// A choice between conditions is not flattened into "all of them".
+		const either = { any: [{ field: 'status', op: 'eq', value: 'locked' }] };
+		expect(selectorLines(scoped(either))).toEqual([JSON.stringify(either)]);
+	});
+
 	it('says what the API does not show', () => {
-		expect(unseenPart(support())).toBe('apv.unseen.support_ops');
+		expect(unseenPart(support())).toBe('apv.unseen.support_ops.accounts');
+		const before = { ...(supportRow(1).scope_json as object), attributes: { selector_hash: 'x' } };
+		expect(unseenPart(support({ scope_json: before }))).toBe('apv.unseen.support_ops');
 		expect(unseenPart(request({ request_surface: 'agent_mcp' }))).toBe('apv.unseen.agent_mcp');
 		expect(unseenPart(request({ scope_json: { attributes: { body_hash: 'x' } } }))).toBe(
 			'apv.unseen.hash'

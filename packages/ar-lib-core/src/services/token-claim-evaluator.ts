@@ -337,7 +337,7 @@ export class TokenClaimEvaluator {
       actions: JSON.parse(row.actions_json) as TokenClaimAction[],
       priority: row.priority,
       is_active: true,
-      stop_processing: row.stop_processing === 1,
+      stop_processing: Number(row.stop_processing) === 1,
       valid_from: row.valid_from ?? undefined,
       valid_until: row.valid_until ?? undefined,
       created_by: row.created_by ?? undefined,
@@ -393,7 +393,7 @@ export class TokenClaimEvaluator {
     const actualValue = this.getFieldValue(field, claim_path, context);
 
     // Normalize and compare
-    const normalized = normalizeClaimValue(actualValue);
+    const normalized = normalizeClaimValue(listForContains(field, operator, actualValue));
     return compareNormalized(normalized, operator, value);
   }
 
@@ -712,7 +712,9 @@ export function testTokenClaimRule(
 
       const single = condition as TokenClaimCondition;
       const actualValue = getFieldValueStandalone(single.field, single.claim_path, ctx);
-      const normalized = normalizeClaimValue(actualValue);
+      const normalized = normalizeClaimValue(
+        listForContains(single.field, single.operator, actualValue)
+      );
       return compareNormalized(normalized, single.operator, single.value);
     },
   };
@@ -767,6 +769,18 @@ export function testTokenClaimRule(
     condition_results: conditionResults,
     would_add_claims: wouldAddClaims,
   };
+}
+
+/**
+ * The granted scope is one string of scope names with spaces between them. `contains` asks
+ * whether one of those names was granted, so the string is read as the list of its names
+ * ("read" is not granted by "readwrite"). Other operators keep the string as it is.
+ */
+function listForContains(field: string, operator: string, actual: unknown): unknown {
+  if (field !== 'scope_contains' || operator !== 'contains' || typeof actual !== 'string') {
+    return actual;
+  }
+  return actual.split(/\s+/).filter((name) => name.length > 0);
 }
 
 /**
@@ -850,7 +864,9 @@ function collectConditionResults(
 
   const single = condition as TokenClaimCondition;
   const actualValue = getFieldValueStandalone(single.field, single.claim_path, context);
-  const normalized = normalizeClaimValue(actualValue);
+  const normalized = normalizeClaimValue(
+    listForContains(single.field, single.operator, actualValue)
+  );
   const matched = compareNormalized(normalized, single.operator, single.value);
 
   results.push({

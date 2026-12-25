@@ -13,6 +13,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import type { Context } from 'hono';
 import type {
   ApprovedDynamicPlugin,
   ControlPluginDynamicWorkerDesiredStatePlan,
@@ -5059,5 +5060,125 @@ describe('the platform e-mail capabilities for the per-plugin routes', () => {
       });
       expect(put.status).toBe(200);
     });
+  });
+});
+
+// =============================================================================
+// Saving only the configuration that was read (expected_config_revision)
+// =============================================================================
+
+describe('Plugin Admin API - configuration revision', () => {
+  type Handler = (c: Context<{ Bindings: Env }>) => Promise<Response>;
+  type Options = Parameters<typeof createMockContext>[0];
+  const registry = { 'test-plugin': createPluginEntry({ id: 'test-plugin' }) };
+  const newKV = () => createMockKV({ getValues: { 'plugins:registry': JSON.stringify(registry) } });
+  /** One request to a handler: its status and its JSON body. */
+  const request = async (handler: Handler, kv: KVNamespace, options: Options = {}) => {
+    const context = createMockContext({
+      params: { id: 'test-plugin' },
+      kv,
+      ...options,
+    }) as Context<{ Bindings: Env }>;
+    const response = await handler(context);
+    return { status: response.status, body: await response.json<Record<string, unknown>>() };
+  };
+  const read = async (kv: KVNamespace) =>
+    String((await request(getPluginConfigHandler, kv)).body.config_revision);
+  const save = (kv: KVNamespace, body: Record<string, unknown>) =>
+    request(updatePluginConfigHandler, kv, { method: 'PUT', body });
+  const reset = (kv: KVNamespace, expected: string) =>
+    request(resetPluginConfigHandler, kv, {
+      method: 'DELETE',
+      query: { expected_config_revision: expected },
+    });
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it('answers a revision with each read and save, and it changes with each save', async () => {
+    const kv = newKV();
+    const first = await read(kv);
+    expect(first).toMatch(/^[0-9a-f]{32}$/);
+    expect(await read(kv)).toBe(first);
+    expect((await request(getPluginHandler, kv)).body.config_revision).toBe(first);
+
+    const saved = await save(kv, { config: { endpoint: 'https://a.example.com' } });
+    expect(saved.status).toBe(200);
+    expect(saved.body.config_revision).not.toBe(first);
+    expect(await read(kv)).toBe(saved.body.config_revision);
+  });
+
+  it('refuses a save made from an older read, writing nothing', async () => {
+    const kv = newKV();
+    const stale = await read(kv);
+    await save(kv, { config: { endpoint: 'https://a.example.com' } });
+    const puts = vi.mocked(kv.put).mock.calls.length;
+
+    const refused = await save(kv, {
+      config: { endpoint: 'https://b.example.com' },
+      expected_config_revision: stale,
+    });
+    expect(refused.status).toBe(409);
+    expect(refused.body).toMatchObject({ error: 'conflict', reason: 'version_conflict' });
+    expect(vi.mocked(kv.put).mock.calls).toHaveLength(puts);
+
+    const accepted = await save(kv, {
+      config: { endpoint: 'https://b.example.com' },
+      expected_config_revision: await read(kv),
+    });
+    expect(accepted.status).toBe(200);
+  });
+
+  it('answers the revision of what it wrote, not of a write that landed right after', async () => {
+    const kv = newKV();
+    // Another administrator's save lands between this request's write and its answer.
+    const get = vi.mocked(kv.get).getMockImplementation() as unknown as (
+      key: string
+    ) => Promise<string | null>;
+    let landed = false;
+    vi.mocked(kv.put).mockImplementationOnce(async () => {
+      landed = true;
+    });
+    vi.mocked(kv.get).mockImplementation((async (key: string) =>
+      landed && key === 'plugins:config:test-plugin:tenant:default'
+        ? JSON.stringify({ endpoint: 'https://other.example.com' })
+        : get(key)) as never);
+
+    const saved = await save(kv, { config: { endpoint: 'https://a.example.com' } });
+    expect(saved.status).toBe(200);
+    // The answer stands for this request's own write: the next save from it is refused.
+    expect(saved.body.config_revision).not.toBe(await read(kv));
+    const next = await save(kv, {
+      config: { endpoint: 'https://b.example.com' },
+      expected_config_revision: saved.body.config_revision,
+    });
+    expect(next.status).toBe(409);
+  });
+
+  it('refuses an expected revision that is not one', async () => {
+    const kv = newKV();
+    for (const expected of [5, '', null, 'x'.repeat(65)]) {
+      const refused = await save(kv, {
+        config: { endpoint: 'https://a.example.com' },
+        expected_config_revision: expected,
+      });
+      expect(refused.status).toBe(400);
+    }
+    expect(vi.mocked(kv.put)).not.toHaveBeenCalled();
+  });
+
+  it('resets only the configuration that was read', async () => {
+    const kv = newKV();
+    const stale = await read(kv);
+    await save(kv, { config: { endpoint: 'https://a.example.com' } });
+
+    expect((await reset(kv, stale)).status).toBe(409);
+    expect(vi.mocked(kv.delete)).not.toHaveBeenCalled();
+
+    const current = await read(kv);
+    const done = await reset(kv, current);
+    expect(done.status).toBe(200);
+    expect(done.body.config_revision).not.toBe(current);
   });
 });

@@ -115,7 +115,12 @@
 			}
 		};
 		try {
-			await client.saveConfig(loaded.id, changesOf(fields, form.saved, value), lastCheck);
+			await client.saveConfig(
+				loaded.id,
+				changesOf(fields, form.saved, value),
+				lastCheck,
+				loaded.configRevision
+			);
 		} catch (failure) {
 			if (failure instanceof SaveStopped) throw failure;
 			if (failure instanceof ConflictError) changedElsewhere = true;
@@ -130,7 +135,7 @@
 		if (!plugin) return;
 		resetBusy = true;
 		try {
-			await client.resetConfig(plugin.id);
+			await client.resetConfig(plugin.id, plugin.configRevision);
 			toast.success(t('pl.toast.reset', { name: plugin.name }));
 			await load();
 		} catch (failure) {

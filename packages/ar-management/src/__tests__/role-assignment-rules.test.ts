@@ -537,6 +537,106 @@ describe('role assignment rules settings API', () => {
     });
   });
 
+  describe('the state and the revision of a rule', () => {
+    it('answers whether a rule is on from the stored flag, also when it is a string', async () => {
+      mocks.adapter.queryOne.mockResolvedValueOnce(row({ is_active: 0 }));
+      const off = await getRoleAssignmentRule(context());
+      await expect(off.json()).resolves.toMatchObject({ is_active: false });
+
+      // PostgreSQL answers BIGINT columns as strings.
+      mocks.adapter.queryOne.mockResolvedValueOnce(row({ is_active: '1', stop_processing: '1' }));
+      const on = await getRoleAssignmentRule(context());
+      await expect(on.json()).resolves.toMatchObject({ is_active: true, stop_processing: true });
+    });
+
+    it('reads and writes the role rules only, not the provisioning rules of the table', async () => {
+      mocks.adapter.queryOne.mockResolvedValue(row());
+      mocks.adapter.execute.mockResolvedValue({ success: true, rowsAffected: 1 });
+
+      await listRoleAssignmentRules(context());
+      await getRoleAssignmentRule(context());
+      await updateRoleAssignmentRule(context({ body: { priority: 1 } }));
+      await deleteRoleAssignmentRule(context());
+      await testRoleAssignmentRule(context({ body: { context: {} } }));
+
+      const statements = [
+        ...mocks.adapter.queryOne.mock.calls,
+        ...mocks.adapter.query.mock.calls,
+        ...mocks.adapter.execute.mock.calls,
+      ]
+        .map((call) => String(call[0]))
+        .filter((sql) => sql.includes('role_assignment_rules'));
+      // list (count, rows), get, update (read, write), delete, test.
+      expect(statements).toHaveLength(7);
+      for (const sql of statements) expect(sql).toContain("rule_kind = 'rbac'");
+    });
+
+    it('refuses a change made on an older copy of the rule, writing nothing', async () => {
+      mocks.adapter.queryOne.mockResolvedValue(row({ updated_at: 120 }));
+      const response = await updateRoleAssignmentRule(
+        context({ body: { name: 'Updated', expected_updated_at: 100 } })
+      );
+      expect(response.status).toBe(409);
+      await expect(response.json()).resolves.toMatchObject({
+        error: 'conflict',
+        reason: 'version_conflict',
+      });
+      expect(mocks.adapter.execute).not.toHaveBeenCalled();
+    });
+
+    it('applies a change made on the stored revision, and moves the revision forward', async () => {
+      const now = Math.floor(Date.now() / 1000);
+      // Written a moment ago, within the same second (or ahead of this clock).
+      mocks.adapter.queryOne.mockResolvedValue(row({ updated_at: String(now + 5) }));
+      mocks.adapter.execute.mockResolvedValueOnce({ success: true, rowsAffected: 1 });
+      const response = await updateRoleAssignmentRule(
+        context({ body: { priority: 3, expected_updated_at: now + 5 } })
+      );
+      expect(response.status).toBe(200);
+      // The answer is the rule as this request wrote it, with the revision of its own write.
+      await expect(response.json()).resolves.toMatchObject({ priority: 3, updated_at: now + 6 });
+      expect(mocks.adapter.queryOne).toHaveBeenCalledTimes(1);
+      const params = mocks.adapter.execute.mock.calls[0][1] as unknown[];
+      // SET priority, updated_at ... WHERE id, tenant_id, updated_at (as read).
+      expect(params).toEqual([3, now + 6, 'rar_rule1', 'tenant-a', String(now + 5)]);
+    });
+
+    it('refuses an expected revision that is not a timestamp', async () => {
+      for (const expected of ['abc', -1, 1.5, {}]) {
+        const response = await updateRoleAssignmentRule(
+          context({ body: { name: 'Updated', expected_updated_at: expected } })
+        );
+        expect(response.status).toBe(400);
+      }
+      const removed = await deleteRoleAssignmentRule(
+        context({ query: { expected_updated_at: 'abc' } })
+      );
+      expect(removed.status).toBe(400);
+      expect(mocks.adapter.execute).not.toHaveBeenCalled();
+    });
+
+    it('deletes only the revision that was read', async () => {
+      mocks.adapter.execute.mockResolvedValueOnce({ success: true, rowsAffected: 0 });
+      // The rule is still there: it was changed, not deleted.
+      mocks.adapter.queryOne.mockResolvedValueOnce({ id: 'rar_rule1' });
+      const changed = await deleteRoleAssignmentRule(
+        context({ query: { expected_updated_at: '100' } })
+      );
+      expect(changed.status).toBe(409);
+      expect(mocks.adapter.execute).toHaveBeenCalledWith(
+        expect.stringContaining('AND updated_at = ?'),
+        ['rar_rule1', 'tenant-a', 100]
+      );
+
+      mocks.adapter.execute.mockResolvedValueOnce({ success: true, rowsAffected: 0 });
+      mocks.adapter.queryOne.mockResolvedValueOnce(null);
+      const gone = await deleteRoleAssignmentRule(
+        context({ query: { expected_updated_at: '100' } })
+      );
+      expect(gone.status).toBe(404);
+    });
+  });
+
   describe('evaluation', () => {
     it('returns not_found when testing a rule outside the tenant', async () => {
       const response = await testRoleAssignmentRule(context({ body: { context: {} } }));
