@@ -592,8 +592,11 @@ const usesManagedSecret = (connector: DirectoryConnectorConfig): boolean =>
  * neither make a connector in use look new, which would remove its secret, nor stop the clean-up
  * for a connector that really is new. What cannot be read at all holds no connector.
  */
-async function readStoredManagedConnectorIds(env: Env, tenantId: string): Promise<Set<string>> {
-  const ids = new Set<string>();
+async function readStoredManagedConnectorIds(
+  env: Env,
+  tenantId: string
+): Promise<Map<string, string>> {
+  const ids = new Map<string, string>();
   const raw = await storage(env)?.get(configKey(tenantId));
   if (!raw) return ids;
   let connectors: unknown;
@@ -603,14 +606,22 @@ async function readStoredManagedConnectorIds(env: Env, tenantId: string): Promis
     return ids;
   }
   if (!Array.isArray(connectors)) return ids;
-  for (const connector of connectors as Array<{ id?: unknown; secret_ref?: unknown } | null>) {
+  for (const connector of connectors as Array<{
+    id?: unknown;
+    secret_ref?: unknown;
+    connector_id?: unknown;
+  } | null>) {
     // Trimmed, as the relay reads them.
     if (
       typeof connector?.id === 'string' &&
       typeof connector.secret_ref === 'string' &&
       connector.secret_ref.trim().startsWith('managed:')
     ) {
-      ids.add(connector.id.trim());
+      const id = connector.id.trim();
+      // The identity the secret was issued to; the relay falls back to the ID.
+      const identity =
+        typeof connector.connector_id === 'string' ? connector.connector_id.trim() : '';
+      ids.set(id, identity || id);
     }
   }
   return ids;
@@ -623,7 +634,8 @@ async function readStoredManagedConnectorIds(env: Env, tenantId: string): Promis
  * - connectors that used a managed secret in the stored document and are gone, or no longer
  *   use one;
  * - connectors of the new document that point at a managed secret without having done so in the
- *   stored one (added under an ID that was used before, or `secret_ref` put back to `managed:`).
+ *   stored one (added under an ID that was used before, or `secret_ref` put back to `managed:`),
+ *   or whose `connector_id` is another one than the stored connector's under that ID.
  *   A record left under that ID is somebody's old secret; the relay that still holds it would be
  *   let in again.
  *
@@ -632,14 +644,19 @@ async function readStoredManagedConnectorIds(env: Env, tenantId: string): Promis
  * the other way round.
  */
 function managedSecretsToRemove(
-  managedBefore: ReadonlySet<string>,
+  managedBefore: ReadonlyMap<string, string>,
   next: DirectoryConnectorsConfig
 ): string[] {
-  const managedAfter = new Set(
-    next.connectors.filter(usesManagedSecret).map((connector) => connector.id)
+  const managedAfter = new Map(
+    next.connectors
+      .filter(usesManagedSecret)
+      .map((connector) => [connector.id, connector.connector_id.trim() || connector.id])
   );
-  const dropped = [...managedBefore].filter((id) => !managedAfter.has(id));
-  const adopted = [...managedAfter].filter((id) => !managedBefore.has(id));
+  const dropped = [...managedBefore.keys()].filter((id) => !managedAfter.has(id));
+  // Also the same ID given to another connector identity: the secret was issued to the old one.
+  const adopted = [...managedAfter]
+    .filter(([id, identity]) => managedBefore.get(id) !== identity)
+    .map(([id]) => id);
   return [...new Set([...dropped, ...adopted])];
 }
 

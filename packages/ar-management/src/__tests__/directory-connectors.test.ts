@@ -421,6 +421,22 @@ describe('directory connectors admin API', () => {
       expect(await settingsOf(context).get(SECRET_KEY)).not.toBeNull();
     });
 
+    it('removes the secret when the ID is given to another connector identity', async () => {
+      const context = createContext(
+        'tenant-a',
+        {
+          ...storedRelay,
+          connectors: [{ ...relayConnector, connector_id: 'wwcon_9K4M2Q9F7D3H6P1X' }],
+        },
+        { [CONFIG_KEY]: storedRelay, [SECRET_KEY]: oldSecret }
+      ) as never;
+
+      const response = await updateDirectoryConnectorsHandler(context);
+
+      expect(response.status).toBe(200);
+      expect(await settingsOf(context).get(SECRET_KEY)).toBeNull();
+    });
+
     it('does not hand a left-over secret to a connector added under a used ID', async () => {
       // The record outlived its connector (removed before this clean-up existed).
       const context = createContext('tenant-a', storedRelay, { [SECRET_KEY]: oldSecret }) as never;
