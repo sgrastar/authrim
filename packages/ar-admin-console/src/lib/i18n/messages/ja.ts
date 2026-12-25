@@ -29,6 +29,14 @@ import { jaIpAllowlist } from './ip-allowlist/ja';
 import { jaCredentialIssuance } from './credential-issuance/ja';
 import { jaAccountPages } from './account-pages/ja';
 import { jaMachineAccess } from './machine-access/ja';
+import { jaDirectoryAuth } from './directory-auth/ja';
+import { jaConsoleAgents } from './console-agents/ja';
+import { jaDatabaseConnections } from './database-connections/ja';
+import { jaPlatformScale } from './platform-scale/ja';
+import { jaAdminPolicies } from './admin-policies/ja';
+import { jaAdminRelationships } from './admin-relationships/ja';
+import { jaAdminAttributes } from './admin-attributes/ja';
+import { jaEmailSettings } from './email-settings/ja';
 import { jaTenants } from './tenants/ja';
 import { jaPlatformAdmins } from './platform-admins/ja';
 import { jaDomains } from './domains/ja';
@@ -99,6 +107,14 @@ export const ja = {
 	...jaCredentialIssuance,
 	...jaAccountPages,
 	...jaMachineAccess,
+	...jaDirectoryAuth,
+	...jaConsoleAgents,
+	...jaDatabaseConnections,
+	...jaPlatformScale,
+	...jaAdminPolicies,
+	...jaAdminRelationships,
+	...jaAdminAttributes,
+	...jaEmailSettings,
 	...jaTenants,
 	...jaPlatformAdmins,
 	...jaDomains,

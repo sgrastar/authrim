@@ -30,6 +30,14 @@ import { enIpAllowlist } from './ip-allowlist/en';
 import { enCredentialIssuance } from './credential-issuance/en';
 import { enAccountPages } from './account-pages/en';
 import { enMachineAccess } from './machine-access/en';
+import { enDirectoryAuth } from './directory-auth/en';
+import { enConsoleAgents } from './console-agents/en';
+import { enDatabaseConnections } from './database-connections/en';
+import { enPlatformScale } from './platform-scale/en';
+import { enAdminPolicies } from './admin-policies/en';
+import { enAdminRelationships } from './admin-relationships/en';
+import { enAdminAttributes } from './admin-attributes/en';
+import { enEmailSettings } from './email-settings/en';
 import { enTenants } from './tenants/en';
 import { enPlatformAdmins } from './platform-admins/en';
 import { enDomains } from './domains/en';
@@ -97,6 +105,14 @@ export const en = {
 	...enCredentialIssuance,
 	...enAccountPages,
 	...enMachineAccess,
+	...enDirectoryAuth,
+	...enConsoleAgents,
+	...enDatabaseConnections,
+	...enPlatformScale,
+	...enAdminPolicies,
+	...enAdminRelationships,
+	...enAdminAttributes,
+	...enEmailSettings,
 	...enTenants,
 	...enPlatformAdmins,
 	...enDomains,

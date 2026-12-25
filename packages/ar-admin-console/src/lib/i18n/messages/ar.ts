@@ -30,6 +30,14 @@ import { arIpAllowlist } from './ip-allowlist/ar';
 import { arCredentialIssuance } from './credential-issuance/ar';
 import { arAccountPages } from './account-pages/ar';
 import { arMachineAccess } from './machine-access/ar';
+import { arDirectoryAuth } from './directory-auth/ar';
+import { arConsoleAgents } from './console-agents/ar';
+import { arDatabaseConnections } from './database-connections/ar';
+import { arPlatformScale } from './platform-scale/ar';
+import { arAdminPolicies } from './admin-policies/ar';
+import { arAdminRelationships } from './admin-relationships/ar';
+import { arAdminAttributes } from './admin-attributes/ar';
+import { arEmailSettings } from './email-settings/ar';
 import { arTenants } from './tenants/ar';
 import { arPlatformAdmins } from './platform-admins/ar';
 import { arDomains } from './domains/ar';
@@ -97,6 +105,14 @@ export const ar = {
 	...arCredentialIssuance,
 	...arAccountPages,
 	...arMachineAccess,
+	...arDirectoryAuth,
+	...arConsoleAgents,
+	...arDatabaseConnections,
+	...arPlatformScale,
+	...arAdminPolicies,
+	...arAdminRelationships,
+	...arAdminAttributes,
+	...arEmailSettings,
 	...arTenants,
 	...arPlatformAdmins,
 	...arDomains,

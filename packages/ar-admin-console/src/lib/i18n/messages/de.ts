@@ -30,6 +30,14 @@ import { deIpAllowlist } from './ip-allowlist/de';
 import { deCredentialIssuance } from './credential-issuance/de';
 import { deAccountPages } from './account-pages/de';
 import { deMachineAccess } from './machine-access/de';
+import { deDirectoryAuth } from './directory-auth/de';
+import { deConsoleAgents } from './console-agents/de';
+import { deDatabaseConnections } from './database-connections/de';
+import { dePlatformScale } from './platform-scale/de';
+import { deAdminPolicies } from './admin-policies/de';
+import { deAdminRelationships } from './admin-relationships/de';
+import { deAdminAttributes } from './admin-attributes/de';
+import { deEmailSettings } from './email-settings/de';
 import { deTenants } from './tenants/de';
 import { dePlatformAdmins } from './platform-admins/de';
 import { deDomains } from './domains/de';
@@ -97,6 +105,14 @@ export const de = {
 	...deCredentialIssuance,
 	...deAccountPages,
 	...deMachineAccess,
+	...deDirectoryAuth,
+	...deConsoleAgents,
+	...deDatabaseConnections,
+	...dePlatformScale,
+	...deAdminPolicies,
+	...deAdminRelationships,
+	...deAdminAttributes,
+	...deEmailSettings,
 	...deTenants,
 	...dePlatformAdmins,
 	...deDomains,
