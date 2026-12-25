@@ -592,6 +592,20 @@ export interface AwsAdminTaskTickResult {
   'platform-maintenance': AwsAdminTaskStageResult;
   /** Units found again where the previous tick had left them unfinished. */
   unfinished_repeats: number;
+  /**
+   * The stages this tick does not have, so their zero counts are not read as a stage that ran and
+   * found nothing to do.
+   */
+  absent_stages: AwsAdminTaskStage[];
+  /** The stage that took the first place of this tick; null when none was waiting. */
+  first_stage: AwsAdminTaskStage | null;
+  /** The stages still waiting for a turn, the longest first: the next tick takes the first. */
+  waiting_stages: AwsAdminTaskStage[];
+  /**
+   * Whether that list was saved. When it was not, the store still holds the list saved at the
+   * start of the tick (or an older one), and the next tick follows that one instead.
+   */
+  waiting_stages_saved: boolean;
 }
 
 /** The stages in the order of a tick. */
@@ -1831,6 +1845,10 @@ async function runTick(
     'state-sweep': { units: 0, failed: 0, skipped_for_time: false },
     'platform-maintenance': { units: 0, failed: 0, skipped_for_time: false },
     unfinished_repeats: 0,
+    absent_stages: TICK_ORDER.filter((stage) => typeof stages[stage] !== 'function'),
+    first_stage: null,
+    waiting_stages: [],
+    waiting_stages_saved: false,
   };
   // The unit the previous tick left unfinished, if it was killed inside one. Matched at most
   // once per tick: a stage called again in the same tick is this tick's own progress.
@@ -1921,14 +1939,20 @@ async function runTick(
     .split(',')
     .flatMap((name) => served.filter((stage) => stage === name));
   const first = waiting[0];
+  result.first_stage = first ?? null;
   const turns = [
     ...new Set([...waiting, ...served].filter((stage) => stage !== first)),
     ...(first ? [first] : []),
   ];
+  /** Whether the list was saved: an unsaved one leaves what the store held before. */
   const saveWaiting = (value: readonly AwsAdminTaskStage[]) =>
-    input.state.put(AWS_ADMIN_TASK_WAITING_KEY, value.join(',')).catch(() => {
-      input.log.warn('admin_task_waiting_stages_not_saved', {});
-    });
+    input.state.put(AWS_ADMIN_TASK_WAITING_KEY, value.join(',')).then(
+      () => true,
+      () => {
+        input.log.warn('admin_task_waiting_stages_not_saved', {});
+        return false;
+      }
+    );
   await saveWaiting(turns);
   const firstRun = first
     ? await run(first, Infinity, Infinity, AWS_ADMIN_TASK_FIRST_PLACE_MS[first])
@@ -1983,7 +2007,8 @@ async function runTick(
     const page = await run('prune', at(bounds.leftoverPruneRows), at(bounds.leftoverPrunePage));
     prunedMore = (page?.more ?? false) && (page?.units ?? 0) > 0;
   }
-  await saveWaiting(turns.filter((stage) => !hadTurn.has(stage)));
+  result.waiting_stages = turns.filter((stage) => !hadTurn.has(stage));
+  result.waiting_stages_saved = await saveWaiting(result.waiting_stages);
   input.log.info('admin_task_tick_completed', { ...result });
   return result;
 }

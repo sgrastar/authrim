@@ -398,6 +398,30 @@ describe('the admin task state store and log', () => {
     await expect(store.get('admin_task_unit')).resolves.toBe('recovery:ab');
   });
 
+  it('writes every part of a tick record, hyphenated names and lists included', () => {
+    const lines: string[] = [];
+    const log = createAwsAdminTaskLog((_level, line) => lines.push(line));
+    const part = { units: 1, failed: 0, skipped_for_time: false };
+    const record = {
+      prune: part,
+      'credential-publication': part,
+      'consent-projection': part,
+      'state-sweep': part,
+      'platform-maintenance': part,
+      first_stage: 'state-sweep',
+      waiting_stages: ['consent-projection', 'platform-maintenance'],
+      absent_stages: [],
+    };
+    log.info('admin_task_tick_completed', { ...record });
+    expect(JSON.parse(lines[0] ?? '{}')).toMatchObject(record);
+    log.info('admin_task_tick_completed', {
+      waiting_stages: ['person@example.com', { note: 'x' }, 'routing'],
+    });
+    expect(JSON.parse(lines[1] ?? '{}')).toMatchObject({
+      waiting_stages: ['[withheld]', 'routing'],
+    });
+  });
+
   it('writes counts and codes, and withholds any other text', () => {
     const lines: string[] = [];
     const log = createAwsAdminTaskLog((_level, line) => lines.push(line));
