@@ -268,19 +268,20 @@ function compareEquality(a: NormalizedClaimValue, b: NormalizedClaimValue): bool
 }
 
 /**
- * Check if array contains value, or if string contains substring
+ * Whether a list holds the expected value. A claim that arrives as one string (a provider that
+ * sends a single group or role without the list around it) is read as a list of that one value:
+ * it matches the whole value only, never a part of it ("admin" is not in "not-admin").
+ * Use `regex` to match a part of a string.
  */
 function compareContains(actual: NormalizedClaimValue, expected: unknown): boolean {
   const expectedStr = String(expected);
 
   if (actual.type === 'array') {
-    // Array contains check
     return actual.value.some((v) => v === expectedStr);
   }
 
   if (actual.type === 'string') {
-    // Substring contains check
-    return actual.value.includes(expectedStr);
+    return actual.value === expectedStr;
   }
 
   return false;

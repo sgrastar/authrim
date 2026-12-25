@@ -8,7 +8,7 @@
 		createFakeExternalProviders,
 		FAKE_EXTERNAL_PROVIDERS
 	} from '#lib/api/fake/external-providers-fake.js';
-	import { createFakeRoleRules, sampleRule } from '#lib/api/fake/role-assignment-rules-fake.js';
+	import { createFakeRoleRules } from '#lib/api/fake/role-assignment-rules-fake.js';
 	import { t } from '#lib/i18n/i18n.svelte.js';
 	import { waitForSettledToasts } from '#lib/ui/stories/toast-settled.js';
 	import Toaster from '#lib/ui/toast/Toaster.svelte';
@@ -188,42 +188,6 @@
 >
 	{#snippet template()}
 		{@render editor('rar_company', tenant, shared)}
-	{/snippet}
-</Story>
-
-<!-- "Contains" on a list claim warns that a claim sent as one text matches by a part of it. -->
-<Story
-	name="Rule comparing a list claim"
-	play={async ({ canvas, canvasElement, userEvent }) => {
-		await canvas.findByDisplayValue('taro@example.com');
-		await expect(canvas.queryByText(t('rr.condition.listContains'))).toBeNull();
-
-		await userEvent.click(canvas.getByRole('button', { name: t('cond.addRule') }));
-		await userEvent.click(
-			await body(canvasElement).findByRole('option', {
-				name: t('rr.field.claim', { path: 'groups' })
-			})
-		);
-		await expect(await canvas.findByText(t('rr.condition.listContains'))).toBeVisible();
-	}}
->
-	{#snippet template()}
-		{@render editor(
-			'rar_email',
-			tenant,
-			createFakeRoleRules({
-				rules: [
-					sampleRule('rar_email', {
-						condition: {
-							field: 'idp_claim',
-							claim_path: 'email',
-							operator: 'eq',
-							value: 'taro@example.com'
-						}
-					})
-				]
-			})
-		)}
 	{/snippet}
 </Story>
 

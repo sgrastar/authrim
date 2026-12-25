@@ -82,6 +82,8 @@ export interface PluginDetail extends PluginSummary {
 	hasTenantConfig: boolean;
 	/** Stands for the configuration as read: equal when nobody changed it meanwhile. */
 	revision: string;
+	/** The server's revision of the stored configuration; sent back with a save or a reset. */
+	configRevision?: string;
 }
 
 export interface PluginSwitchResult {
@@ -100,10 +102,12 @@ export interface PluginsClient {
 	saveConfig(
 		id: string,
 		changes: Record<string, unknown>,
-		lastCheck?: () => Promise<void>
+		lastCheck?: () => Promise<void>,
+		/** The `config_revision` read: the server answers 409 when the stored one is another. */
+		expected?: string
 	): Promise<void>;
 	/** Drops the tenant's own configuration, back to the platform's (built-in only). */
-	resetConfig(id: string): Promise<void>;
+	resetConfig(id: string, expected?: string): Promise<void>;
 	/** `lastCheck` as for `saveConfig`: the API turns on whatever is approved at that moment. */
 	setEnabled(
 		id: string,
@@ -254,6 +258,7 @@ export async function detailFromBody(
 		config,
 		secretsSet: [...secretsSet].sort(),
 		hasTenantConfig,
+		configRevision: text(body.config_revision),
 		revision: await digest([
 			text(entry.version),
 			answered,
@@ -309,11 +314,17 @@ export function httpPlugins(tenantId: string): PluginsClient {
 			const config = external ? await get(url(id, '/config'), signal) : {};
 			return detailFromBody(body, strings(config.configuredFields));
 		},
-		async saveConfig(id, changes, lastCheck) {
-			await write(url(id, '/config'), 'PUT', { config: changes }, lastCheck);
+		async saveConfig(id, changes, lastCheck, expected) {
+			await write(
+				url(id, '/config'),
+				'PUT',
+				{ config: changes, ...(expected ? { expected_config_revision: expected } : {}) },
+				lastCheck
+			);
 		},
-		async resetConfig(id) {
-			await write(url(id, '/config'), 'DELETE');
+		async resetConfig(id, expected) {
+			const query = expected ? `?expected_config_revision=${encodeURIComponent(expected)}` : '';
+			await write(`${url(id, '/config')}${query}`, 'DELETE');
 		},
 		async setEnabled(id, enabled, lastCheck) {
 			const action = enabled ? '/enable' : '/disable';

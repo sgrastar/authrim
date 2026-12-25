@@ -51,7 +51,6 @@
 		ruleFields,
 		ruleRefusal,
 		splitActions,
-		usesListContains,
 		type ClaimField,
 		type RoleRuleDraft,
 		type RoleRuleProblems
@@ -265,15 +264,14 @@
 			if (!rule) return;
 			const changes = changesOf(form.saved, value, rule, inZone);
 			if (Object.keys(changes).length > 0) {
-				// The condition and the actions are replaced whole, and the API takes no expected
-				// revision: read the rule again so a change made elsewhere stops the save instead of
-				// being overwritten. A change between this read and the write is still lost; only an
-				// expected revision in the API can close that.
+				// The condition and the actions are replaced whole: read the rule again so a change
+				// made elsewhere stops the save here, and send the revision that was read so the
+				// server refuses a change that lands between this read and the write.
 				if (ruleChanged(rule, await client.get(rule.id))) {
 					changedElsewhere = true;
 					throw new SaveStopped();
 				}
-				await client.update(rule.id, changes);
+				await client.update(rule.id, changes, rule.updated_at);
 			}
 			toast.success(t('rr.toast.saved'));
 			tried = false;
@@ -299,7 +297,7 @@
 		if (!rule) return;
 		const name = rule.name;
 		try {
-			await client.remove(rule.id);
+			await client.remove(rule.id, rule.updated_at);
 		} catch (failure) {
 			toast.error(ruleRefusal(failure, t));
 			return;
@@ -383,9 +381,6 @@
 								emptyText={t('rr.condition.none')}
 								field="condition"
 							/>
-							{#if usesListContains(draft.condition, draft.claims)}
-								<Callout tone="warning" live>{t('rr.condition.listContains')}</Callout>
-							{/if}
 							{#if problems.condition}
 								<Callout tone="danger" live>{t(problems.condition)}</Callout>
 							{/if}

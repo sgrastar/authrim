@@ -111,6 +111,42 @@ async function findType(
 // =============================================================================
 
 /**
+ * What a caller sends back as `expected_revision_token` to save or delete only the type it read:
+ * the row's random id (a type deleted and made again gets another) and its write count.
+ */
+function revisionToken(row: Pick<CheckResourceTypeRow, 'row_token' | 'revision'>): string | null {
+  return row.row_token ? `${row.row_token}:${Number(row.revision ?? 0)}` : null;
+}
+
+/** A type as the API answers it: the record and its revision token. */
+function typeAnswer(row: CheckResourceTypeRow) {
+  return { ...checkResourceTypeFromRow(row), revision_token: revisionToken(row) };
+}
+
+/**
+ * `expected_revision_token` as sent: a token, `null` ("there is no such type yet"), or absent
+ * (no precondition: the write applies to whatever is stored). `invalid` for anything else.
+ */
+function expectedRevisionToken(
+  value: unknown
+): { ok: true; token: string | null | undefined } | { ok: false } {
+  if (value === undefined || value === null) return { ok: true, token: value };
+  return typeof value === 'string' && value.length > 0 && value.length <= 128
+    ? { ok: true, token: value }
+    : { ok: false };
+}
+
+/** Whether the stored type (or its absence) is the one the caller read. */
+function isExpectedRevision(
+  expected: string | null | undefined,
+  stored: CheckResourceTypeRow | null
+): boolean {
+  if (expected === undefined) return true;
+  if (expected === null) return stored === null;
+  return stored !== null && revisionToken(stored) === expected;
+}
+
+/**
  * GET /api/admin/check-resource-types?limit=&cursor=
  * `{ resource_types: [...], next_cursor }`, in resource type order.
  */
@@ -123,7 +159,7 @@ export async function adminCheckResourceTypesListHandler(c: AdminContext) {
   try {
     const { tenantId, adapter } = tenantAdapter(c);
     const rows = await adapter.query<CheckResourceTypeRow>(
-      `SELECT tenant_id, resource_type, COALESCE(relations_json, '{}') AS relations_json, created_at, updated_at
+      `SELECT tenant_id, resource_type, COALESCE(relations_json, '{}') AS relations_json, row_token, revision, created_at, updated_at
          FROM check_resources
         WHERE tenant_id = ? AND entry_kind = 'resource_type' AND resource_id = '__type__'${after ? ' AND resource_type > ?' : ''}
         ORDER BY resource_type
@@ -132,7 +168,7 @@ export async function adminCheckResourceTypesListHandler(c: AdminContext) {
     );
     const page = rows.slice(0, limit);
     return c.json({
-      resource_types: page.map(checkResourceTypeFromRow),
+      resource_types: page.map(typeAnswer),
       next_cursor: rows.length > limit ? encodeCursor([page[page.length - 1].resource_type]) : null,
     });
   } catch (error) {
@@ -149,7 +185,7 @@ export async function adminCheckResourceTypeGetHandler(c: AdminContext) {
     const { tenantId, adapter } = tenantAdapter(c);
     const row = await findType(adapter, tenantId, resourceType);
     if (!row) return createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND);
-    return c.json(checkResourceTypeFromRow(row));
+    return c.json(typeAnswer(row));
   } catch (error) {
     log.error('Failed to read a check resource type', { error: String(error) }, error as Error);
     return createErrorResponse(c, AR_ERROR_CODES.INTERNAL_ERROR);
@@ -301,16 +337,22 @@ export async function adminCheckResourceTypePutHandler(c: AdminContext) {
     typeof body !== 'object' ||
     body === null ||
     Array.isArray(body) ||
-    Object.keys(body).some((key) => key !== 'relations')
+    Object.keys(body).some((key) => key !== 'relations' && key !== 'expected_revision_token')
   ) {
     return invalid(c, 'body');
   }
+  const expected = expectedRevisionToken(
+    (body as { expected_revision_token?: unknown }).expected_revision_token
+  );
+  if (!expected.ok) return invalid(c, 'expected_revision_token');
   const relations = parseCheckResourceRelations((body as { relations?: unknown }).relations);
   if (!relations.ok) return invalid(c, relations.field);
 
   try {
     const { tenantId, adapter } = tenantAdapter(c);
     const before = await findType(adapter, tenantId, resourceType);
+    // The caller edited another revision (or expected no type yet): nothing is recorded or written.
+    if (!isExpectedRevision(expected.token, before)) return conflict(c);
     const now = Date.now();
     const written = JSON.stringify(relations.value);
     const intended = before ? 'updated' : 'created';
@@ -353,13 +395,15 @@ export async function adminCheckResourceTypePutHandler(c: AdminContext) {
         : createErrorResponse(c, AR_ERROR_CODES.INTERNAL_ERROR);
     }
     // Already in place from a retried write: answer with the row as stored.
-    if (writeOutcome.stored) return c.json(checkResourceTypeFromRow(writeOutcome.stored));
+    if (writeOutcome.stored) return c.json(typeAnswer(writeOutcome.stored));
 
     return c.json(
-      checkResourceTypeFromRow({
+      typeAnswer({
         tenant_id: tenantId,
         resource_type: resourceType,
         relations_json: written,
+        row_token: rowToken,
+        revision: before ? revision + 1 : 0,
         created_at: before ? before.created_at : now,
         updated_at: now,
       })
@@ -377,10 +421,13 @@ export async function adminCheckResourceTypePutHandler(c: AdminContext) {
 export async function adminCheckResourceTypeDeleteHandler(c: AdminContext) {
   const resourceType = c.req.param('type');
   if (!isCheckResourceName(resourceType)) return invalid(c, 'resource_type');
+  const expected = expectedRevisionToken(c.req.query('expected_revision_token'));
+  if (!expected.ok) return invalid(c, 'expected_revision_token');
   try {
     const { tenantId, adapter } = tenantAdapter(c);
     const before = await findType(adapter, tenantId, resourceType);
     if (!before) return createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND);
+    if (!isExpectedRevision(expected.token, before)) return conflict(c);
 
     await recordAdminOperationAudit(base(c), {
       action: 'permission.check_resource_type.deleted',

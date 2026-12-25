@@ -42,6 +42,33 @@ import {
 
 const MAX_RULES_PER_PAGE = 100;
 
+/**
+ * The table also holds the identity-mapping provisioning rules, which have their own API and
+ * their own shape. This API reads and writes the role rules only.
+ */
+const RBAC_RULES = "rule_kind = 'rbac'";
+
+/**
+ * `expected_updated_at`: the `updated_at` the caller read. Absent means "whatever is stored".
+ * Returns the number, undefined when absent, or null when it is not a timestamp.
+ */
+function expectedUpdatedAt(value: unknown): number | undefined | null {
+  if (value === undefined || value === null || value === '') return undefined;
+  const parsed = typeof value === 'string' ? Number(value) : value;
+  return typeof parsed === 'number' && Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
+}
+
+const INVALID_EXPECTED_UPDATED_AT = {
+  error: 'invalid_request',
+  error_description: 'expected_updated_at must be an integer timestamp',
+} as const;
+
+const VERSION_CONFLICT = {
+  error: 'conflict',
+  reason: 'version_conflict',
+  error_description: 'The rule changed; read it again',
+} as const;
+
 // =============================================================================
 // Helpers
 // =============================================================================
@@ -58,8 +85,8 @@ function rowToRule(row: RoleAssignmentRuleRow): RoleAssignmentRule {
     condition: JSON.parse(row.conditions_json) as RuleCondition | CompoundCondition,
     actions: JSON.parse(row.actions_json) as RuleAction[],
     priority: row.priority,
-    is_active: true,
-    stop_processing: row.stop_processing === 1,
+    is_active: Number(row.is_active) === 1,
+    stop_processing: Number(row.stop_processing) === 1,
     valid_from: row.valid_from ?? undefined,
     valid_until: row.valid_until ?? undefined,
     created_by: row.created_by ?? undefined,
@@ -268,7 +295,7 @@ export async function listRoleAssignmentRules(c: Context) {
   const coreAdapter = resolveSettingsCoreAdapter(c);
 
   try {
-    let whereClause = 'WHERE tenant_id = ?';
+    let whereClause = `WHERE tenant_id = ? AND ${RBAC_RULES}`;
     const values: unknown[] = [tenantId];
 
     if (isActive !== undefined) {
@@ -321,7 +348,7 @@ export async function getRoleAssignmentRule(c: Context) {
 
   try {
     const row = await coreAdapter.queryOne<RoleAssignmentRuleRow>(
-      'SELECT * FROM role_assignment_rules WHERE id = ? AND tenant_id = ?',
+      `SELECT * FROM role_assignment_rules WHERE id = ? AND tenant_id = ? AND ${RBAC_RULES}`,
       [id, tenantId]
     );
 
@@ -356,14 +383,18 @@ export async function updateRoleAssignmentRule(c: Context) {
   const log = getLogger(c).module('RoleAssignmentRulesAPI');
   const id = c.req.param('id')!;
   const tenantId = resolveSettingsTenantId(c);
-  const body = await c.req.json<Partial<RoleAssignmentRuleInput>>();
+  const body = await c.req.json<
+    Partial<RoleAssignmentRuleInput> & { expected_updated_at?: unknown }
+  >();
+  const expected = expectedUpdatedAt(body.expected_updated_at);
+  if (expected === null) return c.json(INVALID_EXPECTED_UPDATED_AT, 400);
 
   const coreAdapter = resolveSettingsCoreAdapter(c);
 
   try {
     // Check if rule exists
     const existing = await coreAdapter.queryOne<RoleAssignmentRuleRow>(
-      'SELECT * FROM role_assignment_rules WHERE id = ? AND tenant_id = ?',
+      `SELECT * FROM role_assignment_rules WHERE id = ? AND tenant_id = ? AND ${RBAC_RULES}`,
       [id, tenantId]
     );
 
@@ -375,6 +406,11 @@ export async function updateRoleAssignmentRule(c: Context) {
         },
         404
       );
+    }
+
+    // The caller's copy is older than the stored rule: its change was made on other values.
+    if (expected !== undefined && expected !== Number(existing.updated_at)) {
+      return c.json(VERSION_CONFLICT, 409);
     }
 
     // Build update query
@@ -449,7 +485,7 @@ export async function updateRoleAssignmentRule(c: Context) {
 
     // Any change of a rule that stays (or becomes) active needs the standing to grant every role
     // the rule will grant: its role and those of its actions, as they are after the change.
-    const active = body.is_active !== undefined ? body.is_active : existing.is_active === 1;
+    const active = body.is_active !== undefined ? body.is_active : Number(existing.is_active) === 1;
     if (active) {
       const actions = body.actions ?? (JSON.parse(existing.actions_json) as unknown);
       const refused = await refuseUndelegableRoles(c, coreAdapter, tenantId, [
@@ -466,23 +502,24 @@ export async function updateRoleAssignmentRule(c: Context) {
       if (refusedJoin) return refusedJoin;
     }
 
-    const now = Math.floor(Date.now() / 1000);
+    // updated_at is the rule's revision: it moves forward on every write, also within one second.
+    const now = Math.max(Math.floor(Date.now() / 1000), Number(existing.updated_at) + 1);
     setClauses.push('updated_at = ?');
     values.push(now, id, tenantId, existing.updated_at);
 
     // Only the rule as it was read and checked (its updated_at) is written.
     const written = await coreAdapter.execute(
       `UPDATE role_assignment_rules SET ${setClauses.join(', ')}
-        WHERE id = ? AND tenant_id = ? AND updated_at = ?`,
+        WHERE id = ? AND tenant_id = ? AND ${RBAC_RULES} AND updated_at = ?`,
       values
     );
     if (!written.rowsAffected) {
       const still = await coreAdapter.queryOne<{ id: string }>(
-        'SELECT id FROM role_assignment_rules WHERE id = ? AND tenant_id = ?',
+        `SELECT id FROM role_assignment_rules WHERE id = ? AND tenant_id = ? AND ${RBAC_RULES}`,
         [id, tenantId]
       );
       return still
-        ? c.json({ error: 'conflict', error_description: 'The rule changed; read it again' }, 409)
+        ? c.json(VERSION_CONFLICT, 409)
         : c.json({ error: 'not_found', error_description: `Rule ${id} not found` }, 404);
     }
 
@@ -495,13 +532,27 @@ export async function updateRoleAssignmentRule(c: Context) {
       }
     }
 
-    // Return updated rule
-    const updated = await coreAdapter.queryOne<RoleAssignmentRuleRow>(
-      'SELECT * FROM role_assignment_rules WHERE id = ? AND tenant_id = ?',
-      [id, tenantId]
-    );
+    // The rule as this request wrote it (what was read, with what was sent), not a later read: a
+    // change made right after this write must not hand its revision to this caller, whose next
+    // save would then pass the check on values it never saw.
+    const saved: RoleAssignmentRuleRow = {
+      ...existing,
+      ...(body.name !== undefined && { name: body.name }),
+      ...(body.description !== undefined && { description: body.description }),
+      ...(body.role_id !== undefined && { role_id: body.role_id }),
+      ...(body.scope_type !== undefined && { scope_type: body.scope_type }),
+      ...(body.scope_target !== undefined && { scope_target: body.scope_target }),
+      ...(body.condition !== undefined && { conditions_json: JSON.stringify(body.condition) }),
+      ...(body.actions !== undefined && { actions_json: JSON.stringify(body.actions) }),
+      ...(body.priority !== undefined && { priority: body.priority }),
+      ...(body.is_active !== undefined && { is_active: body.is_active ? 1 : 0 }),
+      ...(body.stop_processing !== undefined && { stop_processing: body.stop_processing ? 1 : 0 }),
+      ...(body.valid_from !== undefined && { valid_from: body.valid_from }),
+      ...(body.valid_until !== undefined && { valid_until: body.valid_until }),
+      updated_at: now,
+    };
 
-    return c.json(rowToRule(updated!));
+    return c.json(rowToRule(saved));
   } catch (error) {
     log.error('Update error', {}, error as Error);
     return c.json(
@@ -523,15 +574,27 @@ export async function deleteRoleAssignmentRule(c: Context) {
   const id = c.req.param('id')!;
   const tenantId = resolveSettingsTenantId(c);
 
+  const expected = expectedUpdatedAt(c.req.query('expected_updated_at'));
+  if (expected === null) return c.json(INVALID_EXPECTED_UPDATED_AT, 400);
+
   const coreAdapter = resolveSettingsCoreAdapter(c);
 
   try {
     const result = await coreAdapter.execute(
-      'DELETE FROM role_assignment_rules WHERE id = ? AND tenant_id = ?',
-      [id, tenantId]
+      `DELETE FROM role_assignment_rules WHERE id = ? AND tenant_id = ? AND ${RBAC_RULES}${
+        expected === undefined ? '' : ' AND updated_at = ?'
+      }`,
+      expected === undefined ? [id, tenantId] : [id, tenantId, expected]
     );
 
     if (result.rowsAffected === 0) {
+      if (expected !== undefined) {
+        const still = await coreAdapter.queryOne<{ id: string }>(
+          `SELECT id FROM role_assignment_rules WHERE id = ? AND tenant_id = ? AND ${RBAC_RULES}`,
+          [id, tenantId]
+        );
+        if (still) return c.json(VERSION_CONFLICT, 409);
+      }
       return c.json(
         {
           error: 'not_found',
@@ -586,7 +649,7 @@ export async function testRoleAssignmentRule(c: Context) {
   try {
     // Get rule
     const row = await coreAdapter.queryOne<RoleAssignmentRuleRow>(
-      'SELECT * FROM role_assignment_rules WHERE id = ? AND tenant_id = ?',
+      `SELECT * FROM role_assignment_rules WHERE id = ? AND tenant_id = ? AND ${RBAC_RULES}`,
       [id, tenantId]
     );
 

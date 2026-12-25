@@ -36,7 +36,8 @@ describe('check resources client', () => {
 						resource_type: 'document',
 						relations: { read: 'viewer' },
 						created_at: 1.7e12,
-						updated_at: 1.8e12
+						updated_at: 1.8e12,
+						revision_token: 'tok:3'
 					}
 				],
 				next_cursor: 'abc'
@@ -50,11 +51,33 @@ describe('check resources client', () => {
 					resource_type: 'document',
 					relations: { read: 'viewer' },
 					created_at: 1.7e12,
-					updated_at: 1.8e12
+					updated_at: 1.8e12,
+					revision_token: 'tok:3'
 				}
 			],
 			next: 'abc'
 		});
+	});
+
+	it('sends the revision read with a save and a deletion, and null for create-only', async () => {
+		const calls = stub(() => json({ resource_type: 'document', relations: {} }));
+		const client = httpCheckResources('t');
+		await client.putType('document', { read: 'viewer' }, undefined, 'tok:3');
+		expect(JSON.parse(String(calls[0][1].body))).toEqual({
+			relations: { read: 'viewer' },
+			expected_revision_token: 'tok:3'
+		});
+		await client.putType('document', {}, undefined, null);
+		expect(JSON.parse(String(calls[1][1].body))).toEqual({
+			relations: {},
+			expected_revision_token: null
+		});
+		await client.putType('document', {});
+		expect(JSON.parse(String(calls[2][1].body))).toEqual({ relations: {} });
+		await client.removeType('document', 'tok:3');
+		expect(calls[3][0]).toContain('/check-resource-types/document?expected_revision_token=tok%3A3');
+		await client.removeType('document');
+		expect(calls[4][0]).not.toContain('expected_revision_token');
 	});
 
 	it('puts the whole map of a type', async () => {

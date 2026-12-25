@@ -57,8 +57,6 @@ export const jaRoleRules = {
 	'rr.condition.none': '条件がありません',
 	'rr.condition.empty': '条件を1つ以上追加してください。',
 	'rr.condition.tooLong': '指定するドメインやパターンが長すぎます。',
-	'rr.condition.listContains':
-		'リスト形式のクレームを、プロバイダーがリストではなく 1 つの文字列で送ってくると、文字列の一部に含まれるだけで一致します（例:「admin」は「not-admin」にも一致）。プロバイダーがリストで送ることを確認してください。',
 	'rr.condition.notDrawable':
 		'この条件は画面で編集できません（API で作成されたものです）。そのまま保存されます。',
 	'rr.field.emailDomain': 'メールアドレスのドメイン',

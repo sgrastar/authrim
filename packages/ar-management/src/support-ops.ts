@@ -8,11 +8,14 @@ import { Hono } from 'hono';
 import type { Context } from 'hono';
 import type {
   AdminAuthContext,
+  ApprovalScopeJson,
   DatabaseAdapter,
   Env,
   SupportOpsActionName,
+  SupportOpsFieldDescriptor,
   SupportOpsRiskSummary,
   SupportOpsSelector,
+  SupportOpsSelectorOperator,
 } from '@authrim/ar-lib-core';
 import {
   ADMIN_PERMISSIONS,
@@ -362,6 +365,79 @@ async function getSupportOpsTenantSettings(
   };
 }
 
+const SELECTOR_SHOWN_MAX_DEPTH = 8;
+
+/** A value of the field's own kind, or undefined: free text never reaches an approver. */
+function selectorValueForApprover(
+  field: { type: string; values?: Array<string | number | boolean> },
+  value: unknown
+): string | number | boolean | undefined {
+  if (field.values) {
+    return field.values.find((allowed) => allowed === value);
+  }
+  if (field.type === 'boolean') return typeof value === 'boolean' ? value : undefined;
+  if (field.type === 'datetime' || field.type === 'number') {
+    const time =
+      typeof value === 'string' && field.type === 'datetime' ? new Date(value).getTime() : value;
+    return typeof time === 'number' && Number.isFinite(time) ? time : undefined;
+  }
+  return undefined;
+}
+
+function selectorPartForApprover(
+  fields: Record<string, SupportOpsFieldDescriptor>,
+  selector: unknown,
+  depth: number
+): ApprovalScopeJson | undefined {
+  if (!selector || typeof selector !== 'object' || Array.isArray(selector)) return undefined;
+  if (depth > SELECTOR_SHOWN_MAX_DEPTH) return undefined;
+  const part = selector as Record<string, unknown>;
+  if ('field' in part || 'op' in part) {
+    const field = typeof part.field === 'string' ? fields[part.field] : undefined;
+    const op = part.op as SupportOpsSelectorOperator;
+    if (!field || !field.filterable || field.sensitive || !field.operators.includes(op)) {
+      return undefined;
+    }
+    const name = part.field as string;
+    if (op === 'exists' || op === 'not_exists') return { field: name, op };
+    if (op === 'in') {
+      if (!Array.isArray(part.value) || part.value.length === 0) return undefined;
+      const values = part.value.map((value) => selectorValueForApprover(field, value));
+      return values.some((value) => value === undefined)
+        ? undefined
+        : { field: name, op, value: values as ApprovalScopeJson[] };
+    }
+    const value = selectorValueForApprover(field, part.value);
+    return value === undefined ? undefined : { field: name, op, value };
+  }
+  const shown: Record<string, ApprovalScopeJson> = {};
+  for (const key of ['all', 'any'] as const) {
+    if (!(key in part)) continue;
+    const parts = part[key];
+    if (!Array.isArray(parts)) return undefined;
+    const entries = parts.map((entry) => selectorPartForApprover(fields, entry, depth + 1));
+    if (entries.some((entry) => entry === undefined)) return undefined;
+    shown[key] = entries as ApprovalScopeJson[];
+  }
+  return Object.keys(shown).length > 0 ? shown : undefined;
+}
+
+/**
+ * The cohort's conditions as an approver may see them: only the fields, operators and values the
+ * resource allows, each value of its field's own kind, and nothing else a selector carried (an
+ * unused value, an extra property). The compiler ignores those, so they could hold anything.
+ * Undefined where a part cannot be shown that way: the approver is then told the conditions are
+ * not given, which is better than a part of them.
+ */
+export function supportOpsSelectorForApprover(
+  resourceName: string,
+  selector: SupportOpsSelector | undefined
+): ApprovalScopeJson | undefined {
+  if (selector === undefined) return {};
+  const resource = getSupportOpsResource(resourceName);
+  return resource ? selectorPartForApprover(resource.fields, selector, 0) : undefined;
+}
+
 async function createSupportOpsApprovalRequest(
   c: SupportOpsContext,
   input: {
@@ -370,6 +446,8 @@ async function createSupportOpsApprovalRequest(
     cohortId: string;
     resource: string;
     action: SupportOpsActionName;
+    /** The conditions the cohort was made with; none means every account of the resource. */
+    selector: SupportOpsSelector | undefined;
     selectorHash: string;
     matchedCount: number;
     actionableCount: number;
@@ -405,6 +483,8 @@ async function createSupportOpsApprovalRequest(
       cohort_id: input.cohortId,
       resource: input.resource,
       action: input.action,
+      // Shown to whoever approves: how the accounts were chosen, without saying which they are.
+      selector: supportOpsSelectorForApprover(input.resource, input.selector),
       selector_hash: input.selectorHash,
       counts: {
         matched_count: approvalCounts.matched_count,
@@ -1865,6 +1945,7 @@ supportOpsRouter.post('/actions', async (c) => {
     id: string;
     resource: string;
     intended_action: string | null;
+    selector_json: string | null;
     selector_hash: string;
     matched_count: number;
     actionable_count: number;
@@ -1941,6 +2022,7 @@ supportOpsRouter.post('/actions', async (c) => {
       cohortId: body.cohort_id,
       resource: cohort.resource,
       action: body.action,
+      selector: parseSupportOpsSelectorJson(cohort.selector_json),
       selectorHash: cohort.selector_hash,
       matchedCount: cohort.matched_count,
       actionableCount: cohort.actionable_count,

@@ -3,7 +3,13 @@
 	import { t } from '#lib/i18n/i18n.svelte.js';
 	import DetailItem from '#lib/ui/patterns/DetailItem.svelte';
 	import DetailList from '#lib/ui/patterns/DetailList.svelte';
-	import { actionName, redactionName, surfaceName, targetTypeName } from './approvals-model';
+	import {
+		actionName,
+		redactionName,
+		selectorLines,
+		surfaceName,
+		targetTypeName
+	} from './approvals-model';
 
 	/**
 	 * What a request covers, as the API gives it: the same facts on the request's page and in the
@@ -17,6 +23,7 @@
 			? (value as Record<string, unknown>)
 			: null;
 	});
+	const conditions = $derived(selectorLines(request));
 	const accounts = (value: unknown) =>
 		typeof value === 'number' ? t('sop.accounts', { count: value }) : t('sop.hidden');
 	const COUNTS = [
@@ -28,7 +35,8 @@
 
 {#snippet codes(values: readonly string[])}
 	<ul>
-		{#each values as value (value)}<li><code>{value}</code></li>{/each}
+		<!-- By position: two conditions may read the same. -->
+		{#each values as value, index (index)}<li><code>{value}</code></li>{/each}
 	</ul>
 {/snippet}
 
@@ -40,6 +48,15 @@
 			>{/if}
 	</DetailItem>
 	<DetailItem label={t('sop.col.reason')}>{request.reason ?? t('apv.f.noReason')}</DetailItem>
+	{#if conditions}
+		<DetailItem label={t('apv.f.conditions')}>
+			{#if conditions.length > 0}
+				{@render codes(conditions)}
+			{:else}
+				{t('apv.f.conditions.none')}
+			{/if}
+		</DetailItem>
+	{/if}
 	{#if counts}
 		{#each COUNTS as [key, label] (key)}
 			{#if key in counts}<DetailItem label={t(label)}>{accounts(counts[key])}</DetailItem>{/if}

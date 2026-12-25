@@ -6,7 +6,7 @@ afterEach(() => vi.unstubAllGlobals());
 const json = (body: unknown, status = 200) =>
 	new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
 
-const row = (id: string, priority: number, actions: unknown[] = [{ type: 'deny' }]) => ({
+const row = (id: string, priority: number, actions: unknown[] = [{ type: 'deny' }], on = true) => ({
 	id,
 	name: id,
 	role_id: 'r',
@@ -15,8 +15,7 @@ const row = (id: string, priority: number, actions: unknown[] = [{ type: 'deny' 
 	condition: {},
 	actions,
 	priority,
-	// The API says on for every rule.
-	is_active: true,
+	is_active: on,
 	stop_processing: false,
 	updated_at: 100
 });
@@ -31,11 +30,9 @@ function stub(answer: (url: string, init: RequestInit) => Response) {
 }
 
 describe('role assignment rules client', () => {
-	it('reads which rules are on from the filter, and leaves out provisioning rules', async () => {
-		stub((url) =>
-			url.includes('is_active=true')
-				? json({ rules: [row('low', 1), row('mapping', 9, [])], total: 2 })
-				: json({ rules: [row('off', 5)], total: 1 })
+	it('reads which rules are on from each row, in one scan', async () => {
+		const calls = stub(() =>
+			json({ rules: [row('low', 1), row('off', 5, undefined, false)], total: 2 })
 		);
 		const rules = await httpRoleRules('t').list();
 		expect(rules.map((rule) => [rule.id, rule.enabled])).toEqual([
@@ -43,32 +40,18 @@ describe('role assignment rules client', () => {
 			['low', true]
 		]);
 		expect(rules[0].updated_at).toBe(100_000);
+		expect(calls).toHaveLength(1);
+		expect(calls[0][0]).not.toContain('is_active');
 	});
 
-	it('lists a rule switched on or off between the scans once, as the later scan saw it', async () => {
-		// "a" is turned off and "b" turned on after the first scan has answered.
-		let on = ['a'];
-		stub((url) => {
-			const rules = (url.includes('is_active=true') ? on : ['a', 'b']).map((id) => row(id, 1));
-			on = ['b'];
-			return json({ rules, total: rules.length });
-		});
-		const client = httpRoleRules('t');
-		expect((await client.list()).map((rule) => [rule.id, rule.enabled])).toEqual([
-			['a', false],
-			['b', true]
-		]);
-		on = ['a'];
-		expect((await client.get('a')).enabled).toBe(false);
+	it('leaves out a row without actions (not a role rule)', async () => {
+		stub(() => json({ rules: [row('low', 1), row('mapping', 9, [])], total: 2 }));
+		expect((await httpRoleRules('t').list()).map((rule) => rule.id)).toEqual(['low']);
 	});
 
 	it('lists a row repeated across pages once', async () => {
 		const many = Array.from({ length: 100 }, (_, i) => row(`r${i}`, 1));
-		stub((url) =>
-			url.includes('is_active=true')
-				? json({ rules: [], total: 0 })
-				: json({ rules: url.includes('offset=0') ? many : [many[99]], total: 101 })
-		);
+		stub((url) => json({ rules: url.includes('offset=0') ? many : [many[99]], total: 101 }));
 		expect(await httpRoleRules('t').list()).toHaveLength(100);
 	});
 
@@ -86,6 +69,21 @@ describe('role assignment rules client', () => {
 			is_active: false,
 			valid_until: 2000
 		});
+	});
+
+	it('sends the revision that was read with a change and a deletion', async () => {
+		const calls = stub(() => json({ updated_at: 101 }));
+		const client = httpRoleRules('t');
+		expect(await client.update('a', { enabled: true }, 100_000)).toEqual({ updated_at: 101_000 });
+		expect(JSON.parse(String(calls[0][1].body))).toEqual({
+			is_active: true,
+			expected_updated_at: 100
+		});
+		await client.remove('a', 100_000);
+		expect(calls[1][0]).toContain('/api/admin/role-assignment-rules/a?expected_updated_at=100');
+		expect(calls[1][1].method).toBe('DELETE');
+		await client.remove('a');
+		expect(calls[2][0]).not.toContain('expected_updated_at');
 	});
 
 	it('posts a sample person to evaluate', async () => {

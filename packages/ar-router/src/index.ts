@@ -1354,6 +1354,8 @@ app.use('*', async (c: Context<{ Bindings: Env }>, next: Next) => {
       'Retry-After',
       'ETag',
       'Location',
+      // The server's clock, which the console sets its countdowns by (an approval's time left).
+      'Date',
       // Log list coverage and read-cost headers (ar-management). Without these the
       // Admin UI cannot read them from a cross-origin response.
       'X-Authrim-Log-Consistency',

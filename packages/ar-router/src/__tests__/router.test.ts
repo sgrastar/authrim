@@ -1513,6 +1513,7 @@ describe('Router Worker', () => {
       expect(exposeHeaders).toContain('X-RateLimit-Limit');
       expect(exposeHeaders).toContain('ETag');
       expect(exposeHeaders).toContain('Location');
+      expect(exposeHeaders).toContain('Date');
     });
 
     it('should expose the log coverage and read-cost headers', async () => {

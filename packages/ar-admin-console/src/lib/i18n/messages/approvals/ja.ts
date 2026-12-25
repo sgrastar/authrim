@@ -48,6 +48,8 @@ export const jaApprovals = {
 	'apv.unseen.title': 'この画面では確認できない内容があります',
 	'apv.unseen.support_ops':
 		'どのアカウントが対象か、どんな条件で選ばれたかは分かりません。分かるのは件数と、条件のハッシュ値だけです。承認する前に申請者に確認してください。',
+	'apv.unseen.support_ops.accounts':
+		'どのアカウントが対象かは分かりません。分かるのは、選んだ条件と件数だけです。判断に足りないときは、承認する前に申請者に確認してください。',
 	'apv.unseen.agent_mcp':
 		'エージェントが送る値は分かりません。分かるのは操作名と概要、値のハッシュ値だけです。承認する前に申請者に確認してください。',
 	'apv.unseen.hash':
@@ -71,6 +73,8 @@ export const jaApprovals = {
 	'apv.f.matched': '条件に合うアカウント',
 	'apv.f.actionable': '実行の対象になるアカウント',
 	'apv.f.blocked': '対象にならないアカウント',
+	'apv.f.conditions': 'アカウントを選んだ条件',
+	'apv.f.conditions.none': '条件なし',
 	'apv.f.noReason': '理由の記載はありません',
 	'apv.f.ticket': '関連する案件',
 	'apv.f.reference': '参照',
