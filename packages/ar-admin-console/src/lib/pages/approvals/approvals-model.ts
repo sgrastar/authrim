@@ -78,7 +78,9 @@ function mayApprove(step: ApprovalStep, adminId: string): boolean {
 		: step.side === 'admin_operator';
 }
 
-export type ApprovalChoice = { step: ApprovalStep } | { blocked: 'closed' | 'own' | 'notApprover' };
+export type ApprovalChoice =
+	| { step: ApprovalStep }
+	| { blocked: 'closed' | 'own' | 'notApprover' | 'alreadyApproved' };
 
 /**
  * The step this admin can approve, or why there is none, as the API decides it.
@@ -94,7 +96,15 @@ export function approvalChoice(
 	if (!isOpen(request, now) || open.length === 0) return { blocked: 'closed' };
 	const exempt = selfApproval && request.surface === 'support_ops';
 	if (isOwnRequest(request, adminId) && !exempt) return { blocked: 'own' };
-	const step = open.find((candidate) => mayApprove(candidate, adminId));
+	// Each step is another person's approval: who approved one approves no other.
+	const approvedOne = request.steps.some(
+		(step) => step.status === 'approved' && isAdmin(step.subjectType) && step.subjectId === adminId
+	);
+	if (approvedOne) return { blocked: 'alreadyApproved' };
+	// The step that names this admin comes first: nobody else can take it.
+	const step =
+		open.find((candidate) => candidate.subjectId && mayApprove(candidate, adminId)) ??
+		open.find((candidate) => mayApprove(candidate, adminId));
 	return step ? { step } : { blocked: 'notApprover' };
 }
 
@@ -198,6 +208,8 @@ const REFUSALS: Readonly<Record<string, MessageKey>> = {
 	approval_request_expired: 'apv.error.expired',
 	self_approval_not_allowed: 'apv.blocked.own',
 	approver_mismatch: 'apv.blocked.notApprover',
+	approver_already_approved: 'apv.blocked.alreadyApproved',
+	approval_request_not_cancellable: 'apv.error.decided',
 	inactive_elevation_grant: 'apv.error.grantEnded',
 	AGENT_MCP_DISABLED: 'apv.agent.off',
 	AGENT_ELEVATION_NOT_FOUND: 'apv.agent.notFound',
