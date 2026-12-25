@@ -5,26 +5,20 @@ export const jaPlatformScale = {
 	'psc.retry': '再読み込み',
 	'psc.current': '現在のシャード数',
 	'psc.unknown': '不明',
-	'psc.source': '値の出どころ',
 	'psc.source.kv': '管理画面・APIで設定',
 	'psc.source.env': '環境変数',
 	'psc.source.default': '既定値',
-	'psc.field': '{name}のシャード数',
-	'psc.save': '保存',
-	'psc.save.title': '{name}のシャード数を{count}に変更しますか',
 	'psc.reset': '保存した設定を削除',
 	'psc.reset.title': '失効情報のシャード設定を削除しますか',
 	'psc.reset.body':
 		'過去の世代の記録も含めて削除し、環境変数、なければ既定値に戻します。既定と異なるシャード数で発行されたトークンは、有効期限が切れるまで失効の確認に失敗するおそれがあります。',
 	'psc.code.title': '認可コード',
-	'psc.code.about': 'リフレッシュトークンのシャーディングと同じ数だけ保存できます。',
+	'psc.code.about': 'リフレッシュトークンと同じ数になります。',
 	'psc.code.confirm':
 		'約10秒で反映されます。反映中に発行された認可コードや、数を減らした場合に削除されるシャードの認可コードは、交換に失敗することがあります。',
 	'psc.session.title': 'セッション',
 	'psc.session.about':
 		'現在のサーバーは、セッションの配置にこの数を使っていません。配置先はリージョンシャードの設定で決まります。',
-	'psc.session.confirm':
-		'値は保存されますが、現在のサーバーはセッションの配置にこの数を使っていないため、既存のセッションと新しいセッションの配置は変わりません。',
 	'psc.challenge.title': 'チャレンジ',
 	'psc.challenge.about': 'ログインや同意の途中で使う一時データの保存先です。',
 	'psc.challenge.confirm':
@@ -34,25 +28,22 @@ export const jaPlatformScale = {
 		'新しいアクセストークンの失効情報は、リージョンシャードの設定に従って配置されます。この数は旧形式のトークンID向けです。',
 	'psc.revocation.confirm':
 		'新しい世代を作成します。以前の世代は記録され、発行済みのトークンは引き続きその世代で確認されます(保持する世代数には上限があります)。',
-	'psc.toast.saved': '{name}のシャード数を保存しました',
+	'psc.toast.saved': 'スケールの設定を保存しました',
 	'psc.toast.reset': '保存した設定を削除しました。表示への反映に約10秒かかることがあります',
 	'psc.err.forbidden': 'この操作を行う権限がありません',
 	'psc.err.paused': '環境の更新中のため変更できません。しばらくしてからもう一度お試しください',
-	'psc.err.mustMatch': 'リフレッシュトークンのシャード数({count})と同じ値にしてください',
+	'psc.err.mustMatch':
+		'リフレッシュトークンのシャード数がまだ反映されていません（現在 {count}）。約10秒待ってから、もう一度保存してください。',
 	'psc.err.generic': '保存できませんでした',
 	'psc.generation': '世代',
-	'psc.region.title': 'リージョンシャード(このテナント・閲覧のみ)',
+	'psc.region.title': 'リージョン分散（このテナント）',
 	'psc.region.total': '合計シャード数',
 	'psc.region.previous': '保持している以前の世代数',
 	'psc.region.updated': '更新日時',
 	'psc.region.updatedBy': '更新者',
 	'psc.region.errors': '設定に問題があります',
 	'psc.region.warnings': '設定に関する注意',
-	'psc.region.col.region': 'リージョン',
-	'psc.region.col.range': 'シャード番号',
-	'psc.region.col.shards': 'シャード数',
-	'psc.region.col.share': '割合',
-	'psc.refresh.title': 'リフレッシュトークン(このテナント・閲覧のみ)',
+	'psc.refresh.title': 'リフレッシュトークン（このテナント）',
 	'psc.refresh.previous': '以前の世代 {generation}',
 	'psc.refresh.shards': '{count}シャード',
 	'psc.refresh.stats': '世代ごとのトークン数',
@@ -63,5 +54,47 @@ export const jaPlatformScale = {
 	'psc.refresh.col.total': '合計',
 	'psc.refresh.col.active': '有効',
 	'psc.refresh.col.revoked': '失効',
-	'psc.refresh.col.expired': '期限切れ'
+	'psc.refresh.col.expired': '期限切れ',
+	'psc.summary.title': '現在のスケール',
+	'psc.logins': 'ログイン処理の目安',
+	'psc.logins.value': '毎秒 約 {count} 件',
+	'psc.scale.title': 'システムスケール',
+	'psc.scale.info':
+		'想定される最大の負荷に合わせてシャード数を決めます。少なすぎると混雑時にエラーになり、多すぎると応答が遅くなることがあります。目安は負荷試験（2025年12月）の結果から計算しています。',
+	'psc.scale.field': 'シャード数',
+	'psc.scale.step': '{count} 刻みで変更できます（選択中のリージョン数）。',
+	'psc.uneven':
+		'保存済みのシャード数に、システムスケールと異なるものがあります。保存すると、すべて {count} になります。',
+	'psc.uneven.align': 'シャード数を揃える',
+	'psc.individual.title': '個別の値',
+	'psc.confirm.title': 'スケールの設定を変更しますか',
+	'psc.confirm.effects': '変更による影響',
+	'psc.confirm.scope':
+		'リフレッシュトークンとリージョンの設定はこのテナントだけ、その他のシャード数はすべてのテナントに適用されます。',
+	'psc.change': '{from} → {to}',
+	'psc.stopped.title': '「{step}」を保存できませんでした',
+	'psc.stopped.body':
+		'その前の項目は保存済みです。もう一度保存するか、「シャード数を揃える」を押すと、残りだけを保存します。',
+	'psc.toast.nothing': 'この割合では、各リージョンのシャード数は変わりません',
+	'psc.region.info':
+		'セッションやトークンなどを保存する場所です。利用者の地域に合わせて割合を決めます。1つを動かすと、残りは自動で調整されます。',
+	'psc.region.share': '{region}の割合',
+	'psc.region.unused': 'なし',
+	'psc.region.blocked.placement': 'この地域には直接配置できません',
+	'psc.region.blocked.residency': 'データ所在地の設定で許可されていません',
+	'psc.region.without':
+		'シャードが割り当てられないリージョンがあります（{regions}）。割合かシャード数を増やしてください。',
+	'psc.region.confirm':
+		'新しい世代を作成します。既存のデータは有効期限が切れるまで元の配置のまま使われます。',
+	'psc.refresh.about': '認可コードと同じ数になります。',
+	'psc.refresh.confirm':
+		'リフレッシュトークンの新しい世代を作成します。保持する以前の世代は5つまでです。',
+	'psc.region.name.apac': 'アジア太平洋',
+	'psc.region.name.enam': '北米東部',
+	'psc.region.name.wnam': '北米西部',
+	'psc.region.name.weur': '西ヨーロッパ',
+	'psc.region.name.eeur': '東ヨーロッパ',
+	'psc.region.name.oc': 'オセアニア',
+	'psc.region.name.afr': 'アフリカ',
+	'psc.region.name.me': '中東'
 };

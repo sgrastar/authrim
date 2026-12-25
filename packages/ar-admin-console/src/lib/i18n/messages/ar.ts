@@ -34,6 +34,7 @@ import { arDirectoryAuth } from './directory-auth/ar';
 import { arConsoleAgents } from './console-agents/ar';
 import { arDatabaseConnections } from './database-connections/ar';
 import { arPlatformScale } from './platform-scale/ar';
+import { arPlatformScaleOps } from './platform-scale-ops/ar';
 import { arAdminPolicies } from './admin-policies/ar';
 import { arAdminRelationships } from './admin-relationships/ar';
 import { arAdminAttributes } from './admin-attributes/ar';
@@ -109,6 +110,7 @@ export const ar = {
 	...arConsoleAgents,
 	...arDatabaseConnections,
 	...arPlatformScale,
+	...arPlatformScaleOps,
 	...arAdminPolicies,
 	...arAdminRelationships,
 	...arAdminAttributes,

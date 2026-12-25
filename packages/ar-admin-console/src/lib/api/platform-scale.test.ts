@@ -57,11 +57,19 @@ describe('reading the answers', () => {
 				apac: { startShard: 0, endShard: 1, shardCount: 2 }
 			},
 			previousGenerations: [{}],
+			residency: { allowedRegions: ['apac', 'weur', 7] },
 			validation: { valid: false, errors: ['mismatch'], warnings: [] }
 		});
 		expect(region.regions.map((row) => row.region)).toEqual(['apac', 'weur']);
 		expect(region.previousGenerations).toBe(1);
 		expect(region.errors).toEqual(['mismatch']);
+		expect(region.allowedRegions).toEqual(['apac', 'weur']);
+	});
+
+	it('reads the answer to a region save, and one without residency', () => {
+		const region = regionShardsFromRow({ currentTotalShards: 4, previousGenerationsCount: 3 });
+		expect(region.previousGenerations).toBe(3);
+		expect(region.allowedRegions).toEqual([]);
 	});
 
 	it('reads refresh token sharding and counts given as strings', () => {
@@ -76,8 +84,12 @@ describe('reading the answers', () => {
 		).toEqual({
 			generation: 2,
 			shardCount: 4,
+			source: 'kv',
 			previous: [{ generation: 1, shardCount: 8, deprecatedAt: null }]
 		});
+		expect(
+			refreshShardingFromRow({ config: { currentGeneration: 1, currentShardCount: 4 } }).source
+		).toBe('default');
 		expect(refreshStatsFromRow({ stats: [{ generation: 1, total: '3', active: '2' }] })).toEqual([
 			{ generation: 1, total: 3, active: 2, revoked: 0, expired: 0 }
 		]);
@@ -93,6 +105,40 @@ describe('requests', () => {
 		expect(init?.method).toBe('PUT');
 		expect(JSON.parse(String(init?.body))).toEqual({ shards: 8 });
 		expect(new Headers(init?.headers).get('X-Tenant-Id')).toBe('default');
+	});
+
+	it('leaves the sync check out for a code count saved with the refresh token sharding', async () => {
+		const { sent } = stub({ success: true, shards: 8 });
+		await httpPlatformScale('default').saveShardCount('code', 8, true);
+		expect(JSON.parse(String(sent()[1]?.body))).toEqual({ shards: 8, skip_sync_check: true });
+		await httpPlatformScale('default').saveShardCount('session', 8, true);
+		expect(JSON.parse(String(sent()[1]?.body))).toEqual({ shards: 8 });
+	});
+
+	it('saves the refresh token sharding without the sync check', async () => {
+		const { sent } = stub({
+			success: true,
+			config: { currentGeneration: 3, currentShardCount: 8, updatedBy: 'admin' }
+		});
+		const saved = await httpPlatformScale('default').saveRefreshSharding(8);
+		const [url, init] = sent();
+		expect(url).toContain('/api/admin/settings/refresh-token-sharding');
+		expect(init?.method).toBe('PUT');
+		expect(JSON.parse(String(init?.body))).toEqual({ shardCount: 8, skip_sync_check: true });
+		expect(saved).toEqual({ generation: 3, shardCount: 8, source: 'kv', previous: [] });
+	});
+
+	it('saves the region shares with the total', async () => {
+		const { sent } = stub({ success: true, currentGeneration: 5, currentTotalShards: 8 });
+		const saved = await httpPlatformScale('default').saveRegionShards(8, { apac: 60, weur: 40 });
+		const [url, init] = sent();
+		expect(url).toContain('/api/admin/settings/region-shards');
+		expect(init?.method).toBe('PUT');
+		expect(JSON.parse(String(init?.body))).toEqual({
+			totalShards: 8,
+			regionDistribution: { apac: 60, weur: 40 }
+		});
+		expect(saved.generation).toBe(5);
 	});
 
 	it('resets revocation with DELETE and reads the stats path', async () => {

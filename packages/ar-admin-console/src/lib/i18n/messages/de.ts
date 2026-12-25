@@ -34,6 +34,7 @@ import { deDirectoryAuth } from './directory-auth/de';
 import { deConsoleAgents } from './console-agents/de';
 import { deDatabaseConnections } from './database-connections/de';
 import { dePlatformScale } from './platform-scale/de';
+import { dePlatformScaleOps } from './platform-scale-ops/de';
 import { deAdminPolicies } from './admin-policies/de';
 import { deAdminRelationships } from './admin-relationships/de';
 import { deAdminAttributes } from './admin-attributes/de';
@@ -109,6 +110,7 @@ export const de = {
 	...deConsoleAgents,
 	...deDatabaseConnections,
 	...dePlatformScale,
+	...dePlatformScaleOps,
 	...deAdminPolicies,
 	...deAdminRelationships,
 	...deAdminAttributes,

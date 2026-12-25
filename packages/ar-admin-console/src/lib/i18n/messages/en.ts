@@ -34,6 +34,7 @@ import { enDirectoryAuth } from './directory-auth/en';
 import { enConsoleAgents } from './console-agents/en';
 import { enDatabaseConnections } from './database-connections/en';
 import { enPlatformScale } from './platform-scale/en';
+import { enPlatformScaleOps } from './platform-scale-ops/en';
 import { enAdminPolicies } from './admin-policies/en';
 import { enAdminRelationships } from './admin-relationships/en';
 import { enAdminAttributes } from './admin-attributes/en';
@@ -109,6 +110,7 @@ export const en = {
 	...enConsoleAgents,
 	...enDatabaseConnections,
 	...enPlatformScale,
+	...enPlatformScaleOps,
 	...enAdminPolicies,
 	...enAdminRelationships,
 	...enAdminAttributes,
