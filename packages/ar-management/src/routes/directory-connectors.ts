@@ -581,6 +581,86 @@ async function writeManagedSecret(
   await kv.put(managedSecretKey(tenantId, connectorId), JSON.stringify(secret));
 }
 
+const usesManagedSecret = (connector: DirectoryConnectorConfig): boolean =>
+  connector.secret_ref.startsWith('managed:');
+
+/**
+ * Which connectors of the stored document use a managed secret, read for comparing with a save.
+ *
+ * Read from the raw document, not through the schema: a document that fails validation in some
+ * other field (the relay reads it with its own parser and may still accept its connectors) must
+ * neither make a connector in use look new, which would remove its secret, nor stop the clean-up
+ * for a connector that really is new. What cannot be read at all holds no connector.
+ */
+async function readStoredManagedConnectorIds(env: Env, tenantId: string): Promise<Set<string>> {
+  const ids = new Set<string>();
+  const raw = await storage(env)?.get(configKey(tenantId));
+  if (!raw) return ids;
+  let connectors: unknown;
+  try {
+    connectors = (JSON.parse(raw) as { connectors?: unknown } | null)?.connectors;
+  } catch {
+    return ids;
+  }
+  if (!Array.isArray(connectors)) return ids;
+  for (const connector of connectors as Array<{ id?: unknown; secret_ref?: unknown } | null>) {
+    // Trimmed, as the relay reads them.
+    if (
+      typeof connector?.id === 'string' &&
+      typeof connector.secret_ref === 'string' &&
+      connector.secret_ref.trim().startsWith('managed:')
+    ) {
+      ids.add(connector.id.trim());
+    }
+  }
+  return ids;
+}
+
+/**
+ * Which managed secret records a save takes away, so that no connector is ever given a secret it
+ * was not issued:
+ *
+ * - connectors that used a managed secret in the stored document and are gone, or no longer
+ *   use one;
+ * - connectors of the new document that point at a managed secret without having done so in the
+ *   stored one (added under an ID that was used before, or `secret_ref` put back to `managed:`).
+ *   A record left under that ID is somebody's old secret; the relay that still holds it would be
+ *   let in again.
+ *
+ * All of them go before the document is written and the save is refused if one cannot: a
+ * connector that is being taken away may lose its secret without the document changing, never
+ * the other way round.
+ */
+function managedSecretsToRemove(
+  managedBefore: ReadonlySet<string>,
+  next: DirectoryConnectorsConfig
+): string[] {
+  const managedAfter = new Set(
+    next.connectors.filter(usesManagedSecret).map((connector) => connector.id)
+  );
+  const dropped = [...managedBefore].filter((id) => !managedAfter.has(id));
+  const adopted = [...managedAfter].filter((id) => !managedBefore.has(id));
+  return [...new Set([...dropped, ...adopted])];
+}
+
+async function deleteManagedSecrets(
+  env: Env,
+  tenantId: string,
+  connectorIds: readonly string[]
+): Promise<void> {
+  if (connectorIds.length === 0) return;
+  const kv = storage(env);
+  if (!kv) throw new Error('settings storage is not configured');
+  // Every delete is waited for, also after one has failed: none may still be on its way once the
+  // save has answered, where it could take away a secret issued afterwards.
+  const results = await Promise.allSettled(
+    connectorIds.map((id) => kv.delete(managedSecretKey(tenantId, id)))
+  );
+  if (results.some((result) => result.status === 'rejected')) {
+    throw new Error('a managed connector secret could not be removed');
+  }
+}
+
 export async function getDirectoryConnectorsHandler(c: Context<{ Bindings: Env }>) {
   const tenantId = c.req.param('tenantId')!;
   const accessError = await requireTenantResourceAccess(c, tenantId);
@@ -616,7 +696,13 @@ async function updateDirectoryConnectorsUnguarded(c: Context<{ Bindings: Env }>)
     );
   }
 
+  let removedSecrets: string[] = [];
   try {
+    removedSecrets = managedSecretsToRemove(
+      await readStoredManagedConnectorIds(c.env, tenantId),
+      config
+    );
+    await deleteManagedSecrets(c.env, tenantId, removedSecrets);
     await writeConfig(c.env, tenantId, config);
     await invalidateAuthenticationMethodsCacheForDirectoryConnectors(
       c,
@@ -635,6 +721,7 @@ async function updateDirectoryConnectorsUnguarded(c: Context<{ Bindings: Env }>)
       metadata: {
         tenant_id: tenantId,
         config: redactForAudit(config),
+        removed_secret_connector_ids: removedSecrets,
       },
     });
   } catch {
@@ -1191,7 +1278,12 @@ export async function rotateDirectoryConnectorSecretHandler(c: Context<{ Binding
     );
   }
 
-  const current = await readManagedSecret(c.env, tenantId, connector.id);
+  // The key in use stays valid for the grace period only when this connector is using it. A
+  // record under the ID of a connector that points elsewhere (an environment secret) was not
+  // issued to it as it is now: it is replaced, not kept as the previous key.
+  const current = usesManagedSecret(connector)
+    ? await readManagedSecret(c.env, tenantId, connector.id)
+    : null;
   const now = Date.now();
   const nowIso = new Date(now).toISOString();
   const keyId = generateRelayKeyId();
