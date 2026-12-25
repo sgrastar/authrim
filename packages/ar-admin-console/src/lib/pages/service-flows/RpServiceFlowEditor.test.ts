@@ -4,6 +4,7 @@ import {
 	buildLoginFlowEditor,
 	defaultLoginFlowSpec
 } from '@authrim/ar-lib-core/types/login-flow-graph';
+import { ApiError } from '#lib/api/api-error.js';
 import { t } from '#lib/i18n/i18n.svelte.js';
 import type { RpServiceFlowDefinition } from '#lib/api/rp-service-flow.js';
 import RpServiceFlowEditor from './RpServiceFlowEditor.svelte';
@@ -104,6 +105,20 @@ describe('RP service-flow editor', () => {
 		await waitFor(() => expect(view.getByRole('button', { name: t('common.save') })).toBeEnabled());
 		await fireEvent.click(view.getByRole('button', { name: t('common.save') }));
 		expect(await view.findByText(t('cs.serviceFlow.saveFailed'))).toBeVisible();
+	});
+	it('says why a save that would stop sign-in was refused', async () => {
+		const view = setup();
+		view.save.mockRejectedValueOnce(
+			new ApiError(400, 'invalid_request', 'aws_admin_change_would_stop_sign_in', {
+				error: 'invalid_request',
+				error_description: 'aws_admin_change_would_stop_sign_in',
+				reason: 'aws_login_flow_profile_unsupported'
+			})
+		);
+		await waitFor(() => expect(view.getByRole('button', { name: t('common.save') })).toBeEnabled());
+		await fireEvent.click(view.getByRole('button', { name: t('common.save') }));
+		expect(await view.findByText(t('signInStop.flowUnsupported'))).toBeVisible();
+		expect(view.queryByText(t('cs.serviceFlow.saveFailed'))).toBeNull();
 	});
 	it('cancels local edits without replacing the saved RP definition', async () => {
 		const view = setup({

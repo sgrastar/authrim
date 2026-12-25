@@ -38,6 +38,7 @@ import { enTenantDiscovery } from './tenant-discovery/en';
 import { enAuthMethods } from './auth-methods/en';
 import { enSessionProfiles } from './session-profiles/en';
 import { enProfileLayer } from './profile-layer/en';
+import { enSignInRefusal } from './sign-in-refusal/en';
 import { enPlatformProfiles } from './platform-profiles/en';
 import { enLaunchers } from './launchers/en';
 import { enUsers } from './users/en';
@@ -104,6 +105,7 @@ export const en = {
 	...enAuthMethods,
 	...enSessionProfiles,
 	...enProfileLayer,
+	...enSignInRefusal,
 	...enPlatformProfiles,
 	...enLaunchers,
 	...enUsers,
