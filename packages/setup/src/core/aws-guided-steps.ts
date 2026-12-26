@@ -90,7 +90,7 @@ export const DEFAULT_WEB_ADAPTER_LAYER_VERSION = 30;
 // suffixes of this environment's own stack names, so a name ending in one would collide with
 // another environment's stacks.
 export const GUIDED_ENVIRONMENT_NAME =
-  /^(?!.*(?:-bootstrap|-bootstrap-aurora|-bootstrap-kms|-bootstrap-task|-access|-db|-workload|-console|-console-roles|-edge|-tenant-edge|-login|-login-roles)$)[a-z][a-z0-9-]{0,27}$/u;
+  /^(?!.*(?:-bootstrap|-bootstrap-aurora|-bootstrap-kms|-bootstrap-task|-access|-db|-workload|-console|-console-roles|-edge|-tenant-edge|-login|-login-roles|-templates)$)[a-z][a-z0-9-]{0,27}$/u;
 export const GUIDED_REGION = /^[a-z]{2}(?:-[a-z]+)+-\d$/u;
 export const GUIDED_HOST = /^(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/u;
 export const GUIDED_EMAIL = /^[^\s@]+@[^\s@]+$/u;
@@ -175,6 +175,7 @@ export const GUIDED_BLOCKED_GROUPS: Record<string, readonly string[]> = {
   writesDowngrade: ['aws_setup_guided_writes_downgrade_unsupported'],
   hostLayout: ['aws_setup_guided_multi_tenant_unsupported'],
   predatesOidc: ['aws_setup_guided_environment_predates_oidc'],
+  predatesTemplateStore: ['aws_setup_environment_predates_template_store'],
   // The finished environment's hosts answer some address other than the route list declares.
   addressMismatch: ['aws_setup_guided_address_mismatch'],
 };
@@ -382,6 +383,7 @@ export function guidedWebBlockedGroup(code: string): string | undefined {
  */
 export const GUIDED_RUN_STAGES: readonly string[] = [
   'domain',
+  'templates',
   'bootstrap',
   'foundation',
   'access',

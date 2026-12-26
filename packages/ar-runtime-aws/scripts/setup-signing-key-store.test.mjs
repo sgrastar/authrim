@@ -27,6 +27,7 @@ import {
   signingKeyStoreFoundationParameters,
   signingKeyStoreStackParameters,
 } from './setup-signing-key-store.mjs';
+import { HOSTED_TEMPLATE_MAX_BYTES } from './setup-template-store.mjs';
 
 const account = '123456789012';
 const region = 'ap-northeast-1';
@@ -57,10 +58,15 @@ const base = (extra = {}) => ({
   ...extra,
 });
 const configure = (input) => createSetupConfiguration(input, '/tmp/config-id/config.json');
-const digest = (input) => setupDigest(canonicalSetupJson(configure(input)));
+// The template store, which every configuration gained after these digests were pinned, is left out.
+const digest = (input) => {
+  const config = configure(input);
+  const { templateStore: _store, ...stacks } = config.stacks;
+  return setupDigest(canonicalSetupJson({ ...config, stacks }));
+};
 const refused = (input, code) => assert.throws(() => configure(input), { code });
 const runbook = (config) => {
-  const plan = { formatVersion: 2, config };
+  const plan = { formatVersion: 3, config };
   return freshEnvironmentRunbook({
     plan,
     planSha256: setupDigest(canonicalSetupJson(plan)),
@@ -85,6 +91,7 @@ test('a configuration without the opt-in keeps its exact bytes, inputs and runbo
   assert.equal(Object.hasOwn(config.stacks, SIGNING_KEY_STACK), false);
   assert.deepEqual(executionTemplates(config), {
     ...EXECUTION_TEMPLATES,
+    templateStore: 'setup-template-store.yaml',
     adminTaskRoles: 'saml-idp-admin-task-roles.yaml',
   });
   assert.deepEqual(
@@ -116,6 +123,7 @@ test('signingKeyStore {} normalises into the plan and selects the stack and job 
   });
   assert.deepEqual(executionTemplates(config), {
     ...EXECUTION_TEMPLATES,
+    templateStore: 'setup-template-store.yaml',
     adminTaskRoles: 'saml-idp-admin-task-roles.yaml',
     [SIGNING_KEY_STACK]: SIGNING_KEY_TEMPLATE,
   });
@@ -254,7 +262,7 @@ test('the database bootstrap template takes the key ARN and grants the job only 
     [...template.matchAll(/kms:[A-Za-z*]+/gu)].map((match) => match[0]).sort(),
     ['kms:Decrypt', 'kms:EncryptionContext', 'kms:GenerateDataKey'].sort()
   );
-  assert.ok(Buffer.byteLength(template) < 51_200);
+  assert.ok(Buffer.byteLength(template) < HOSTED_TEMPLATE_MAX_BYTES);
 });
 
 test('the foundation template adds the KMS interface endpoint for the bootstrap job only', async () => {
@@ -309,7 +317,7 @@ test('the foundation template adds the KMS interface endpoint for the bootstrap 
     'KmsInterfaceEndpointResource',
   ])
     assert.ok(resource(name).includes('Condition: HasKmsInterfaceEndpoint'), name);
-  assert.ok(Buffer.byteLength(template) < 51_200);
+  assert.ok(Buffer.byteLength(template) < HOSTED_TEMPLATE_MAX_BYTES);
 });
 
 const customTags = [
@@ -328,7 +336,7 @@ const customTags = [
 ];
 const deployTemplate = async (name) => {
   const body = await readFile(new URL(`../deploy/${name}`, import.meta.url), 'utf8');
-  assert.ok(Buffer.byteLength(body) <= 51_200, name);
+  assert.ok(Buffer.byteLength(body) <= HOSTED_TEMPLATE_MAX_BYTES, name);
   return parse(body, { customTags });
 };
 const PURPOSE = { 'kms:EncryptionContext:purpose': 'authrim-key-manager-state' };

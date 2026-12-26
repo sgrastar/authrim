@@ -18,6 +18,13 @@ import { NEW_ENVIRONMENT_MODE } from './setup-execution-plan.mjs';
 import { freshOidcManifest } from './setup-guided-hosts.mjs';
 import { SIGNING_KEY_ARN_OUTPUT, SIGNING_KEY_RECORD } from './setup-signing-key-store.mjs';
 import { freshEmailManifest } from './setup-email-delivery.mjs';
+import {
+  storedTemplates,
+  TEMPLATE_BUCKET_OUTPUT,
+  TEMPLATE_PREFIX,
+  TEMPLATE_STORE_STAGE,
+  templateStored,
+} from './setup-template-store.mjs';
 
 const execute = promisify(execFile);
 const fail = (code) => {
@@ -247,6 +254,36 @@ export async function uploadExecutionObject({ aws, bucket, owner, prefix, path, 
   )
     fail('uploaded_object_unpinned');
   return { key, versionId: result.VersionId, size: bytes.length, sha256 };
+}
+
+/**
+ * Uploads every template the plan deploys from the template store, those of the guided stages
+ * included (all of them are files the plan pins), and records each object in the `templates` stage.
+ * An object an earlier attempt wrote is found again by its content address.
+ */
+export async function uploadExecutionTemplates({ aws, plan, state, save, root }) {
+  const owner = plan.config.target.accountId;
+  const stage = state.stages[TEMPLATE_STORE_STAGE];
+  const bucket = stage.outputs?.[TEMPLATE_BUCKET_OUTPUT];
+  if (typeof bucket !== 'string') fail('output_missing_templates_TemplateBucketName');
+  const versioning = await aws('s3api', 'get-bucket-versioning', {
+    Bucket: bucket,
+    ExpectedBucketOwner: owner,
+  });
+  if (versioning.Status !== 'Enabled') fail('bucket_versioning_required');
+  for (const [id, pin] of storedTemplates(plan)) {
+    if (templateStored(state, id, pin)) continue;
+    const { key, versionId, sha256 } = await uploadExecutionObject({
+      aws,
+      bucket,
+      owner,
+      prefix: TEMPLATE_PREFIX,
+      path: join(root, 'packages/ar-runtime-aws/deploy', pin.file),
+      expectedSha256: pin.sha256,
+    });
+    stage.objects = { ...stage.objects, [id]: { key, versionId, sha256 } };
+    await save();
+  }
 }
 
 export async function uploadExecutionArtifacts({

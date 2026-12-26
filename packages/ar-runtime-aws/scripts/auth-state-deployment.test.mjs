@@ -2,6 +2,11 @@ import assert from 'node:assert/strict';
 import { readFile, readdir, stat } from 'node:fs/promises';
 import { test } from 'node:test';
 import { parse } from 'yaml';
+import {
+  HOSTED_TEMPLATE_MAX_BYTES,
+  INLINE_TEMPLATE_MAX_BYTES,
+  TEMPLATE_STORE_TEMPLATE,
+} from './setup-template-store.mjs';
 
 const names = [
   'saml-idp-foundation',
@@ -232,21 +237,23 @@ test('foundation service role can manage only the stack-derived table and has no
   ]);
 });
 
-test('every template sent inline keeps at least 1,024 bytes under the inline limit', async () => {
-  // CloudFormation's TemplateBody limit is 51,200 bytes; a template close to it would only fail
-  // on a real deployment, so the next addition fails here first.
+test('every deploy template is within the size of the template store, and the store within the inline limit', async () => {
+  // A template over its limit would only fail on a real deployment.
   const directory = new URL('../deploy/', import.meta.url);
   const files = (await readdir(directory)).filter((file) => file.endsWith('.yaml'));
   assert.ok(files.includes('saml-idp-bootstrap-roles.yaml'));
+  assert.ok(files.includes(TEMPLATE_STORE_TEMPLATE));
   for (const file of files) {
     const size = (await stat(new URL(file, directory))).size;
-    assert.ok(size <= 51_200 - 1_024, `${file}: ${size} bytes`);
+    const limit =
+      file === TEMPLATE_STORE_TEMPLATE ? INLINE_TEMPLATE_MAX_BYTES : HOSTED_TEMPLATE_MAX_BYTES;
+    assert.ok(size <= limit, `${file}: ${size} bytes`);
   }
 });
 
-test('all templates remain within the inline CloudFormation size limit', () => {
+test('all templates remain within the size limit of the template store', () => {
   for (const [name, body] of Object.entries(bodies)) {
-    assert.ok(Buffer.byteLength(body) <= 51_200, name);
+    assert.ok(Buffer.byteLength(body) <= HOSTED_TEMPLATE_MAX_BYTES, name);
     assert.equal(templates[name].Metadata.AWSToolsMetrics.AWSAgentToolkit, 'aws-cloudformation@3');
   }
 });

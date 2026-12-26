@@ -120,6 +120,7 @@ import {
   invokeTenantEnable,
   tenantStatus,
 } from './setup-guided-maintenance.mjs';
+import { storedTemplateSource, templateMaxBytes } from './setup-template-store.mjs';
 
 const execute = promisify(execFile);
 const fail = (code) => {
@@ -215,13 +216,13 @@ export async function readConsoleState(path, planSha256) {
   return state;
 }
 
-/** A plan-pinned template's body (the executor's rule: same digest, at most 51,200 bytes). */
+/** A plan-pinned template's body (the executor's rule: same digest, same size limit). */
 async function pinnedTemplate(root, plan, id) {
   const pin = plan.templates[id];
   if (!pin) fail('console_not_planned');
   const body = (
     await readSetupFile(join(root, 'packages/ar-runtime-aws/deploy', pin.file), {
-      maxBytes: 51_200,
+      maxBytes: templateMaxBytes(id),
     })
   ).toString();
   if (setupDigest(body) !== pin.sha256) throw new AwsSetupError('aws_setup_template_changed');
@@ -619,6 +620,8 @@ async function runStage(stage, context) {
       save,
       spec: config.stacks[kind],
       body: await pinnedTemplate(root, plan, kind),
+      // Uploaded with the executor's templates by its first stage.
+      templateSource: storedTemplateSource({ plan, state: phaseOne, id: kind }),
       parameters,
       roleArn,
       resourceTypes,
@@ -898,6 +901,7 @@ async function runStage(stage, context) {
         save,
         spec: config.stacks[TENANT_EDGE_STACK],
         body: await pinnedTemplate(root, plan, TENANT_EDGE_STACK),
+        templateSource: storedTemplateSource({ plan, state: phaseOne, id: TENANT_EDGE_STACK }),
         parameters: tenantParameters,
         resourceTypes: [...TENANT_EDGE_RESOURCE_TYPES],
       });

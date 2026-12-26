@@ -37,6 +37,11 @@ Parameters:
     Default: authrim-dr-saml
     MaxLength: 56
     AllowedPattern: '^[A-Za-z][A-Za-z0-9-]{0,127}$'
+  TemplateBucketName:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$'
+    Description: The template store's bucket; empty lets the operator read no template.
   AssetsBucketName:
     Type: String
     Default: ''
@@ -138,6 +143,7 @@ Conditions:
   HasOperatorPrincipal: !Not [!Equals [!Ref OperatorPrincipalArn, '']]
   IsIamUserOperator: !Equals [!Ref OperatorPrincipalMode, iam-user]
   HasIamUserOperator: !And [!Condition HasOperatorPrincipal, !Condition IsIamUserOperator]
+  HasTemplateBucket: !Not [!Equals [!Ref TemplateBucketName, '']]
   HasAssetsBucket: !Not [!Equals [!Ref AssetsBucketName, '']]
   HasAssetObjectPrefix: !Not [!Equals [!Ref AssetObjectPrefix, '']]
   HasRuntimeSecret: !Not [!Equals [!Ref RuntimeSecretArn, '']]
@@ -799,6 +805,16 @@ Resources:
                 Effect: Allow
                 Action: cloudformation:ValidateTemplate
                 Resource: '*'
+              # CloudFormation reads a TemplateURL with the caller's credentials. This one
+              # statement covers every stack the operator deploys, the console's and the login UI's
+              # included: their policies are attached to this same role.
+              - !If
+                - HasTemplateBucket
+                - Sid: ReadStoredTemplates
+                  Effect: Allow
+                  Action: [s3:GetObject, s3:GetObjectVersion]
+                  Resource: !Sub 'arn:${AWS::Partition}:s3:::${TemplateBucketName}/templates/*'
+                - !Ref 'AWS::NoValue'
               - Sid: InspectBootstrapForPreflight
                 Effect: Allow
                 Action: cloudformation:DescribeStacks

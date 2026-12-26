@@ -246,6 +246,8 @@ export const awsGuidedEn = {
     'This host layout is not supported: an environment serves one tenant only. Choose other hosts for a new environment.',
   'awsGuided.blocked.predatesOidc':
     'This environment was created by an earlier version of the setup, which had no issuer or login hosts. It cannot be updated: create a new environment.',
+  'awsGuided.blocked.predatesTemplateStore':
+    'This environment was created by an earlier version of the setup, which did not keep its CloudFormation templates in a bucket. It cannot be continued or updated: create a new environment.',
   'awsGuided.blocked.tenantNotReady':
     'The sign-in side of the environment did not become ready (code {{code}}). The administrator console is not affected. Run the same command to try again; if it repeats, report the code.',
   'awsGuided.blocked.addressMismatch':
@@ -259,6 +261,7 @@ export const awsGuidedEn = {
     'The setup engine was not found. Run this from the Authrim repository root, or pass --source.',
 
   'awsGuided.phase.domain': 'Checking the domain',
+  'awsGuided.phase.templates': 'Creating the template bucket and uploading the templates',
   'awsGuided.phase.bootstrap': 'Creating the setup roles',
   'awsGuided.phase.foundation': 'Creating the network and storage',
   'awsGuided.phase.access': 'Creating the access rules',
@@ -448,6 +451,7 @@ export const awsGuidedEn = {
   'awsWeb.stageState.failed': 'Failed',
   'awsWeb.stageState.stopped': 'Stopped',
   'awsWeb.stage.domain': 'Domain check',
+  'awsWeb.stage.templates': 'Template bucket',
   'awsWeb.stage.bootstrap': 'Setup roles',
   'awsWeb.stage.foundation': 'Network and storage',
   'awsWeb.stage.access': 'Access rules',
@@ -795,6 +799,8 @@ export const awsGuidedJa: Record<AwsGuidedKey, string> = {
     'このホストの組み合わせには対応していません。1つの環境が扱えるテナントは1つだけです。別のホストで新しい環境を作ってください。',
   'awsGuided.blocked.predatesOidc':
     'この環境は、Issuerやログインのホストがなかったころのセットアップで作られました。更新はできないため、新しい環境を作ってください。',
+  'awsGuided.blocked.predatesTemplateStore':
+    'この環境は、CloudFormationのテンプレートをバケットに置く前のセットアップで作られました。続きの実行も更新もできないため、新しい環境を作ってください。',
   'awsGuided.blocked.tenantNotReady':
     '環境のサインイン側の準備ができませんでした（コード {{code}}）。管理コンソールには影響ありません。同じコマンドをもう一度実行してください。繰り返す場合はこのコードを報告してください。',
   'awsGuided.blocked.addressMismatch':
@@ -808,6 +814,7 @@ export const awsGuidedJa: Record<AwsGuidedKey, string> = {
     'セットアップの処理が見つかりません。Authrimのリポジトリ直下で実行するか、--source で場所を指定してください。',
 
   'awsGuided.phase.domain': 'ドメインを確認中',
+  'awsGuided.phase.templates': 'テンプレート用のバケットを作り、テンプレートをアップロード中',
   'awsGuided.phase.bootstrap': 'セットアップ用のロールを作成中',
   'awsGuided.phase.foundation': 'ネットワークと保管先を作成中',
   'awsGuided.phase.access': 'アクセスの規則を作成中',
@@ -999,6 +1006,7 @@ export const awsGuidedJa: Record<AwsGuidedKey, string> = {
   'awsWeb.stageState.failed': '失敗',
   'awsWeb.stageState.stopped': '停止',
   'awsWeb.stage.domain': 'ドメインの確認',
+  'awsWeb.stage.templates': 'テンプレート用のバケット',
   'awsWeb.stage.bootstrap': 'セットアップ用のロール',
   'awsWeb.stage.foundation': 'ネットワークと保管先',
   'awsWeb.stage.access': 'アクセスの規則',

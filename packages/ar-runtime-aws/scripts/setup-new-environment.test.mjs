@@ -17,6 +17,7 @@ import {
   executionTemplates,
   normalizeExecutionConfig,
 } from './setup-execution-plan.mjs';
+import { createFakeTemplateStore } from './setup-template-store.test-fake.mjs';
 import { executeAwsSetup } from './setup-executor.mjs';
 import { freshEnvironmentManifest } from './setup-artifacts.mjs';
 import { freshEnvironmentRunbook } from './setup-fresh-runbook.mjs';
@@ -66,8 +67,13 @@ test('new-environment configuration has no fixture, issuer or access stack', () 
     'bootstrap',
     'database',
     'foundation',
+    'templateStore',
     'workload',
   ]);
+  assert.deepEqual(config.stacks.templateStore, {
+    name: 'fresh-test-templates',
+    disposition: 'create',
+  });
   // The admin task's schedule role: a create-only stack of the bootstrap administrator.
   assert.deepEqual(config.stacks.adminTaskRoles, {
     name: 'fresh-test-bootstrap-task',
@@ -135,7 +141,10 @@ test('the admin task roles stack exists only in a new environment, created, unde
   delete input.freshEnvironment;
   const restored = configure(input);
   assert.equal(Object.hasOwn(restored.stacks, 'adminTaskRoles'), false);
-  assert.deepEqual(executionTemplates(restored), EXECUTION_TEMPLATES);
+  assert.deepEqual(executionTemplates(restored), {
+    ...EXECUTION_TEMPLATES,
+    templateStore: 'setup-template-store.yaml',
+  });
   refused({
     ...restored,
     stacks: {
@@ -224,8 +233,12 @@ test('the existing modes keep their exact configuration bytes', () => {
       dynamoDbGatewayPrefixListId: 'pl-87654321',
     },
   };
-  for (const [digest, input] of Object.entries(inputs))
-    assert.equal(setupDigest(canonicalSetupJson(configure(input))), digest);
+  for (const [digest, input] of Object.entries(inputs)) {
+    // The template store is the one thing added to them since.
+    const { templateStore, ...stacks } = configure(input).stacks;
+    assert.deepEqual(templateStore, { name: 'new-test-templates', disposition: 'create' });
+    assert.equal(setupDigest(canonicalSetupJson({ ...configure(input), stacks })), digest);
+  }
 });
 
 test('new-environment refuses missing prerequisites and restored material by name', () => {
@@ -392,7 +405,7 @@ async function runPipeline(t, input) {
     const bytes = await readFile(join(root, 'packages/ar-runtime-aws/deploy', file));
     templates[id] = { file, sha256: setupDigest(bytes), bytes: bytes.length };
   }
-  const plan = { formatVersion: 2, config: cfg, templates, stages: EXECUTION_STAGES };
+  const plan = { formatVersion: 3, config: cfg, templates, stages: EXECUTION_STAGES };
   const planSha256 = setupDigest(canonicalSetupJson(plan));
   const statePath = join(directory, 'state.json');
   const stacks = new Map();
@@ -443,6 +456,8 @@ async function runPipeline(t, input) {
     [...stacks.values()].find((stack) => [stack.StackName, stack.StackId].includes(name));
   const parameters = (name) =>
     Object.fromEntries(lookup(name).Parameters.map((x) => [x.ParameterKey, x.ParameterValue]));
+  const templateStore = createFakeTemplateStore({ name: 'fresh-test', account, region });
+  outputs.templates = templateStore.outputs;
   const runProcess = async (_binary, args) => {
     if (args[0] === 'configure' && args[2] === 'cli_history') return { exitCode: 1, stdout: '' };
     const [service, action] = args;
@@ -466,6 +481,14 @@ async function runPipeline(t, input) {
       );
     if (service === 'iam')
       return okay({ Role: { Arn: cfg.identities.operator.principalArn, RoleId: 'AROATEST' } });
+    if (service === 's3api' && templateStore.owns(input))
+      return templateStore.s3(action, input, args);
+    let sentTemplate;
+    if (['validate-template', 'create-change-set'].includes(action)) {
+      const { body, refused } = templateStore.resolve(input);
+      if (refused) return refused;
+      sentTemplate = body;
+    }
     if (action === 'describe-stacks') {
       const stack = lookup(input.StackName);
       return stack ? okay({ Stacks: [stack] }) : missing();
@@ -486,6 +509,7 @@ async function runPipeline(t, input) {
       stacks.set(name, stack);
       const change = {
         ...input,
+        TemplateBody: sentTemplate,
         StackId: stack.StackId,
         ChangeSetId: `change-${changes.size}`,
         Status: 'CREATE_COMPLETE',
@@ -603,7 +627,7 @@ async function runPipeline(t, input) {
       { mode: 'resume', plan, planSha256, statePath, root },
       dependencies
     );
-  return { result, cfg, plan, planSha256, statePath, calls, parameters, directory };
+  return { result, cfg, plan, planSha256, statePath, calls, parameters, directory, templateStore };
 }
 
 test('new-environment on Aurora PostgreSQL: only the foundation stack learns the engine', async (t) => {
@@ -622,9 +646,10 @@ test('new-environment on Aurora PostgreSQL: only the foundation stack learns the
   assert.deepEqual(
     calls
       .filter((call) => call.action === 'create-change-set')
-      .slice(0, 4)
+      .slice(0, 5)
       .map((call) => call.input.StackName),
     [
+      'fresh-test-templates',
       'fresh-test-bootstrap',
       'fresh-test-bootstrap-aurora',
       'fresh-test-bootstrap-task',
@@ -642,10 +667,8 @@ test('new-environment on Aurora PostgreSQL: only the foundation stack learns the
 });
 
 test('new-environment runs the shared pipeline: no restore, a fresh job and serving kind', async (t) => {
-  const { result, cfg, plan, planSha256, statePath, calls, parameters } = await runPipeline(
-    t,
-    base()
-  );
+  const { result, cfg, plan, planSha256, statePath, calls, parameters, templateStore } =
+    await runPipeline(t, base());
   assert.equal(result.status, 'complete');
   assert.equal(result.origin, CONSOLE);
   const state = await readSetupJson(statePath);
@@ -656,7 +679,12 @@ test('new-environment runs the shared pipeline: no restore, a fresh job and serv
   assert.equal(calls.filter((call) => call.action === 'invoke').length, 1);
   // Only the two packages and the manifest are uploaded: no fixture, backup or supplement.
   assert.deepEqual(Object.keys(state.uploads).sort(), ['idp', 'job']);
-  assert.equal(calls.filter((call) => call.action === 'put-object').length, 3);
+  assert.equal(
+    calls.filter((call) => call.action === 'put-object' && !templateStore.owns(call.input)).length,
+    3
+  );
+  // Every template but the store's own is in the template store.
+  assert.equal(templateStore.objects.size, Object.keys(plan.templates).length - 1);
   assert.ok(!calls.some((call) => call.action === 'put-secret-value'));
 
   const database = parameters('fresh-test-db');
@@ -761,7 +789,8 @@ test('the signing-key store opt-in reaches the database stack, the job and the r
   const created = calls
     .filter((call) => call.action === 'create-change-set')
     .map((call) => call.input.StackName.split('/').at(-2) ?? call.input.StackName);
-  assert.deepEqual(created.slice(0, 6), [
+  assert.deepEqual(created.slice(0, 7), [
+    'fresh-test-templates',
     'fresh-test-bootstrap',
     'fresh-test-bootstrap-task',
     'fresh-test-bootstrap-kms',
@@ -773,7 +802,7 @@ test('the signing-key store opt-in reaches the database stack, the job and the r
   assert.equal(state.stages['bootstrap-signing-key'].status, 'complete');
   assert.deepEqual(
     Object.keys(plan.templates).sort(),
-    [...Object.keys(EXECUTION_TEMPLATES), 'adminTaskRoles', 'signingKey'].sort()
+    [...Object.keys(EXECUTION_TEMPLATES), 'adminTaskRoles', 'signingKey', 'templateStore'].sort()
   );
   assert.equal(plan.config.stacks.signingKey.name, 'fresh-test-bootstrap-kms');
   for (const name of ['fresh-test', 'fresh-test-workload'])
@@ -818,7 +847,7 @@ test('the signing-key store opt-in reaches the database stack, the job and the r
   assert.equal(Object.hasOwn(plain.plan.config.stacks, 'signingKey'), false);
   assert.deepEqual(
     Object.keys(plain.plan.templates).sort(),
-    [...Object.keys(EXECUTION_TEMPLATES), 'adminTaskRoles'].sort()
+    [...Object.keys(EXECUTION_TEMPLATES), 'adminTaskRoles', 'templateStore'].sort()
   );
   assert.ok(!plain.calls.some((call) => call.input?.StackName === 'fresh-test-bootstrap-kms'));
   assert.equal(Object.hasOwn(plain.parameters('fresh-test'), 'KmsInterfaceEndpoint'), false);
