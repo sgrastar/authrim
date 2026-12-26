@@ -69,11 +69,16 @@ function app() {
 }
 
 async function post(rawBody: string) {
-  const response = await app().request('/tenants/tenant-a/invitations', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: rawBody,
-  });
+  const response = await app().request(
+    '/tenants/tenant-a/invitations',
+    {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: rawBody,
+    },
+    // The handler reads optional environment settings; none are set here.
+    {}
+  );
   return { status: response.status, body: await response.json<Record<string, unknown>>() };
 }
 
