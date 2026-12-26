@@ -17,7 +17,8 @@
  * deploys it has a record in its state file, unless that record is still `preparing` without a
  * change-set id and is not retrying a failed stack (executeSetupStack restarts exactly such a record with new inputs, once AWS
  * confirms its change set does not exist). A template id this module cannot map to its stages is
- * always used. The stages that deploy each template (`STAGE_TEMPLATES`) are those of
+ * always used. Uploading a template to the template store is not use: the `templates` stage uploads
+ * the adopted one beside it on the next run. The stages that deploy each template (`STAGE_TEMPLATES`) are those of
  * setup-executor.mjs (`stack(stage, kind, ...)`, recorded in `state.json` / `state-2.json`) and of
  * setup-guided-console.mjs (`stack(kind, ...)` per stage, recorded in `console-state.json`).
  *
@@ -69,6 +70,7 @@ import { SIGNING_KEY_RECORD, SIGNING_KEY_STACK } from './setup-signing-key-store
 import { CONSOLE_ROLES_STACK, CONSOLE_STACK } from './setup-console-config.mjs';
 import { EDGE_STACK, TENANT_EDGE_RECORD, TENANT_EDGE_STACK } from './setup-guided-hosts.mjs';
 import { LOGIN_UI_ROLES_STACK, LOGIN_UI_STACK } from './setup-login-ui-config.mjs';
+import { TEMPLATE_STORE_STACK, TEMPLATE_STORE_STAGE } from './setup-template-store.mjs';
 
 const HASH = /^[a-f0-9]{64}$/u;
 const fail = (code) => {
@@ -101,6 +103,7 @@ function stageTemplates(config) {
   const browser = config.mode === 'browser-rehearsal';
   return {
     executor: {
+      [TEMPLATE_STORE_STACK]: [TEMPLATE_STORE_STAGE],
       bootstrap: browser ? ['bootstrap'] : ['bootstrap', 'access', 'runtime-bind'],
       foundation: ['foundation'],
       access: browser ? ['access', 'access-bind'] : [],

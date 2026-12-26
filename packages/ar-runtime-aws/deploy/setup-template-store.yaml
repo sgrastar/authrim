@@ -1,0 +1,83 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Authrim setup's template store: one private versioned bucket that holds the CloudFormation
+  templates of an environment's other stacks. Deployed first, by the bootstrap administrator.
+
+Metadata:
+  AWSToolsMetrics:
+    AWSAgentToolkit: aws-cloudformation@3
+  com.aws.cloudformation.Context:
+    arch: >-
+      Every other stack is created from an object here (TemplateURL), whose size limit is 1 MB. This
+      template alone is sent inline, so it must stay within the 51,200 bytes of a TemplateBody.
+    must:
+      - No resource other than the bucket and its policy; nothing else exists yet.
+      - The operator role may only read the objects (saml-idp-bootstrap-roles.yaml).
+
+Parameters:
+  FoundationStackName:
+    Type: String
+    MaxLength: 28
+    AllowedPattern: '^[a-z][a-z0-9-]{0,27}$'
+    Description: The environment's name (its foundation stack's), the prefix of the bucket's name.
+
+Resources:
+  TemplateBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Stores content-addressed, version-pinned CloudFormation templates.
+        must:
+          - Keep versioning, encryption, public access block and retention enabled.
+          - >-
+            The name must fit in 63 characters with a 28-character environment name and a
+            14-character Region, which is why it ends in -tmpl.
+    Properties:
+      BucketName: !Sub '${FoundationStackName}-${AWS::AccountId}-${AWS::Region}-tmpl'
+      VersioningConfiguration:
+        Status: Enabled
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        IgnorePublicAcls: true
+        BlockPublicPolicy: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+
+  TemplateBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Refuses plaintext transport for both bucket metadata and all stored object versions.
+        must:
+          - Cover the bucket ARN and object ARN without granting public access.
+          - Remain attached when the retained bucket outlives this stack.
+    Properties:
+      Bucket: !Ref TemplateBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: s3:*
+            Resource:
+              - !Sub 'arn:${AWS::Partition}:s3:::${TemplateBucket}'
+              - !Sub 'arn:${AWS::Partition}:s3:::${TemplateBucket}/*'
+            Condition:
+              Bool:
+                aws:SecureTransport: 'false'
+
+Outputs:
+  TemplateBucketName:
+    Description: Private versioned bucket of the environment's CloudFormation templates.
+    Value: !Ref TemplateBucket

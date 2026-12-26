@@ -103,6 +103,20 @@ both (403 `untrusted_ingress`). It also refuses API
 paths, which go to the API through CloudFront, and the login pages this release does not serve
 (404 `aws_login_ui_path_unsupported`).
 
+## The templates bucket
+
+Setup's first stage, `templates`, runs as the bootstrap administrator. It creates the stack
+`<name>-templates` with one private, versioned bucket, `<name>-<account>-<region>-tmpl`, and uploads
+the CloudFormation templates of all the other stacks to it. CloudFormation reads each template from
+there, in the exact version setup recorded. The deployment (operator) role may read these objects
+and may not write them.
+
+Like the assets bucket, the templates bucket is retained: deleting the stack leaves the bucket, its
+objects and its policy in place. When you tear an environment down, delete the other stacks first,
+then empty the bucket (every object version and delete marker, not only the current ones) and delete
+it. A new environment with the same name in the same account and Region cannot be created while the
+bucket exists.
+
 ## Passkey enrolment links
 
 An administrator can issue a single-use link for an existing end user, who opens it on the login
@@ -314,3 +328,7 @@ document. The key set carries signing keys only (no `use: enc` keys).
 An environment created by an older setup is not upgraded in place. It has no tenant phase
 record and a different host arrangement. Create a new environment with the current setup and
 move over; do not run the bootstrap actions against the old one.
+
+An environment whose setup had no `templates` stage cannot be resumed or updated either: setup
+refuses it with `aws_setup_environment_predates_template_store`. One that had already finished is
+still reported as finished by `status`.

@@ -73,6 +73,7 @@ import {
 } from './setup-execution-state.mjs';
 import {
   createExecutionPlan,
+  ENVIRONMENT_NAME,
   EXECUTION_STAGES,
   normalizeExecutionConfig,
 } from './setup-execution-plan.mjs';
@@ -152,6 +153,10 @@ import {
   phaseTwoState,
   phaseTwoWrites,
 } from './setup-guided-phase-two.mjs';
+import {
+  ENVIRONMENT_PREDATES_TEMPLATE_STORE,
+  TEMPLATE_STORE_STACK,
+} from './setup-template-store.mjs';
 
 const fail = (code) => {
   throw new AwsSetupError(`aws_setup_guided_${code}`);
@@ -624,6 +629,11 @@ const commands = {
     const given = await readSetupJson(resolve(options.answers));
     let answers = normalizeGuidedAnswers(given);
     const paths = guidedPaths(home, answers.name);
+    // A name only an environment older than the template store can have: never a new one's.
+    if (!ENVIRONMENT_NAME.test(answers.name)) {
+      if ((await readGuidedFile(paths.config)) === undefined) fail('answers_invalid');
+      throw new AwsSetupError(ENVIRONMENT_PREDATES_TEMPLATE_STORE);
+    }
     return withGuidedLock(paths, dependencies, async () => {
       const saved = await readGuidedFile(paths.answers);
       // Read again beside the saved answers: what they never held is not defaulted in now.
@@ -669,6 +679,8 @@ const commands = {
         existing !== undefined && existing.stacks?.[ADMIN_TASK_ROLES_STACK] === undefined;
       const olderThanTenantEdge =
         existing !== undefined && existing.stacks?.[TENANT_EDGE_STACK] === undefined;
+      const olderThanTemplateStore =
+        existing !== undefined && existing.stacks?.[TEMPLATE_STORE_STACK] === undefined;
       if (olderThanAdminTask && (options.writes === 'users' || options.writes === 'tenants'))
         throw new AwsSetupError(SETUP_USERS_REQUIRES_NEW_ENVIRONMENT);
       // The console package first, before any AWS write: its digests go into the config and so
@@ -750,6 +762,8 @@ const commands = {
       );
       if (olderThanAdminTask) delete config.stacks[ADMIN_TASK_ROLES_STACK];
       if (olderThanTenantEdge) delete config.stacks[TENANT_EDGE_STACK];
+      // Compares equal as before; its next `run` is refused by name (createExecutionPlan).
+      if (olderThanTemplateStore) delete config.stacks[TEMPLATE_STORE_STACK];
       if (existing && !same(existing, config)) fail('config_changed');
       // Every check has passed. The choice is saved before the config: a configure stopped between
       // the two is run again (no config yet) and repeats the choice, instead of leaving a
@@ -792,6 +806,9 @@ const commands = {
     const through = options.through ?? 'complete';
     if (![...EXECUTION_STAGES, ...GUIDED_STAGES].includes(through)) fail('arguments_invalid');
     const { paths, config, record } = await loadEnvironment(home, options.name);
+    // Refused before any stage: the first one (domain) already writes DNS records.
+    if (config.stacks?.[TEMPLATE_STORE_STACK] === undefined)
+      throw new AwsSetupError(ENVIRONMENT_PREDATES_TEMPLATE_STORE);
     const stages = guidedRunStages(config);
     // `complete` is the end of the whole sequence (the console included).
     if (!stages.includes(through)) fail('arguments_invalid');

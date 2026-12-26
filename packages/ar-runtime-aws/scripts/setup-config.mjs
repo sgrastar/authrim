@@ -11,6 +11,7 @@ import {
   databaseEngineInputParameters,
 } from './setup-database-engine.mjs';
 import { SIGNING_KEY_STACK } from './setup-signing-key-store.mjs';
+import { TEMPLATE_STORE_STACK } from './setup-template-store.mjs';
 
 const fail = () => {
   throw new AwsSetupError('aws_setup_configuration_input_invalid');
@@ -123,6 +124,7 @@ export function createSetupConfiguration(input, outputPath) {
       },
     },
     stacks: {
+      [TEMPLATE_STORE_STACK]: { name: `${prefix}-templates`, disposition: 'create' },
       bootstrap: {
         name: bootstrap,
         disposition: 'create',

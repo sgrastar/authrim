@@ -22,6 +22,7 @@ import {
   adminDatabaseStackParameters,
   normalizeSetupAdminDatabase,
 } from './setup-admin-database.mjs';
+import { HOSTED_TEMPLATE_MAX_BYTES } from './setup-template-store.mjs';
 
 const account = '123456789012';
 const region = 'ap-northeast-1';
@@ -65,7 +66,12 @@ const administration = (extra = {}) =>
     ...extra,
   });
 const configure = (input) => createSetupConfiguration(input, '/tmp/config-id/config.json');
-const digest = (input) => setupDigest(canonicalSetupJson(configure(input)));
+// The template store, which every configuration gained after these digests were pinned, is left out.
+const digest = (input) => {
+  const config = configure(input);
+  const { templateStore: _store, ...stacks } = config.stacks;
+  return setupDigest(canonicalSetupJson({ ...config, stacks }));
+};
 const refused = (input, code) => assert.throws(() => configure(input), { code });
 
 test('uses the plan’s new-environment mode value', () => {
@@ -323,5 +329,5 @@ test('the database bootstrap template wires the parameter, rule, condition and j
     template,
     /\n {10}AUTHRIM_AWS_ADMIN_AUDIT_STORE: !If \[HasAdminAuditStore, enabled, !Ref 'AWS::NoValue'\]\n/u
   );
-  assert.ok(Buffer.byteLength(template) < 51_200);
+  assert.ok(Buffer.byteLength(template) < HOSTED_TEMPLATE_MAX_BYTES);
 });

@@ -216,6 +216,7 @@ export function registerAwsCommands(program: Command): void {
         .addOption(
           new Option('--through <stage>', 'Stop after this stage')
             .choices([
+              'templates',
               'bootstrap',
               'foundation',
               'access',

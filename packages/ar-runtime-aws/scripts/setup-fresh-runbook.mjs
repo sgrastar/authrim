@@ -158,7 +158,11 @@ export function freshEnvironmentRunbook({ plan, planSha256, state, paths }) {
         '--state',
         paths.state,
       ],
-      note: 'Repeat with `resume` until the status is complete.',
+      note:
+        'Repeat with `resume` until the status is complete. The first stage creates the templates ' +
+        "bucket (`<foundation stack name>-<account>-<region>-tmpl`), which every other stack's " +
+        'template is read from. Like the assets bucket it is retained when its stack is deleted: ' +
+        'on teardown, empty it (all object versions and delete markers) and delete it last.',
       ...control,
       ...audit,
     },

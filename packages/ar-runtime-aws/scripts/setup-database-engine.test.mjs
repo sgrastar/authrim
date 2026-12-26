@@ -21,6 +21,7 @@ import { runExecutionCommand } from './setup-execute.mjs';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { HOSTED_TEMPLATE_MAX_BYTES } from './setup-template-store.mjs';
 
 const account = '123456789012';
 const region = 'ap-northeast-1';
@@ -105,9 +106,11 @@ test('aurora-postgresql is accepted in every mode: foundation engine parameters 
       postgres.mode === 'new-environment'
         ? { adminTaskRoles: 'saml-idp-admin-task-roles.yaml' }
         : {};
-    assert.deepEqual(executionTemplates(postgres), { ...EXECUTION_TEMPLATES, ...task });
+    const store = { templateStore: 'setup-template-store.yaml' };
+    assert.deepEqual(executionTemplates(postgres), { ...EXECUTION_TEMPLATES, ...store, ...task });
     assert.deepEqual(executionTemplates(aurora), {
       ...EXECUTION_TEMPLATES,
+      ...store,
       auroraRoles: 'saml-idp-bootstrap-roles-aurora.yaml',
       ...task,
     });
@@ -299,7 +302,7 @@ const template = parse(body, { customTags });
 const resources = template.Resources;
 
 test('foundation template: exactly one engine exists, chosen by DatabaseEngine', () => {
-  assert.ok(Buffer.byteLength(body) <= 51_200);
+  assert.ok(Buffer.byteLength(body) <= HOSTED_TEMPLATE_MAX_BYTES);
   assert.deepEqual(template.Parameters.DatabaseEngine.AllowedValues, [
     'postgresql',
     'aurora-postgresql',
@@ -427,7 +430,7 @@ const rolesBody = await readFile(
 const roles = parse(rolesBody, { customTags });
 
 test('Aurora roles template: one retained managed policy on the foundation role, exact ARNs, both guards', () => {
-  assert.ok(Buffer.byteLength(rolesBody) <= 51_200);
+  assert.ok(Buffer.byteLength(rolesBody) <= HOSTED_TEMPLATE_MAX_BYTES);
   assert.deepEqual(Object.keys(roles.Resources), ['FoundationAuroraPolicy']);
   const resource = roles.Resources.FoundationAuroraPolicy;
   assert.equal(resource.Type, 'AWS::IAM::ManagedPolicy');

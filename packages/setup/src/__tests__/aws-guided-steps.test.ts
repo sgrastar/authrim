@@ -456,6 +456,9 @@ describe('guided AWS setup: shared steps', () => {
   it('names the host layout, the pre-sign-in environment and the sign-in side refusals', () => {
     expect(guidedBlockedGroup('aws_setup_guided_multi_tenant_unsupported')).toBe('hostLayout');
     expect(guidedBlockedGroup('aws_setup_guided_environment_predates_oidc')).toBe('predatesOidc');
+    expect(guidedBlockedGroup('aws_setup_environment_predates_template_store')).toBe(
+      'predatesTemplateStore'
+    );
     for (const code of [
       'aws_tenant_bootstrap_conflict',
       'aws_login_flow_profile_invalid',
@@ -483,7 +486,7 @@ describe('guided AWS setup: shared steps', () => {
     // The existing sign-in code keeps its own group.
     expect(guidedBlockedGroup('aws_setup_login_required')).toBe('login');
     for (const messages of [en, ja])
-      for (const group of ['hostLayout', 'predatesOidc', 'tenantNotReady'])
+      for (const group of ['hostLayout', 'predatesOidc', 'predatesTemplateStore', 'tenantNotReady'])
         expect(messages).toHaveProperty([`awsGuided.blocked.${group}`]);
     // The terminal message names the code to report.
     expect(en['awsGuided.blocked.tenantNotReady']).toContain('{{code}}');

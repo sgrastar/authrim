@@ -15,6 +15,7 @@ import {
   patternMatches,
   readInventory,
 } from './edge-behaviours.mjs';
+import { HOSTED_TEMPLATE_MAX_BYTES } from './setup-template-store.mjs';
 
 const origin = (host) => `https://${host}`;
 const layoutOf = (issuer, login, admin) => ({
@@ -1024,7 +1025,7 @@ test('the login static bucket admits only the distributions that serve the login
   assert.equal(conditions.HasLoginOrigin, false);
 });
 
-test('every deploy template is one CloudFormation accepts inline: no YAML anchors or aliases, at most 51,200 bytes', async () => {
+test('every deploy template is one CloudFormation accepts: no YAML anchors or aliases, at most the template store limit', async () => {
   const { readdir } = await import('node:fs/promises');
   const directory = new URL('../deploy/', import.meta.url);
   const names = (await readdir(directory)).filter((name) => /\.ya?ml$/u.test(name));
@@ -1037,6 +1038,6 @@ test('every deploy template is one CloudFormation accepts inline: no YAML anchor
       .split('\n')
       .filter((line) => /(?:^|[:-] )[&*][A-Za-z0-9_-]+\s*$/u.test(line));
     assert.deepEqual(marks, [], name);
-    assert.ok(body.length <= 51_200, `${name} is ${body.length} bytes`);
+    assert.ok(body.length <= HOSTED_TEMPLATE_MAX_BYTES, `${name} is ${body.length} bytes`);
   }
 });
