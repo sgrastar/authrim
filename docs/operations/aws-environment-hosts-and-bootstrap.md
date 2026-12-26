@@ -40,6 +40,11 @@ The issuer's own routes (discovery, keys, WebFinger, and the token, userinfo, re
 introspection endpoints) stay on the issuer host. Setup gives the shared host one pair of
 certificates, one custom domain on the API and one CloudFront distribution.
 
+The issuer host also serves the login UI's pages (`/login` and the others this release has) in
+every layout, once the login UI is deployed. A sign-in that starts at an application still goes to
+the login UI's own host. A passkey belongs to the host name it was registered on, so one registered
+on a separate login host cannot be used on the issuer host's pages.
+
 The login UI and the console then share a browser origin, as they do when all three are on one
 host: cookies set for the host reach both, and passkeys of end users and of administrators are
 registered for the same host name. Give the console a host of its own when you want them kept
@@ -90,8 +95,9 @@ CloudFront distributions:
 client `login-ui`, and the login UI's own origin as the API base. It also creates a secret,
 `<name>-login-ui-secret`, that holds the login UI's two values (the same values the job input
 secret gives the API). The login UI function can read only that secret. CloudFront sends the
-login UI's origin-verify value to the login UI, together with the login host, and the login UI
-refuses every request that does not carry both (403 `untrusted_ingress`). It also refuses API
+login UI's origin-verify value to the login UI, together with the host it serves (the login host,
+the issuer host or a tenant's host), and the login UI refuses every request that does not carry
+both (403 `untrusted_ingress`). It also refuses API
 paths, which go to the API through CloudFront, and the login pages this release does not serve
 (404 `aws_login_ui_path_unsupported`).
 

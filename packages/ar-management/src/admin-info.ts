@@ -120,7 +120,10 @@ export async function adminTenantInfoHandler(c: Context<{ Bindings: Env }>) {
       singleTenantMode,
     });
     const globalLoginUiUrl = !singleTenantMode && loginUiUrl ? `${loginUiUrl}/login` : null;
-    const discoverUrl = !singleTenantMode && loginUiUrl ? `${loginUiUrl}/discover` : null;
+    // No address for a page the deployment does not serve.
+    const servesDiscover = c.env.TENANT_INFO_ISSUER?.servesLoginUiPath?.('/discover') ?? true;
+    const discoverUrl =
+      !singleTenantMode && loginUiUrl && servesDiscover ? `${loginUiUrl}/discover` : null;
 
     // API base URL — same origin as the management API (relative construction)
     // We infer from the issuer since the API runs on the same Worker

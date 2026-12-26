@@ -193,7 +193,9 @@ export function generateEdgeBehaviours({
     const loginByDefault = roles.has('login') && !roles.has('issuer');
     if (loginByDefault && !servedAt(ORIGIN_FROM['login-lambda'], stage))
       fail('aws_edge_login_origin_unavailable');
-    const { defaultOrigin, behaviours } = behavioursForRoles(roles, stage, inventory);
+    // The issuer host serves the login UI's paths in every layout, on a login host of its own too.
+    const served = roles.has('issuer') ? new Set([...roles, 'login']) : roles;
+    const { defaultOrigin, behaviours } = behavioursForRoles(served, stage, inventory);
     if (behaviours.length > quota) fail('aws_edge_behaviour_quota_exceeded');
     hosts.push({ host, roles: sortedRoles, defaultOrigin, behaviours });
   }

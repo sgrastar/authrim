@@ -170,10 +170,10 @@ export async function resolveAwsBrowserContext(input: {
  * The request a tenant handler sees: addressed to the issuer, internal headers removed, and the
  * client address, scheme and presented origin set from the context. On a login host that is not
  * the issuer's, the request is marked as coming through the login UI with its browser origin.
- * There, and on any host whose login UI statement was accepted (a host that is both issuer and
- * login included), the Origin comes from the presented origin, never from the transport: the
- * issuer when the browser presented the login origin (the issuer's own same-origin rules then
- * apply), any other presented origin as it is, and no Origin when none was presented.
+ * There, and on any host whose login UI statement was accepted (the issuer host included), the
+ * Origin comes from the presented origin, never from the transport: on that login host the issuer
+ * when the browser presented the login origin (the issuer's own same-origin rules then apply), any
+ * other presented origin as it is, and no Origin when none was presented.
  */
 export function rebuildTenantRequest(
   raw: Request,
@@ -189,7 +189,9 @@ export function rebuildTenantRequest(
     if (presented.kind === 'present') {
       headers.set(
         'origin',
-        presented.origin === layout.loginUiOrigin ? layout.issuerOrigin : presented.origin
+        ctx.hostRole === 'login' && presented.origin === layout.loginUiOrigin
+          ? layout.issuerOrigin
+          : presented.origin
       );
     } else {
       headers.delete('origin');
