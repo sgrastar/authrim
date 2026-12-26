@@ -178,6 +178,34 @@
 	{/snippet}
 </Story>
 
+<!-- A click on the map does what the checkbox of that region does. -->
+<Story
+	name="Choose a region on the map"
+	play={async ({ canvas, canvasElement, userEvent }) => {
+		const region = await canvas.findByRole('checkbox', {
+			name: new RegExp(t('psc.region.name.oc'))
+		});
+		await expect(region).not.toBeChecked();
+		const land = await waitFor(() => {
+			const path = canvasElement.querySelector('[data-region="oc"]');
+			if (!path) throw new Error('no outline for oc');
+			return path;
+		});
+		await userEvent.click(land);
+		await expect(region).toBeChecked();
+		await expect(land).toHaveClass(/land--chosen/);
+		// Africa has no place of its own to keep data: a click changes nothing.
+		await userEvent.click(canvasElement.querySelector('[data-region="afr"]')!);
+		await expect(
+			canvas.getByRole('checkbox', { name: new RegExp(t('psc.region.name.afr')) })
+		).not.toBeChecked();
+	}}
+>
+	{#snippet template()}
+		<PlatformScalePage {...ops()} client={fakePlatformScale()} access={full} />
+	{/snippet}
+</Story>
+
 <!-- The tenant's data has to stay in Europe: the other regions cannot be chosen. -->
 <Story
 	name="Regions limited by residency"
