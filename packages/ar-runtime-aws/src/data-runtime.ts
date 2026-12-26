@@ -333,6 +333,8 @@ export function createAwsRuntimeDataPorts(
   }
 
   return {
+    // Each host serves its one tenant, and there is no tenant directory to ask.
+    invitationTenant: 'host_tenant',
     accountDirectory: createAwsAccountDirectoryReadPort({ requireTenant, resolveMembership }),
     async resolveTenant(tenantId) {
       const configured = tenants.get(tenantId);

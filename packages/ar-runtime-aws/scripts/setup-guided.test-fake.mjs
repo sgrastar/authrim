@@ -871,11 +871,13 @@ export function createFakeAws(root, { bootstrap = 'role', zone = true } = {}) {
       resolve6: async () => [],
     },
     httpsGet: async (url, { statusOnly = false } = {}) => {
-      const { hostname, pathname } = new URL(url);
+      const { hostname, pathname, searchParams } = new URL(url);
       if (statusOnly) {
         world.addressRequests.push(url);
         if (!world.hostPointed(hostname)) return { statusCode: 0, body: '' };
-        const refused = ['/discover', '/invite', '/device', '/ciba', '/callback'];
+        const refused = ['/device', '/ciba', '/callback'];
+        // The discovery page opens an invitation link only.
+        if (!searchParams.get('invite_token')) refused.push('/discover');
         // An issuer host apart from the login UI's has no enrolment page.
         const built = world.loginPackaged.at(-1);
         if (

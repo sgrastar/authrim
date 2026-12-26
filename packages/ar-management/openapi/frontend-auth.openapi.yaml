@@ -1904,6 +1904,13 @@ components:
           $ref: '#/components/schemas/DiscoveryCandidate'
         default_candidate:
           $ref: '#/components/schemas/DiscoveryCandidate'
+        invitation_tenant:
+          type: string
+          enum:
+            - host_tenant
+          description:
+            Present when each host serves one tenant and an invitation link opens the sign-up of the
+            host it names. Absent when the link's token is resolved to its tenant first.
     DiscoveryRequest:
       type: object
       required:

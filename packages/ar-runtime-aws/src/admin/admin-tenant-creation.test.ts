@@ -135,7 +135,10 @@ describe('m6_tenants composition and single-store Control provisioning', () => {
     expect(new Set(pages.map((entry) => entry.aws))).toEqual(new Set(['supported', 'refused']));
     for (const entry of pages)
       expect(issuer?.servesLoginUiPath?.(entry.pattern.replace(/\*$/u, 'x')), entry.pattern).toBe(
-        entry.aws === 'supported' && isServedAtStage(entry.servedFrom, AWS_RUNTIME_STAGE)
+        // A page that needs a query parameter is not served as the bare address the info lists.
+        entry.aws === 'supported' &&
+          isServedAtStage(entry.servedFrom, AWS_RUNTIME_STAGE) &&
+          entry.requiredQueryParameter === undefined
       );
     // Not a login UI page at all.
     expect(issuer?.servesLoginUiPath?.('/authorize')).toBe(false);

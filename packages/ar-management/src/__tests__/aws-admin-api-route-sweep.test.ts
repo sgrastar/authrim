@@ -190,18 +190,20 @@ describe('the AWS Admin API profiles against every registered route', () => {
   });
 
   // `m5_users` is `m4_clients` plus user create/update/lifecycle/delete, creation operation state,
-  // passkey enrolment links, and administrator team invitations.
-  it('reaches under m5_users the writes of m4_clients plus user lifecycle, enrolment link and admin invitation writes', () => {
+  // passkey enrolment links, and the invitations of administrators and of a tenant's end users.
+  it('reaches under m5_users the writes of m4_clients plus user lifecycle, enrolment link and invitation writes', () => {
     expect(
       reachable(writes, 'm5_users').filter(
         (entry) => !reachable(writes, 'm4_clients').includes(entry)
       )
     ).toEqual([
       'DELETE /api/admin/admin-invitations/id-1',
+      'DELETE /api/admin/tenants/id-1/invitations/inv_id-1',
       'DELETE /api/admin/users/id-1',
       'DELETE /api/admin/users/id-1/passkey-enrolment-links/current',
       'POST /api/admin/admin-invitations',
       'POST /api/admin/admin-invitations/id-1/resend',
+      'POST /api/admin/tenants/id-1/invitations',
       'POST /api/admin/users',
       'POST /api/admin/users/id-1/activate',
       'POST /api/admin/users/id-1/lock',
@@ -214,11 +216,12 @@ describe('the AWS Admin API profiles against every registered route', () => {
     );
   });
 
-  it('reaches under m5_users the reads of m4_clients plus admin invitations, a creation operation and an enrolment link', () => {
+  it('reaches under m5_users the reads of m4_clients plus invitations, a creation operation and an enrolment link', () => {
     const reads = registered(READS);
     const before = new Set(reachable(reads, 'm4_clients'));
     expect(reachable(reads, 'm5_users').filter((entry) => !before.has(entry))).toEqual([
       'GET /api/admin/admin-invitations',
+      'GET /api/admin/tenants/id-1/invitations',
       'GET /api/admin/users/id-1/passkey-enrolment-links/current',
       'GET /api/admin/users/operations/operationId-1',
     ]);

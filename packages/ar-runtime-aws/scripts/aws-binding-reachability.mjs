@@ -117,10 +117,6 @@ export const ALLOWED = Object.freeze({
     PAR_REQUEST_STORE:
       'only for a wallet identity credential request, which arrives by PAR; the AWS surface does not mount PAR (refuseUnmounted)',
   },
-  'packages/ar-auth/src/invitation-handlers.ts': {
-    RATE_LIMITER:
-      'invitations; its routes are not in the AWS end-user allow-set (aws-oidc-end-user.ts)',
-  },
   'packages/ar-auth/src/lite-mode.ts': {
     LITE_POLICY_STORE:
       'lite mode routes; its routes are not in the AWS end-user allow-set (aws-oidc-end-user.ts), and absent means 404',

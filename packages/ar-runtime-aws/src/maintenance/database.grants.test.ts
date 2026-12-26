@@ -182,6 +182,12 @@ describe('the tenant runtime readers of the maintenance grants', () => {
     'GRANT UPDATE ("account_id", "version_id", "version", "status", "revision", "withdrawal_generation", "granted_at", "withdrawn_at", "expires_at", "client_id", "ip_address_hash", "user_agent", "receipt_id", "retain_until", "consent_settings_snapshot_at", "record_retention_days_snapshot", "reconsent_interval_days_snapshot", "content_hash", "history_json", "updated_at") ON TABLE "user_consent_records" TO "p_core_end_user"',
     'GRANT INSERT ON TABLE "idempotency_records" TO "p_core_end_user"',
     'GRANT UPDATE ("status", "response_body", "updated_at") ON TABLE "idempotency_records" TO "p_core_end_user"',
+    'GRANT UPDATE ("use_count", "updated_at") ON TABLE "tenant_invitations" TO "p_core_end_user"',
+    'GRANT INSERT, DELETE ON TABLE "tenant_invitation_redemptions" TO "p_core_end_user"',
+    'GRANT UPDATE ("status", "user_id", "expires_at", "updated_at") ON TABLE "tenant_invitation_redemptions" TO "p_core_end_user"',
+    'GRANT INSERT ("id", "tenant_id", "subject_id", "role_id", "scope_type", "scope_target", "created_at", "updated_at") ON TABLE "role_assignments" TO "p_core_end_user"',
+    'GRANT INSERT ("id", "tenant_id", "group_id", "subject_id", "assignment_source", "source_ref", "starts_at", "expires_at", "stale_after", "created_at", "updated_at") ON TABLE "group_memberships" TO "p_core_end_user"',
+    'GRANT UPDATE ("lifecycle_state", "starts_at", "expires_at", "stale_after", "updated_at") ON TABLE "group_memberships" TO "p_core_end_user"',
   ];
 
   it('gives the Core end-user role SELECT on every Core manifest table, the enrolment and sign-in writes, no view, nothing else', () => {

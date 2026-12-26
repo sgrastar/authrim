@@ -233,6 +233,8 @@ interface DiscoveryConfigResponse {
   wayf_candidates?: DiscoveryCandidate[];
   single_active_tenant_candidate?: DiscoveryCandidate;
   default_candidate?: DiscoveryCandidate;
+  /** An invitation link opens the sign-up of the host it names; absent: it is resolved first. */
+  invitation_tenant?: 'host_tenant';
 }
 
 const MAX_DISCOVERY_TENANTS = 64;
@@ -1472,6 +1474,7 @@ export async function getDiscoveryConfigHandler(c: Context<{ Bindings: Env }>) {
       wayf_candidates: wayfCandidates,
       single_active_tenant_candidate: singleActiveTenantCandidate ?? undefined,
       default_candidate: defaultCandidate ?? undefined,
+      invitation_tenant: c.env.RUNTIME_DATA_PORTS?.invitationTenant,
     } satisfies DiscoveryConfigResponse);
   } catch (error) {
     const cause = describeDiscoveryError(error);

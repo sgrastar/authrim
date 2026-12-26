@@ -1,5 +1,5 @@
 import type { KVNamespace } from '@cloudflare/workers-types';
-import type { DatabaseSource } from '../db';
+import type { DatabaseSource, PreparedStatement } from '../db';
 import { ensureDatabaseAdapter } from '../db';
 import {
   batchForLiveSubjects,
@@ -43,6 +43,18 @@ function getAdapter(db: DatabaseSource) {
   return ensureDatabaseAdapter(db, 'invitation-core');
 }
 
+/** The counters as numbers: a PostgreSQL driver returns a BIGINT column as a string. */
+function invitationRecord(row: TenantInvitationRecord | null): TenantInvitationRecord | null {
+  return (
+    row && {
+      ...row,
+      max_uses: Number(row.max_uses),
+      use_count: Number(row.use_count),
+      expires_at: Number(row.expires_at),
+    }
+  );
+}
+
 export function hasRemainingInvitationUses(invitation: TenantInvitationRecord): boolean {
   return invitation.max_uses === -1 || invitation.use_count < invitation.max_uses;
 }
@@ -54,11 +66,13 @@ export async function findActiveInvitationByToken(
 ): Promise<TenantInvitationRecord | null> {
   const adapter = getAdapter(db);
 
-  return adapter.queryOne<TenantInvitationRecord>(
-    `SELECT id, token, tenant_id, invited_email, role_id, group_id, max_uses, use_count, expires_at
+  return invitationRecord(
+    await adapter.queryOne<TenantInvitationRecord>(
+      `SELECT id, token, tenant_id, invited_email, role_id, group_id, max_uses, use_count, expires_at
      FROM tenant_invitations
      WHERE token = ? AND expires_at > ?`,
-    [token, now]
+      [token, now]
+    )
   );
 }
 
@@ -117,8 +131,42 @@ export async function invitationHolderForEmail(email: string): Promise<string> {
 }
 
 /**
+ * The first statement of every batch that moves `use_count`: a write of the invitation's row that
+ * changes nothing, only to hold that row before the batch reads what decides the count.
+ *
+ * A PostgreSQL batch is one READ COMMITTED transaction, never retried by the adapter: each
+ * statement reads a snapshot taken when it starts, and an UPDATE that waited for a locked row
+ * re-checks only that row, not its subqueries on another table. Without this statement two
+ * batches could each read the invitation (or a reservation) as it was before the other wrote. With
+ * it the second batch waits here, and its later statements start after the first has committed. An
+ * optimistic engine (Aurora DSQL: one REPEATABLE READ transaction) does not wait; it refuses one of
+ * the two with a serialization failure. D1 has one writer, so nothing changes there.
+ */
+function holdInvitation(invitationId: string, tenantId: string): PreparedStatement {
+  return {
+    sql: 'UPDATE tenant_invitations SET use_count = use_count WHERE id = ? AND tenant_id = ?',
+    params: [invitationId, tenantId],
+  };
+}
+
+/**
+ * Whether the database rolled a write back in favour of a concurrent one: a serialization failure
+ * or a deadlock. Nothing of it was written, so it can be run again.
+ */
+function lostToConcurrentWrite(error: unknown): boolean {
+  const code =
+    typeof error === 'object' && error !== null && 'code' in error ? error.code : undefined;
+  return code === '40001' || code === '40P01';
+}
+
+/** How often a reservation is tried while concurrent sign-ups of the invitation win. */
+const RESERVATION_ATTEMPTS = 3;
+
+/**
  * Returns the uses of reservations that expired unapplied to the invitation, in one atomic batch
- * (the count and the deletion cannot part).
+ * (the count and the deletion cannot part). The expired reservations are held like the invitation
+ * (holdInvitation), so one that is applied or extended meanwhile is either not counted here or
+ * finds itself gone.
  */
 export async function releaseExpiredInvitationReservations(
   db: DatabaseSource,
@@ -130,11 +178,21 @@ export async function releaseExpiredInvitationReservations(
   const expired = `FROM tenant_invitation_redemptions
      WHERE tenant_id = ? AND invitation_id = ? AND status = 'reserved' AND expires_at <= ?`;
   await adapter.batch([
+    holdInvitation(invitationId, tenantId),
+    {
+      sql: `UPDATE tenant_invitation_redemptions SET updated_at = updated_at
+       WHERE tenant_id = ? AND invitation_id = ? AND status = 'reserved' AND expires_at <= ?`,
+      params: [tenantId, invitationId, now],
+    },
     {
       sql: `UPDATE tenant_invitations
-       SET use_count = MAX(0, use_count - (SELECT COUNT(*) ${expired})), updated_at = ?
+       SET use_count = CASE WHEN use_count > (SELECT COUNT(*) ${expired})
+           THEN use_count - (SELECT COUNT(*) ${expired}) ELSE 0 END, updated_at = ?
        WHERE id = ? AND tenant_id = ? AND EXISTS (SELECT 1 ${expired})`,
       params: [
+        tenantId,
+        invitationId,
+        now,
         tenantId,
         invitationId,
         now,
@@ -152,8 +210,10 @@ export async function releaseExpiredInvitationReservations(
 
 /**
  * Reserves one use of an invitation for a sign-up when it starts. The reservation and the count
- * are written in one atomic batch, and only while the invitation is active with a use left, so
- * concurrent sign-ups cannot take more uses than it has. The use is counted only while the new
+ * are written in one atomic batch, and only while the invitation is active with a use left. The
+ * batch holds the invitation's row first (holdInvitation), so concurrent sign-ups take their turn
+ * and cannot take more uses than it has; one the database rolls back in favour of another is tried
+ * again, and after RESERVATION_ATTEMPTS the invitation is answered as unavailable. The use is counted only while the new
  * row is still 'pending' inside that batch, so a batch the adapter replays after it committed
  * counts nothing again. A holder that already has a use keeps it (and its expiry moves on)
  * instead of taking another.
@@ -168,6 +228,20 @@ export async function reserveInvitationUse(
     ttlSeconds?: number;
   }
 ): Promise<InvitationReservationResult> {
+  for (let attempt = 1; attempt <= RESERVATION_ATTEMPTS; attempt += 1) {
+    try {
+      return await tryReserveInvitationUse(db, input);
+    } catch (error) {
+      if (!lostToConcurrentWrite(error)) throw error;
+    }
+  }
+  return { status: 'unavailable' };
+}
+
+async function tryReserveInvitationUse(
+  db: DatabaseSource,
+  input: Parameters<typeof reserveInvitationUse>[1]
+): Promise<InvitationReservationResult> {
   const adapter = getAdapter(db);
   const { invitationId, tenantId, holder } = input;
   const now = input.now ?? Math.floor(Date.now() / 1000);
@@ -175,11 +249,12 @@ export async function reserveInvitationUse(
   await releaseExpiredInvitationReservations(adapter, invitationId, tenantId, now);
 
   const reservationId = `inr_${crypto.randomUUID().replace(/-/g, '')}`;
-  const [inserted] = await adapter.batch([
+  const [, inserted] = await adapter.batch([
+    holdInvitation(invitationId, tenantId),
     {
       sql: `INSERT INTO tenant_invitation_redemptions
          (id, tenant_id, invitation_id, holder, status, user_id, expires_at, created_at, updated_at)
-       SELECT ?, ?, ?, ?, 'pending', NULL, ?, ?, ?
+       SELECT ?, ?, ?, ?, 'pending', NULL, CAST(? AS BIGINT), CAST(? AS BIGINT), CAST(? AS BIGINT)
        WHERE NOT EXISTS (
            SELECT 1 FROM tenant_invitation_redemptions
            WHERE tenant_id = ? AND invitation_id = ? AND holder = ?)
@@ -227,9 +302,10 @@ export async function reserveInvitationUse(
   if (!held) return { status: 'unavailable' };
   if (held.status === 'reserved') {
     await adapter.execute(
-      `UPDATE tenant_invitation_redemptions SET expires_at = MAX(expires_at, ?), updated_at = ?
+      `UPDATE tenant_invitation_redemptions
+       SET expires_at = CASE WHEN expires_at < ? THEN ? ELSE expires_at END, updated_at = ?
        WHERE id = ? AND tenant_id = ? AND status = 'reserved'`,
-      [expiresAt, now, held.id, tenantId]
+      [expiresAt, expiresAt, now, held.id, tenantId]
     );
   }
   return { status: 'held', reservationId: held.id };
@@ -248,11 +324,12 @@ export async function findInvitationReservation(
   input: { invitationId: string; tenantId: string; holder: string }
 ): Promise<InvitationReservationRecord | null> {
   const adapter = getAdapter(db);
-  return adapter.queryOne<InvitationReservationRecord>(
+  const row = await adapter.queryOne<InvitationReservationRecord>(
     `SELECT id, status, user_id, expires_at FROM tenant_invitation_redemptions
      WHERE tenant_id = ? AND invitation_id = ? AND holder = ?`,
     [input.tenantId, input.invitationId, input.holder]
   );
+  return row && { ...row, expires_at: Number(row.expires_at) };
 }
 
 /**
@@ -330,7 +407,9 @@ export async function claimInvitationReservation(
 
 /**
  * Gives a reserved use back to the invitation (a sign-up that ended up signing in an existing
- * account instead). Atomic like the reservation; an applied use is never given back.
+ * account instead). Atomic like the reservation; an applied use is never given back. The invitation
+ * and the reservation are held first (holdInvitation), so two releases give back one use, and one
+ * that meets the reservation being applied gives back none.
  */
 export async function releaseInvitationReservation(
   db: DatabaseSource,
@@ -340,8 +419,15 @@ export async function releaseInvitationReservation(
   const now = input.now ?? Math.floor(Date.now() / 1000);
   const { reservationId, invitationId, tenantId } = input;
   await adapter.batch([
+    holdInvitation(invitationId, tenantId),
     {
-      sql: `UPDATE tenant_invitations SET use_count = MAX(0, use_count - 1), updated_at = ?
+      sql: `UPDATE tenant_invitation_redemptions SET updated_at = updated_at
+       WHERE id = ? AND tenant_id = ? AND invitation_id = ? AND status = 'reserved'`,
+      params: [reservationId, tenantId, invitationId],
+    },
+    {
+      sql: `UPDATE tenant_invitations
+       SET use_count = CASE WHEN use_count > 0 THEN use_count - 1 ELSE 0 END, updated_at = ?
        WHERE id = ? AND tenant_id = ? AND EXISTS (
          SELECT 1 FROM tenant_invitation_redemptions
          WHERE id = ? AND tenant_id = ? AND invitation_id = ? AND status = 'reserved')`,
@@ -362,11 +448,13 @@ export async function findInvitationById(
   tenantId: string
 ): Promise<TenantInvitationRecord | null> {
   const adapter = getAdapter(db);
-  return adapter.queryOne<TenantInvitationRecord>(
-    `SELECT id, token, tenant_id, invited_email, role_id, group_id, max_uses, use_count, expires_at
+  return invitationRecord(
+    await adapter.queryOne<TenantInvitationRecord>(
+      `SELECT id, token, tenant_id, invited_email, role_id, group_id, max_uses, use_count, expires_at
      FROM tenant_invitations
      WHERE id = ? AND tenant_id = ?`,
-    [invitationId, tenantId]
+      [invitationId, tenantId]
+    )
   );
 }
 

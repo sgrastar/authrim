@@ -192,6 +192,24 @@ describe('Direct Auth request validation', () => {
       expect(mocks.rateLimiter.incrementRpc).not.toHaveBeenCalled();
     });
 
+    it("refuses another tenant's invitation as unknown on a host that serves one tenant", async () => {
+      const da = await import('../direct-auth');
+      const send = async (tenantId: string) => {
+        mocks.findActiveInvitationByToken.mockResolvedValue({
+          id: 'inv_1',
+          tenant_id: tenantId,
+          invited_email: null,
+        });
+        const context = createContext({ ...emailStart, invite_token: 't' }, webHeaders());
+        enableEmailOtp(context);
+        Object.assign(context.env, { RUNTIME_DATA_PORTS: { invitationTenant: 'host_tenant' } });
+        return da.directEmailCodeSendHandler(context as never);
+      };
+      expect((await send('tenant_other')).status).toBe(404);
+      expect(mocks.rateLimiter.incrementRpc).not.toHaveBeenCalled();
+      expect((await send('tenant_test')).status).not.toBe(404);
+    });
+
     it('matches the invited address whatever its case', async () => {
       mocks.findActiveInvitationByToken.mockResolvedValue({
         id: 'inv_1',
