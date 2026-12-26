@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { actions } from '../routes/(main)/discover/+page.server';
+import { actions, load } from '../routes/(main)/discover/+page.server';
 
 function createCookies(initial: Record<string, string> = {}) {
 	const store = new Map<string, string>(Object.entries(initial));
@@ -195,6 +195,56 @@ describe('discover resolution', () => {
 			status: 303,
 			location:
 				'https://first.multi-tenant.authrim.com/signup?invite_token=invite-123&tenant=First+Tenant&email=user%40example.com'
+		});
+	});
+});
+
+describe('an invitation link where each host serves one tenant', () => {
+	const config = {
+		config: {
+			tenant_id: 'default',
+			mode: 'tenant_only',
+			discovery_methods: ['tenant_slug'],
+			remember_last_tenant: true,
+			redirect_tenant_discover_to_common_entry: true
+		},
+		single_tenant_mode: false,
+		is_common_entry_host: false,
+		common_discover_url: 'https://id.example.test/discover',
+		invitation_tenant: 'host_tenant'
+	};
+	const open = (search: string, body: unknown, cookies = createCookies()) => {
+		const url = new URL(`https://acme.id.example.test/discover${search}`);
+		const fetch = vi.fn().mockImplementation(async () => jsonResponse(body));
+		return {
+			fetch,
+			result: Promise.resolve(load({ cookies, fetch, request: new Request(url), url } as never))
+		};
+	};
+
+	it('opens the sign-up of the same host and asks no tenant directory', async () => {
+		const { fetch, result } = open('?invite_token=abc%26x%3D1', config);
+		await expect(result).rejects.toMatchObject({
+			status: 303,
+			location: '/signup?invite_token=abc%26x%3D1'
+		});
+		expect(fetch).toHaveBeenCalledTimes(1);
+	});
+
+	it('keeps the language the person chose', async () => {
+		const { result } = open(
+			'?invite_token=abc',
+			config,
+			createCookies({ preferredLanguage: 'ja' })
+		);
+		await expect(result).rejects.toMatchObject({ location: '/signup?invite_token=abc&lang=ja' });
+	});
+
+	it('changes nothing where the tenant directory resolves the link', async () => {
+		const { invitation_tenant: _, ...directory } = config;
+		const { result } = open('?invite_token=abc', directory);
+		await expect(result).rejects.toMatchObject({
+			location: 'https://id.example.test/discover?invite_token=abc'
 		});
 	});
 });

@@ -74,11 +74,10 @@ describe('route inventory against the Cloudflare router', () => {
     ]) {
       expect(byPattern.get(path)).toMatchObject({ aws: 'supported', servedFrom: 'B1' });
     }
-    for (const path of ['/signup', '/verify-email-code', '/account']) {
+    for (const path of ['/signup', '/verify-email-code', '/account', '/invite', '/discover']) {
       expect(byPattern.get(path)).toMatchObject({ aws: 'supported', servedFrom: 'C' });
     }
-    expect(byPattern.get('/discover')).toMatchObject({ aws: 'refused', refusedUntil: 'G' });
-    for (const path of ['/invite', '/device', '/ciba', '/callback'])
+    for (const path of ['/device', '/ciba', '/callback'])
       expect(byPattern.get(path)).toMatchObject({ aws: 'refused', refusedUntil: 'F' });
     // Passkey enrolment is a login UI path of the router, served from the second login stage.
     expect(byPattern.get('/enroll')).toMatchObject({
@@ -95,6 +94,27 @@ describe('route inventory against the Cloudflare router', () => {
     expect(loginUiRefusedPath('/device/step')?.pattern).toBe('/device');
     expect(loginUiRefusedPath('/signup/step')).toBeUndefined();
     expect(loginUiRefusedPath('/login')).toBeUndefined();
+  });
+
+  it('serves the discovery page only for an invitation link', () => {
+    expect(
+      AWS_ROUTE_INVENTORY.filter((entry) => entry.requiredQueryParameter).map((entry) => [
+        entry.pattern,
+        entry.requiredQueryParameter,
+      ])
+    ).toEqual([['/discover', 'invite_token']]);
+    const link = new URLSearchParams('invite_token=abc&lang=ja');
+    expect(isServedLoginUiPath('/discover', 'D', true, link)).toBe(true);
+    expect(isServedLoginUiPath('/discover', 'D', false, link)).toBe(true);
+    expect(isServedLoginUiPath('/discover', 'B2', true, link)).toBe(false);
+    expect(loginUiRefusedPath('/discover', link)).toBeUndefined();
+    for (const query of [undefined, '', 'invite_token=', 'token=abc'].map((value) =>
+      value === undefined ? undefined : new URLSearchParams(value)
+    )) {
+      expect(isServedLoginUiPath('/discover', 'D', true, query)).toBe(false);
+      expect(loginUiRefusedPath('/discover', query)?.pattern).toBe('/discover');
+    }
+    expect(isServedLoginUiPath('/invite', 'D')).toBe(true);
   });
 });
 
@@ -160,6 +180,7 @@ describe('route inventory document', () => {
       'origin',
       'servedOnSeparateLoginHost',
       'loginOriginOnly',
+      'requiredQueryParameter',
       'servedFrom',
       'cloudflareRouterList',
       'aws',
@@ -195,6 +216,17 @@ describe('route inventory document', () => {
       // Only a login UI path can be bound to the login origin, and the key is there only to say so.
       { ...base, loginOriginOnly: true },
       { ...base, role: 'login-ui', origin: 'login-lambda', loginOriginOnly: false },
+      // Only a supported login UI path can depend on its query.
+      { ...base, requiredQueryParameter: 'token' },
+      { ...base, role: 'login-ui', origin: 'login-lambda', requiredQueryParameter: '' },
+      {
+        ...base,
+        role: 'login-ui',
+        origin: 'login-lambda',
+        aws: 'refused',
+        refusedUntil: 'F',
+        requiredQueryParameter: 'token',
+      },
     ]) {
       expect(() => parseAwsRouteInventory({ entries: [broken] })).toThrow(
         'aws_route_inventory_invalid'
@@ -268,8 +300,8 @@ describe('route inventory document', () => {
       '/api/v1/auth/passkey-enrolment/*',
     ]);
     expect(adminBehaviours).toBe(7);
-    expect(loginBehaviours).toBe(15);
-    expect(adminBehaviours + loginBehaviours).toBe(22);
+    expect(loginBehaviours).toBe(17);
+    expect(adminBehaviours + loginBehaviours).toBe(24);
     expect(separateLoginUi + loginHostApi).toBe(6);
     expect(inventoryForStage('A').some((e) => e.role === 'login-ui')).toBe(false);
   });

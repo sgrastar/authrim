@@ -42,6 +42,8 @@ export interface DiscoveryConfigResponse {
 	wayf_candidates?: DiscoveryCandidate[];
 	single_active_tenant_candidate?: DiscoveryCandidate;
 	default_candidate?: DiscoveryCandidate;
+	/** An invitation link opens the sign-up of the host it names; absent: it is resolved first. */
+	invitation_tenant?: 'host_tenant';
 }
 
 export interface DiscoveryGrantIssueRequest {

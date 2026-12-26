@@ -289,6 +289,8 @@ const M4_CLIENTS: AwsAdminApiProfile = {
  * - `POST /api/admin/users/:id/passkey-enrolment-links`, `GET` and `DELETE` on `.../current`: a
  *   passkey enrolment link for an existing user. The issuing answer carries the link, so it is
  *   forwarded as it is, never through a wrapper that stores or logs a response body.
+ * - `GET`, `POST /api/admin/tenants/:id/invitations` and `DELETE .../:invitation`: invitations to
+ *   sign up to a tenant. The list answers no token; the link is in the creating answer only.
  *
  * Narrower than on Cloudflare, refused before the handler (awsUsersRequestRefusal): no custom
  * claim field (the deployment grants none of their writes), no `user_type` other than `end_user`
@@ -320,6 +322,10 @@ const M5_USERS: AwsAdminApiProfile = {
     // Team administrator invitations
     shape('POST', '/api/admin/admin-invitations/:id/resend'),
     shape('DELETE', '/api/admin/admin-invitations/:id'),
+    // Invitations of a tenant's end users
+    shape('GET', '/api/admin/tenants/:id/invitations'),
+    shape('POST', '/api/admin/tenants/:id/invitations'),
+    shape('DELETE', '/api/admin/tenants/:id/invitations/:invitation'),
   ],
 };
 

@@ -35,7 +35,11 @@ import {
 } from '@authrim/ar-lib-core/services/invitation-auth-core';
 import { generateEmailCode, hashEmailCode, verifyEmailCodeHash } from './utils/email-code-utils';
 import { getEmailCodeHtml, getEmailCodeText } from './utils/email/templates';
-import { invitationChallengeStore, invitationEmailProofId } from './invitation-redemption';
+import {
+  invitationChallengeStore,
+  invitationEmailProofId,
+  invitationUnknownOnHost,
+} from './invitation-redemption';
 import { liteModeEndpointUnavailable, readLiteMode } from './lite-mode';
 import { verifyHumanVerificationForAction } from './human-verification';
 
@@ -85,7 +89,7 @@ export async function validateInvitationHandler(c: Context<{ Bindings: Env }>) {
 
     const invitation = await findActiveInvitationByToken(coreAdapter, token, now);
 
-    if (!invitation) {
+    if (!invitation || invitationUnknownOnHost(c, invitation)) {
       return createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND);
     }
 
@@ -136,9 +140,43 @@ async function findEmailInvitation(
     token,
     Math.floor(Date.now() / 1000)
   );
-  return invitation?.invited_email
+  return invitation?.invited_email && !invitationUnknownOnHost(c, invitation)
     ? (invitation as TenantInvitationRecord & { invited_email: string })
     : null;
+}
+
+/** Counts one request against a limit: the runtime's rate limit port, else the Durable Object. */
+async function countInvitationRequest(
+  c: Context<{ Bindings: Env }>,
+  input: {
+    tenantId: string;
+    limiterKey: string;
+    key: string;
+    windowSeconds: number;
+    maxRequests: number;
+  }
+): Promise<{ allowed: boolean; retryAfter: number }> {
+  const { tenantId, limiterKey, key, windowSeconds, maxRequests } = input;
+  const port = c.env.AUTH_RUNTIME_PORTS?.rateLimit;
+  if (!port) {
+    return c.env.RATE_LIMITER.get(c.env.RATE_LIMITER.idFromName(limiterKey)).incrementRpc(key, {
+      windowSeconds,
+      maxRequests,
+    });
+  }
+  const checked = await port.check({
+    tenantId,
+    key: `${limiterKey}:${key}`,
+    windowSeconds,
+    maxRequests,
+  });
+  return {
+    allowed: checked.allowed,
+    retryAfter: Math.min(
+      windowSeconds,
+      Math.max(1, Math.ceil(checked.resetAt - Date.now() / 1000))
+    ),
+  };
 }
 
 function base64UrlRandom(bytes: number): string {
@@ -187,10 +225,10 @@ export async function sendInvitationEmailCodeHandler(c: Context<{ Bindings: Env 
     }
 
     const limit = await resolveEmailSendLimit(c.env, tenantId);
-    const rateLimiter = c.env.RATE_LIMITER.get(
-      c.env.RATE_LIMITER.idFromName(buildDOKey('rate-limit', 'invitation-email-code', tenantId))
-    );
-    const allowed = await rateLimiter.incrementRpc(`invitation:${invitation.id}`, {
+    const allowed = await countInvitationRequest(c, {
+      tenantId,
+      limiterKey: buildDOKey('rate-limit', 'invitation-email-code', tenantId),
+      key: `invitation:${invitation.id}`,
       windowSeconds: limit.windowSeconds,
       maxRequests: limit.maxRequests,
     });
@@ -291,10 +329,10 @@ export async function verifyInvitationEmailCodeHandler(c: Context<{ Bindings: En
 
     const challengeId = `invitation_email_code:${verificationId}`;
     const store = await invitationChallengeStore(c.env, challengeId, tenantId);
-    const rateLimiter = c.env.RATE_LIMITER.get(
-      c.env.RATE_LIMITER.idFromName(buildDOKey('rate-limit', 'invitation-email-verify', tenantId))
-    );
-    const attempt = await rateLimiter.incrementRpc(`verify:${verificationId}`, {
+    const attempt = await countInvitationRequest(c, {
+      tenantId,
+      limiterKey: buildDOKey('rate-limit', 'invitation-email-verify', tenantId),
+      key: `verify:${verificationId}`,
       windowSeconds: INVITATION_EMAIL_CODE_TTL_SECONDS,
       maxRequests: INVITATION_EMAIL_CODE_MAX_ATTEMPTS,
     });

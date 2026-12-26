@@ -222,6 +222,16 @@ export const load: PageServerLoad = async (event) => {
 	const config = await fetchDiscoveryConfig(event.fetch, discoveryHeaders);
 	const rememberedCandidate = readRememberedTenant(event.cookies.get(REMEMBERED_TENANT_COOKIE));
 	const inviteToken = event.url.searchParams.get('invite_token');
+
+	// Each host serves one tenant: the link's host names the tenant, and the sign-up page checks
+	// the token against it.
+	if (inviteToken && config.invitation_tenant === 'host_tenant') {
+		const query = new URLSearchParams({ invite_token: inviteToken });
+		const language = normalizeLoginUILocale(event.cookies.get('preferredLanguage'));
+		if (language) query.set('lang', language);
+		throw redirect(303, `/signup?${query}`);
+	}
+
 	const appHint = event.url.searchParams.get('app_hint');
 	const discoveryGrantContext = readDiscoveryGrantContext(event.url.searchParams);
 	const commonDiscoverTarget = config.common_discover_url

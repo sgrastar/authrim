@@ -26,9 +26,12 @@ const LOGIN_PAGES = [
   '/account',
   '/signup',
   '/verify-email-code',
+  '/invite',
+  '/discover?invite_token=address-check',
 ];
 const ENROLMENT_PAGE = '/enroll/passkey';
-const REFUSED_PAGES = ['/discover', '/invite', '/device', '/ciba', '/callback'];
+/** `/discover` opens an invitation link only: without its token it is refused. */
+const REFUSED_PAGES = ['/discover', '/device', '/ciba', '/callback'];
 const API_PATHS = [
   '/.well-known/openid-configuration',
   '/.well-known/oauth-authorization-server',
@@ -60,9 +63,9 @@ const layoutOf = (issuer, login, admin) => ({
 function byHost(probes) {
   const hosts = {};
   for (const { url, expected } of probes) {
-    const { host, pathname } = new URL(url);
+    const { host, pathname, search } = new URL(url);
     hosts[host] ??= { served: [], refused: [] };
-    hosts[host][expected].push(pathname);
+    hosts[host][expected].push(`${pathname}${search}`);
   }
   for (const lists of Object.values(hosts)) {
     lists.served.sort();
@@ -123,7 +126,7 @@ test('only what the build has reached is asked for as served', () => {
   )['id.test'];
   assert.ok(served.includes('/.well-known/jwks.json'));
   for (const path of ['/login', '/authorize', '/userinfo']) assert.ok(!served.includes(path), path);
-  assert.deepEqual(refused, sorted(REFUSED_PAGES));
+  assert.deepEqual(refused, sorted(REFUSED_PAGES.filter((path) => path !== '/discover')));
 });
 
 test('every login UI address asked for as served has a page or an endpoint of its own', () => {
@@ -135,6 +138,7 @@ test('every login UI address asked for as served has a page or an endpoint of it
     const below = path === '/' ? '' : path;
     assert.ok(
       existsSync(`${routes}/(main)${below}/+page.svelte`) ||
+        existsSync(`${routes}/(main)${below}/+page.server.ts`) ||
         existsSync(`${routes}${below}/+server.ts`),
       path
     );

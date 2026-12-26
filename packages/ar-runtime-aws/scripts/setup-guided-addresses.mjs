@@ -42,6 +42,15 @@ export const POST_ONLY_PATHS = Object.freeze(['/token', '/revoke', '/revoke/batc
  */
 const PAGE_BELOW = Object.freeze({ '/enroll': '/enroll/passkey', '/statements': null });
 
+/** What the address check sends for a parameter a page needs: a token no invitation has. */
+const PROBE_QUERY_VALUE = 'address-check';
+
+/** The query to ask for the entry with, for one served only with a query parameter. */
+export const probeQuery = (entry) =>
+  entry.requiredQueryParameter === undefined
+    ? ''
+    : `?${entry.requiredQueryParameter}=${PROBE_QUERY_VALUE}`;
+
 /**
  * The path to ask for, or undefined when a GET would prove nothing. An exact pattern and a prefix
  * pattern without `/*` ("the path itself or below it") are paths themselves; a `/*` pattern names
@@ -58,7 +67,8 @@ export function probePath(entry) {
 /**
  * `{ url, expected }` for every host of `layout` and every inventory entry its roles cover:
  * `served` for one this build serves, `refused` for one AWS declares refused, and for one that only
- * works on the login origin when the host is not one.
+ * works on the login origin when the host is not one. One served only with a query parameter is asked
+ * for twice: `served` with it, `refused` without.
  */
 export function publicAddressProbes({ layout, stage = buildStage(), inventory = readInventory() }) {
   const probes = [];
@@ -70,10 +80,13 @@ export function publicAddressProbes({ layout, stage = buildStage(), inventory = 
       const refused = entry.aws === 'refused' || needsOtherLoginHost(entry, ownRoles);
       const path = probePath(entry);
       if (path === undefined) continue;
+      const query = probeQuery(entry);
       probes.push({
-        url: new URL(path, `https://${host}`).href,
+        url: new URL(`${path}${refused ? '' : query}`, `https://${host}`).href,
         expected: refused ? 'refused' : 'served',
       });
+      if (query && !refused)
+        probes.push({ url: new URL(path, `https://${host}`).href, expected: 'refused' });
     }
   }
   return probes;

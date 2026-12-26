@@ -36,8 +36,11 @@ describe('the Core end-user role', () => {
   it('reads every Core table and writes exactly what enrolment and sign-in write', () => {
     expect(statements.slice(0, reader.length)).toEqual(reader);
     const writes = statements.slice(reader.length);
-    expect(writes).toHaveLength(17);
-    expect(writes.join('\n')).not.toMatch(FORBIDDEN);
+    expect(writes).toHaveLength(23);
+    // The one DELETE: a reserved use of an invitation that expired or was given back.
+    const redemptions = `GRANT INSERT, DELETE ON TABLE "tenant_invitation_redemptions" TO "${END_USER}"`;
+    expect(writes).toContain(redemptions);
+    expect(writes.filter((sql) => sql !== redemptions).join('\n')).not.toMatch(FORBIDDEN);
     // The coordination rows: inserted with the columns the consent statements name only, never
     // an expiry or a lease (a link row needs an expiry to be consumed), and never a value moved.
     expect(writes).toContain(
@@ -45,6 +48,16 @@ describe('the Core end-user role', () => {
     );
     expect(writes.join('\n')).not.toMatch(/INSERT ON TABLE "core_coordination_state"/u);
     expect(writes.join('\n')).not.toMatch(/"lease_owner"|"lease_expires_at"/u);
+    // An invitation: its count of uses only, never its token, role, group, limit or expiry.
+    expect(writes.filter((sql) => sql.includes('"tenant_invitations"'))).toEqual([
+      `GRANT UPDATE ("use_count", "updated_at") ON TABLE "tenant_invitations" TO "${END_USER}"`,
+    ]);
+    // The role and group an invitation gives: a new row, never a change of whose it is.
+    expect(writes.filter((sql) => /"role_assignments"|"group_memberships"/u.test(sql))).toEqual([
+      `GRANT INSERT ("id", "tenant_id", "subject_id", "role_id", "scope_type", "scope_target", "created_at", "updated_at") ON TABLE "role_assignments" TO "${END_USER}"`,
+      `GRANT INSERT ("id", "tenant_id", "group_id", "subject_id", "assignment_source", "source_ref", "starts_at", "expires_at", "stale_after", "created_at", "updated_at") ON TABLE "group_memberships" TO "${END_USER}"`,
+      `GRANT UPDATE ("lifecycle_state", "starts_at", "expires_at", "stale_after", "updated_at") ON TABLE "group_memberships" TO "${END_USER}"`,
+    ]);
     expect(
       writes.filter((sql) => sql.includes('"core_coordination_state"')).join('\n')
     ).not.toMatch(/"expires_at"|UPDATE \([^)]*"value_json"/u);
