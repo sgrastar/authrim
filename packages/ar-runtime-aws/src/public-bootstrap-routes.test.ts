@@ -532,6 +532,48 @@ describe('the login UI statement on a separate login host', () => {
   });
 });
 
+describe('the login UI on the issuer host beside a login host of its own', () => {
+  const path = '/api/v1/login/interactions/start';
+
+  it('accepts a sign-in call from a page on the issuer host, and none from a foreign origin', async () => {
+    await databases.prepare();
+    const { app } = serve();
+    const start = (host: string, origin: string) =>
+      app.request(`${host}${path}`, {
+        method: 'POST',
+        headers: { ...HOP, origin, 'content-type': 'application/json' },
+        body: '{}',
+      });
+    for (const origin of [ISSUER, LOGIN])
+      expect((await start(ISSUER, origin)).status, origin).toBe(200);
+    for (const origin of ['https://evil.example.test', ADMIN, 'null'])
+      expect((await start(ISSUER, origin)).status, origin).toBe(403);
+  });
+
+  it("counts the login UI server's calls there under the visitor it vouches for", async () => {
+    await databases.prepare();
+    const { app, stateStores } = serve();
+    const target = '/api/auth/authentication-methods';
+    const statement = await signLoginUiAssertion(PROXY_SECRET, {
+      v: 1,
+      hostRole: 'login',
+      publicHost: new URL(ISSUER).host,
+      hostBrowserOrigin: ISSUER,
+      presentedOrigin: { kind: 'absent' },
+      method: 'GET',
+      target,
+      ts: Date.now(),
+      clientIp: '192.0.2.44',
+    });
+    const response = await app.request(`${ISSUER}${target}`, {
+      headers: { ...HOP, 'x-authrim-login-ui-assertion': statement },
+    });
+    expect(response.status).toBe(200);
+    const [[counted]] = stateStores.rateLimit.check.mock.calls as unknown as [[{ key: string }]];
+    expect(counted.key).toMatch(/:192\.0\.2\.44$/u);
+  });
+});
+
 describe('the passkey enrolment calls on the fresh tenant', () => {
   const USER_ID = 'user-1';
   const ACCOUNT_ID = `account:${USER_ID}`;

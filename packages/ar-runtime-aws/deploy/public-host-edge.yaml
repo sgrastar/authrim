@@ -323,10 +323,6 @@ Conditions:
     - Fn::Equals:
       - Ref: LoginApiDomainName
       - ''
-  IssuerHostServesLogin:
-    Fn::And:
-    - Condition: IssuerHostIsLogin
-    - Condition: HasLoginOrigin
   HasLoginDistribution:
     Fn::And:
     - Condition: LoginOnlyHost
@@ -437,9 +433,9 @@ Resources:
     Condition: HasLoginOrigin
     Metadata:
       com.aws.cloudformation.Context:
-        why: Allows only the distribution that serves the login UI to read its static files, and requires TLS.
+        why: Allows only the distributions that serve the login UI to read its static files, and requires TLS.
         must:
-        - The CloudFront condition uses that distribution's ARN, not a wildcard.
+        - The CloudFront condition uses those distributions' ARNs, not a wildcard.
     Properties:
       Bucket:
         Ref: LoginStaticBucketName
@@ -456,17 +452,15 @@ Resources:
           Condition:
             StringEquals:
               AWS:SourceArn:
-                Fn::If:
+              - Fn::Sub: arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${IssuerDistribution}
+              - Fn::If:
+                - HasLoginDistribution
+                - Fn::Sub: arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${LoginDistribution}
+                - Ref: AWS::NoValue
+              - Fn::If:
                 - HasTenantDistribution
-                - - Fn::If:
-                    - IssuerHostIsLogin
-                    - Fn::Sub: arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${IssuerDistribution}
-                    - Fn::Sub: arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${LoginDistribution}
-                  - Fn::Sub: arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${TenantDistributionId}
-                - Fn::If:
-                  - IssuerHostIsLogin
-                  - Fn::Sub: arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${IssuerDistribution}
-                  - Fn::Sub: arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${LoginDistribution}
+                - Fn::Sub: arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${TenantDistributionId}
+                - Ref: AWS::NoValue
         - Sid: DenyInsecureTransport
           Effect: Deny
           Principal: '*'
@@ -546,7 +540,7 @@ Resources:
               OriginAccessIdentity: ''
           - Ref: AWS::NoValue
         - Fn::If:
-          - IssuerHostServesLogin
+          - HasLoginOrigin
           - Id: login
             DomainName:
               Ref: LoginOriginDomainName
@@ -559,7 +553,7 @@ Resources:
                 - Ref: LoginOriginVerifySecret
             - HeaderName: x-authrim-public-host
               HeaderValue:
-                Ref: LoginHost
+                Ref: IssuerHost
             CustomOriginConfig:
               OriginProtocolPolicy: https-only
               OriginSSLProtocols:
@@ -567,7 +561,7 @@ Resources:
               OriginReadTimeout: 30
           - Ref: AWS::NoValue
         - Fn::If:
-          - IssuerHostServesLogin
+          - HasLoginOrigin
           - Id: login-static
             DomainName:
               Ref: LoginStaticBucketDomainName
@@ -580,7 +574,7 @@ Resources:
           - Ref: AWS::NoValue
         CacheBehaviors:
         - Fn::If:
-          - IssuerHostServesLogin
+          - HasLoginOrigin
           - PathPattern: /api/set-language
             TargetOriginId: login
             ViewerProtocolPolicy: redirect-to-https
@@ -616,7 +610,7 @@ Resources:
               - AllViewerExceptHostHeader
           - Ref: AWS::NoValue
         - Fn::If:
-          - IssuerHostServesLogin
+          - HasLoginOrigin
           - PathPattern: /
             TargetOriginId: login
             ViewerProtocolPolicy: redirect-to-https
@@ -650,7 +644,7 @@ Resources:
               Ref: StaticResponseHeadersPolicy
           - Ref: AWS::NoValue
         - Fn::If:
-          - IssuerHostServesLogin
+          - HasLoginOrigin
           - PathPattern: /_authrim_login/immutable/*
             TargetOriginId: login-static
             ViewerProtocolPolicy: redirect-to-https
@@ -666,7 +660,7 @@ Resources:
               Ref: StaticResponseHeadersPolicy
           - Ref: AWS::NoValue
         - Fn::If:
-          - IssuerHostServesLogin
+          - HasLoginOrigin
           - PathPattern: /verify-email-code*
             TargetOriginId: login
             ViewerProtocolPolicy: redirect-to-https
@@ -702,7 +696,7 @@ Resources:
               - AllViewerExceptHostHeader
           - Ref: AWS::NoValue
         - Fn::If:
-          - IssuerHostServesLogin
+          - HasLoginOrigin
           - PathPattern: /_authrim_login/*
             TargetOriginId: login
             ViewerProtocolPolicy: redirect-to-https
@@ -720,7 +714,7 @@ Resources:
               - AllViewerExceptHostHeader
           - Ref: AWS::NoValue
         - Fn::If:
-          - IssuerHostServesLogin
+          - HasLoginOrigin
           - PathPattern: /logout-complete*
             TargetOriginId: login
             ViewerProtocolPolicy: redirect-to-https
@@ -756,7 +750,7 @@ Resources:
               - AllViewerAndCloudFrontHeaders
           - Ref: AWS::NoValue
         - Fn::If:
-          - IssuerHostServesLogin
+          - HasLoginOrigin
           - PathPattern: /logged-out*
             TargetOriginId: login
             ViewerProtocolPolicy: redirect-to-https
@@ -774,7 +768,7 @@ Resources:
               - AllViewerExceptHostHeader
           - Ref: AWS::NoValue
         - Fn::If:
-          - IssuerHostServesLogin
+          - HasLoginOrigin
           - PathPattern: /statements*
             TargetOriginId: login
             ViewerProtocolPolicy: redirect-to-https
@@ -792,7 +786,7 @@ Resources:
               - AllViewerExceptHostHeader
           - Ref: AWS::NoValue
         - Fn::If:
-          - IssuerHostServesLogin
+          - HasLoginOrigin
           - PathPattern: /account*
             TargetOriginId: login
             ViewerProtocolPolicy: redirect-to-https
@@ -810,7 +804,7 @@ Resources:
               - AllViewerExceptHostHeader
           - Ref: AWS::NoValue
         - Fn::If:
-          - IssuerHostServesLogin
+          - HasLoginOrigin
           - PathPattern: /consent*
             TargetOriginId: login
             ViewerProtocolPolicy: redirect-to-https
@@ -846,7 +840,7 @@ Resources:
               - AllViewerExceptHostHeader
           - Ref: AWS::NoValue
         - Fn::If:
-          - IssuerHostServesLogin
+          - HasLoginOrigin
           - PathPattern: /enroll*
             TargetOriginId: login
             ViewerProtocolPolicy: redirect-to-https
@@ -864,7 +858,7 @@ Resources:
               - AllViewerExceptHostHeader
           - Ref: AWS::NoValue
         - Fn::If:
-          - IssuerHostServesLogin
+          - HasLoginOrigin
           - PathPattern: /reauth*
             TargetOriginId: login
             ViewerProtocolPolicy: redirect-to-https
@@ -900,7 +894,7 @@ Resources:
               - AllViewerExceptHostHeader
           - Ref: AWS::NoValue
         - Fn::If:
-          - IssuerHostServesLogin
+          - HasLoginOrigin
           - PathPattern: /signup*
             TargetOriginId: login
             ViewerProtocolPolicy: redirect-to-https
@@ -918,7 +912,7 @@ Resources:
               - AllViewerExceptHostHeader
           - Ref: AWS::NoValue
         - Fn::If:
-          - IssuerHostServesLogin
+          - HasLoginOrigin
           - PathPattern: /error*
             TargetOriginId: login
             ViewerProtocolPolicy: redirect-to-https
@@ -936,7 +930,7 @@ Resources:
               - AllViewerExceptHostHeader
           - Ref: AWS::NoValue
         - Fn::If:
-          - IssuerHostServesLogin
+          - HasLoginOrigin
           - PathPattern: /login*
             TargetOriginId: login
             ViewerProtocolPolicy: redirect-to-https

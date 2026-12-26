@@ -2,7 +2,8 @@
  * The public hosts of an AWS environment and what each one answers.
  *
  * An environment has three public origins: the issuer, the login UI and the admin console. Any of
- * them may share a host. A host the login UI and the console share without the issuer answers
+ * them may share a host. The issuer host serves the login UI's pages in every layout, so it has
+ * the login role too. A host the login UI and the console share without the issuer answers
  * what each of them answers on a host of its own, and none of the issuer's own paths. Hosts are
  * looked up by their exact lower-case `host` (with the port, if the origin has one); there is no
  * suffix or wildcard match.
@@ -46,6 +47,7 @@ export function buildAwsHostMap(layout: AwsHostLayout): ReadonlyMap<string, AwsP
   const roles = new Map<string, { origin: string; roles: Set<AwsHostRole> }>();
   for (const [url, role] of [
     [issuer, 'issuer'],
+    [issuer, 'login'],
     [login, 'login'],
     [admin, 'admin'],
   ] as const) {

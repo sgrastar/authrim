@@ -115,6 +115,15 @@ describe.each([
     expect(handler).not.toHaveBeenCalled();
   });
 
+  it('accepts the issuer origin where the route is called from pages on the issuer host', async () => {
+    const { app } = appWith({ issuerOrigin: true });
+    expect((await post(app, presented(ISSUER), ingressEnv)).status).toBe(200);
+    expect((await post(app, presented(loginOrigin), ingressEnv)).status).toBe(200);
+    expect((await post(app, presented('https://evil.example.test'), ingressEnv)).status).toBe(403);
+    // The rebuilt Origin alone is not the browser's.
+    expect((await post(app, { Origin: ISSUER }, ingressEnv)).status).toBe(403);
+  });
+
   it("accepts a registered client's origin where the route allows one", async () => {
     const { app } = appWith({ additionalOrigin: async (_c, origin) => origin === RP });
     expect((await post(app, presented(RP), ingressEnv)).status).toBe(200);

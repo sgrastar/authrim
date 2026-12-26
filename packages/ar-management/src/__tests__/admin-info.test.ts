@@ -526,6 +526,48 @@ describe('admin-info tenant base URL resolution', () => {
     });
   });
 
+  it.each([
+    ['refused', (path: string) => path !== '/discover', null],
+    ['served', () => true, 'https://login.example.test/discover'],
+    ['not declared', undefined, 'https://login.example.test/discover'],
+  ])(
+    'gives the tenant finder address only where its page is served: %s',
+    async (_name, servesLoginUiPath, expected) => {
+      const env = {
+        BASE_DOMAIN: 'id.example.test',
+        UI_URL: 'https://login.example.test',
+        TENANT_INFO_ISSUER: {
+          issuerOriginOf: () => 'https://id.example.test',
+          ...(servesLoginUiPath ? { servesLoginUiPath } : {}),
+        },
+        SETTINGS: { get: async () => null },
+        DB: {
+          prepare: vi.fn().mockReturnValue({
+            bind: vi.fn().mockReturnValue({
+              first: vi.fn().mockResolvedValue({ id: 'default', name: 'Default Tenant' }),
+            }),
+          }),
+        },
+      } as unknown as Env;
+      const response = await adminTenantInfoHandler({
+        req: { param: () => 'default' },
+        env,
+        json: (body: unknown, status = 200) => Response.json(body, { status }),
+        get: vi.fn((key: string) =>
+          key === 'adminAuth' ? { roles: ['ar_super_admin'], tenantScope: ['*'] } : undefined
+        ),
+      } as unknown as Parameters<typeof adminTenantInfoHandler>[0]);
+
+      expect(response.status).toBe(200);
+      const body = await response.json<{
+        global_login_ui_url: string | null;
+        discover_url: string | null;
+      }>();
+      expect(body.discover_url).toBe(expected);
+      expect(body.global_login_ui_url).toBe('https://login.example.test/login');
+    }
+  );
+
   it('uses TENANT_INFO_ISSUER when ISSUER_URL and BASE_DOMAIN are absent on a separate admin host', async () => {
     const env = {
       ADMIN_UI_URL: 'https://console.example.test',

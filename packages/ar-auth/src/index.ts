@@ -729,10 +729,20 @@ app.use(
   })
 );
 app.use('/api/auth/email-codes/verify', authRequestDiagnosticCheckpoint('auth_csrf'));
-app.use('/api/sessions/*', browserCsrfProtection({ additionalOrigin: registeredRpOrigin }));
-app.use('/api/v1/auth/direct/*', browserCsrfProtection({ additionalOrigin: registeredRpOrigin }));
+// `issuerOrigin`: the issuer host serves the login UI too, also when sign-in runs on another host.
+app.use(
+  '/api/sessions/*',
+  browserCsrfProtection({ additionalOrigin: registeredRpOrigin, issuerOrigin: true })
+);
+app.use(
+  '/api/v1/auth/direct/*',
+  browserCsrfProtection({ additionalOrigin: registeredRpOrigin, issuerOrigin: true })
+);
 app.use('/api/v1/login/interactions/*', flowAuthenticationMiddleware);
-const interactionCsrf = browserCsrfProtection({ additionalOrigin: registeredRpOrigin });
+const interactionCsrf = browserCsrfProtection({
+  additionalOrigin: registeredRpOrigin,
+  issuerOrigin: true,
+});
 app.use('/api/v1/login/interactions/*', async (c, next) =>
   c.get(FLOW_SESSION_CONTEXT) ? next() : interactionCsrf(c, next)
 );
@@ -747,7 +757,7 @@ app.use(
   '/api/v1/login/interactions/:interaction_id/email-verification/challenge',
   liteTenantBudget('liteFlowEmailChallenge', { perIpPerMinute: 30, perTenantPerMinute: 3000 })
 );
-app.use('/auth/consent', browserCsrfProtection());
+app.use('/auth/consent', browserCsrfProtection({ issuerOrigin: true }));
 // RP-initiated logout: its POST is either an app's own form (which only shows the confirmation
 // page) or the confirmation page posting back with its double-submit token. Behind the AWS ingress
 // the browser's origin is checked as well: the login UI's, the issuer's (the confirmation page) or

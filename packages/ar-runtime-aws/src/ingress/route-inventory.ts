@@ -158,6 +158,13 @@ export function isLoginUiPath(path: string): boolean {
   );
 }
 
+/** A path the login UI answers at `stage`: supported, and reached by it. */
+export function isServedLoginUiPath(path: string, stage: AwsRuntimeStage): boolean {
+  return inventoryForStage(stage).some(
+    (entry) => entry.role === 'login-ui' && matchesInventoryEntry(entry, path)
+  );
+}
+
 /**
  * The API paths a separate login host forwards to the API: the only paths where a request may
  * arrive with the login UI's signed statement.

@@ -9,7 +9,8 @@
  * - `ISSUER_URL`: absent. The administrator WebAuthn origin check then allows the console's origin
  *   (`ADMIN_UI_URL`) alone. Where the environment has an issuer (`issuerOrigin`, from the
  *   manifest's `oidc` block), `TENANT_INFO_ISSUER` supplies it for the read-only tenant info screen
- *   (`GET /api/admin/tenants/:id/info`) without setting `ISSUER_URL`.
+ *   (`GET /api/admin/tenants/:id/info`) without setting `ISSUER_URL`. It also says which login UI
+ *   pages this build serves, from the route inventory, so that screen links to no other.
  * - `UI_URL`: the login UI's origin (the manifest's `oidc` block `loginUiOrigin`) where the
  *   environment has one, absent otherwise, with `LOGIN_UI_EXECUTION_HOST_MODE` `dedicated` and
  *   `LOGIN_UI_ENABLED` `true` (`false` otherwise). A
@@ -90,6 +91,8 @@ import {
   type AwsDynamicMultiTenantDataConfig,
 } from '../data-runtime';
 import { CONTROL_ROLLOUT_READER_TABLES } from '../control/control-rollout-tables';
+import { isServedLoginUiPath } from '../ingress/route-inventory';
+import { AWS_RUNTIME_STAGE } from '../stage';
 import type { RateLimitStore } from '../storage/state-ports';
 import {
   AWS_ADMIN_API_PROFILE_WRITES_CORE,
@@ -484,6 +487,7 @@ function createPlatformTenantInfoIssuer(
           },
         }
       : {}),
+    servesLoginUiPath: (path: string): boolean => isServedLoginUiPath(path, AWS_RUNTIME_STAGE),
   });
 }
 
