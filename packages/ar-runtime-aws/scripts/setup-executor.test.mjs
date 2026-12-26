@@ -27,7 +27,9 @@ import {
 } from './setup-execution-plan.mjs';
 import { executeAwsSetup, executeSetupMaintenance } from './setup-executor.mjs';
 import { uploadExecutionObject } from './setup-artifacts.mjs';
+import { templateUrl } from './setup-template-store.mjs';
 import { readExecutionBuildPins } from './setup-build.mjs';
+import { createFakeTemplateStore } from './setup-template-store.test-fake.mjs';
 
 const root = fileURLToPath(new URL('../../..', import.meta.url));
 const account = '123456789012';
@@ -66,10 +68,10 @@ function config(directory) {
       },
     },
     stacks: Object.fromEntries(
-      ['bootstrap', 'foundation', 'access', 'database', 'workload'].map((key) => [
+      ['templateStore', 'bootstrap', 'foundation', 'access', 'database', 'workload'].map((key) => [
         key,
         {
-          name: `example-${key}`,
+          name: key === 'templateStore' ? 'example-foundation-templates' : `example-${key}`,
           disposition: 'create',
           parameters:
             key === 'bootstrap'
@@ -342,6 +344,14 @@ const addition = {
     Action: 'Add',
   },
 };
+// Where every direct executeSetupStack call below says the template is stored.
+const templateSource = {
+  bucket: 'example-tmpl',
+  region,
+  key: `templates/${setupDigest(body)}/example.yaml`,
+  versionId: 'version/1',
+  sha256: setupDigest(body),
+};
 test('change review rejects resource deletion, replacement and unknown resources', () => {
   validateSetupChanges([addition], body);
   for (const patch of [
@@ -418,6 +428,7 @@ test('lost create response adopts the same change set; failed stacks never auto 
       save: async () => {},
       spec: { name: 'example-workload', disposition: 'create' },
       body,
+      templateSource,
       parameters: {},
     });
   await assert.rejects(run(), /request_failed/u);
@@ -447,6 +458,7 @@ test('resource types: sent with the change set only when given, and checked', as
       save: async () => {},
       spec: { name: `example-${stage}`, disposition: 'create' },
       body,
+      templateSource,
       parameters: {},
       resourceTypes,
     });
@@ -509,6 +521,7 @@ test('a refusal AWS gave before running the execution can be resent, an unknown 
       save: async () => {},
       spec: { name: 'example-workload', disposition: 'create' },
       body,
+      templateSource,
       parameters: {},
     });
   assert.equal((await run()).status, 'inProgress');
@@ -568,6 +581,7 @@ test('an execution whose outcome is unknown is not resent after the request fail
       save: async () => {},
       spec: { name: 'example-workload', disposition: 'create' },
       body,
+      templateSource,
       parameters: {},
     });
   assert.equal((await run()).status, 'inProgress');
@@ -628,6 +642,7 @@ test('stack resume uses the saved change-set ARN and never resends a stale AVAIL
       save: async () => {},
       spec: { name: 'example-workload', disposition: 'create' },
       body,
+      templateSource,
       parameters: {},
     });
   assert.equal((await run()).status, 'inProgress');
@@ -682,6 +697,7 @@ test('stack resume rejects a response for a different recorded change-set ARN', 
       save: async () => {},
       spec: { name: 'example-workload', disposition: 'create' },
       body,
+      templateSource,
       parameters: {},
     });
   assert.equal((await run()).status, 'inProgress');
@@ -853,7 +869,9 @@ for (const [authBackend, adminProfile, adminConsole, engine] of [
     const origin = `https://abcdefghij.execute-api.${region}.amazonaws.com`;
     const role = (name) => `arn:aws:iam::${account}:role/authrim-dr/${name}`;
     const secret = (name) => `arn:aws:secretsmanager:${region}:${account}:secret:${name}-abcdef`;
+    const templateStore = createFakeTemplateStore({ name: 'example-foundation', account, region });
     const outputValues = {
+      templateStore: templateStore.outputs,
       bootstrap: {
         OperatorRoleArn: cfg.identities.operator.principalArn,
         FoundationCfnServiceRoleArn: role('foundation'),
@@ -934,6 +952,14 @@ for (const [authBackend, adminProfile, adminConsole, engine] of [
         );
       if (service === 'iam')
         return okay({ Role: { Arn: cfg.identities.operator.principalArn, RoleId: 'AROATEST' } });
+      if (service === 's3api' && templateStore.owns(input))
+        return templateStore.s3(action, input, args);
+      let sentTemplate;
+      if (['validate-template', 'create-change-set'].includes(action)) {
+        const { body, refused } = templateStore.resolve(input);
+        if (refused) return refused;
+        sentTemplate = body;
+      }
       if (action === 'describe-stacks') {
         const stack = lookup(input.StackName);
         return stack ? okay({ Stacks: [stack] }) : missing();
@@ -946,7 +972,8 @@ for (const [authBackend, adminProfile, adminConsole, engine] of [
       }
       if (action === 'create-change-set') {
         const name = lookup(input.StackName)?.StackName ?? input.StackName;
-        const kind = name.replace('example-', '');
+        const kind =
+          name === templateStore.stackName ? 'templateStore' : name.replace('example-', '');
         const stack = lookup(name) ?? {
           StackName: name,
           StackId: `arn:aws:cloudformation:${region}:${account}:stack/${name}/${uuid}`,
@@ -955,6 +982,7 @@ for (const [authBackend, adminProfile, adminConsole, engine] of [
         stacks.set(name, stack);
         const change = {
           ...input,
+          TemplateBody: sentTemplate,
           StackId: stack.StackId,
           ChangeSetId: `change-${changes.size}`,
           Status: 'CREATE_COMPLETE',
@@ -1150,8 +1178,15 @@ for (const [authBackend, adminProfile, adminConsole, engine] of [
       assert.equal(blocked.currentStage, 'access-bind');
       assert.equal(blocked.code, 'aws_setup_admin_api_origin_conflict');
       assert.equal(blocked.stages.endpoint.status, 'complete');
-      assert.equal(calls.filter((call) => call.action === 'create-change-set').length, 4);
-      assert.ok(!calls.some((call) => ['put-object', 'invoke'].includes(call.action)));
+      assert.equal(calls.filter((call) => call.action === 'create-change-set').length, 5);
+      // Only the templates were uploaded.
+      assert.ok(
+        !calls.some(
+          (call) =>
+            call.action === 'invoke' ||
+            (call.action === 'put-object' && !templateStore.owns(call.input))
+        )
+      );
       return;
     }
     let result = await executeAwsSetup(
@@ -1197,7 +1232,7 @@ for (const [authBackend, adminProfile, adminConsole, engine] of [
     assert.equal(calls.filter((call) => call.action === 'invoke').length, 4);
     assert.equal(
       calls.filter((call) => call.action === 'create-change-set').length,
-      engine ? 8 : 7
+      engine ? 9 : 8
     );
     assert.ok(!JSON.stringify(state).includes('fixture-secret'));
     const manifest = await readFile(`${statePath}.assets/runtime-manifest.json`, 'utf8');
@@ -1253,12 +1288,12 @@ for (const [authBackend, adminProfile, adminConsole, engine] of [
     const created = calls
       .filter((call) => call.action === 'create-change-set')
       .map((call) => call.input.StackName);
-    assert.deepEqual(
-      created.slice(0, engine ? 3 : 2),
-      engine
-        ? ['example-bootstrap', 'example-auroraRoles', 'example-foundation']
-        : ['example-bootstrap', 'example-foundation']
-    );
+    assert.deepEqual(created.slice(0, engine ? 4 : 3), [
+      'example-foundation-templates',
+      'example-bootstrap',
+      ...(engine ? ['example-auroraRoles'] : []),
+      'example-foundation',
+    ]);
     assert.equal(Object.hasOwn(state.stages, 'bootstrap-aurora'), Boolean(engine));
     if (engine) {
       const policy = lookup('example-auroraRoles');
@@ -1383,6 +1418,7 @@ function failingStack({ reasons, replacement = 'True' }) {
       save: async () => {},
       spec: { name: 'example-workload', disposition: 'create' },
       body,
+      templateSource,
       parameters: {},
     });
   const settle = async () => {
@@ -1415,7 +1451,10 @@ test('a stack AWS failed on its own side is sent again with the same template, a
     sets.map((item) => item.ChangeSetType),
     ['CREATE', 'UPDATE']
   );
-  assert.equal(sets[1].TemplateBody, body);
+  for (const set of sets) {
+    assert.equal(set.TemplateURL, templateUrl(templateSource));
+    assert.equal(Object.hasOwn(set, 'TemplateBody'), false);
+  }
   assert.ok(fake.calls.every((action) => !/delete|rollback/u.test(action)));
 });
 
@@ -1491,6 +1530,7 @@ test('a retrying record is never restarted with new inputs', async () => {
       save: async () => {},
       spec: { name: 'example-workload', disposition: 'create' },
       body,
+      templateSource,
       parameters: {},
     }),
     /stage_inputs_changed/u
@@ -1529,6 +1569,7 @@ test('a stage that was refused before any change set existed restarts with new i
       save: async () => {},
       spec: { name: 'example-workload', disposition: 'create' },
       body,
+      templateSource,
       parameters: {},
     });
   // No change set exists: the old record is dropped and a new one is written for the new inputs.

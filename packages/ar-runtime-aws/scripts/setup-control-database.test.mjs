@@ -15,6 +15,7 @@ import {
   controlDatabaseStackParameters,
   normalizeSetupControlDatabase,
 } from './setup-control-database.mjs';
+import { HOSTED_TEMPLATE_MAX_BYTES } from './setup-template-store.mjs';
 
 const account = '123456789012';
 const region = 'ap-northeast-1';
@@ -44,7 +45,12 @@ const base = (extra = {}) => ({
   ...extra,
 });
 const configure = (input) => createSetupConfiguration(input, '/tmp/config-id/config.json');
-const digest = (input) => setupDigest(canonicalSetupJson(configure(input)));
+// The template store, which every configuration gained after these digests were pinned, is left out.
+const digest = (input) => {
+  const config = configure(input);
+  const { templateStore: _store, ...stacks } = config.stacks;
+  return setupDigest(canonicalSetupJson({ ...config, stacks }));
+};
 
 test('uses the plan’s new-environment mode value', () => {
   assert.equal(CONTROL_DATABASE_MODE, NEW_ENVIRONMENT_MODE);
@@ -137,6 +143,6 @@ test('the database bootstrap template maps the parameter to the job variable for
     template,
     /\n {10}AUTHRIM_AWS_CONTROL_DATABASE: !If \[HasControlDatabase, enabled, !Ref 'AWS::NoValue'\]\n/u
   );
-  // The inline template limit the plan enforces (createExecutionPlan reads at most 51,200 bytes).
-  assert.ok(Buffer.byteLength(template) < 51_200);
+  // The template limit the plan enforces (createExecutionPlan).
+  assert.ok(Buffer.byteLength(template) < HOSTED_TEMPLATE_MAX_BYTES);
 });

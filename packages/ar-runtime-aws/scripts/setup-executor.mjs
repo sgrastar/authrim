@@ -50,7 +50,17 @@ import {
   readExecutionFixture,
   uploadExecutionArtifacts,
   uploadExecutionManifest,
+  uploadExecutionTemplates,
 } from './setup-artifacts.mjs';
+import {
+  storedTemplates,
+  storedTemplateSource,
+  TEMPLATE_BUCKET_OUTPUT,
+  TEMPLATE_STORE_STACK,
+  TEMPLATE_STORE_STAGE,
+  templateMaxBytes,
+  templateStored,
+} from './setup-template-store.mjs';
 import {
   emailDeliveryFoundationParameters,
   emailDeliveryRuntimeBindParameters,
@@ -418,10 +428,22 @@ export async function executeAwsSetup(
     // A new environment: the bootstrap stage also creates the admin task's schedule role (its own
     // stack, recorded as ADMIN_TASK_ROLES_RECORD), whose ARN the workload stage passes when the
     // Admin API writes users.
+    // A reused roles stack keeps the parameters it was deployed with: without this bucket, its
+    // operator role could not read any template. Its record is saved before this is known, so it is
+    // part of what makes the bootstrap stage complete.
+    const operatorReadsTemplates = () =>
+      config.stacks.bootstrap.disposition !== 'reuse' ||
+      state.stages.bootstrap?.parameters?.TemplateBucketName ===
+        state.stages[TEMPLATE_STORE_STAGE]?.outputs?.[TEMPLATE_BUCKET_OUTPUT];
+    // The template store's stack record is complete before its uploads are: both are required, so
+    // an interrupted upload (or a template adopted since) runs the stage again.
     const stageComplete = (stage) =>
       state.stages[stage]?.status === 'complete' &&
+      (stage !== TEMPLATE_STORE_STAGE ||
+        storedTemplates(plan).every(([id, pin]) => templateStored(state, id, pin))) &&
       (stage !== 'bootstrap' ||
-        ((!aurora || state.stages[AURORA_ROLES_RECORD]?.status === 'complete') &&
+        (operatorReadsTemplates() &&
+          (!aurora || state.stages[AURORA_ROLES_RECORD]?.status === 'complete') &&
           (!signingKeys || state.stages[SIGNING_KEY_RECORD]?.status === 'complete') &&
           (!taskRoles || state.stages[ADMIN_TASK_ROLES_RECORD]?.status === 'complete')));
     const consoleOrigin = () => normalizeSetupAdminApi(config).origin;
@@ -494,6 +516,7 @@ export async function executeAwsSetup(
         ? { DynamoDbGatewayPrefixListId: foundation('DynamoDbGatewayPrefixListId') }
         : {};
     const boot = (key) => output('bootstrap', key);
+    const templateBucket = () => output(TEMPLATE_STORE_STAGE, TEMPLATE_BUCKET_OUTPUT);
     // The scheduled admin task runs where the Admin API writes users (its recovery stages) and
     // wherever end users sign in (the public hosts, freshEnvironment.oidc): the expired codes,
     // revocations and session clients of the state database are swept only by it, whatever the
@@ -552,6 +575,7 @@ export async function executeAwsSetup(
       FoundationStackName: config.stacks.foundation.name,
       WorkloadStackName: config.stacks.workload.name,
       DbBootstrapStackName: config.stacks.database.name,
+      TemplateBucketName: templateBucket(),
     });
     const accessParams = (bound) => ({
       ...(config.stacks.access.parameters ?? {}),
@@ -577,7 +601,7 @@ export async function executeAwsSetup(
       const body = (
         await readSetupFile(
           join(root, 'packages/ar-runtime-aws/deploy', plan.templates[templateId].file),
-          { maxBytes: 51_200 }
+          { maxBytes: templateMaxBytes(templateId) }
         )
       ).toString();
       if (setupDigest(body) !== plan.templates[templateId].sha256) fail('template_changed');
@@ -590,6 +614,10 @@ export async function executeAwsSetup(
         save,
         spec,
         body,
+        templateSource:
+          templateId === TEMPLATE_STORE_STACK
+            ? { inline: true }
+            : storedTemplateSource({ plan, state, id: templateId }),
         parameters: { ...(previous ? state.stages[previous]?.parameters : {}), ...parameters },
         roleArn,
         allowUpdate: Boolean(update),
@@ -604,9 +632,32 @@ export async function executeAwsSetup(
       });
     }
     async function run(stage) {
+      if (stage === TEMPLATE_STORE_STAGE) {
+        // The bootstrap identity, the only one that exists yet, creates the store and fills it.
+        // Once created, a later run only uploads what is missing.
+        const store =
+          state.stages[stage]?.status === 'complete'
+            ? state.stages[stage]
+            : await stack(
+                stage,
+                TEMPLATE_STORE_STACK,
+                { FoundationStackName: config.stacks.foundation.name },
+                'bootstrap'
+              );
+        if (store.status !== 'complete') return store;
+        await uploadExecutionTemplates({
+          aws: await client('bootstrap'),
+          plan,
+          state,
+          save,
+          root,
+        });
+        return state.stages[stage];
+      }
       if (stage === 'bootstrap') {
         const roles = await stack(stage, 'bootstrap', bootstrapParams(), 'bootstrap');
         if (roles.status !== 'complete') return roles;
+        if (!operatorReadsTemplates()) fail('reuse_template_access_missing');
         if (aurora) {
           const auroraRoles = await stack(
             AURORA_ROLES_RECORD,

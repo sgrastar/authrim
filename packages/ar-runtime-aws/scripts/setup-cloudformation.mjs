@@ -1,5 +1,6 @@
 import { AwsSetupError, notExecuted } from './setup-aws-cli.mjs';
 import { canonicalSetupJson, setupDigest } from './setup-execution-state.mjs';
+import { INLINE_TEMPLATE_MAX_BYTES, templateUrl } from './setup-template-store.mjs';
 
 const fail = (code) => {
   throw new AwsSetupError(`aws_setup_${code}`);
@@ -170,6 +171,11 @@ async function retryFailedStack({ aws, state, stage, record, stack, inputHash, s
 /**
  * One bounded observation per call. Resume reconciles the same named change set; never deletes or
  * rolls back. A stack AWS failed on its own side is sent again (see retryFailedStack).
+ *
+ * `templateSource` is where CloudFormation reads the template: the exact object version in the
+ * template store (setup-template-store.mjs storedTemplateSource), or `{ inline: true }` for the
+ * store's own template. `body` is what the change set and the stack are compared with either way,
+ * and only its digest enters the input hash: where a template is kept is not an input of the stack.
  */
 export async function executeSetupStack({
   aws,
@@ -178,6 +184,7 @@ export async function executeSetupStack({
   save,
   spec,
   body,
+  templateSource,
   parameters,
   roleArn,
   allowUpdate = false,
@@ -198,6 +205,14 @@ export async function executeSetupStack({
       ))
   )
     fail('stage_inputs_invalid');
+  const inline = templateSource?.inline === true;
+  if (
+    inline
+      ? Buffer.byteLength(body) > INLINE_TEMPLATE_MAX_BYTES
+      : !templateSource || templateSource.sha256 !== setupDigest(body)
+  )
+    fail('template_source_invalid');
+  const template = inline ? { TemplateBody: body } : { TemplateURL: templateUrl(templateSource) };
   const inputHash = setupDigest(
     canonicalSetupJson({
       template: setupDigest(body),
@@ -239,11 +254,11 @@ export async function executeSetupStack({
     const stack = await stackOrMissing(aws, spec.stackId);
     if (!stack || stack.StackId !== spec.stackId || !complete(stack.StackStatus))
       fail('reuse_stack_not_ready');
-    const template = await aws('cloudformation', 'get-template', {
+    const deployed = await aws('cloudformation', 'get-template', {
       StackName: stack.StackId,
       TemplateStage: 'Original',
     });
-    if (setupDigest(templateBody(template.TemplateBody)) !== spec.templateSha256)
+    if (setupDigest(templateBody(deployed.TemplateBody)) !== spec.templateSha256)
       fail('reuse_template_changed');
     const actual = Object.fromEntries(
       (stack.Parameters ?? []).map((p) => [p.ParameterKey, p.ParameterValue])
@@ -306,16 +321,14 @@ export async function executeSetupStack({
   } catch (error) {
     if (error.code !== 'aws_setup_not_found') throw error;
     if (record.status !== 'preparing') fail('change_set_missing');
-    await waitBeforeChangeSet(() =>
-      aws('cloudformation', 'validate-template', { TemplateBody: body })
-    );
+    await waitBeforeChangeSet(() => aws('cloudformation', 'validate-template', template));
     const result = await waitBeforeChangeSet(() =>
       aws('cloudformation', 'create-change-set', {
         StackName: record.stackId ?? spec.name,
         ChangeSetName: record.changeSetName,
         ChangeSetType: record.changeSetType,
         ClientToken: record.requestId,
-        TemplateBody: body,
+        ...template,
         Parameters: Object.entries(parameters)
           .sort(([a], [b]) => a.localeCompare(b))
           .map(([ParameterKey, ParameterValue]) => ({ ParameterKey, ParameterValue })),
@@ -365,12 +378,12 @@ export async function executeSetupStack({
     );
     for (const [key, value] of Object.entries(parameters))
       if (actualParameters[key] !== value) fail('change_set_parameters_mismatch');
-    const template = await aws('cloudformation', 'get-template', {
+    const sent = await aws('cloudformation', 'get-template', {
       StackName: record.stackId,
       ChangeSetName: record.changeSetId,
       TemplateStage: 'Original',
     });
-    if (templateBody(template.TemplateBody) !== body) fail('change_set_template_mismatch');
+    if (templateBody(sent.TemplateBody) !== body) fail('change_set_template_mismatch');
     if (change.ExecutionStatus === 'AVAILABLE') {
       // An accepted execution can briefly still appear AVAILABLE. Never resend an
       // execution that may already have reached AWS, including after a lost response.

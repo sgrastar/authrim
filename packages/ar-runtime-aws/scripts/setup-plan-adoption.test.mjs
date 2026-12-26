@@ -39,10 +39,9 @@ async function fixture(t, { withUi = false, admin, adminConsole, cloudAdminApi, 
       },
     },
     stacks: Object.fromEntries(
-      ['bootstrap', 'foundation', 'access', 'database', 'workload'].map((key) => [
-        key,
-        { name: `example-${key}`, disposition: 'create', parameters: {} },
-      ])
+      ['bootstrap', 'foundation', 'access', 'database', 'workload']
+        .map((key) => [key, { name: `example-${key}`, disposition: 'create', parameters: {} }])
+        .concat([['templateStore', { name: 'example-templateStore', disposition: 'create' }]])
     ),
     assets: { prefix: 'synthetic/', caBundlePath: join(root, 'ca.pem') },
     fixture: { directory: fixtureDir, generate: true },
@@ -77,6 +76,7 @@ async function fixture(t, { withUi = false, admin, adminConsole, cloudAdminApi, 
   };
   const templates = Object.fromEntries(
     [
+      'templateStore',
       'bootstrap',
       'foundation',
       'access',
@@ -90,6 +90,17 @@ async function fixture(t, { withUi = false, admin, adminConsole, cloudAdminApi, 
     ])
   );
   const stages = {
+    templates: {
+      outputs: { TemplateBucketName: 'example-tmpl' },
+      objects: Object.fromEntries(
+        Object.entries(templates)
+          .filter(([kind]) => kind !== 'templateStore')
+          .map(([kind, { file, sha256 }]) => [
+            kind,
+            { key: `templates/${sha256}/${file}`, versionId: `template-${kind}`, sha256 },
+          ])
+      ),
+    },
     bootstrap: {
       outputs: {
         FoundationCfnServiceRoleArn: iam('foundation-cfn'),
@@ -140,6 +151,7 @@ async function fixture(t, { withUi = false, admin, adminConsole, cloudAdminApi, 
   stages['access-bind'].outputs.BoundApiId = 'abcdefghij';
   const stackMap = new Map();
   for (const [stage, kind, template, role] of [
+    ['templates', 'templateStore', 'templateStore', undefined],
     ['bootstrap', 'bootstrap', 'bootstrap', undefined],
     ...(aurora ? [['bootstrap-aurora', 'auroraRoles', 'auroraRoles', undefined]] : []),
     ['foundation', 'foundation', 'foundation', iam('foundation-cfn')],
@@ -290,7 +302,7 @@ async function fixture(t, { withUi = false, admin, adminConsole, cloudAdminApi, 
     }),
   };
   const previousPlan = {
-    formatVersion: 2,
+    formatVersion: 3,
     config,
     sourceRoot: root,
     templates,

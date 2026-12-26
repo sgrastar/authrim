@@ -19,6 +19,8 @@ import {
   normalizeExecutionConfig,
 } from './setup-execution-plan.mjs';
 import { parse } from 'yaml';
+import { createFakeTemplateStore } from './setup-template-store.test-fake.mjs';
+import { templateMaxBytes } from './setup-template-store.mjs';
 import { consolePackagePaths, LOGIN_UI_COPY, staticDigest } from './setup-guided-console.mjs';
 
 export const ACCOUNT = '123456789012';
@@ -73,9 +75,10 @@ const CHECKED_KINDS = [
   'edge',
   'tenant-edge',
   'bootstrap-task',
+  'templates',
 ];
-function checkTemplateParameters(input) {
-  const template = parse(input.TemplateBody, { customTags: TEMPLATE_TAGS });
+function checkTemplateParameters(input, body) {
+  const template = parse(body, { customTags: TEMPLATE_TAGS });
   const declared = template.Parameters ?? {};
   const given = Object.fromEntries(
     (input.Parameters ?? []).map((item) => [item.ParameterKey, item.ParameterValue])
@@ -103,7 +106,9 @@ export function createFakeAws(root, { bootstrap = 'role', zone = true } = {}) {
   const operatorRole = `arn:aws:iam::${ACCOUNT}:role/authrim-dr/operator/${NAME}-bootstrap-operator`;
   const bootstrapRole = `arn:aws:iam::${ACCOUNT}:role/aws-reserved/sso.amazonaws.com/Admin`;
   const bootstrapUser = `arn:aws:iam::${ACCOUNT}:user/admin`;
+  const templateStore = createFakeTemplateStore({ name: NAME, account: ACCOUNT, region: REGION });
   const world = {
+    templateStore,
     stacks: new Map(),
     changes: new Map(),
     secrets: new Map(),
@@ -152,6 +157,7 @@ export function createFakeAws(root, { bootstrap = 'role', zone = true } = {}) {
   const role = (name) => `arn:aws:iam::${ACCOUNT}:role/authrim-dr/${name}`;
   const secret = (name) => `arn:aws:secretsmanager:${REGION}:${ACCOUNT}:secret:${name}-abcdef`;
   const outputs = {
+    templates: templateStore.outputs,
     bootstrap: {
       OperatorRoleArn: operatorRole,
       FoundationCfnServiceRoleArn: `arn:aws:iam::${ACCOUNT}:role/authrim-dr/cfn/${NAME}-bootstrap-foundation-cfn`,
@@ -621,6 +627,14 @@ export function createFakeAws(root, { bootstrap = 'role', zone = true } = {}) {
         });
       }
     }
+    if (service === 's3api' && templateStore.owns(input))
+      return templateStore.s3(action, input, args);
+    let sentTemplate;
+    if (['validate-template', 'create-change-set'].includes(action)) {
+      const { body, refused } = templateStore.resolve(input);
+      if (refused) return refused;
+      sentTemplate = body;
+    }
     if (action === 'describe-stacks') {
       const stack = lookup(input.StackName);
       return stack ? okay({ Stacks: [stack] }) : missing();
@@ -633,7 +647,8 @@ export function createFakeAws(root, { bootstrap = 'role', zone = true } = {}) {
     }
     if (action === 'create-change-set') {
       const name = lookup(input.StackName)?.StackName ?? input.StackName;
-      if (CHECKED_KINDS.includes(name.replace(`${NAME}-`, ''))) checkTemplateParameters(input);
+      if (CHECKED_KINDS.includes(name.replace(`${NAME}-`, '')))
+        checkTemplateParameters(input, sentTemplate);
       const stack = lookup(name) ?? {
         StackName: name,
         StackId: `arn:aws:cloudformation:${REGION}:${ACCOUNT}:stack/${name}/${uuid}`,
@@ -642,6 +657,7 @@ export function createFakeAws(root, { bootstrap = 'role', zone = true } = {}) {
       world.stacks.set(name, stack);
       const change = {
         ...input,
+        TemplateBody: sentTemplate,
         StackId: stack.StackId,
         ChangeSetId: `change-${world.changes.size}`,
         Status: 'CREATE_COMPLETE',
@@ -764,12 +780,12 @@ export function createFakeAws(root, { bootstrap = 'role', zone = true } = {}) {
     const templates = {};
     for (const [id, file] of Object.entries(executionTemplates(normalized))) {
       const bytes = await readSetupFile(join(root, 'packages/ar-runtime-aws/deploy', file), {
-        maxBytes: 51_200,
+        maxBytes: templateMaxBytes(id),
       });
       templates[id] = { file, sha256: setupDigest(bytes), bytes: bytes.length };
     }
     return {
-      formatVersion: 2,
+      formatVersion: 3,
       config: normalized,
       templates,
       sourceSha256: (world.sourceChanged ? 'b' : 'a').repeat(64),

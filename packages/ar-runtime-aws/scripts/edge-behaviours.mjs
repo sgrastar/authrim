@@ -251,9 +251,9 @@ export function generatePublicHostEdgeTemplate({
     login: slot(['login']),
     loginAdmin: slot(['admin', 'login']),
   });
-  // CloudFormation refuses YAML aliases, and an inline template is at most 51,200 bytes: the method
-  // lists every behaviour repeats are written on one line, and other sequences sit at their key's
-  // indent, to stay under it. The two-space indent is what setup-cloudformation.mjs reads
+  // CloudFormation refuses YAML aliases, so what every behaviour repeats is written out each time: the
+  // method lists on one line, and other sequences at their key's indent, to keep the file compact
+  // (it is deployed from the template store, at most 1 MB). The two-space indent is what setup-cloudformation.mjs reads
   // resource types and parameters by.
   const document = new Document(template, { aliasDuplicateObjects: false });
   visit(document, {
