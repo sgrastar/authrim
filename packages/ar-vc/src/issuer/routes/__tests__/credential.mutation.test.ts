@@ -296,7 +296,8 @@ describe('credentialRoute: success', () => {
       vct: 'urn:authrim:credentials:age-verification:v1',
       selectiveDisclosureClaims: ['age_over_18', 'age_over_21'],
       holderBinding: HOLDER,
-      expiresAt: NOW + 365 * 86400,
+      issuedAt: Math.floor(NOW / 300) * 300,
+      expiresAt: Math.floor(NOW / 300) * 300 + 365 * 86400,
       status: { status_list: { idx: 7, uri: `${ISSUER}/vci/status-lists/list-1` } },
     });
   });

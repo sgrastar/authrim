@@ -328,7 +328,7 @@ export async function ensureVcSigningCertificate(
 
     const leaf = await buildCertificate(
       {
-        subject: { commonName: host },
+        subject: isMdoc ? { commonName: host, countryName: 'JP' } : { commonName: host },
         issuerNameDer: ca.certificate.subjectName,
         subjectPublicKey: state.publicJWK,
         issuerPublicKey: ca.publicJwk,
@@ -337,7 +337,13 @@ export async function ensureVcSigningCertificate(
         dnsNames: [host],
         isCA: false,
         crlDistributionPointUri: `https://${host}/vci/crl`,
-        ...(isMdoc ? { extendedKeyUsageOids: { oids: ['1.0.18013.5.1.2'], critical: true } } : {}),
+        ...(isMdoc
+          ? {
+              issuerAltNameUri: `https://${host}`,
+              basicConstraintsCritical: false,
+              extendedKeyUsageOids: { oids: ['1.0.18013.5.1.2'], critical: true },
+            }
+          : {}),
       },
       async (tbs) =>
         new Uint8Array(
