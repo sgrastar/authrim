@@ -37,7 +37,9 @@ describe('a completed sign-in', () => {
     expect(M.fromProvider).toHaveBeenCalledWith(
       oauthProvider,
       'https://auth.example.com/auth/external/corp/callback',
-      'upstream-secret'
+      'upstream-secret',
+      undefined,
+      undefined
     );
     expect(M.exchangeCode).toHaveBeenCalledWith('upstream-code', 'verifier-a');
     expect(M.fetchUserInfo).toHaveBeenCalledWith('upstream-access');

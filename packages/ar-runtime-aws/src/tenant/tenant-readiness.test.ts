@@ -378,7 +378,7 @@ describe('tenant readiness', () => {
     [
       'an external provider',
       { 'authentication-methods.external_provider_usage': '["google"]' },
-      'aws_login_methods_unsupported',
+      'aws_external_providers_unsupported',
     ],
     [
       'human verification',
@@ -388,6 +388,16 @@ describe('tenant readiness', () => {
   ])('refuses %s', async (_name, change, code) => {
     await databases.saveSettings('authentication-methods', change);
     expect(await codeOf(assertAwsFreshTenantReady(input()))).toBe(code);
+  });
+
+  it('accepts an external provider where the runtime reaches providers', async () => {
+    await databases.saveSettings('authentication-methods', {
+      'authentication-methods.external_provider_usage': '["google"]',
+    });
+    const env = { ...input().env, EXTERNAL_IDP: { fetch: async () => new Response() } };
+    expect(await codeOf(assertAwsFreshTenantReady(input({ env: env as never })))).not.toMatch(
+      /external_providers|login_methods/u
+    );
   });
 
   it('refuses a tenant without its authentication methods document', async () => {

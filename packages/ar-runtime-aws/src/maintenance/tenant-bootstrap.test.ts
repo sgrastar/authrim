@@ -286,6 +286,7 @@ describe('tenant-bootstrap', () => {
         'field-mapping-hash',
         'identifier-salt:default',
         'tenant:default:consent:ip-salt',
+        'tenant:default:external-idp:token-key',
         'tenant:default:subject-reference',
       ].sort()
     );

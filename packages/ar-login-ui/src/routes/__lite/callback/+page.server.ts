@@ -15,7 +15,9 @@
  * is finalized once (an operation named by it); a reload reads how it went.
  */
 import { error, redirect, type RequestEvent } from '@sveltejs/kit';
+import { PUBLIC_HANDOFF_PATH_PREFIX } from '$app/env/public';
 import type { PageServerLoad } from './$types';
+import { handoffFinalizePath } from '#lib/authrim/handoff-path.js';
 import { liteBackendForEvent } from '#lib/server/lite/backend-for-event.js';
 import { forwardSetCookies } from '#lib/server/lite/cookies.js';
 import {
@@ -303,7 +305,7 @@ export const load: PageServerLoad = async (event) => {
 	}
 
 	const answer = await backend
-		.request('/handoff/finalize', {
+		.request(handoffFinalizePath(PUBLIC_HANDOFF_PATH_PREFIX), {
 			json: {
 				handoff_token: handoffToken,
 				state: handoffState,

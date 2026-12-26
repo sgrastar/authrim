@@ -1075,6 +1075,9 @@ importers:
       '@authrim/ar-auth':
         specifier: workspace:*
         version: link:../ar-auth
+      '@authrim/ar-bridge':
+        specifier: workspace:*
+        version: link:../ar-bridge
       '@authrim/ar-discovery':
         specifier: workspace:*
         version: link:../ar-discovery

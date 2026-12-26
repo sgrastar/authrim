@@ -1463,6 +1463,43 @@ export const PLUGIN_RUNNER_RUNTIME_PERMISSION_MANIFEST = {
   readOnlyWriteExceptions: [],
 } as const satisfies RuntimeRolePermissionManifest;
 
+/** What updateProvider (ar-bridge provider-store.ts) sets: never the id, tenant or creation time. */
+const EXTERNAL_PROVIDER_UPDATE_COLUMNS = [
+  'slug',
+  'name',
+  'protocol',
+  'provider_type',
+  'enabled',
+  'priority',
+  'issuer',
+  'client_id',
+  'client_secret_encrypted',
+  'authorization_endpoint',
+  'token_endpoint',
+  'userinfo_endpoint',
+  'jwks_uri',
+  'scopes',
+  'token_endpoint_auth_method',
+  'attribute_mapping',
+  'auto_link_email',
+  'jit_provisioning',
+  'require_email_verified',
+  'always_fetch_userinfo',
+  'enable_sso',
+  'provider_quirks',
+  'icon_url',
+  'icon_name',
+  'button_color',
+  'button_color_dark',
+  'button_text',
+  'use_request_object',
+  'request_object_signing_alg',
+  'private_key_jwk_encrypted',
+  'public_key_jwk',
+  'profile_update_fields',
+  'updated_at',
+] as const;
+
 export const CORE_RUNTIME_PERMISSION_MANIFEST = {
   family: 'core',
   tables: [
@@ -1837,19 +1874,66 @@ export const CORE_RUNTIME_PERMISSION_MANIFEST = {
       ],
     },
     {
-      // Creating and cancelling an invitation (admin-tenant-invitations.ts). No UPDATE: its uses
-      // are counted by the sign-up, under the end-user role.
+      // Creating and cancelling an invitation (admin-tenant-invitations.ts). UPDATE: its uses are
+      // counted by the sign-up, which runs under this role for an external provider.
       table: 'tenant_invitations',
       tablePrivileges: ['INSERT', 'DELETE'],
+      updatableColumns: ['use_count', 'updated_at'],
     },
     {
-      // deleteAccountAuthorizationRows.
+      // The use an external sign-in reserves, applies or gives back (invitation-auth-core.ts).
+      table: 'tenant_invitation_redemptions',
+      tablePrivileges: ['INSERT', 'DELETE'],
+      updatableColumns: ['status', 'user_id', 'expires_at', 'updated_at'],
+    },
+    {
+      // An external sign-in's state (ar-bridge utils/state.ts): stored at the start, consumed once
+      // by the answer; its request object is kept in `original_auth_request`. Expired states are
+      // removed by the maintenance role.
+      table: 'external_idp_auth_states',
+      tablePrivileges: ['INSERT'],
+      updatableColumns: ['consumed_at', 'original_auth_request'],
+    },
+    {
+      // Registering this deployment at a provider on its first sign-in (ar-bridge
+      // dynamic-registration.ts through updateProvider), which writes the provider whole.
+      table: 'external_identity_providers',
+      updatableColumns: EXTERNAL_PROVIDER_UPDATE_COLUMNS,
+    },
+    {
+      // deleteAccountAuthorizationRows. INSERT: the role a first external sign-in gives (a rule's,
+      // the default, or its invitation's).
       table: 'role_assignments',
       tablePrivileges: ['DELETE'],
+      insertableColumns: [
+        'id',
+        'tenant_id',
+        'subject_id',
+        'role_id',
+        'scope_type',
+        'scope_target',
+        'created_at',
+        'updated_at',
+      ],
     },
     {
+      // INSERT ... ON CONFLICT DO UPDATE: the groups a first external sign-in joins.
       table: 'group_memberships',
       tablePrivileges: ['DELETE'],
+      insertableColumns: [
+        'id',
+        'tenant_id',
+        'group_id',
+        'subject_id',
+        'assignment_source',
+        'source_ref',
+        'starts_at',
+        'expires_at',
+        'stale_after',
+        'created_at',
+        'updated_at',
+      ],
+      updatableColumns: ['lifecycle_state', 'starts_at', 'expires_at', 'stale_after', 'updated_at'],
     },
     {
       // deleteAccountAuthorizationRows (DELETE) and the evaluation tombstone (INSERT ... ON
@@ -1974,6 +2058,12 @@ export const CORE_RUNTIME_PERMISSION_MANIFEST = {
     },
   ],
   adminTenantWriterExceptions: [
+    {
+      // External providers created and deleted by an administrator (ar-bridge provider-store.ts);
+      // the update is the `users` level's.
+      table: 'external_identity_providers',
+      tablePrivileges: ['INSERT', 'DELETE'],
+    },
     {
       table: 'tenants',
       tablePrivileges: ['INSERT'],
@@ -2362,6 +2452,11 @@ export const CORE_RUNTIME_PERMISSION_MANIFEST = {
       updatableColumns: ['state', 'updated_at', 'context_json'],
     },
     {
+      // External sign-in states past their use.
+      table: 'external_idp_auth_states',
+      tablePrivileges: ['DELETE'],
+    },
+    {
       table: 'password_reset_tokens',
       tablePrivileges: ['DELETE'],
     },
@@ -2538,8 +2633,20 @@ export const PII_RUNTIME_PERMISSION_MANIFEST = {
       updatableColumns: ['old_value_json', 'new_value_json', 'raw_values_erased_at'],
     },
     {
+      // INSERT and UPDATE: an external sign-in links the identity, makes a pending link active and
+      // keeps its tokens and claims (ar-bridge linked-identity-store.ts).
       table: 'linked_identities',
-      tablePrivileges: ['DELETE'],
+      tablePrivileges: ['INSERT', 'DELETE'],
+      updatableColumns: [
+        'provisioning_state',
+        'profile_data',
+        'access_token_encrypted',
+        'refresh_token_encrypted',
+        'token_expires_at',
+        'raw_claims',
+        'last_login_at',
+        'updated_at',
+      ],
     },
     {
       table: 'screen_responses',

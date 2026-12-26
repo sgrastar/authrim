@@ -103,7 +103,7 @@ describe('login UI request gate', () => {
   it('answers a refused login path with its own code', () => {
     for (const path of [
       '/device/x',
-      '/callback',
+      '/ciba',
       '/discover',
       '/discover?invite_token=',
       '/discover?token=abc',
@@ -465,6 +465,7 @@ describe('startLoginUi', () => {
     expect(seen.ORIGIN).toBeUndefined();
     expect(seen.PROTOCOL_HEADER).toBe('x-authrim-verified-proto');
     expect(seen.HOST_HEADER).toBe('x-authrim-verified-host');
+    expect(seen.PUBLIC_HANDOFF_PATH_PREFIX).toBe('/auth/external');
     expect(Object.values(env)).not.toContain(VERIFY);
     expect(listen).toHaveBeenCalledWith(expect.anything(), 8080);
   });

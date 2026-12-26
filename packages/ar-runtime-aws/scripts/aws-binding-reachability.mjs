@@ -32,6 +32,7 @@ export const ENTRIES = Object.freeze([
   'packages/ar-userinfo/src/aws-userinfo.ts',
   'packages/ar-management/src/aws-token-management.ts',
   'packages/ar-management/src/aws-account-self-service.ts',
+  'packages/ar-bridge/src/aws-external-idp.ts',
 ]);
 
 /**
@@ -125,7 +126,8 @@ export const ALLOWED = Object.freeze({
     LITE_TXN_STORE: 'a Workers entrypoint class; the AWS runtime never instantiates it',
   },
   'packages/ar-auth/src/login-runtime-flow.ts': {
-    EXTERNAL_IDP: 'checked for presence first: absent lists no external providers',
+    EXTERNAL_IDP:
+      'an in-process listing where a relay is configured; checked for presence first: absent lists no external providers',
   },
   'packages/ar-auth/src/logout.ts': {
     KEY_MANAGER:
@@ -141,12 +143,19 @@ export const ALLOWED = Object.freeze({
     REBAC_CACHE:
       'TOTP sign-in; its routes are not in the AWS end-user allow-set (aws-oidc-end-user.ts)',
   },
+  'packages/ar-bridge/src/services/identity-stitching.ts': {
+    REBAC_CACHE: 'an optional cache argument to clear: absent, there is no cached decision',
+  },
+  'packages/ar-bridge/src/services/signup-invitation.ts': {
+    REBAC_CACHE: 'an optional cache argument to clear: absent, there is no cached decision',
+  },
   'packages/ar-management/src/account-directory-service.ts': {
     TENANT_RUNTIME_REGISTRY:
       'requireLookupRegistry returns early when ACCOUNT_STORES is present (`if (env.ACCOUNT_STORES) return;`), and aws-account-self-service.ts refuses without ACCOUNT_STORES',
   },
   'packages/ar-management/src/authentication-methods.ts': {
-    EXTERNAL_IDP: 'checked for presence first: absent lists no external providers',
+    EXTERNAL_IDP:
+      'an in-process listing where a relay is configured; checked for presence first: absent lists no external providers',
   },
   'packages/ar-management/src/index.ts': {
     VERSION_MANAGER:
@@ -201,7 +210,7 @@ export const ALLOWED = Object.freeze({
   },
   'packages/ar-lib-core/src/services/external-provider-session-store.ts': {
     SESSION_REVOCATION_STORE:
-      'external provider sessions; external sign-in is unmounted, and absent throws by name',
+      'the sessions an upstream logout ends; that logout is not mounted, and callback.ts records none where AUTH_RUNTIME_PORTS.sessionRevocation is present',
   },
   'packages/ar-lib-core/src/services/human-verification-runner.ts': {
     LITE_POLICY_STORE: 'checked for presence first: absent means lite mode off',

@@ -70,6 +70,7 @@ describe('route inventory against the Cloudflare router', () => {
       '/logged-out',
       '/logout-complete',
       '/statements',
+      '/callback',
       '/api/set-language',
     ]) {
       expect(byPattern.get(path)).toMatchObject({ aws: 'supported', servedFrom: 'B1' });
@@ -77,7 +78,7 @@ describe('route inventory against the Cloudflare router', () => {
     for (const path of ['/signup', '/verify-email-code', '/account', '/invite', '/discover']) {
       expect(byPattern.get(path)).toMatchObject({ aws: 'supported', servedFrom: 'C' });
     }
-    for (const path of ['/device', '/ciba', '/callback'])
+    for (const path of ['/device', '/ciba'])
       expect(byPattern.get(path)).toMatchObject({ aws: 'refused', refusedUntil: 'F' });
     // Passkey enrolment is a login UI path of the router, served from the second login stage.
     expect(byPattern.get('/enroll')).toMatchObject({
@@ -300,8 +301,8 @@ describe('route inventory document', () => {
       '/api/v1/auth/passkey-enrolment/*',
     ]);
     expect(adminBehaviours).toBe(7);
-    expect(loginBehaviours).toBe(17);
-    expect(adminBehaviours + loginBehaviours).toBe(24);
+    expect(loginBehaviours).toBe(18);
+    expect(adminBehaviours + loginBehaviours).toBe(25);
     expect(separateLoginUi + loginHostApi).toBe(6);
     expect(inventoryForStage('A').some((e) => e.role === 'login-ui')).toBe(false);
   });

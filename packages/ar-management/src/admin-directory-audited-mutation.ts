@@ -86,6 +86,19 @@ export const ADMIN_DIRECTORY_ACTIONS = {
     code: 'tenant-invitation-cancel',
     resourceType: 'tenant_invitation',
   },
+  // The external identity providers people sign in with.
+  'external_provider.create': {
+    code: 'external-provider-create',
+    resourceType: 'external_provider',
+  },
+  'external_provider.update': {
+    code: 'external-provider-update',
+    resourceType: 'external_provider',
+  },
+  'external_provider.delete': {
+    code: 'external-provider-delete',
+    resourceType: 'external_provider',
+  },
   // Service flows, their assignments and screens: what a sign-in runs through.
   flow_create: { code: 'flow-create', resourceType: 'flow' },
   flow_update: { code: 'flow-update', resourceType: 'flow' },

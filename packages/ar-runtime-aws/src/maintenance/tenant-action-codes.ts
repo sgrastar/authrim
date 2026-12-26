@@ -43,6 +43,7 @@ export const AWS_TENANT_READINESS_CODES = [
   'aws_passkey_settings_invalid',
   'aws_passkey_method_disabled',
   'aws_login_methods_unsupported',
+  'aws_external_providers_unsupported',
   'aws_human_verification_unsupported',
   'aws_login_flow_feature_disabled',
   'aws_login_ui_lite_mode_unsupported',

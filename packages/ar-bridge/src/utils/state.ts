@@ -15,6 +15,7 @@ import {
   resolveAuthCorePersistenceAdapterFromEnv,
 } from '@authrim/ar-lib-core';
 import type { ExternalIdpAuthState } from '../types';
+import { databaseInteger } from './database-values';
 
 const log = createLogger().module('EXTERNAL-IDP');
 
@@ -317,18 +318,18 @@ function mapDbToAuthState(db: DbAuthState): ExternalIdpAuthState {
     userId: db.user_id || undefined,
     sessionId: db.session_id || undefined,
     originalAuthRequest: db.original_auth_request || undefined,
-    maxAge: db.max_age ?? undefined,
+    maxAge: databaseInteger(db.max_age) ?? undefined,
     acrValues: db.acr_values || undefined,
     prompt: db.prompt || undefined,
-    enableSso: db.enable_sso === 1,
+    enableSso: databaseInteger(db.enable_sso) === 1,
     reauthChallengeId: db.reauth_challenge_id || undefined,
-    reauthRequestedAt: db.reauth_requested_at ?? undefined,
+    reauthRequestedAt: databaseInteger(db.reauth_requested_at) ?? undefined,
     inviteId: db.invite_id || undefined,
     inviteReservationId: db.invite_reservation_id || undefined,
     attemptInteractionId: db.attempt_interaction_id || undefined,
     flowChallengeId: db.flow_challenge_id || undefined,
-    expiresAt: db.expires_at,
-    createdAt: db.created_at,
+    expiresAt: databaseInteger(db.expires_at),
+    createdAt: databaseInteger(db.created_at),
   };
 }
 

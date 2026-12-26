@@ -331,6 +331,7 @@ const M5_USERS: AwsAdminApiProfile = {
 
 const FLOWS = '/api/admin/flows';
 const SCREENS = '/api/admin/screens';
+const EXTERNAL_PROVIDERS = '/api/admin/external-providers';
 const CONSENT_STATEMENTS = '/api/admin/consent-statements';
 
 /** Static segments registered directly under `/api/admin/flows/`. */
@@ -419,6 +420,9 @@ const CONSENT_STATEMENTS_STATIC = ['usage', 'reference-audit'] as const;
  *   delete. Each write changes the Core database and is then recorded in the admin audit log. A
  *   change of what people are asked reaches the tenant's account stores with the scheduled task
  *   (aws-admin-task-consent-projection.ts).
+ * - External identity providers: list, create, read, update, delete, and registering this
+ *   deployment as a client at the provider. Each change commits with its audit record. A
+ *   deployment with no way out to providers lists none and refuses a change.
  * - What those pages choose from, read only: custom claims.
  * - Settings: any category's read at the tenant, client and platform level. Saves (PATCH) by
  *   category name: TENANT_SETTINGS_SAVES, CLIENT_SETTINGS_SAVES, PLATFORM_SETTINGS_SAVES (and M1's
@@ -444,6 +448,8 @@ const CONSENT_STATEMENTS_STATIC = ['usage', 'reference-audit'] as const;
  * not have or has not been checked with (`plugin`, `dcr`, `ciba`, `device-flow`, `log-storage`,
  * `dr-backup`, `tenant-backup`, `tenant-capabilities`, `cache`, `bulk-apply`, `identity-mapping`,
  * `tenant`, `client`, and with it `PATCH /api/admin/clients/:id/settings`, which saves `client`);
+ * looking a provider's endpoints up before it is saved (`external-providers/discover-oidc`: it may
+ * reach any host, and only a saved provider's own are allowed out);
  * settings history, comparison, rollback, bulk apply and the import of the older stores with its
  * preview (none has been checked on AWS); the settings metadata (the console does not read it). A
  * flow id may carry colons (FLOW_ID); every other parameter refuses any encoded character.
@@ -464,6 +470,9 @@ const M6_TENANTS: AwsAdminApiProfile = {
     `GET ${CONSENT_STATEMENTS}`,
     `POST ${CONSENT_STATEMENTS}`,
     `GET ${CONSENT_STATEMENTS}/usage`,
+    // External identity providers
+    `GET ${EXTERNAL_PROVIDERS}`,
+    `POST ${EXTERNAL_PROVIDERS}`,
     // What the pages choose from
     'GET /api/admin/custom-claims',
     // Settings
@@ -507,6 +516,11 @@ const M6_TENANTS: AwsAdminApiProfile = {
     ].map(([method, path]) =>
       shape(method, `${CONSENT_STATEMENTS}/:id${path}`, CONSENT_STATEMENTS_STATIC)
     ),
+    // External identity providers (`discover-oidc` is registered beside `:id`)
+    ...['GET', 'PUT', 'DELETE'].map((method) =>
+      shapeExcept(method, EXTERNAL_PROVIDERS, ['discover-oidc'])
+    ),
+    shape('POST', `${EXTERNAL_PROVIDERS}/:id/register`, ['discover-oidc']),
     // Settings
     shape('GET', '/api/admin/tenants/:id/settings/:category'),
     ...TENANT_SETTINGS_SAVES.map((category) =>

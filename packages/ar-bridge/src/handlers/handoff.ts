@@ -178,7 +178,10 @@ async function createHandoffSession(
   options: { dpopJkt?: string }
 ): Promise<HandoffSessionResult | HandoffArtifactResult | Response> {
   const log = getLogger(c).module('HANDOFF');
-  const clientIp = c.req.header('cf-connecting-ip') || 'unknown';
+  const clientIp =
+    c.req.header('cf-connecting-ip') ||
+    c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ||
+    'unknown';
   const { handoff_token, state, client_id } = body;
   const tenantId = getTenantIdFromContext(c);
 

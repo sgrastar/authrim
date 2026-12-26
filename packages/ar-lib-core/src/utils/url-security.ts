@@ -7,6 +7,8 @@
  * requests to internal addresses.
  */
 
+import type { SafeFetchTransport } from '../types/external-idp-http';
+
 /**
  * Internal/private IP patterns that should be blocked for SSRF protection
  *
@@ -358,6 +360,8 @@ export interface SafeFetchOptions extends RequestInit {
   timeoutMs?: number;
   /** Maximum response size in bytes (default: 1MB). Set to 0 to disable. */
   maxResponseSize?: number;
+  /** Sends the request instead of the global `fetch`, after the same checks. */
+  transport?: SafeFetchTransport;
 }
 
 /**
@@ -508,6 +512,7 @@ export async function safeFetch(url: string, options: SafeFetchOptions = {}): Pr
     allowLocalhost,
     timeoutMs = DEFAULT_FETCH_TIMEOUT_MS,
     maxResponseSize = DEFAULT_MAX_RESPONSE_SIZE,
+    transport,
     ...fetchOptions
   } = options;
 
@@ -544,14 +549,17 @@ export async function safeFetch(url: string, options: SafeFetchOptions = {}): Pr
   const rejectRedirects = fetchOptions.redirect === 'error';
 
   try {
-    const response = await fetch(url, {
+    const init: RequestInit = {
       ...fetchOptions,
       // Cloudflare Workers intentionally does not implement RequestRedirect "error". Always use
       // manual handling so the runtime never follows an unvalidated redirect, then reproduce
       // "error" semantics below for callers that explicitly requested it.
       redirect: 'manual',
       signal: controller.signal,
-    });
+    };
+    const response = transport
+      ? await transport(url, init, { timeoutMs, maxResponseSize })
+      : await fetch(url, init);
 
     if (rejectRedirects && response.status >= 300 && response.status < 400) {
       clearTimeout(timeoutId);

@@ -68,6 +68,7 @@ import {
   relayedCallbackUrl,
   takeRelayedCallback,
 } from '../services/callback-relay';
+import { providerHttp, type ProviderHttp } from '../services/provider-http';
 import { getProviderByIdOrSlug } from '../services/provider-store';
 import {
   assertExternalProviderUsageAllowed,
@@ -1256,7 +1257,8 @@ export async function handleExternalCallback(c: Context<{ Bindings: Env }>): Pro
     const providerIdentifier = provider.slug || provider.id;
     const callbackTenantId = authState.tenantId || tenantId;
     const callbackUri = `${buildIssuerUrl(c.env, callbackTenantId)}/auth/external/${providerIdentifier}/callback`;
-    const client = OIDCRPClient.fromProvider(provider, callbackUri, clientSecret);
+    const http = providerHttp(c.env, provider);
+    const client = OIDCRPClient.fromProvider(provider, callbackUri, clientSecret, undefined, http);
 
     const fapi2Enabled = fapi2Flow;
     let fapi2Config: Fapi2ProviderConfig | undefined;
@@ -1285,6 +1287,7 @@ export async function handleExternalCallback(c: Context<{ Bindings: Env }>): Pro
         redirectUri: callbackUri,
         clientAssertionPrivateJwk: fapi2Config.clientAssertionPrivateJwk,
         dpopPrivateJwk: fapi2Config.dpopPrivateJwk,
+        http,
       });
       fapi2Stage = 'authorization-response';
       if (fapi2Config.jarm) {
@@ -1298,6 +1301,7 @@ export async function handleExternalCallback(c: Context<{ Bindings: Env }>): Pro
           throw new Error('FAPI2 JARM provider metadata has no jwks_uri');
         }
         const jwks = await safeFetchJson<jose.JSONWebKeySet>(fapi2Metadata.jwks_uri, {
+          ...http,
           timeoutMs: 5_000,
           maxResponseSize: 256 * 1024,
         });
@@ -1732,7 +1736,8 @@ export async function handleExternalCallback(c: Context<{ Bindings: Env }>): Pro
       if (fetchPrimaryEmail) {
         const emailInfo = await fetchGitHubPrimaryEmail(
           tokens.access_token,
-          quirks?.allowUnverifiedEmail || false
+          quirks?.allowUnverifiedEmail || false,
+          http
         );
         if (emailInfo) {
           userInfo.email = emailInfo.email;
@@ -1748,7 +1753,8 @@ export async function handleExternalCallback(c: Context<{ Bindings: Env }>): Pro
         const facebookUserInfo = await fetchFacebookUserInfo(
           tokens.access_token,
           clientSecret,
-          quirks
+          quirks,
+          http
         );
         if (facebookUserInfo) {
           userInfo = { ...userInfo, ...facebookUserInfo };
@@ -1763,7 +1769,8 @@ export async function handleExternalCallback(c: Context<{ Bindings: Env }>): Pro
         const twitterUserInfo = await fetchTwitterUserInfo(
           tokens.access_token,
           quirks.userFields,
-          quirks.expansions
+          quirks.expansions,
+          http
         );
         if (twitterUserInfo) {
           userInfo = { ...userInfo, ...twitterUserInfo };
@@ -2308,6 +2315,9 @@ async function recordExternalProviderSession(
   env: Env,
   options: ExternalProviderSessionRecord
 ): Promise<void> {
+  // Only upstream logout reads the index, and a runtime that revokes sessions through a port
+  // keeps none.
+  if (env.AUTH_RUNTIME_PORTS?.sessionRevocation) return;
   try {
     await registerExternalProviderSession(env, {
       tenantId: options.tenantId,
@@ -2463,14 +2473,17 @@ function isGitHubProvider(provider: UpstreamProvider): boolean {
  *
  * @param accessToken - GitHub access token
  * @param allowUnverified - Whether to accept unverified emails (not recommended)
+ * @param http - How the request reaches the provider
  * @returns Primary email info or null if not found
  */
 async function fetchGitHubPrimaryEmail(
   accessToken: string,
-  allowUnverified: boolean = false
+  allowUnverified: boolean = false,
+  http?: ProviderHttp
 ): Promise<{ email: string; verified: boolean } | null> {
   try {
     const emails = await safeFetchJson<GitHubEmail[]>(GITHUB_USER_EMAILS_ENDPOINT, {
+      ...http,
       timeoutMs: 5000,
       maxResponseSize: 64 * 1024,
       headers: {
@@ -2536,12 +2549,14 @@ function isFacebookProvider(provider: UpstreamProvider): boolean {
  * @param accessToken - Facebook access token
  * @param appSecret - Facebook app secret (for app_secret_proof)
  * @param quirks - Facebook provider quirks
+ * @param http - How the request reaches the provider
  * @returns User info or null if failed
  */
 async function fetchFacebookUserInfo(
   accessToken: string,
   appSecret: string,
-  quirks: FacebookProviderQuirks
+  quirks: FacebookProviderQuirks,
+  http?: ProviderHttp
 ): Promise<Record<string, unknown> | null> {
   try {
     const apiVersion = quirks.apiVersion || 'v20.0';
@@ -2555,6 +2570,7 @@ async function fetchFacebookUserInfo(
     url.searchParams.set('appsecret_proof', await generateAppSecretProof(accessToken, appSecret));
 
     const data = await safeFetchJson<Record<string, unknown>>(url.toString(), {
+      ...http,
       timeoutMs: 5000,
       maxResponseSize: 64 * 1024,
     });
@@ -2596,12 +2612,14 @@ function isTwitterProvider(provider: UpstreamProvider): boolean {
  * @param accessToken - Twitter access token
  * @param userFields - The `user.fields` the provider is configured to ask for
  * @param expansions - The `expansions` to ask for, if any
+ * @param http - How the request reaches the provider
  * @returns User info or null if failed
  */
 async function fetchTwitterUserInfo(
   accessToken: string,
   userFields: string,
-  expansions?: string
+  expansions?: string,
+  http?: ProviderHttp
 ): Promise<Record<string, unknown> | null> {
   try {
     const url = new URL('https://api.twitter.com/2/users/me');
@@ -2611,6 +2629,7 @@ async function fetchTwitterUserInfo(
     }
 
     const data = await safeFetchJson<Record<string, unknown>>(url.toString(), {
+      ...http,
       timeoutMs: 5000,
       maxResponseSize: 64 * 1024,
       headers: {

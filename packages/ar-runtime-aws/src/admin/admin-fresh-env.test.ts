@@ -96,12 +96,14 @@ function catalogue(held: Set<string>, type = 'postgres') {
         continue;
       }
       if (part.startsWith('EXISTS(')) {
-        // Any UPDATE on the table (table-level, or a column outside the listed ones) held.
+        // Any INSERT or UPDATE (as the call asks) on the table held: table-level, or a column
+        // outside the listed ones.
+        const asked = part.includes("'INSERT'") ? 'INSERT' : 'UPDATE';
         const [table, ...rest] = values;
         const allowed = new Set(rest.slice(0, -1));
         row[`c${index}`] = [...held].some((item) => {
           const [t, privilege, column] = item.split('|');
-          return t === table && privilege === 'UPDATE' && (column === '' || !allowed.has(column));
+          return t === table && privilege === asked && (column === '' || !allowed.has(column));
         });
         continue;
       }
@@ -579,6 +581,9 @@ describe('the Core writer grant check at the users level', () => {
     ['core_audit_events', 'INSERT', undefined],
     ['core_audit_events', 'UPDATE', 'retention_until'],
     ['core_coordination_state', 'UPDATE', 'fencing_token'],
+    // External sign-in
+    ['external_idp_auth_states', 'INSERT', undefined],
+    ['role_assignments', 'INSERT', 'role_id'],
   ] as const)('refuses a role without %s %s %s', async (table, privilege, column) => {
     const held = writerGrants(CORE_RUNTIME_PERMISSION_MANIFEST, 'users');
     held.delete(key(table, privilege, column));
@@ -593,6 +598,7 @@ describe('the Core writer grant check at the users level', () => {
     ['sessions', 'DELETE', undefined],
     ['core_audit_events', 'DELETE', undefined],
     ['identity_subjects', 'TRUNCATE', undefined],
+    ['role_assignments', 'INSERT', 'granted_by'],
   ] as const)('refuses a role that also holds %s %s %s', async (table, privilege, column) => {
     const held = writerGrants(CORE_RUNTIME_PERMISSION_MANIFEST, 'users');
     held.add(key(table, privilege, column));

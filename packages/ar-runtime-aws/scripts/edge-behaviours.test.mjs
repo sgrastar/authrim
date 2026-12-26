@@ -139,22 +139,22 @@ test('the console-only host lists the static files, the Admin API and readiness,
 
 test('stage B1 per layout: the login UI on its host, the public reads forwarded from a separate login host', () => {
   const expected = {
-    allEqual: [['id.test', 'api', 18]],
+    allEqual: [['id.test', 'api', 19]],
     issuerIsLogin: [
-      ['id.test', 'api', 11],
+      ['id.test', 'api', 12],
       ['console.test', 'console-lambda', 3],
     ],
     issuerIsAdmin: [
-      ['id.test', 'api', 18],
+      ['id.test', 'api', 19],
       ['login.test', 'login-lambda', 5],
     ],
     allSeparate: [
-      ['id.test', 'api', 11],
+      ['id.test', 'api', 12],
       ['login.test', 'login-lambda', 5],
       ['console.test', 'console-lambda', 3],
     ],
     loginIsAdmin: [
-      ['id.test', 'api', 11],
+      ['id.test', 'api', 12],
       ['ui.test', 'login-lambda', 13],
     ],
   };
@@ -172,23 +172,23 @@ test('stage B1 per layout: the login UI on its host, the public reads forwarded 
 
 test('stage B2 per layout: the enrolment page on the login host, its API calls forwarded from a separate login host', () => {
   const expected = {
-    allEqual: [['id.test', 'api', 19]],
+    allEqual: [['id.test', 'api', 20]],
     issuerIsLogin: [
-      ['id.test', 'api', 12],
+      ['id.test', 'api', 13],
       ['console.test', 'console-lambda', 3],
     ],
     // The issuer host has no enrolment page when the login UI is on another host.
     issuerIsAdmin: [
-      ['id.test', 'api', 18],
+      ['id.test', 'api', 19],
       ['login.test', 'login-lambda', 6],
     ],
     allSeparate: [
-      ['id.test', 'api', 11],
+      ['id.test', 'api', 12],
       ['login.test', 'login-lambda', 6],
       ['console.test', 'console-lambda', 3],
     ],
     loginIsAdmin: [
-      ['id.test', 'api', 11],
+      ['id.test', 'api', 12],
       ['ui.test', 'login-lambda', 14],
     ],
   };
@@ -262,19 +262,19 @@ test('an API path a broader behaviour of the same origin covers gets none of its
   );
 });
 
-test('stage D end-state totals: 24 on the busiest host, 6 on a separate login host, 3 on a console-only host', () => {
+test('stage D end-state totals: 25 on the busiest host, 6 on a separate login host, 3 on a console-only host', () => {
   const total = (layout, host) =>
     generateEdgeBehaviours({ layout, stage: 'D' }).find((item) => item.host === host).behaviours
       .length;
-  assert.equal(total(LAYOUTS.allEqual, 'id.test'), 24);
+  assert.equal(total(LAYOUTS.allEqual, 'id.test'), 25);
   assert.equal(total(LAYOUTS.issuerIsAdmin, 'login.test'), 6);
   assert.equal(total(LAYOUTS.allSeparate, 'login.test'), 6);
   assert.equal(total(LAYOUTS.issuerIsLogin, 'console.test'), 3);
   assert.equal(total(LAYOUTS.allSeparate, 'console.test'), 3);
-  assert.equal(total(LAYOUTS.issuerIsLogin, 'id.test'), 17);
-  assert.equal(total(LAYOUTS.issuerIsAdmin, 'id.test'), 23);
-  assert.equal(total(LAYOUTS.allSeparate, 'id.test'), 16);
-  assert.equal(total(LAYOUTS.loginIsAdmin, 'id.test'), 16);
+  assert.equal(total(LAYOUTS.issuerIsLogin, 'id.test'), 18);
+  assert.equal(total(LAYOUTS.issuerIsAdmin, 'id.test'), 24);
+  assert.equal(total(LAYOUTS.allSeparate, 'id.test'), 17);
+  assert.equal(total(LAYOUTS.loginIsAdmin, 'id.test'), 17);
   const login = generateEdgeBehaviours({ layout: LAYOUTS.allSeparate, stage: 'D' }).find(
     (item) => item.host === 'login.test'
   );
@@ -398,12 +398,12 @@ test('the login origins appear with their stage: none before B1, the enrolment p
 
 test('the quota refuses a host above it, and 25 is the default', () => {
   const busiest = { layout: LAYOUTS.allEqual, stage: 'D' };
-  assert.equal(generateEdgeBehaviours({ ...busiest, quota: 24 })[0].behaviours.length, 24);
-  assert.throws(() => generateEdgeBehaviours({ ...busiest, quota: 23 }), {
+  assert.equal(generateEdgeBehaviours({ ...busiest, quota: 25 })[0].behaviours.length, 25);
+  assert.throws(() => generateEdgeBehaviours({ ...busiest, quota: 24 }), {
     code: 'aws_edge_behaviour_quota_exceeded',
   });
   // An inventory with enough supported entries to reach 26 behaviours on one host.
-  const extra = Array.from({ length: 2 }, (_, index) => ({
+  const extra = Array.from({ length: 1 }, (_, index) => ({
     pattern: `/extra-${index}/*`,
     match: 'prefix',
     role: 'admin',
@@ -449,7 +449,7 @@ test('an invalid layout is refused with the host map codes, and an unknown stage
 
 test('every refused login entry has no behaviour, at any stage and layout', () => {
   const refused = inventory.entries.filter((entry) => entry.aws === 'refused');
-  assert.equal(refused.length, 3);
+  assert.equal(refused.length, 2);
   for (const stage of STAGES)
     for (const layout of Object.values(LAYOUTS))
       for (const host of hostsAt(layout, stage))

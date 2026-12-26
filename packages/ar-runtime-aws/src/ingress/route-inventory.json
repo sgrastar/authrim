@@ -266,8 +266,7 @@
       "servedOnSeparateLoginHost": false,
       "servedFrom": "B1",
       "cloudflareRouterList": "LOGIN_UI_PATHS",
-      "aws": "refused",
-      "refusedUntil": "F"
+      "aws": "supported"
     },
     {
       "pattern": "/.well-known/openid-configuration",

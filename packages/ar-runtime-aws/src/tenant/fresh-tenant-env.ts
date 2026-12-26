@@ -30,6 +30,11 @@ import type { AbortableKeyStateDataKeyPort } from '../keys/kms-data-keys';
 import { createSAMLTransientStateKV } from '../saml-runtime';
 import type { AwsFreshOidcManifest } from '../startup/deployment-config';
 import type { AwsStateStores } from '../storage/state-ports';
+import {
+  AWS_EXTERNAL_IDP_OVERLAY_KEY,
+  createAwsExternalIdpListingFetcher,
+  type AwsExternalIdpOverlay,
+} from './external-idp';
 import { createAwsFreshHealthReadiness } from './fresh-health-readiness';
 import { awsOidcSurface } from './oidc-surface';
 import { awsTenantSignInOriginEnv } from './sign-in-origin-env';
@@ -116,6 +121,11 @@ export interface CreateAwsFreshTenantRuntimeInput extends AwsTenantRoleConnectio
   accountProvisioner?: AuthAccountProvisioningServiceBinding;
   /** Writer-backed overlay for `/api/account/*` self-service mutations when the environment writes users. */
   selfServiceOverlay?: AwsAccountSelfServiceOverlay;
+  /**
+   * The Env external sign-in runs with; absent where providers cannot be reached or accounts are
+   * not created. The tenant then has no external sign-in at all.
+   */
+  externalIdpOverlay?: AwsExternalIdpOverlay;
   /** See tenant-readiness.ts; default: the passkey-only tenant-default Flow check. */
   loginFlow?: AwsTenantLoginFlowCheck;
   /** Test seam; default: the PostgreSQL grant check (tenant/end-user-grants.ts). */
@@ -235,6 +245,12 @@ export function createAwsFreshTenantEnv(input: CreateAwsFreshTenantEnvInput): {
       : {}),
     ...(input.selfServiceOverlay !== undefined
       ? { [AWS_ACCOUNT_SELF_SERVICE_OVERLAY_KEY]: input.selfServiceOverlay }
+      : {}),
+    ...(input.externalIdpOverlay !== undefined
+      ? {
+          [AWS_EXTERNAL_IDP_OVERLAY_KEY]: input.externalIdpOverlay,
+          EXTERNAL_IDP: createAwsExternalIdpListingFetcher(() => env, tenantId),
+        }
       : {}),
     ...tenantIdentityMappingPorts(ports),
   } as unknown as Env;

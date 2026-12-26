@@ -756,6 +756,12 @@ export interface Env extends LogIcebergSettingsEnv {
   SAML_ACCOUNT_PROVISIONER?: AuthAccountProvisioningServiceBinding &
     Pick<ExternalIdpAccountProvisioningServiceBinding, 'publishExternalIdpRoute'>;
   EXTERNAL_IDP_ACCOUNT_PROVISIONER?: ExternalIdpAccountProvisioningServiceBinding;
+  /** How external IdP sign-in reaches providers; absent on Cloudflare (the global `fetch`). */
+  EXTERNAL_IDP_HTTP_PORT?: import('./external-idp-http').ExternalIdpHttpPort;
+  /** Commits a provider change with its audit record; absent on Cloudflare. */
+  EXTERNAL_PROVIDER_WRITE_PORT?: import('./external-provider-admin').ExternalProviderWritePort;
+  /** Provider administration in this process; absent on Cloudflare, where the bridge is bound. */
+  EXTERNAL_IDP_ADMIN_LOCAL?: import('./external-provider-admin').ExternalIdpAdminLocalPort;
   PLUGIN_RUNNER?: PluginRunnerServiceBinding; // Narrow Plugin Runner RPC facade
   VC_ISSUER?: VCIssuerServiceBinding; // Least-privilege credential-offer creation facade
   ADMIN_CREDENTIAL_ELIGIBILITY?: AdminCredentialEligibilityServiceBinding; // ar-vc → ar-management issuance-time admin eligibility re-check

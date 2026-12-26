@@ -290,6 +290,13 @@ async function tenantHandlerFor(
   const tokenManagement = await import('@authrim/ar-management/aws-token-management');
   if (tokenManagement.isAwsTokenManagementRoute(method, pathname))
     return { serve: tokenManagement.fetchAwsTokenManagement, side: 'tenant' };
+  if (pathname.startsWith('/auth/external/') || pathname.startsWith('/api/external/')) {
+    const externalIdp = await import('@authrim/ar-bridge/aws-external-idp');
+    if (externalIdp.isAwsExternalIdpRoute(method, pathname)) {
+      noteAwsRoutes('external-idp', () => externalIdp.AWS_EXTERNAL_IDP_ROUTES);
+      return { serve: externalIdp.fetchAwsExternalIdp, side: 'tenant' };
+    }
+  }
   if (
     pathname.startsWith('/api/account/') ||
     pathname.startsWith('/me/devices') ||

@@ -43,9 +43,16 @@ function enabled(settings: Record<string, unknown>, key: string, fallback: boole
   throw new Error('aws_passkey_settings_invalid');
 }
 
+/** What the runtime serves beside passkeys. */
+export interface LoginMethodOptions {
+  allowEmailOtp?: boolean;
+  /** Whether it can reach external identity providers. */
+  allowExternalProviders?: boolean;
+}
+
 function assertPasskeyOnlyAuthenticationMethods(
   methods: Record<string, unknown>,
-  options: { allowEmailOtp?: boolean } = {}
+  options: LoginMethodOptions = {}
 ): void {
   const emailOtpEnabled = enabled(methods, 'authentication-methods.email_otp.enabled', true);
   const totpEnabled = enabled(methods, 'authentication-methods.totp.enabled', false);
@@ -69,8 +76,8 @@ function assertPasskeyOnlyAuthenticationMethods(
     throw new Error('aws_login_methods_unsupported');
   }
 
-  // The Flow runtime consults the provider bridge when this setting is absent. An explicit
-  // empty list prevents a restored provider from silently expanding the available handles.
+  // The Flow runtime consults the provider bridge when this setting is absent, so the list must be
+  // written: a restored provider never expands the available handles by itself.
   const rawProviders = methods['authentication-methods.external_provider_usage'];
   let providers: unknown = rawProviders;
   if (typeof rawProviders === 'string') {
@@ -80,21 +87,23 @@ function assertPasskeyOnlyAuthenticationMethods(
       throw new Error('aws_login_methods_unsupported');
     }
   }
-  if (!Array.isArray(providers) || providers.length !== 0) {
-    throw new Error('aws_login_methods_unsupported');
+  if (!Array.isArray(providers)) throw new Error('aws_login_methods_unsupported');
+  if (providers.length !== 0 && options.allowExternalProviders !== true) {
+    throw new Error('aws_external_providers_unsupported');
   }
 }
 
 /**
  * The tenant's authentication methods (the platform's Default methods under the tenant's, from
  * the same reader): passkey on for sign-in and re-authentication (`aws_passkey_method_disabled`),
- * no unsupported method (`aws_login_methods_unsupported`), no human verification
+ * no unsupported method (`aws_login_methods_unsupported`), no external provider where none can be
+ * reached (`aws_external_providers_unsupported`), no human verification
  * (`aws_human_verification_unsupported`).
  */
 export async function assertPasskeyLoginMethodsReady(
   settings: SettingsKeyReader,
   tenantId: string,
-  options: { allowEmailOtp?: boolean } = {}
+  options: LoginMethodOptions = {}
 ): Promise<void> {
   const raw = await settings.get(`settings:tenant:${tenantId}:authentication-methods`);
   const methods = await layerTenantSettingsDocument(

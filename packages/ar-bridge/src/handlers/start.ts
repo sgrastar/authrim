@@ -40,6 +40,7 @@ import {
   assertInteractionAnswersChallenge,
   isInteractionChallengeMismatchError,
 } from '@authrim/ar-lib-core';
+import { providerHttp } from '../services/provider-http';
 import { getProviderByIdOrSlug } from '../services/provider-store';
 import { clientSsoOverride, signInFlowProfileSso } from '../services/silent-sso';
 import {
@@ -944,7 +945,14 @@ export async function handleExternalStart(c: Context<{ Bindings: Env }>): Promis
     }
 
     // 10. Create OIDC client and generate authorization URL
-    const client = OIDCRPClient.fromProvider(provider, callbackUri, clientSecret, privateKeyJwk);
+    const http = providerHttp(c.env, provider);
+    const client = OIDCRPClient.fromProvider(
+      provider,
+      callbackUri,
+      clientSecret,
+      privateKeyJwk,
+      http
+    );
 
     // Initialize before discovery so metadata validation failures are visible
     // in RP certification evidence and operational diagnostics.
@@ -980,6 +988,7 @@ export async function handleExternalStart(c: Context<{ Bindings: Env }>): Promis
         redirectUri: callbackUri,
         clientAssertionPrivateJwk: fapiConfig.clientAssertionPrivateJwk,
         dpopPrivateJwk: fapiConfig.dpopPrivateJwk,
+        http,
       });
       const authorizationParams = {
         client_id: provider.clientId,
@@ -1214,6 +1223,24 @@ async function checkRateLimit(c: Context<{ Bindings: Env }>): Promise<RateLimitR
   const key = `tenant:${tenantId}:rate_limit:external_idp:start:${clientIp}`;
 
   try {
+    // A runtime that counts requests atomically in its own store does so here.
+    const limiter = c.env.AUTH_RUNTIME_PORTS?.rateLimit;
+    if (limiter) {
+      const counted = await limiter.check({
+        tenantId,
+        key,
+        windowSeconds: config.windowSeconds,
+        maxRequests: config.maxRequests,
+      });
+      return {
+        allowed: counted.allowed,
+        remaining: counted.remaining,
+        retryAfter: counted.allowed
+          ? 0
+          : Math.max(1, counted.resetAt - Math.floor(Date.now() / 1000)),
+      };
+    }
+
     // Get current count from KV
     const stored = await c.env.SETTINGS?.get(key);
     const current = stored ? JSON.parse(stored) : { count: 0, windowStart: Date.now() };

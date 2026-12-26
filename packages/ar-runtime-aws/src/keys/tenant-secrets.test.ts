@@ -10,7 +10,9 @@ import {
 } from '../__tests__/fresh-tenant-fixture';
 import { SigningKeyMaintenanceError } from '../maintenance/signing-keys';
 import { createAwsKeyRuntimePorts } from './key-runtime-ports';
+import { ensureExternalIdpTokenKey, readExternalIdpTokenKey } from './external-idp-token-key';
 import { createKeyStateStore, KeyStateConflictError } from './key-state-store';
+import { tenantSetupSecretRefs } from './tenant-secret-refs';
 import { initializeTenantSecrets, tenantSignInSecretRefs } from './tenant-secrets';
 
 let databases: FreshTenantDatabases;
@@ -69,7 +71,7 @@ describe('initializeTenantSecrets', () => {
     const result = await initializeTenantSecrets(context());
     expect(result).toEqual({
       changed: true,
-      created: tenantSignInSecretRefs(TENANT),
+      created: tenantSetupSecretRefs(TENANT),
       revision: before.revision + 1,
     });
     const after = await secretsOf();
@@ -79,6 +81,7 @@ describe('initializeTenantSecrets', () => {
         'field-mapping-hash',
         'identifier-salt:default',
         'tenant:default:consent:ip-salt',
+        'tenant:default:external-idp:token-key',
         'tenant:default:subject-reference',
       ].sort()
     );
@@ -91,7 +94,7 @@ describe('initializeTenantSecrets', () => {
       expect(secret.previous).toBeUndefined();
       values.add(secret.active.value);
     }
-    expect(values.size).toBe(4);
+    expect(values.size).toBe(5);
     // The signing keys are untouched.
     expect(after.snapshot.rsa.keys).toEqual(before.snapshot.rsa.keys);
     expect(after.snapshot.oidcEs256).toEqual(before.snapshot.oidcEs256);
@@ -128,6 +131,26 @@ describe('initializeTenantSecrets', () => {
       expect(read?.active).toEqual(secrets[ref].active);
       expect(read?.updatedAt).toBe(secrets[ref].updatedAt);
     }
+  });
+
+  it('makes the external sign-in key once where a tenant has none, and gives it as hex', async () => {
+    await databases.sealKeys({ signingKeysOnly: true });
+    const input = {
+      core: databases.coreEndUser,
+      dataKeys: databases.kms.port,
+      tenantId: TENANT,
+    };
+    const ports = () =>
+      createAwsKeyRuntimePorts({
+        store: createKeyStateStore(databases.coreEndUser),
+        dataKeys: databases.kms.port,
+      });
+    expect(await readExternalIdpTokenKey(ports(), TENANT)).toBeUndefined();
+    const key = await ensureExternalIdpTokenKey(input);
+    expect(key).toMatch(/^[0-9a-f]{64}$/u);
+    expect(await ensureExternalIdpTokenKey(input)).toBe(key);
+    expect(await readExternalIdpTokenKey(ports(), TENANT)).toBe(key);
+    expect(auditRows()).toHaveLength(1);
   });
 
   it('commits nothing when the state changed after it was read', async () => {

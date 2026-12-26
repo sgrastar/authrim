@@ -199,6 +199,8 @@ export interface AwsAdminSettingsSaveGuardInput {
   loginUiOrigin: string;
   /** Whether the tenant runtime of this deployment creates accounts. */
   provisionsAccounts: boolean;
+  /** Whether that runtime can reach external identity providers; absent: it cannot. */
+  reachesExternalProviders?: boolean;
   /**
    * Opens the tenants' key state, for the imported salts a mapping uses. Without it a save whose
    * judgement needs one is refused as one that cannot be told.
@@ -319,6 +321,7 @@ export function createAwsAdminSignInGuards(
         tenantId: origins.tenantId,
         loginUiOrigin: origins.loginUiOrigin,
         provisionsAccounts: input.provisionsAccounts,
+        reachesExternalProviders: input.reachesExternalProviders === true,
       });
     } catch (error) {
       if (!(error instanceof TenantReadinessError)) throw error;

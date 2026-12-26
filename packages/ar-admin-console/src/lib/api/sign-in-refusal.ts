@@ -24,6 +24,7 @@ const REASONS: Readonly<Record<string, MessageKey>> = {
 	aws_passkey_settings_invalid: 'signInStop.settingsInvalid',
 	aws_tenant_settings_unavailable: 'signInStop.settingsInvalid',
 	aws_login_methods_unsupported: 'signInStop.unsupportedMethod',
+	aws_external_providers_unsupported: 'signInStop.externalProvider',
 	aws_human_verification_unsupported: 'signInStop.humanVerification',
 	aws_login_flow_feature_disabled: 'signInStop.flowsOff',
 	aws_login_ui_lite_mode_unsupported: 'signInStop.liteMode',

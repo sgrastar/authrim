@@ -2,6 +2,7 @@ import type { Env } from '@authrim/ar-lib-core';
 import { OIDCRPClient } from '../clients/oidc-client';
 import type { DynamicClientRegistrationConfig, UpstreamProvider } from '../types';
 import { decrypt, encrypt, getEncryptionKeyOrUndefined } from '../utils/crypto';
+import { providerHttp } from './provider-http';
 import { updateProvider } from './provider-store';
 
 export function getDynamicClientRegistrationConfig(
@@ -56,7 +57,9 @@ export async function ensureDynamicClientRegistration(options: {
   const registrationClient = OIDCRPClient.fromProvider(
     options.provider,
     callbackUri,
-    existingSecret
+    existingSecret,
+    undefined,
+    providerHttp(env, options.provider)
   );
   const initialAccessToken = config.initialAccessTokenEncrypted
     ? await decryptRequired(env, config.initialAccessTokenEncrypted)

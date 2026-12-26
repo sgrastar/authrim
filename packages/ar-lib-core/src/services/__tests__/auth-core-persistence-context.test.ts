@@ -4,6 +4,7 @@ import type { DatabaseAdapter } from '../../db';
 import {
   resolveAuthCorePersistenceAdapterFromEnv,
   resolveAuthCorePersistenceSourceFromEnv,
+  resolveTenantUserStoreSourcesFromEnv,
 } from '../auth-core-persistence-context';
 
 function createMockAdapter(name: string): DatabaseAdapter {
@@ -82,5 +83,25 @@ describe('auth-core-persistence-context', () => {
     await expect(
       resolveAuthCorePersistenceAdapterFromEnv(env, 'saml-providers', { tenantId: 'tenant-a' })
     ).rejects.toThrow('tenant_metadata_context_conflict');
+  });
+
+  it('takes the one user store of each role from the account stores, without a registry', async () => {
+    const stores = {
+      'tenant_core/users': [{ store: createMockAdapter('core') }],
+      tenant_pii: [{ store: createMockAdapter('pii') }],
+    };
+    const env = {
+      ACCOUNT_STORES: {
+        activeSources: async (_tenantId: string, role: keyof typeof stores) => stores[role],
+      },
+    } as unknown as Parameters<typeof resolveTenantUserStoreSourcesFromEnv>[0];
+    const sources = await resolveTenantUserStoreSourcesFromEnv(env, 'tenant-a');
+    expect(sources.coreDb).toBe(stores['tenant_core/users'][0].store);
+    expect(sources.piiDb).toBe(stores.tenant_pii[0].store);
+
+    stores.tenant_pii.push({ store: createMockAdapter('pii-2') });
+    await expect(resolveTenantUserStoreSourcesFromEnv(env, 'tenant-a')).rejects.toThrow(
+      'tenant_user_store_not_unique'
+    );
   });
 });

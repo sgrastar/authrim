@@ -248,6 +248,32 @@ listed with the status they gave; running the same command checks them again. En
 `/revoke/batch`, `/introspect`) are not part of the check. The tenant information in the console
 lists only the endpoints the issuer host serves.
 
+## External identity providers
+
+A user can sign in with an external provider (Google, Microsoft, GitHub, Apple, Facebook, X,
+LinkedIn or any OpenID Connect provider), get an account on the first sign-in, and link a provider to
+an existing account. This needs an environment that writes users and has a relay for outbound
+requests: the functions run in private subnets with no route to the internet, so every request to a
+provider goes through the relay.
+
+- **Redirect URI.** Register `<issuer origin>/auth/external/<slug>/callback` at the provider
+  (`<provider id>` in place of `<slug>` for a provider without one). It is on the issuer host, also when the
+  login UI has a host of its own. The browser then returns to the login UI's `/callback` page.
+- **Where requests may go.** Only HTTPS, and only to the hosts of the provider in use: its issuer,
+  the endpoints it is configured with, the ones its discovery document names, and the fixed ones of a
+  built-in kind. Redirects are not followed.
+- **The key that protects provider secrets and upstream tokens** is one of the tenant's sealed secrets.
+  `tenant-bootstrap` creates it, and saving a provider in the console creates it where it is missing.
+  Without it external sign-in answers 503 (`temporarily_unavailable`); other sign-in is not affected.
+- **Without a relay** no provider is listed, saving one answers 503 (`service_unavailable`), and
+  settings that turn a provider on are refused with `aws_external_providers_unsupported`.
+- **Not served yet:** signing out here when the user signs out at the provider, Facebook's
+  data-deletion and deauthorize callbacks, the refresh of upstream tokens, removing a link,
+  the console's lookup of an issuer's discovery document, and sign-in started by the provider.
+
+`tenant-bootstrap`, `tenant-enable` and `tenant-status` do not run with the relay. While a provider is
+turned on they report `aws_external_providers_unsupported`, although the serving runtime is ready.
+
 ## Readiness codes
 
 `tenant-bootstrap` and `tenant-enable` report the first failing code, and `tenant-status`
@@ -277,6 +303,7 @@ managed first (the admin console, or the Admin API: tenant settings are
 | `aws_region_shard_unavailable`                                                                                                                                                                                                                                                                                                | The region shard document is missing or invalid. If none is stored, run `tenant-bootstrap` (it writes the default, or the document you pass). A stored document is never replaced by the bootstrap: correct it with the region shard settings of the Admin API (`/api/admin/settings/region-shards`), then retry. The same code is reported when the document cannot be read at all; if the stored document is correct, check the runtime's access to the configuration store and retry. |
 | `aws_tenant_settings_unavailable`                                                                                                                                                                                                                                                                                             | Settings could not be read. Retry; if it persists check database connectivity.                                                                                                                                                                                                                                                                                                                                                                                                           |
 | `aws_passkey_settings_missing`, `aws_passkey_settings_invalid`, `aws_passkey_method_disabled`, `aws_login_methods_unsupported`, `aws_human_verification_unsupported`                                                                                                                                                          | The sign-in settings are not passkey only. A setting that is not stored is added by `tenant-bootstrap`; one that is stored with another value is kept. Set passkey sign-in and re-authentication on and every other method, external provider and human verification off in the tenant's `authentication-methods` settings, then retry.                                                                                                                                                  |
+| `aws_external_providers_unsupported`                                                                                                                                                                                                                                                                                          | An external provider is turned on in the tenant's `authentication-methods` settings and this environment has no relay for outbound requests, or accounts are not created here. Turn the provider off, or deploy the relay. The maintenance actions always report it while a provider is on (see "External identity providers").                                                                                                                                                          |
 | `aws_login_flow_feature_disabled`                                                                                                                                                                                                                                                                                             | A login flow feature flag is turned off in the tenant's `feature-flags` settings. The bootstrap does not write feature flags: turn the login flow flags back on there, then retry.                                                                                                                                                                                                                                                                                                       |
 | `aws_login_ui_lite_mode_unsupported`                                                                                                                                                                                                                                                                                          | Login UI lite mode is on. Set `login-ui.lite_mode` to `off` in the tenant's `login-ui` settings; this environment does not support it yet.                                                                                                                                                                                                                                                                                                                                               |
 | `aws_registration_unsupported`                                                                                                                                                                                                                                                                                                | Account creation at sign-in is on. Turn `oauth.prompt_create_enabled` off in the tenant's `oauth` settings.                                                                                                                                                                                                                                                                                                                                                                              |
@@ -309,6 +336,7 @@ tick has left after its other work: authorization codes (the revocations a repla
 owes are settled first, and a code is removed only once it owes nothing), revocation records
 whose tokens have expired, and the session records of ended sessions. Every removal checks the
 expiry again, so it is safe while requests run. The tick's summary reports it as `state-sweep`.
+The state of external sign-ins is removed from the Core database by the task's platform maintenance.
 
 ## The key-management readiness probe
 

@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import * as jose from 'jose';
 import { readResponseTextWithLimit, safeFetch, validateWebhookUrl } from '@authrim/ar-lib-core';
+import type { ProviderHttp } from '../services/provider-http';
 
 const MAX_RESPONSE_BYTES = 64 * 1024;
 
@@ -11,6 +12,8 @@ export interface Fapi2ClientConfig {
   clientAssertionPrivateJwk: jose.JWK;
   dpopPrivateJwk: jose.JWK;
   clientAssertionAlg?: 'ES256' | 'PS256';
+  /** How requests reach the provider (absent: `fetch`). */
+  http?: ProviderHttp;
 }
 
 export interface Fapi2TokenResponse {
@@ -246,6 +249,7 @@ export class Fapi2Client {
         nonce,
       });
       const response = await safeFetch(options.resourceUrl, {
+        ...this.config.http,
         headers: {
           Authorization: `DPoP ${options.accessToken}`,
           DPoP: proof,
@@ -293,6 +297,7 @@ export class Fapi2Client {
       body.set('client_assertion', await this.createClientAssertion(this.config.issuer));
       const proof = await this.createDpopProof({ url: endpoint, method: 'POST', nonce });
       const response = await safeFetch(endpoint, {
+        ...this.config.http,
         method: 'POST',
         headers: {
           'Content-Type': 'application/x-www-form-urlencoded',

@@ -181,6 +181,15 @@ describe("a tenant's save", () => {
     expect(await without(register)).toBe('aws_registration_unsupported');
   });
 
+  it('allows external providers only where the deployment reaches them', async () => {
+    const providers = forTenant('default', METHODS, {
+      ...READY,
+      'authentication-methods.external_provider_usage': '["google"]',
+    });
+    expect(await guard()(providers)).toBe('aws_external_providers_unsupported');
+    expect(await guard({ reachesExternalProviders: true })(providers)).toBeNull();
+  });
+
   it('judges documents saved together as they would be together', async () => {
     const ask = guard();
     const session = forTenant('default', 'session', { 'session.default_ttl': 43_200_000 });
