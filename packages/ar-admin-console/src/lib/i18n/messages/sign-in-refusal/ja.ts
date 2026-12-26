@@ -10,7 +10,7 @@ export const jaSignInRefusal = {
 	'signInStop.settingsInvalid': `${GENERAL}サインイン方法の設定が、なくなるか、正しくない内容になります。`,
 	'signInStop.unsupportedMethod': `${GENERAL}この環境で使えないサインイン方法（認証アプリ、ディレクトリのパスワード、ゲストなど）が有効になります。`,
 	'signInStop.externalProvider': `${GENERAL}外部プロバイダーが有効になりますが、この環境には外部プロバイダーへの接続がありません。環境の運用担当者が設定します。`,
-	'signInStop.humanVerification': `${GENERAL}サインインか再認証でボット対策が必須になりますが、この環境ではボット対策を使えません。`,
+	'signInStop.humanVerification': `${GENERAL}サインイン、新規登録、再認証のいずれかでボット対策が必須になりますが、この環境ではボット対策を使えません。`,
 	'signInStop.flowsOff': `${GENERAL}サインインのサービスフローを動かす機能がオフになります。`,
 	'signInStop.liteMode': `${GENERAL}軽量ログイン画面が使われる設定になりますが、この環境では使えません。`,
 	'signInStop.registration': `${GENERAL}prompt=create で新規登録画面を開く設定になりますが、この環境では新規登録を使えません。`,

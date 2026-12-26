@@ -24,6 +24,7 @@ const m = vi.hoisted(() => ({
   findUser: vi.fn(),
   checkRateLimit: vi.fn(),
   originAllowed: vi.fn(),
+  registry: vi.fn(),
   extractDpop: vi.fn(),
   validateDpop: vi.fn(),
   settings: vi.fn(),
@@ -72,11 +73,18 @@ vi.mock('@authrim/ar-lib-core', async () => ({
   }),
   checkRateLimit: m.checkRateLimit,
   getTenantIdFromContext: m.tenant,
-  createAuthContextFromHono: () => ({ repositories: { client: { findByClientId: m.findClient } } }),
+  createAuthContextFromHono: () => ({
+    coreAdapter: 'metadata-core',
+    repositories: { client: { findByClientId: m.findClient } },
+  }),
   resolveAccountDataContextFromHono: m.accountCtx,
   createAccountAuthContextFromHono: () => ({ coreAdapter: 'core' }),
   createPIIContextFromHono: () => ({ defaultPiiAdapter: 'pii' }),
   isAllowedOriginForClient: m.originAllowed,
+  getWebOriginRegistry: m.registry,
+  cloudflarePresentedOrigin: (
+    await vi.importActual<typeof import('@authrim/ar-lib-core')>('@authrim/ar-lib-core')
+  ).cloudflarePresentedOrigin,
   getChallengeStoreByChallengeId: m.challengeStore,
   getSessionStoreBySessionId: m.sessionStoreFor,
   getSessionStoreForNewSession: m.newSessionStore,
@@ -167,6 +175,7 @@ beforeEach(() => {
     .mockResolvedValue({ email: 'u@example.com', name: 'U', email_verified: 1 });
   m.checkRateLimit.mockReset().mockResolvedValue({ allowed: true });
   m.originAllowed.mockReset().mockReturnValue(true);
+  m.registry.mockReset().mockResolvedValue({ origins: [] });
   m.extractDpop.mockReset().mockReturnValue('proof');
   m.validateDpop.mockReset().mockResolvedValue({ valid: true, jkt: 'jkt-1' });
   m.settings.mockReset().mockResolvedValue({});
@@ -326,6 +335,50 @@ describe('origin and client checks', () => {
       ip: '203.0.113.9',
     });
     expect(m.consume).not.toHaveBeenCalled();
+  });
+
+  it('accepts an origin registered for the handoff of a client without redirect URIs', async () => {
+    m.originAllowed.mockReturnValue(false);
+    m.findClient.mockResolvedValue({ redirect_uris: '[]' });
+    m.registry.mockResolvedValue({
+      origins: [{ origin: 'https://rp.example.com', handoff_allowed: true }],
+    });
+    expect((await call('finalize')).status).toBe(200);
+    expect(m.registry).toHaveBeenCalledWith(expect.anything(), 'tenant-1', 'cid', 'metadata-core', {
+      bypassCache: true,
+    });
+  });
+
+  it.each([
+    ['another scheme', { origin: 'http://rp.example.com', handoff_allowed: true }],
+    ['another port', { origin: 'https://rp.example.com:8443', handoff_allowed: true }],
+    ['a parent host', { origin: 'https://example.com', handoff_allowed: true }],
+    ['a longer host', { origin: 'https://rp.example.com.evil.example', handoff_allowed: true }],
+    ['a wildcard', { origin: 'https://*.example.com', handoff_allowed: true }],
+    ['an origin without the handoff', { origin: 'https://rp.example.com', handoff_allowed: false }],
+  ])('refuses an origin the registry has only as %s', async (_name, entry) => {
+    m.originAllowed.mockReturnValue(false);
+    m.registry.mockResolvedValue({ origins: [entry] });
+    expect(await errorOf(await call('finalize'))).toBe('auth_origin_not_allowed');
+    expect(m.consume).not.toHaveBeenCalled();
+  });
+
+  it("checks the page's own origin behind the login UI's proxy, not the issuer's", async () => {
+    const proxied = {
+      Origin: 'https://issuer.example.com',
+      'X-Authrim-Ui-Proxy': 'login-ui',
+      'X-Authrim-Browser-Origin': 'https://login.example.com',
+    };
+    expect((await call('finalize', { headers: proxied })).status).toBe(200);
+    expect(callArg(m.originAllowed, 0, 1)).toBe('https://login.example.com');
+    m.originAllowed.mockClear();
+    await call('finalize', { headers: { ...proxied, Origin: 'https://evil.example' } });
+    expect(callArg(m.originAllowed, 0, 1)).toBe('https://evil.example');
+    // The proxy named no page: the issuer's origin is not taken for it.
+    const unnamed = await call('finalize', {
+      headers: { ...proxied, 'X-Authrim-Browser-Origin': null },
+    });
+    expect(await errorOf(unnamed)).toBe('auth_origin_not_allowed');
   });
 });
 

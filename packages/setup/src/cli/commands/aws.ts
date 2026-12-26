@@ -224,6 +224,7 @@ export function registerAwsCommands(program: Command): void {
               'access-bind',
               'prepare',
               'upload',
+              'relay',
               'database',
               'initialize',
               'restore',

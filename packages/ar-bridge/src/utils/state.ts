@@ -12,6 +12,7 @@ import type { Env } from '@authrim/ar-lib-core';
 import {
   type DatabaseAdapter,
   createLogger,
+  isWebOrigin,
   resolveAuthCorePersistenceAdapterFromEnv,
 } from '@authrim/ar-lib-core';
 import type { ExternalIdpAuthState } from '../types';
@@ -20,6 +21,13 @@ import { databaseInteger } from './database-values';
 const log = createLogger().module('EXTERNAL-IDP');
 
 const STATE_TTL_SECONDS = 600; // 10 minutes
+
+/**
+ * The longest state a start gives out, all its parts together. The state is also the value of the
+ * cookie that binds it to the browser, and browsers drop a cookie whose name and value exceed 4096
+ * bytes: a longer one could never be answered. An answer relayed between hosts keeps up to this.
+ */
+export const MAX_AUTH_STATE_LENGTH = 3900;
 
 /** Keep the RP's state in the opaque upstream state, which is stored and cookie-bound as a whole.
  * The random upstream prefix remains server-generated; no new database column is needed. */
@@ -51,14 +59,34 @@ export function withClientState(randomState: string, clientState?: string, scope
   if (!clientState && scope === undefined) return randomState;
   return `${randomState}.${encodeStatePart(clientState ?? '')}${scope !== undefined ? `.${encodeStatePart(scope)}` : ''}`;
 }
+/** Separates the start's origin from the rest of the state; no other part contains it. */
+const START_ORIGIN_MARK = '~';
+/**
+ * The state of a sign-in started on another host than the issuer's: `origin` is where that
+ * browser's cookies are. Like the other parts it is stored and compared as a whole, so an origin
+ * read from a state is one this server wrote only once a stored state is found equal to it.
+ */
+export function withStartOrigin(state: string, origin: string | null): string {
+  return origin ? `${state}${START_ORIGIN_MARK}${encodeStatePart(origin)}` : state;
+}
+/** The origin `state` names, unproven until the state is found stored. */
+export function startOriginOf(state: string): string | undefined {
+  const parts = state.split(START_ORIGIN_MARK);
+  if (parts.length !== 2) return undefined;
+  const origin = decodeStatePart(parts[1]);
+  return origin && isWebOrigin(origin) ? origin : undefined;
+}
+function clientPartsOf(state: string): string[] {
+  return state.split(START_ORIGIN_MARK)[0].split('.');
+}
 export function clientStateOf(state: string): string | undefined {
-  const parts = state.split('.');
+  const parts = clientPartsOf(state);
   if (parts.length !== 2 && parts.length !== 3) return undefined;
   const value = decodeStatePart(parts[1]);
   return value && value.length <= 512 ? value : undefined;
 }
 export function requestScopeOf(state: string): string | undefined {
-  const parts = state.split('.');
+  const parts = clientPartsOf(state);
   if (parts.length !== 3) return undefined;
   const scope = decodeStatePart(parts[2]);
   return scope !== undefined && validRequestScope(scope) ? scope : undefined;

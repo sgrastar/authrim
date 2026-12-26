@@ -94,6 +94,7 @@ import {
 import { CONTROL_ROLLOUT_READER_TABLES } from '../control/control-rollout-tables';
 import { isAdminPath, isServedApiPath, isServedLoginUiPath } from '../ingress/route-inventory';
 import { AWS_RUNTIME_STAGE } from '../stage';
+import { awsSignInCapabilities } from '../startup/sign-in-capabilities';
 import type { RateLimitStore } from '../storage/state-ports';
 import {
   AWS_ADMIN_API_ALLOWLISTS,
@@ -763,8 +764,10 @@ export function createAwsFreshAdminEnv(input: CreateAwsFreshAdminEnvInput): Env 
               dataPorts,
               issuerOrigin: verifiedIssuerOrigin,
               loginUiOrigin: verifiedLoginOrigin,
-              provisionsAccounts: writesUsers,
-              reachesExternalProviders: writesUsers && input.externalIdpRelay !== undefined,
+              ...awsSignInCapabilities({
+                profile: input.config.profile,
+                egressRelay: input.externalIdpRelay !== undefined,
+              }),
               ...(input.tenantProvisioning ? { dataKeys: input.tenantProvisioning.dataKeys } : {}),
             }),
           }

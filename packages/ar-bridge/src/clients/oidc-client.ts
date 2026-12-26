@@ -1125,7 +1125,8 @@ export class OIDCRPClient {
   }
 
   /**
-   * Fetch user info with endpoint metadata (for diagnostics)
+   * Fetch user info with endpoint metadata (for diagnostics). For a plain OAuth 2.0 provider `sub`
+   * may be missing or of another type until its attribute mapping is applied.
    */
   async fetchUserInfoWithMeta(
     accessToken: string
@@ -1179,13 +1180,20 @@ export class OIDCRPClient {
       userInfo = JSON.parse(responseText) as Record<string, unknown>;
     }
 
-    // Validate sub claim is present (OIDC Core Section 5.3.2 - REQUIRED)
-    if (!userInfo.sub || typeof userInfo.sub !== 'string' || userInfo.sub.trim() === '') {
+    // Validate sub claim is present (OIDC Core Section 5.3.2 - REQUIRED). A plain OAuth 2.0 API
+    // names the account its own way (GitHub's numeric `id`, X's `data.id`): its answer goes on as
+    // it is, and the callback requires the subject the provider's attribute mapping gives. A
+    // signed answer is OpenID Connect's own and keeps its rule.
+    const subjectMappedLater = this.config.discoveryDocumentType === 'oauth2' && !signedResponse;
+    if (
+      !subjectMappedLater &&
+      (!userInfo.sub || typeof userInfo.sub !== 'string' || userInfo.sub.trim() === '')
+    ) {
       throw new Error('Userinfo response missing required sub claim');
     }
 
     const normalized: UserInfo = {
-      sub: userInfo.sub,
+      sub: userInfo.sub as string,
       email: userInfo.email as string | undefined,
       email_verified: userInfo.email_verified as boolean | undefined,
       name: userInfo.name as string | undefined,

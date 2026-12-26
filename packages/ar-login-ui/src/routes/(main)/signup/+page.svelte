@@ -1858,9 +1858,11 @@
 				provider.startUrl,
 				provider.startMode,
 				turnstileRequired ? { token: cfTurnstileResponse } : undefined,
-				undefined,
+				// The Flow this sign-up runs and the request it answers: the session is made for them,
+				// and finishing the sign-up is refused without them.
+				authorizationChallengeId || undefined,
 				inviteToken || undefined,
-				undefined,
+				runtimeFlow?.interaction.id,
 				'signup'
 			);
 

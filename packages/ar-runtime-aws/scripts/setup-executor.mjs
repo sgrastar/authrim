@@ -53,6 +53,15 @@ import {
   uploadExecutionTemplates,
 } from './setup-artifacts.mjs';
 import {
+  EGRESS_RELAY_FUNCTION_OUTPUT,
+  EGRESS_RELAY_STACK,
+  EGRESS_RELAY_STAGE,
+  egressRelayConcurrency,
+  egressRelayDatabaseParameters,
+  egressRelayJobEnvironment,
+  egressRelayServingParameters,
+} from './setup-egress-relay.mjs';
+import {
   storedTemplates,
   storedTemplateSource,
   TEMPLATE_BUCKET_OUTPUT,
@@ -371,6 +380,7 @@ export function freshJobConfiguration(config, state) {
     ...controlDatabaseEnvironment(config),
     ...adminAuditEnvironment(config),
     ...signingKeyStoreEnvironment(config, () => output(SIGNING_KEY_RECORD, SIGNING_KEY_ARN_OUTPUT)),
+    ...egressRelayJobEnvironment(config),
   };
 }
 
@@ -540,6 +550,7 @@ export async function executeAwsSetup(
       return { AdminTaskEnabled: 'true', AdminTaskScheduleRoleArn: roleArn };
     };
     const signingKeyArn = () => output(SIGNING_KEY_RECORD, SIGNING_KEY_ARN_OUTPUT);
+    const relay = (key) => output(EGRESS_RELAY_STAGE, key);
     const access = (key) => output('access-bind', key);
     const origin = () =>
       browser
@@ -788,6 +799,24 @@ export async function executeAwsSetup(
               })
           ),
         };
+      if (stage === EGRESS_RELAY_STAGE) {
+        if (!fresh) return { skipped: true };
+        const artifact = asset('relay');
+        return stack(
+          stage,
+          EGRESS_RELAY_STACK,
+          {
+            WorkloadStackName: config.stacks.workload.name,
+            VpcId: foundation('VpcId'),
+            PrivateSubnetIds: foundation('PrivateSubnetIds'),
+            ArtifactBucket: foundation('AssetsBucketName'),
+            ArtifactKey: artifact.key,
+            ArtifactObjectVersion: artifact.versionId,
+            ReservedConcurrency: egressRelayConcurrency(config),
+          },
+          'bootstrap'
+        );
+      }
       if (stage === 'database') {
         // `users` without the schedule role is refused before the first stack update of the
         // phase that grants it (the database stack's profile), not only at the workload.
@@ -815,6 +844,7 @@ export async function executeAwsSetup(
             ...controlDatabaseStackParameters(config),
             ...adminAuditStackParameters(config),
             ...signingKeyStoreStackParameters(config, signingKeyArn),
+            ...egressRelayDatabaseParameters(config),
             BrowserSpSecretArn: browser ? output('access', 'BrowserSpSecretArn') : '',
             JobPermissionsBoundaryArn: browser
               ? access('DbBootstrapPermissionsBoundaryArn')
@@ -933,6 +963,7 @@ export async function executeAwsSetup(
                 ...emailDeliveryRuntimeBindParameters(config, () =>
                   foundation('SesEndpointSecurityGroupId')
                 ),
+                ...egressRelayServingParameters(config, relay),
                 // The API Gateway domain the workload may create: the issuer host (a new
                 // environment without public hosts: its console host).
                 IssuerHost: publicHost(),
@@ -991,6 +1022,7 @@ export async function executeAwsSetup(
             ...emailDeliveryWorkloadParameters(config, () =>
               foundation('SesEndpointSecurityGroupId')
             ),
+            ...egressRelayServingParameters(config, relay),
             ...logArchiveWorkloadParameters(config, () => foundation('LogArchiveBucketName')),
             IssuerHost: publicHost(),
             CertificateArn: fresh
@@ -1033,6 +1065,22 @@ export async function executeAwsSetup(
             result.CodeSha256 !== Buffer.from(asset(name).sha256, 'hex').toString('base64')
           )
             fail('serving_function_changed');
+        }
+        if (fresh) {
+          // Read by the identity that created it: the operator role has no right to the relay.
+          const functionArn = relay(EGRESS_RELAY_FUNCTION_OUTPUT);
+          const result = await (
+            await client('bootstrap')
+          )('lambda', 'get-function-configuration', { FunctionName: functionArn });
+          if (
+            result.FunctionArn !== functionArn ||
+            result.State !== 'Active' ||
+            result.LastUpdateStatus !== 'Successful' ||
+            result.CodeSha256 !== Buffer.from(asset('relay').sha256, 'hex').toString('base64') ||
+            // In the VPC it would reach no identity provider.
+            result.VpcConfig?.VpcId
+          )
+            fail('egress_relay_changed');
         }
         return {
           receipt: {

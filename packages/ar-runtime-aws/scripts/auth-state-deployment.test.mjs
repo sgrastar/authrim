@@ -559,6 +559,8 @@ test('workload: the admin task function and its schedule exist only when enabled
   const {
     AUTHRIM_AWS_ISSUER_ORIGIN: _origin,
     AUTHRIM_AWS_DEPLOYMENT_KIND: _kind,
+    // The task contacts no external identity provider, so it is not told of the relay.
+    AUTHRIM_AWS_EGRESS_RELAY_FUNCTION_ARN: _relay,
     ...pins
   } = serving.Environment.Variables;
   assert.deepEqual(properties.Environment.Variables, {

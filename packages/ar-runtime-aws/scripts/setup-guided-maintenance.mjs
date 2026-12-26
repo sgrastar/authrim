@@ -243,6 +243,7 @@ export const TENANT_BOOTSTRAP_CHANGED_KEYS = Object.freeze([
   'loginClient',
   'approvedOrigin',
   'loginFlow',
+  'signUpFlow',
   'regionShard',
 ]);
 

@@ -193,7 +193,7 @@ describe('the stored continuation', () => {
     ['an unsafe auth state tenant', set((c) => void (c.authState.tenantId = '-x'))],
     ['an auth state provider over 256', set((c) => void (c.authState.providerId = long(257)))],
     ['no auth state', set((c) => void (c.authState.state = ''))],
-    ['an auth state over 2048', set((c) => void (c.authState.state = long(2049)))],
+    ['an auth state over 3900', set((c) => void (c.authState.state = long(3901)))],
     ['no redirect uri', set((c) => void (c.authState.redirectUri = ''))],
     [
       'a redirect uri over 4096',

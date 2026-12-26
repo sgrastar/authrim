@@ -2250,12 +2250,14 @@ describe('sign-in sequences through the real handlers', () => {
       const editor = buildLoginFlowEditor(defaultLoginFlowSpec());
       // The exact compiler used by the RP form, preserving an extra screen and its routes.
       const next = 'protocol';
-      editor.edges.push({
-        id: 'auth:mail-otp',
-        source: 'authentication',
-        source_handle: 'mail_otp',
-        target: 'rp-welcome',
-      });
+      // One way out per method: a method the Flow names no way out for is not offered.
+      for (const method of ['mail_otp', 'passkey'])
+        editor.edges.push({
+          id: `auth:${method}`,
+          source: 'authentication',
+          source_handle: method,
+          target: 'rp-welcome',
+        });
       editor.nodes.push({
         id: 'rp-welcome',
         type: 'screen',
@@ -2342,6 +2344,7 @@ describe('sign-in sequences through the real handlers', () => {
       expect(auth?.config?.output_handles).toEqual(['passkey']);
       const rejected = await selectMethod(strictBrowser, started.start, 'mail_otp');
       expect(rejected.status).toBeGreaterThanOrEqual(400);
+      expect((await selectMethod(strictBrowser, started.start, 'passkey')).status).toBe(200);
     });
     it('allows only one racing save for a published service version', async () => {
       const db = await rp(),

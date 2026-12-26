@@ -24,7 +24,6 @@ import type { DatabaseAdapter } from '@authrim/ar-lib-core/db/adapter';
 import { withReplicationSqlQueries } from '@authrim/ar-lib-core/services/deployment-replication/write-effects';
 import { withTenantBackupBackgroundMutation } from '@authrim/ar-lib-core/services/tenant-portability/covered-mutation';
 import { createAwsMaintenanceAccountStoreResolver } from '../admin/admin-account-stores';
-import { AWS_ADMIN_API_PROFILE_WRITES_PII } from '../admin/admin-api-config';
 import {
   AWS_ADMIN_AUDIT_STORE_ENV_KEYS,
   type AwsAdminDatabases,
@@ -80,6 +79,7 @@ import { createKmsKeyStateDataKeys, type KmsKeyStateClient } from '../keys/kms-d
 import { logDatabaseConnectionLost } from '../logging/diagnostics';
 import { createServingConnectionBudget } from './connection-budget';
 import type { AwsFreshEmailManifest, AwsFreshOidcManifest } from './deployment-config';
+import { awsSignInCapabilities } from './sign-in-capabilities';
 import {
   createAwsFreshTenantRuntime,
   type AwsFreshTenantRuntime,
@@ -565,24 +565,27 @@ function openTenant(
     checkDrainedReceipt: true,
   });
   const assertStateReady = () => assertAwsRuntimeSchemaReady(stateDb);
-  const writesUsers = AWS_ADMIN_API_PROFILE_WRITES_PII[input.adminApi.config.profile];
+  const { provisionsAccounts, reachesExternalProviders } = awsSignInCapabilities({
+    profile: input.adminApi.config.profile,
+    egressRelay: dependencies.externalIdpRelay !== undefined,
+  });
   const provisionerInput = {
     getEnv: () => admin.env(),
     getDirectoryEnv: () => admin.accountDirectoryEnv?.() ?? admin.env(),
     directoryBudgetMs: 20_000,
   };
-  const accountProvisioner = writesUsers
+  const accountProvisioner = provisionsAccounts
     ? createAwsAccountProvisioner(provisionerInput)
     : undefined;
   const externalIdpOverlay =
-    writesUsers && dependencies.externalIdpRelay
+    reachesExternalProviders && dependencies.externalIdpRelay
       ? createAwsExternalIdpOverlay({
           writerEnv: (tenantEnv) => withAdminWriters(tenantEnv, admin.env()),
           provisioner: createAwsExternalIdpAccountProvisioner(provisionerInput),
           http: createAwsExternalIdpHttpPort(dependencies.externalIdpRelay),
         })
       : undefined;
-  const selfServiceOverlay: AwsAccountSelfServiceOverlay | undefined = writesUsers
+  const selfServiceOverlay: AwsAccountSelfServiceOverlay | undefined = provisionsAccounts
     ? {
         getSelfServiceEnv: (tenantEnv: Env): Env => withAdminWriters(tenantEnv, admin.env()),
         getDirectoryEnv(_tenantEnv: Env): Env {

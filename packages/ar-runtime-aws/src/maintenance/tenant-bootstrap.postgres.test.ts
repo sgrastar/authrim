@@ -141,6 +141,7 @@ postgresIt(
         },
         adminAuditLogStore: auditStore,
         kmsKeyArn: KMS_KEY,
+        signIn: { provisionsAccounts: false, reachesExternalProviders: false },
         dataKeys: kms.port,
       });
       toClose.push(opened.close);
@@ -221,6 +222,7 @@ postgresIt(
           loginClient: true,
           approvedOrigin: true,
           loginFlow: true,
+          signUpFlow: true,
           regionShard: true,
         },
       });
@@ -240,6 +242,7 @@ postgresIt(
           tenantSecrets: false,
           settings: [],
           loginFlow: false,
+          signUpFlow: false,
         },
       });
 

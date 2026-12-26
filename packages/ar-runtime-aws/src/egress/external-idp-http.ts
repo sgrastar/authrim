@@ -12,6 +12,7 @@ import type {
   SafeFetchTransport,
 } from '@authrim/ar-lib-core';
 import {
+  EGRESS_RELAY_INVOCATION_MARGIN_MS,
   EGRESS_RELAY_LIMITS,
   EGRESS_RELAY_METHODS,
   decodeEgressBody,
@@ -23,6 +24,7 @@ import {
   type EgressRelayInvoker,
   type EgressRelayMethod,
 } from './relay-contract';
+import { egressTimes } from './request-deadline';
 
 /** The destination is not an endpoint of the provider being used. */
 export const AWS_EXTERNAL_IDP_DESTINATION_REFUSED = 'aws_external_idp_destination_refused';
@@ -149,17 +151,27 @@ export function createAwsExternalIdpHttpPort(relay: EgressRelayInvoker): Externa
         headers.delete('content-length');
         headers.delete('host');
         const maxResponseBytes = limit(limits.maxResponseSize, EGRESS_RELAY_LIMITS.responseBytes);
+        const times = egressTimes(
+          limit(
+            limits.timeoutMs,
+            EGRESS_RELAY_LIMITS.timeoutMs + EGRESS_RELAY_INVOCATION_MARGIN_MS
+          ),
+          method as EgressRelayMethod
+        );
+        if (!times) throw new Error(`${AWS_EXTERNAL_IDP_RELAY_UNAVAILABLE}:timeout`);
         const request = parseEgressRelayRequest({
           url: destination.href,
           method: method as EgressRelayMethod,
           headers: Object.fromEntries(headers),
           ...(bodyBase64 !== undefined ? { bodyBase64 } : {}),
-          timeoutMs: limit(limits.timeoutMs, EGRESS_RELAY_LIMITS.timeoutMs),
+          ...times,
           maxResponseBytes,
         });
         if (!request) throw new Error(AWS_EXTERNAL_IDP_RELAY_UNAVAILABLE);
+        // Nothing is sent for a caller that has given up already.
+        init.signal?.throwIfAborted();
         const answer = parseEgressRelayResponse(
-          await untilAborted(relay.invoke(request), init.signal),
+          await untilAborted(relay.invoke(request, init.signal ?? undefined), init.signal),
           maxResponseBytes
         );
         if (!answer) throw new Error(AWS_EXTERNAL_IDP_RELAY_UNAVAILABLE);

@@ -14,7 +14,12 @@ export interface EgressRelayRequest {
   /** Lower-case names. */
   headers: Record<string, string>;
   bodyBase64?: string;
+  /** The most the relay may take from its start, whatever its clock says. */
   timeoutMs: number;
+  /** Epoch ms. The relay sends nothing after it: too little time would be left for an answer. */
+  sendByMs: number;
+  /** Epoch ms. The relay has answered by then, however late it started. */
+  deadlineMs: number;
   /** A longer response is answered `response_too_large`, never cut. */
   maxResponseBytes: number;
 }
@@ -32,9 +37,12 @@ export interface EgressRelayFailure {
 
 export type EgressRelayResponse = EgressRelayReply | EgressRelayFailure;
 
-/** Hands one request to the relay. It rejects only when the relay itself could not be reached. */
+/**
+ * Hands one request to the relay. It rejects only when the relay itself could not be reached.
+ * The wait ends when `signal` aborts.
+ */
 export interface EgressRelayInvoker {
-  invoke(request: EgressRelayRequest): Promise<unknown>;
+  invoke(request: EgressRelayRequest, signal?: AbortSignal): Promise<unknown>;
 }
 
 export const EGRESS_RELAY_METHODS = ['GET', 'POST'] as const;
@@ -56,11 +64,32 @@ export const EGRESS_RELAY_LIMITS = Object.freeze({
   urlLength: 8 * 1024,
   headers: 64,
   headerValueLength: 16 * 1024,
+  /** Of all names and values together; Node reads no more than 16 KiB of a response's. */
+  headersLength: 64 * 1024,
   requestBytes: 256 * 1024,
-  /** Base64 of this, and the headers, stay under the 6 MB a synchronous invocation may answer. */
+  /**
+   * A synchronous invocation may answer 6 MiB. Base64 of this is 5.33 MiB, and the headers, were
+   * every character escaped or two bytes long, are 128 KiB more.
+   */
   responseBytes: 4 * 1024 * 1024,
-  timeoutMs: 30_000,
+  /** What is left of a request's 30 seconds after the two margins (request-deadline.ts). */
+  timeoutMs: 25_000,
 });
+
+/**
+ * What the caller waits longer than the relay may take, so that the relay always ends first: the
+ * invocation, the relay's cold start (one small bundle) and the way back. More would come out of
+ * the provider's time, of which a five-second limit has little.
+ */
+export const EGRESS_RELAY_INVOCATION_MARGIN_MS = 2_000;
+
+/**
+ * How long before the end of the caller's wait the relay has to have answered. Half is for the way
+ * back, half for clocks that differ: `deadlineMs` is read on another host. AWS keeps its hosts'
+ * clocks together within milliseconds, so a quarter of a second is ample. A relay clock further
+ * behind could run on past the wait, but never longer than `timeoutMs`; one ahead stops early.
+ */
+export const EGRESS_RELAY_RETURN_MARGIN_MS = 500;
 
 /** Set by the connection itself, never by a caller. */
 const CONNECTION_HEADERS: ReadonlySet<string> = new Set([
@@ -78,7 +107,7 @@ const CONNECTION_HEADERS: ReadonlySet<string> = new Set([
 ]);
 const HEADER_NAME = /^[a-z0-9!#$%&'*+.^_`|~-]{1,128}$/u;
 const HEADER_VALUE = /^[\t\x20-\x7e\x80-\xff]*$/u;
-const BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/u;
+const NOT_BASE64 = /[^A-Za-z0-9+/]/u;
 
 type JsonObject = Record<string, unknown>;
 
@@ -91,11 +120,17 @@ function integerWithin(value: unknown, min: number, max: number): value is numbe
   return Number.isSafeInteger(value) && (value as number) >= min && (value as number) <= max;
 }
 
-/** The bytes a base64 text stands for, or null when it is not base64. */
-function decodedLength(value: unknown): number | null {
-  if (typeof value !== 'string' || !BASE64.test(value)) return null;
+/**
+ * Whether it is base64 of at most `maxBytes`. It looks for one wrong character rather than matching
+ * the whole text, because a repeated group over a body of megabytes overflows the matcher's stack.
+ */
+function base64Within(value: unknown, maxBytes: number): boolean {
+  if (typeof value !== 'string' || value.length % 4 !== 0) return false;
   const padding = value.endsWith('==') ? 2 : value.endsWith('=') ? 1 : 0;
-  return (value.length / 4) * 3 - padding;
+  return (
+    (value.length / 4) * 3 - padding <= maxBytes &&
+    !NOT_BASE64.test(value.slice(0, value.length - padding))
+  );
 }
 
 function validHeaders(value: unknown): value is Record<string, string> {
@@ -103,6 +138,8 @@ function validHeaders(value: unknown): value is Record<string, string> {
   const entries = Object.entries(value);
   return (
     entries.length <= EGRESS_RELAY_LIMITS.headers &&
+    entries.reduce((sum, [name, text]) => sum + name.length + String(text).length, 0) <=
+      EGRESS_RELAY_LIMITS.headersLength &&
     entries.every(
       ([name, text]) =>
         HEADER_NAME.test(name) &&
@@ -139,6 +176,8 @@ export function parseEgressRelayRequest(value: unknown): EgressRelayRequest | nu
     'headers',
     'bodyBase64',
     'timeoutMs',
+    'sendByMs',
+    'deadlineMs',
     'maxResponseBytes',
   ]);
   if (
@@ -148,14 +187,16 @@ export function parseEgressRelayRequest(value: unknown): EgressRelayRequest | nu
     !validHeaders(input.headers) ||
     Object.keys(input.headers).some((name) => CONNECTION_HEADERS.has(name)) ||
     !integerWithin(input.timeoutMs, 1, EGRESS_RELAY_LIMITS.timeoutMs) ||
+    !integerWithin(input.deadlineMs, 1, Number.MAX_SAFE_INTEGER) ||
+    !integerWithin(input.sendByMs, 1, input.deadlineMs) ||
     !integerWithin(input.maxResponseBytes, 1, EGRESS_RELAY_LIMITS.responseBytes)
   )
     return null;
-  if (input.bodyBase64 !== undefined) {
-    const length = decodedLength(input.bodyBase64);
-    if (length === null || length > EGRESS_RELAY_LIMITS.requestBytes || input.method === 'GET')
-      return null;
-  }
+  if (
+    input.bodyBase64 !== undefined &&
+    (input.method === 'GET' || !base64Within(input.bodyBase64, EGRESS_RELAY_LIMITS.requestBytes))
+  )
+    return null;
   return value as EgressRelayRequest;
 }
 
@@ -171,8 +212,7 @@ export function parseEgressRelayResponse(
       : null;
   const reply = objectWithOnly(value, ['status', 'headers', 'bodyBase64']);
   if (!reply || !integerWithin(reply.status, 200, 599) || !validHeaders(reply.headers)) return null;
-  const length = decodedLength(reply.bodyBase64);
-  return length !== null && length <= maxResponseBytes ? (value as EgressRelayReply) : null;
+  return base64Within(reply.bodyBase64, maxResponseBytes) ? (value as EgressRelayReply) : null;
 }
 
 /** A body as the contract carries it. */

@@ -280,6 +280,26 @@ const PLATFORM_NOTIFICATION_COMPONENTS = [
   'ar-plugin-runner',
 ] as const satisfies readonly WorkerComponent[];
 
+/**
+ * Says on the deployed Worker that its EXTERNAL_IDP binding has the props: Cloudflare returns a
+ * version's variables but not a binding's props, and ar-bridge must not go live before its callers
+ * have them (deploy.ts). Nothing reads it at run time.
+ */
+export const EXTERNAL_IDP_CALLER_VAR = 'EXTERNAL_IDP_CALLER_PROPS';
+export const EXTERNAL_IDP_CALLER_VAR_VALUE = 'v1';
+
+/**
+ * ar-bridge from a service that forwards a browser's request to it: the props are how ar-bridge
+ * tells its internal headers from a visitor's (ar-bridge/src/index.ts).
+ */
+function externalIdpBinding(env: string, caller: 'ar-router' | 'ar-auth' | 'ar-management') {
+  return {
+    binding: 'EXTERNAL_IDP',
+    service: `${env}-ar-bridge`,
+    props: { caller, environmentId: env, audience: 'authrim-external-idp-forward-v1' },
+  };
+}
+
 function isPluginRunnerRpcComponent(
   component: WorkerComponent
 ): component is (typeof PLUGIN_RUNNER_RPC_COMPONENTS)[number] {
@@ -1263,7 +1283,8 @@ export function generateWranglerConfig(
   }
 
   if (component === 'ar-auth' || component === 'ar-management') {
-    wranglerConfig.services = [{ binding: 'EXTERNAL_IDP', service: `${env}-ar-bridge` }];
+    wranglerConfig.services = [externalIdpBinding(env, component)];
+    wranglerConfig.vars[EXTERNAL_IDP_CALLER_VAR] = EXTERNAL_IDP_CALLER_VAR_VALUE;
     if (component === 'ar-auth' && options.includeAuthAccountProvisioner !== false) {
       wranglerConfig.services.push({
         binding: 'ACCOUNT_PROVISIONER',
@@ -1410,7 +1431,8 @@ export function generateWranglerConfig(
     ];
 
     // Standard services are installed by default. Some features still require runtime setup.
-    services.push({ binding: 'EXTERNAL_IDP', service: `${env}-ar-bridge` });
+    services.push(externalIdpBinding(env, component));
+    wranglerConfig.vars[EXTERNAL_IDP_CALLER_VAR] = EXTERNAL_IDP_CALLER_VAR_VALUE;
     services.push({ binding: 'POLICY_SERVICE', service: `${env}-ar-policy` });
     services.push({ binding: 'OP_ASYNC', service: `${env}-ar-async` });
     services.push({ binding: 'OP_SAML', service: `${env}-ar-saml` });

@@ -7,11 +7,14 @@ import type { DatabaseAdapter } from '@authrim/ar-lib-core/db/adapter';
 import { generateAwsAdminAuditLogStore } from '../admin/admin-audit-store';
 import { AWS_RUNTIME_SCHEMA_REQUIRED_COLUMNS } from '../import/aws-schema-bootstrap';
 import { canonicalRestoreJson } from '../import/restore-evidence';
+import { ADMIN_DATABASE_PROFILES } from '../maintenance/database';
+import { servingRouteProfile, servingSignInCapabilities } from '../maintenance/serving-sign-in';
 import { AWS_RUNTIME_STAGE, AWS_RUNTIME_STAGES } from '../stage';
 import type { PostgresQueryClient } from '../storage/postgres-transient-state';
 import { loadAwsFreshEnvironmentDeployment, type AwsAssetReader } from './aws-assets';
 import {
   parseAwsDeploymentKind,
+  parseAwsEgressRelayFunctionArn,
   parseAwsFreshEnvironmentLocation,
   parseAwsFreshEnvironmentManifest,
   parseAwsSamlDeploymentLocation,
@@ -139,6 +142,23 @@ describe('deployment kind and location', () => {
     expect(() => parseAwsFreshEnvironmentLocation(restored)).toThrow(
       'aws_deployment_config_invalid'
     );
+  });
+
+  it('takes the egress relay of the same account and Region only', () => {
+    const location = parseAwsFreshEnvironmentLocation(environment);
+    const parse = (AUTHRIM_AWS_EGRESS_RELAY_FUNCTION_ARN?: string) =>
+      parseAwsEgressRelayFunctionArn({ AUTHRIM_AWS_EGRESS_RELAY_FUNCTION_ARN }, location);
+    const arn = 'arn:aws:lambda:ap-northeast-1:123456789012:function:one-relay';
+    expect(parse()).toBeUndefined();
+    expect(parse(arn)).toBe(arn);
+    for (const value of [
+      '',
+      'one-relay',
+      `${arn}:$LATEST`,
+      arn.replace('ap-northeast-1', 'us-east-1'),
+      arn.replace('123456789012', '210987654321'),
+    ])
+      expect(() => parse(value)).toThrow('aws_deployment_config_invalid');
   });
 
   it('refuses the fresh kind in the restored-tenant location parser', () => {
@@ -1017,6 +1037,82 @@ describe('loadAwsFreshEnvironment', () => {
         'aws_fresh_environment_load_failed'
       );
       expect(broken.dependencies.createTenantDatabase).not.toHaveBeenCalled();
+    });
+
+    it('has the sign-in ports the maintenance job takes it to have, for every profile', async () => {
+      const setup = (await import(
+        new URL('../../scripts/setup-admin-api.mjs', import.meta.url).href
+      )) as { normalizeSetupAdminApi: (config: object) => { profile: string } };
+      const adminUrl = (family: string) =>
+        `postgresql://p_${family}_admin_writer:p@db.internal:5432/p_${family}?sslmode=verify-full`;
+      const served: Record<string, unknown> = {};
+      for (const adminDatabaseProfile of ADMIN_DATABASE_PROFILES) {
+        const profile = servingRouteProfile(adminDatabaseProfile);
+        // Setup pairs no Admin API with it, so there is nothing to compare.
+        if (profile === undefined) continue;
+        const writes = !['read_only', 'setup'].includes(adminDatabaseProfile);
+        // The pair setup would deploy.
+        expect(
+          setup.normalizeSetupAdminApi({
+            mode: 'new-environment',
+            components: { loginUi: false, adminUi: false },
+            ui: { login: { mode: 'disabled' }, admin: { mode: 'external', baseUrl: ADMIN } },
+            adminDatabase: { profile: adminDatabaseProfile },
+            controlDatabase: {},
+            adminAudit: {},
+            adminApi: {
+              enabled: true,
+              ...(writes ? { writes: adminDatabaseProfile } : {}),
+              ...(adminDatabaseProfile === 'setup' ? { setupEnrolment: 'open' } : {}),
+            },
+          }).profile
+        ).toBe(profile);
+        for (const egressRelay of [undefined, true] as const) {
+          const harness = tenantHarness();
+          const loaded = await loadAwsFreshEnvironment(
+            {
+              ...harness.input,
+              adminApi: {
+                ...harness.input.adminApi,
+                config: { profile, mode: writes ? 'read_write' : 'read_only', origin: ADMIN },
+                adminCoreWriterDatabaseUrl: adminUrl('core'),
+                adminLookupWriterDatabaseUrl: adminUrl('lookup'),
+                adminPiiWriterDatabaseUrl: adminUrl('pii'),
+                tombstoneHmacKeyring: JSON.stringify({ current: 1, keys: { 1: 't'.repeat(32) } }),
+              },
+              control: {
+                connectionString:
+                  'postgresql://p_control_runtime:p@db.internal:5432/p_control?sslmode=verify-full',
+              },
+              adminAuditLogStore: lookupSecrets.adminAuditLogStore,
+            },
+            {
+              ...harness.dependencies,
+              ...(egressRelay ? { externalIdpRelay: { invoke: vi.fn() } } : {}),
+              assertAdminGrantsReady: async () => undefined,
+              assertCoreWriterGrantsReady: async () => undefined,
+              assertLookupWriterGrantsReady: async () => undefined,
+              assertPiiWriterGrantsReady: async () => undefined,
+            }
+          );
+          const env = loaded.tenant?.env;
+          // As the tenant's readiness reads them (tenant/tenant-readiness.ts).
+          const ports = {
+            provisionsAccounts: Boolean(env?.ACCOUNT_PROVISIONER),
+            reachesExternalProviders: Boolean(env?.EXTERNAL_IDP),
+          };
+          expect(
+            servingSignInCapabilities({
+              adminDatabaseProfile,
+              ...(egressRelay ? { egressRelay } : {}),
+            }),
+            `${profile} ${String(egressRelay)}`
+          ).toEqual(ports);
+          if (ports.reachesExternalProviders) served[profile] = ports;
+          await loaded.close();
+        }
+      }
+      expect(Object.keys(served)).toEqual(['m5_users', 'm6_tenants']);
     });
 
     it('parses opt-in email manifest blocks and wires SES, OTP HMAC, provisioner, and self-service overlay at m5_users', async () => {

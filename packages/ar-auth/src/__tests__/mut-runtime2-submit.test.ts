@@ -211,21 +211,24 @@ describe('a submit that holds its interaction', () => {
     ]);
   });
 
+  /** `step` with one way out, by `handle`, to the completion. */
+  const oneWayOut = (step: typeof auth, handle: string) => ({
+    runtime: flowOf(step, complete),
+    current: step.source_node_id,
+    editor: {
+      nodes: [
+        { id: step.source_node_id, type: 'step' },
+        { id: 'complete', type: 'complete' },
+      ],
+      edges: [{ id: 'e1', source: step.source_node_id, target: 'complete', source_handle: handle }],
+    },
+  });
+
   it('records a way out the step does not have as a security failure', async () => {
-    const { response, data } = await submit(
-      signed,
-      {
-        runtime: flowOf(auth, complete),
-        editor: {
-          nodes: [
-            { id: 'auth', type: 'authentication' },
-            { id: 'complete', type: 'complete' },
-          ],
-          edges: [{ id: 'e1', source: 'auth', target: 'complete', source_handle: 'passkey' }],
-        },
-      },
-      { selected_handle: 'mail_otp' }
-    );
+    const account = { ...auth, id: 'a:step', source_node_id: 'a', component: 'account_action' };
+    const { response, data } = await submit(signed, oneWayOut(account, 'completed'), {
+      selected_handle: 'cancelled',
+    });
     expect(response.status).toBe(409);
     expect(data).toMatchObject({
       error: 'invalid_flow_branch',
@@ -236,9 +239,20 @@ describe('a submit that holds its interaction', () => {
       {
         result: 'security_error',
         reason_code: 'AR_FLOW_INVALID_SELECTED_HANDLE',
-        branch: 'mail_otp',
-        node: 'auth',
+        branch: 'cancelled',
+        node: 'a',
       },
     ]);
+  });
+
+  it('refuses a method the selection step has no way out for as one not on offer', async () => {
+    const { response, data } = await submit(signed, oneWayOut(auth, 'passkey'), {
+      selected_handle: 'mail_otp',
+    });
+    expect(response.status).toBe(400);
+    expect(data).toMatchObject({
+      error: 'authentication_method_unavailable',
+      category: 'recoverable',
+    });
   });
 });

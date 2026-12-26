@@ -376,6 +376,11 @@ describe('tenant readiness', () => {
       'aws_login_methods_unsupported',
     ],
     [
+      'a method for signing up only',
+      { 'authentication-methods.totp.signup_enabled': true },
+      'aws_login_methods_unsupported',
+    ],
+    [
       'an external provider',
       { 'authentication-methods.external_provider_usage': '["google"]' },
       'aws_external_providers_unsupported',

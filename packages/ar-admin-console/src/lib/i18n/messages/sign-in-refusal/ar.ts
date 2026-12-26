@@ -11,7 +11,7 @@ export const arSignInRefusal: { [K in keyof typeof jaSignInRefusal]: string } = 
 	'signInStop.settingsInvalid': `${GENERAL} ستصبح إعدادات طرق تسجيل الدخول مفقودة أو غير صالحة.`,
 	'signInStop.unsupportedMethod': `${GENERAL} ستُفعَّل طريقة تسجيل دخول لا تدعمها هذه البيئة، مثل تطبيق المصادقة أو كلمة مرور الدليل أو دخول الضيف.`,
 	'signInStop.externalProvider': `${GENERAL} سيُفعَّل موفّر خارجي، لكن هذه البيئة لا تملك اتصالًا بالموفّرين الخارجيين. يُعدّه من يشغّل البيئة.`,
-	'signInStop.humanVerification': `${GENERAL} ستصبح الحماية من الروبوتات مطلوبة لتسجيل الدخول أو لإعادة المصادقة، وهذه البيئة لا تدعمها.`,
+	'signInStop.humanVerification': `${GENERAL} ستصبح الحماية من الروبوتات مطلوبة لتسجيل الدخول أو للتسجيل أو لإعادة المصادقة، وهذه البيئة لا تدعمها.`,
 	'signInStop.flowsOff': `${GENERAL} ستتوقف الميزة التي تشغّل مسار الخدمة لتسجيل الدخول.`,
 	'signInStop.liteMode': `${GENERAL} ستُستخدم واجهة تسجيل الدخول الخفيفة، وهذه البيئة لا تدعمها.`,
 	'signInStop.registration': `${GENERAL} ستُفتح صفحة التسجيل عند prompt=create، وهذه البيئة لا تدعم إنشاء الحسابات.`,

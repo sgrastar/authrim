@@ -1,4 +1,5 @@
 import { directAuthFlowAllowsMethod } from '@authrim/ar-lib-core/services/direct-auth-flow-policy';
+import { proxiedPageOrigin } from '../utils/browser-origin';
 import { generateAuthCode } from '../utils/direct-auth-code';
 /**
  * Handoff Token Verification Handler
@@ -7,7 +8,7 @@ import { generateAuthCode } from '../utils/direct-auth-code';
  * The RP verifies the handoff token and issues an RP-specific access token
  *
  * security:
- * - Origin validation (extract the origin from client_id allowedRedirectUris and compare it)
+ * - Origin validation (the client's redirect URIs, or its web origin registry)
  * - State validation (CSRF mitigation)
  * - aud validation (token reuse prevention)
  * - Rate Limiting (brute-force mitigation)
@@ -37,6 +38,7 @@ import {
   checkRateLimit,
   type RateLimitConfig,
   isAllowedOriginForClient,
+  getWebOriginRegistry,
   extractDPoPProof,
   validateDPoPProof,
   createPhase1ErrorDetails,
@@ -172,6 +174,20 @@ function parseExternalProviderUsageKey(
   return { providerId, ids };
 }
 
+/** Whether `origin` (scheme, host and port, exactly) is registered to redeem the client's handoffs. */
+async function isHandoffOriginRegistered(
+  c: Context<{ Bindings: Env }>,
+  coreAdapter: Parameters<typeof getWebOriginRegistry>[3],
+  tenantId: string,
+  clientId: string,
+  origin: string
+): Promise<boolean> {
+  const registry = await getWebOriginRegistry(c.env, tenantId, clientId, coreAdapter, {
+    bypassCache: true,
+  });
+  return registry.origins.some((entry) => entry.handoff_allowed && entry.origin === origin);
+}
+
 async function createHandoffSession(
   c: Context<{ Bindings: Env }>,
   body: HandoffRequestBody,
@@ -221,6 +237,10 @@ async function createHandoffSession(
       }
     }
   }
+
+  // Behind the login UI's proxy that Origin is the issuer's: the page's own is what is checked.
+  const pageOrigin = proxiedPageOrigin(c);
+  if (pageOrigin !== undefined) origin = pageOrigin;
 
   if (!origin) {
     log.error('Missing Origin header', {
@@ -290,7 +310,12 @@ async function createHandoffSession(
     },
   };
 
-  if (!isAllowedOriginForClient(clientForValidation, origin)) {
+  // The registry is where a client's own pages are approved for a handoff; a login UI client may
+  // have no redirect URI at all. Read from the store, so a withdrawn origin is refused at once.
+  if (
+    !isAllowedOriginForClient(clientForValidation, origin) &&
+    !(await isHandoffOriginRegistered(c, authCtx.coreAdapter, tenantId, client_id, origin))
+  ) {
     log.error('Origin not allowed - POTENTIAL ATTACK', {
       client_id,
       origin,

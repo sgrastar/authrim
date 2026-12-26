@@ -248,6 +248,27 @@ describe('tenant runtime actions', () => {
     expect(h.send).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ['settings', true, false, false],
+    ['users', true, true, true],
+    ['users', false, true, false],
+  ])(
+    'tells a tenant action what the serving runtime can do (%s, relay %s)',
+    async (profile, relay, provisionsAccounts, reachesExternalProviders) => {
+      const env = freshEnv({
+        AUTHRIM_AWS_CONTROL_DATABASE: 'enabled',
+        AUTHRIM_AWS_ADMIN_DATABASE_PROFILE: profile,
+        ...(relay ? { AUTHRIM_AWS_EGRESS_RELAY: 'enabled' } : {}),
+      });
+      await run({ action: 'initialize' }, env);
+      h.runTenant.mockResolvedValue({ tenantId: 'default', phase: 'enabled', readiness: 'ready' });
+      await run({ action: 'tenant-status', tenantId: 'default' }, env);
+      expect(h.openTenant.mock.calls[0][0]).toMatchObject({
+        signIn: { provisionsAccounts, reachesExternalProviders },
+      });
+    }
+  );
+
   it('runs over the owners and the tenant runtime readers, and closes them', async () => {
     await run({ action: 'initialize' });
     h.runTenant.mockResolvedValue({ tenantId: 'default', phase: 'enabled', changed: true });

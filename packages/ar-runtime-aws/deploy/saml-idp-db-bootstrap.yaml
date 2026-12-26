@@ -89,6 +89,11 @@ Parameters:
     Default: ''
     AllowedPattern: '^$|^arn:(aws|aws-cn|aws-us-gov):kms:[a-z0-9-]+:[0-9]{12}:key/[A-Za-z0-9-]+$'
     Description: Opt-in (empty = off) SigningKeyKmsKeyArn output of the signing-key stack, the KMS key that wraps the data keys of the sealed OIDC signing-key state in the core database (the job's initialize-signing-keys and rotate-signing-keys actions); fresh_environment only.
+  EgressRelay:
+    Type: String
+    Default: disabled
+    AllowedValues: [disabled, enabled]
+    Description: Tells the job that the environment has the egress relay, so a tenant with external identity providers can be enabled; fresh_environment only. The job itself never calls the relay.
   JobPermissionsBoundaryArn:
     Type: String
     AllowedPattern: '^arn:(aws|aws-cn|aws-us-gov):iam::[0-9]{12}:policy/authrim-dr/boundary/[A-Za-z0-9+=,.@_-]+$'
@@ -173,6 +178,11 @@ Rules:
     Assertions:
       - Assert: !Equals [!Ref DeploymentKind, fresh_environment]
         AssertDescription: The signing-key store is for a fresh environment only.
+  EgressRelayRequiresFreshEnvironment:
+    RuleCondition: !Equals [!Ref EgressRelay, enabled]
+    Assertions:
+      - Assert: !Equals [!Ref DeploymentKind, fresh_environment]
+        AssertDescription: The egress relay is for a fresh environment only.
 Conditions:
   HasAuthStateTable:
     Fn::Not:
@@ -188,6 +198,7 @@ Conditions:
   HasControlDatabase: !Equals [!Ref ControlDatabase, enabled]
   HasAdminAuditStore: !Equals [!Ref AdminAuditStore, enabled]
   HasSigningKeyStore: !Not [!Equals [!Ref SigningKeyKmsKeyArn, '']]
+  HasEgressRelay: !Equals [!Ref EgressRelay, enabled]
 Resources:
   RuntimeSecret:
     Type: AWS::SecretsManager::Secret
@@ -373,6 +384,7 @@ Resources:
           AUTHRIM_AWS_ADMIN_AUDIT_STORE: !If [HasAdminAuditStore, enabled, !Ref 'AWS::NoValue']
           AUTHRIM_AWS_SIGNING_KEY_KMS_KEY_ARN:
             !If [HasSigningKeyStore, !Ref SigningKeyKmsKeyArn, !Ref 'AWS::NoValue']
+          AUTHRIM_AWS_EGRESS_RELAY: !If [HasEgressRelay, enabled, !Ref 'AWS::NoValue']
           AUTHRIM_AWS_RUNTIME_SECRET_ARN: !Ref RuntimeSecret
           AUTHRIM_AWS_INITIALIZATION_ID: !Ref InitializationId
           AUTHRIM_AWS_DATABASE_PREFIX: !Ref DatabasePrefix

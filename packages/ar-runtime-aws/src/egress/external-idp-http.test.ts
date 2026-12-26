@@ -115,7 +115,10 @@ describe('the exchange with the relay', () => {
     expect(atob(request.bodyBase64 ?? '')).toBe('code=a+b');
     expect(request).toMatchObject({
       method: 'POST',
-      timeoutMs: 5_000,
+      // Two seconds of the caller's five are the invocation's.
+      timeoutMs: 3_000,
+      sendByMs: expect.any(Number) as unknown,
+      deadlineMs: expect.any(Number) as unknown,
       maxResponseBytes: 4_096,
       headers: {
         accept: 'x/y',

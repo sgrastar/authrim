@@ -133,6 +133,75 @@ describe('the passkey-only login profile', () => {
   });
 });
 
+/** The published Flow with its sign-in step naming `handles`, each with a branch of its own. */
+function publishWithBranches(handles: string[] | undefined, branches: string[] = handles ?? []) {
+  const { editor, runtime: published } = passkeyLoginFlowDefinition();
+  const step = published.ui.steps[1];
+  step.config = { ...(step.config as object), ...(handles ? { output_handles: handles } : {}) };
+  for (const handle of branches)
+    editor.edges.push({
+      id: `authentication:${handle}`,
+      source: 'authentication',
+      source_handle: handle,
+      target: 'oidc-authorization-complete',
+    });
+  databases.publishPasskeyOnlyLoginFlow();
+  databases.coreDb
+    .prepare(
+      `UPDATE flow_versions SET runtime_snapshot_json = ?, editor_snapshot_json = ?
+        WHERE id = (SELECT f.published_version_id FROM flows f JOIN flow_assignments a
+                      ON a.flow_id = f.id
+                     WHERE a.target_type = 'tenant' AND a.flow_kind = 'login')`
+    )
+    .run(JSON.stringify(published), JSON.stringify(editor));
+}
+
+describe('the methods of the sign-in step', () => {
+  it.each([
+    ['none named: whichever the tenant offers', undefined, undefined],
+    ['a passkey only, as Flows published before', ['passkey'], undefined],
+    [
+      'an emailed code and external providers',
+      ['passkey', 'mail_otp', 'google', 'my_idp'],
+      undefined,
+    ],
+  ])('takes %s', async (_name, handles, branches) => {
+    publishWithBranches(handles, branches);
+    addClient();
+    addOrigin();
+    expect(await check()).toBe('ready');
+  });
+
+  it.each([
+    ['no passkey', ['google'], undefined],
+    ['a method not served', ['passkey', 'totp'], undefined],
+    ['a guest', ['passkey', 'guest'], undefined],
+    ['a handle no provider has', ['passkey', 'My IdP'], undefined],
+    ['one named twice', ['passkey', 'google', 'google'], undefined],
+    ['an empty list', [], undefined],
+    ['a branch missing', ['passkey', 'google'], ['passkey']],
+    ['a branch for some methods and none named', undefined, ['passkey']],
+  ])('refuses %s', async (_name, handles, branches) => {
+    publishWithBranches(handles, branches);
+    addClient();
+    addOrigin();
+    expect(await check()).toBe('aws_login_flow_profile_unsupported');
+  });
+
+  it('keeps the SAML page to a passkey it names', () => {
+    for (const handles of [undefined, ['passkey', 'google'], ['passkey', 'mail_otp']]) {
+      const value = withScreen(runtime({ protocol: 'saml' }), undefined);
+      const config = { ...value.ui.steps[1].config };
+      delete config.output_handles;
+      delete config.authentication_profile_ref;
+      value.ui.steps[1].config = { ...config, ...(handles ? { output_handles: handles } : {}) };
+      expect(() => assertPasskeyOnlySamlRuntimeProfile(value), String(handles)).toThrow(
+        'aws_login_flow_profile_unsupported'
+      );
+    }
+  });
+});
+
 describe('the tenant-default login Flow check', () => {
   it('names each missing piece in order, then passes', async () => {
     // The baseline's Flow offers more than a passkey.

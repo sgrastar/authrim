@@ -1,5 +1,10 @@
 import { generateAuthCode } from '../utils/direct-auth-code';
-import { validRequestScope, withClientState } from '../utils/state';
+import {
+  MAX_AUTH_STATE_LENGTH,
+  validRequestScope,
+  withClientState,
+  withStartOrigin,
+} from '../utils/state';
 /**
  * External IdP Start Handler
  * GET /auth/external/:provider/start - Initiate external IdP login
@@ -69,6 +74,7 @@ import {
   getAuthStateCookieName,
 } from '../utils/state';
 import { decrypt, getEncryptionKeyOrUndefined } from '../utils/crypto';
+import { separateLoginOrigin } from '../utils/browser-origin';
 import { isAppleProvider, type AppleProviderQuirks } from '../providers/apple';
 import { publishRequestObject } from './request-object';
 import {
@@ -488,7 +494,18 @@ export async function handleExternalStart(c: Context<{ Bindings: Env }>): Promis
     // 4. Generate state, nonce, and flowId
     if (stateParam && stateParam.length > 512)
       return c.json({ error: 'invalid_request', error_description: 'State is too long' }, 400);
-    const state = withClientState(generateState(), stateParam, rpScope);
+    // The provider answers to the issuer's callback. For a browser on the login UI's own host, where
+    // its state cookie and session are, the state says where that callback passes it on to.
+    const state = withStartOrigin(
+      withClientState(generateState(), stateParam, rpScope),
+      await separateLoginOrigin(
+        c,
+        tenantIdResolved,
+        () => createAuthContextFromHono(c, tenantIdResolved).coreAdapter
+      )
+    );
+    if (state.length > MAX_AUTH_STATE_LENGTH)
+      return c.json({ error: 'invalid_request', error_description: 'State is too long' }, 400);
     const nonce = generateNonce();
     const flowId = lite ? liteExternalFlowId() : crypto.randomUUID();
     diagnosticFlowId = flowId;

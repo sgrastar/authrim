@@ -207,6 +207,7 @@ export async function assertAwsTenantSignInSettingsReady(
     assertPasskeyLoginMethodsReady(settings, tenantId, {
       allowEmailOtp: input.provisionsAccounts,
       allowExternalProviders: input.reachesExternalProviders,
+      loginUiPages: true,
     })
   );
   // A new environment has no older configuration store: only the feature flags apply.

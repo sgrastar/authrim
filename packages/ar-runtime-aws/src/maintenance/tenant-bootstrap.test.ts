@@ -16,19 +16,18 @@ import {
   ISSUER,
   KMS_KEY,
   LOGIN,
-  stubStateStores,
   TENANT,
   type FreshTenantDatabases,
 } from '../__tests__/fresh-tenant-fixture';
 import { openKeyManagerState } from '@authrim/ar-lib-core/services/tenant-portability/key-manager-state-envelope';
-import { generateAwsAdminAuditLogStore } from '../admin/admin-audit-store';
 import { createKeyStateStore } from '../keys/key-state-store';
-import { createAwsFreshTenantEnv } from '../tenant/fresh-tenant-env';
-import { assertAwsFreshTenantReady } from '../tenant/tenant-readiness';
+import type { AwsSignInCapabilities } from '../startup/sign-in-capabilities';
+import { ADMIN_DATABASE_PROFILES } from './database';
+import { servingSignInCapabilities } from './serving-sign-in';
 import {
+  assertOwnerSideTenantReady,
   parseTenantBootstrapActionInput,
   runTenantBootstrapAction,
-  tenantAdminAuditLogEnv,
   tenantBootstrapFailureCode,
   type TenantBootstrapContext,
 } from './tenant-bootstrap';
@@ -48,6 +47,17 @@ import {
   assertPasskeyOnlyLoginRuntimeProfile,
   assertPasskeyOnlySamlRuntimeProfile,
 } from '../ui/passkey-flow-profile';
+import { STANDARD_SIGN_UP_FLOW_ID } from '../tenant/sign-up-flow';
+import {
+  bootstrapTenantEnv,
+  sqliteTenantBootstrapContext,
+} from '../__tests__/tenant-bootstrap-context';
+
+// The state database is a stand-in here; its schema has tests of its own.
+vi.mock('../import/aws-schema-bootstrap', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../import/aws-schema-bootstrap')>()),
+  assertAwsRuntimeSchemaReady: async () => undefined,
+}));
 
 let databases: FreshTenantDatabases;
 let context: TenantBootstrapContext;
@@ -60,73 +70,10 @@ const BOOTSTRAP = {
   tokenFamilyId: FAMILY_ID,
 } as const;
 
-/** The tenant Env the serving runtime would build for `deployment`. */
-function tenantEnv(deployment: {
-  issuerOrigin: string;
-  loginUiOrigin: string;
-  tokenFamilyId: string;
-}) {
-  return createAwsFreshTenantEnv({
-    manifest: {
-      tenantId: 'default',
-      ...deployment,
-      keyState: { kmsKeyArn: KMS_KEY },
-      stage: 'A',
-    },
-    environmentName: 'maintenance',
-    coreEndUserDb: databases.coreEndUser,
-    settingsReaderDb: databases.settingsReader,
-    piiEndUserDb: databases.piiEndUser,
-    coreEndUserPublicationDb: databases.coreEndUserPublication,
-    lookupEndUserPublicationDb: databases.lookupEndUserPublication,
-    identityMappingReaderDb: databases.identityMappingReader,
-    identityMappingReviewWriterDb: databases.identityMappingReviewWriter,
-    stateStores: stubStateStores(),
-    audit: { append: vi.fn(async () => undefined) },
-    assertStateReady: vi.fn(async () => undefined),
-    lookupReadKeys: [{ generation: 1, secret: 'synthetic-lookup-key-with-at-least-32-bytes' }],
-    dataKeys: databases.kms.port,
-    flowHmacSecret: 'synthetic-flow-key-with-at-least-32-bytes',
-    options: { configCacheTtlMs: 0, keyStateCacheTtlMs: 0, kmsProbeSuccessTtlMs: 0 },
-  });
-}
-
 beforeEach(async () => {
   databases = await freshTenantDatabases();
   clock = 1_800_000_100_000;
-  let id = 0;
-  context = {
-    tenantId: TENANT,
-    adminOwner: databases.settingsReader,
-    coreOwner: databases.coreEndUser,
-    adminAuditLogEnv: tenantAdminAuditLogEnv(generateAwsAdminAuditLogStore(), {
-      adminOwner: databases.settingsReader,
-      coreOwner: databases.coreEndUser,
-    }),
-    signingKeyDataKeys: databases.kms.port,
-    now: () => (clock += 1),
-    id: () => `00000000-0000-4000-8000-${String((id += 1)).padStart(12, '0')}`,
-    reapplyReaderGrants: vi.fn(async () => undefined),
-    // The serving runtime's readiness, default login Flow check included.
-    assertTenantReady: async (deployment) => {
-      const { env, kmsProbe } = tenantEnv(deployment);
-      await assertAwsFreshTenantReady({
-        tenantId: TENANT,
-        env,
-        coreEndUserDb: databases.coreEndUser,
-        settingsReaderDb: databases.settingsReader,
-        piiEndUserDb: databases.piiEndUser,
-        coreEndUserPublicationDb: databases.coreEndUserPublication,
-        lookupEndUserPublicationDb: databases.lookupEndUserPublication,
-        identityMappingReaderDb: databases.identityMappingReader,
-        identityMappingReviewWriterDb: databases.identityMappingReviewWriter,
-        loginUiOrigin: deployment.loginUiOrigin,
-        assertStateReady: async () => undefined,
-        kmsProbe,
-        assertGrantsReady: async () => undefined,
-      });
-    },
-  };
+  context = sqliteTenantBootstrapContext(databases, () => (clock += 1));
 }, 60_000);
 
 const count = (db: 'admin' | 'core', sql: string) =>
@@ -182,14 +129,15 @@ describe('tenant-bootstrap', () => {
         loginClient: true,
         approvedOrigin: true,
         loginFlow: true,
+        signUpFlow: true,
         regionShard: true,
       },
     });
     expect(context.reapplyReaderGrants).toHaveBeenCalledTimes(1);
     // Written and audited: two phases, three settings documents, the region shard document; the
-    // login client, its origin and the login Flow with a Core audit row each.
+    // login client, its origin, the login Flow and the sign-up Flow with a Core audit row each.
     expect(adminAudits()).toBe(6);
-    expect(coreAudits()).toBe(3);
+    expect(coreAudits()).toBe(4);
     const client = databases.coreDb
       .prepare(
         `SELECT client_name, redirect_uris, allowed_channels, application_type, token_endpoint_auth_method,
@@ -240,7 +188,8 @@ describe('tenant-bootstrap', () => {
       databases.coreDb
         .prepare(
           `SELECT event_type, resource_type, resource_id FROM core_audit_events
-            WHERE event_category = 'tenant' AND resource_type = 'flow'`
+            WHERE event_category = 'tenant' AND resource_type = 'flow'
+            ORDER BY event_type`
         )
         .all()
     ).toEqual([
@@ -248,6 +197,11 @@ describe('tenant-bootstrap', () => {
         event_type: 'tenant_runtime.login_flow.assigned',
         resource_type: 'flow',
         resource_id: PASSKEY_LOGIN_FLOW_ID,
+      },
+      {
+        event_type: 'tenant_runtime.sign_up_flow.assigned',
+        resource_type: 'flow',
+        resource_id: STANDARD_SIGN_UP_FLOW_ID,
       },
     ]);
 
@@ -258,13 +212,14 @@ describe('tenant-bootstrap', () => {
       changed: {
         phase: false,
         loginFlow: false,
+        signUpFlow: false,
         signingKeys: false,
         tenantSecrets: false,
         settings: [],
       },
     });
     expect(adminAudits()).toBe(6);
-    expect(coreAudits()).toBe(3);
+    expect(coreAudits()).toBe(4);
     expect(JSON.stringify(prepared)).not.toMatch(/https?:|arn:|password|secret|key_/u);
   });
 
@@ -478,7 +433,7 @@ describe('tenant-bootstrap', () => {
     expect(() => assertPasskeyOnlySamlRuntimeProfile(runtime)).toThrow(
       'aws_login_flow_profile_unsupported'
     );
-    expect(editor.edges.map((edge) => edge.source_handle)).toEqual(['next', 'passkey']);
+    expect(editor.edges.map((edge) => edge.source_handle)).toEqual(['next']);
     // Another method profile could narrow or widen the methods: refused.
     const narrowed = JSON.parse(JSON.stringify(runtime)) as typeof runtime;
     narrowed.ui.steps[1].config = {
@@ -511,6 +466,8 @@ describe('tenant-bootstrap', () => {
       'authentication-methods.email_otp.enabled': true,
       'authentication-methods.email_otp.login_enabled': false,
       'authentication-methods.email_otp.reauth_enabled': false,
+      'authentication-methods.email_otp.signup_enabled': false,
+      'authentication-methods.email_otp.account_link_enabled': false,
     });
     expect(await run(BOOTSTRAP)).toMatchObject({ phase: 'prepared' });
     const stored = JSON.parse(
@@ -567,6 +524,8 @@ describe('tenant-bootstrap', () => {
         'authentication-methods.email_otp.enabled': true,
         'authentication-methods.email_otp.login_enabled': false,
         'authentication-methods.email_otp.reauth_enabled': false,
+        'authentication-methods.email_otp.signup_enabled': false,
+        'authentication-methods.email_otp.account_link_enabled': false,
       }));
       try {
         expect(await run(BOOTSTRAP)).toMatchObject({ phase: 'prepared' });
@@ -584,6 +543,8 @@ describe('tenant-bootstrap', () => {
         'authentication-methods.email_otp.enabled': true,
         'authentication-methods.email_otp.login_enabled': false,
         'authentication-methods.email_otp.reauth_enabled': false,
+        'authentication-methods.email_otp.signup_enabled': false,
+        'authentication-methods.email_otp.account_link_enabled': false,
         'authentication-methods.passkey.enabled': (round += 1) % 2 === 1,
       }));
       try {
@@ -666,7 +627,7 @@ describe('tenant-bootstrap', () => {
 
   it('writes the default region shard document, resolvable through the tenant configuration', async () => {
     await run(BOOTSTRAP);
-    const { env } = tenantEnv({
+    const { env } = bootstrapTenantEnv(databases, {
       issuerOrigin: ISSUER,
       loginUiOrigin: LOGIN,
       tokenFamilyId: FAMILY_ID,
@@ -694,7 +655,7 @@ describe('tenant-bootstrap', () => {
       )
     ) as Record<string, unknown>;
     await run({ ...BOOTSTRAP, regionShard: document });
-    const { env } = tenantEnv({
+    const { env } = bootstrapTenantEnv(databases, {
       issuerOrigin: ISSUER,
       loginUiOrigin: LOGIN,
       tokenFamilyId: FAMILY_ID,
@@ -801,6 +762,69 @@ describe('tenant-enable and tenant-status', () => {
     });
     // A later bootstrap with the same layout changes nothing on an enabled tenant.
     expect(await run(BOOTSTRAP)).toMatchObject({ phase: 'enabled', changed: { phase: false } });
+  });
+});
+
+describe('the readiness of the maintenance job', () => {
+  it('judges each profile’s tenant as its serving runtime does, with and without the relay', async () => {
+    await run(BOOTSTRAP);
+    const ready = (signIn: AwsSignInCapabilities) =>
+      assertOwnerSideTenantReady({
+        tenantId: TENANT,
+        deployment: { issuerOrigin: ISSUER, loginUiOrigin: LOGIN, tokenFamilyId: FAMILY_ID },
+        coreEndUserDb: databases.coreEndUser,
+        settingsReaderDb: databases.settingsReader,
+        piiEndUserDb: databases.piiEndUser,
+        coreEndUserPublicationDb: databases.coreEndUserPublication,
+        lookupEndUserPublicationDb: databases.lookupEndUserPublication,
+        identityMappingReaderDb: databases.identityMappingReader,
+        identityMappingReviewWriterDb: databases.identityMappingReviewWriter,
+        stateDb: { query: vi.fn() } as never,
+        dataKeys: databases.kms.port,
+        kmsKeyArn: KMS_KEY,
+        flowHmacSecret: 'synthetic-flow-key-with-at-least-32-bytes',
+        lookupReadKeys: [{ generation: 1, secret: 'synthetic-lookup-key-with-at-least-32-bytes' }],
+        assertGrantsReady: async () => undefined,
+        signIn,
+      }).then(
+        () => 'ready',
+        (error: Error) => error.message
+      );
+    const methods = 'authentication-methods';
+    for (const [category, on, off, code, capability] of [
+      [
+        methods,
+        { [`${methods}.external_provider_usage`]: '["google"]' },
+        { [`${methods}.external_provider_usage`]: '[]' },
+        'aws_external_providers_unsupported',
+        'reachesExternalProviders',
+      ],
+      [
+        methods,
+        { [`${methods}.email_otp.login_enabled`]: true },
+        { [`${methods}.email_otp.login_enabled`]: false },
+        'aws_login_methods_unsupported',
+        'provisionsAccounts',
+      ],
+      [
+        'oauth',
+        { 'oauth.prompt_create_enabled': true },
+        { 'oauth.prompt_create_enabled': false },
+        'aws_registration_unsupported',
+        'provisionsAccounts',
+      ],
+    ] as const) {
+      await databases.saveSettings(category, on);
+      for (const adminDatabaseProfile of ADMIN_DATABASE_PROFILES)
+        for (const relay of [{}, { egressRelay: true as const }]) {
+          // Of the serving runtime itself: startup/fresh-environment.test.ts.
+          const signIn = servingSignInCapabilities({ adminDatabaseProfile, ...relay });
+          expect(await ready(signIn), `${adminDatabaseProfile} ${code}`).toBe(
+            signIn[capability] ? 'ready' : code
+          );
+        }
+      await databases.saveSettings(category, off);
+    }
   });
 });
 

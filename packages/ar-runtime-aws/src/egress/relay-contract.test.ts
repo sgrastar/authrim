@@ -16,6 +16,8 @@ const REQUEST = {
   headers: { 'content-type': 'application/x-www-form-urlencoded' },
   bodyBase64: btoa('a=1'),
   timeoutMs: 5_000,
+  sendByMs: 1_800_000_003_000,
+  deadlineMs: 1_800_000_005_000,
   maxResponseBytes: 1_024,
 };
 const REPLY = {
@@ -75,12 +77,69 @@ describe('parseEgressRelayRequest', () => {
     ['too long a body', { ...REQUEST, bodyBase64: base64Of(EGRESS_RELAY_LIMITS.requestBytes + 1) }],
     ['no time', { ...REQUEST, timeoutMs: 0 }],
     ['too much time', { ...REQUEST, timeoutMs: EGRESS_RELAY_LIMITS.timeoutMs + 1 }],
+    ['no deadline', { ...REQUEST, deadlineMs: undefined }],
+    ['a deadline that is not a number', { ...REQUEST, deadlineMs: '1800000005000' }],
+    ['no time to send by', { ...REQUEST, sendByMs: undefined }],
+    ['sending after the deadline', { ...REQUEST, sendByMs: REQUEST.deadlineMs + 1 }],
+    [
+      'too long headers together',
+      {
+        ...REQUEST,
+        headers: Object.fromEntries(
+          ['a', 'b', 'c', 'd'].map((name) => [
+            name,
+            'x'.repeat(EGRESS_RELAY_LIMITS.headerValueLength),
+          ])
+        ),
+      },
+    ],
     [
       'too large a response',
       { ...REQUEST, maxResponseBytes: EGRESS_RELAY_LIMITS.responseBytes + 1 },
     ],
   ])('refuses %s', (_name, value) => {
     expect(parseEgressRelayRequest(value)).toBeNull();
+  });
+});
+
+describe('bodies of the largest size', () => {
+  it('are taken in a request and in a response, and one byte more is not', () => {
+    const { requestBytes, responseBytes } = EGRESS_RELAY_LIMITS;
+    expect(
+      parseEgressRelayRequest({ ...REQUEST, bodyBase64: base64Of(requestBytes) })
+    ).not.toBeNull();
+    const reply = (bytes: number) => ({ ...REPLY, bodyBase64: base64Of(bytes) });
+    expect(parseEgressRelayResponse(reply(responseBytes), responseBytes)).not.toBeNull();
+    expect(parseEgressRelayResponse(reply(responseBytes + 1), responseBytes)).toBeNull();
+  });
+
+  it.each(['A', 'AAA', 'A===', '====', 'AA=A', 'AA==AAAA', 'AAA\n', 'AA-_', 'AAAA '])(
+    'are base64, unlike %j',
+    (bodyBase64) => {
+      expect(parseEgressRelayResponse({ ...REPLY, bodyBase64 }, 1_024)).toBeNull();
+    }
+  );
+
+  it.each(['', 'AA==', 'AAA=', 'AAAA', '+/+/'])('and like %j', (bodyBase64) => {
+    expect(parseEgressRelayResponse({ ...REPLY, bodyBase64 }, 3)).not.toBeNull();
+  });
+
+  it('fit a synchronous invocation with the worst headers', () => {
+    // A quotation mark is escaped, so each is two bytes.
+    const count = EGRESS_RELAY_LIMITS.headers;
+    const each = EGRESS_RELAY_LIMITS.headersLength / count;
+    const answer = {
+      status: 200,
+      headers: Object.fromEntries(
+        Array.from({ length: count }, (_value, index) => [
+          `h${String(index).padStart(2, '0')}`,
+          '"'.repeat(each - 3),
+        ])
+      ),
+      bodyBase64: base64Of(EGRESS_RELAY_LIMITS.responseBytes),
+    };
+    expect(parseEgressRelayResponse(answer, EGRESS_RELAY_LIMITS.responseBytes)).not.toBeNull();
+    expect(new TextEncoder().encode(JSON.stringify(answer)).length).toBeLessThan(6 * 1024 * 1024);
   });
 });
 

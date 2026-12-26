@@ -11,7 +11,7 @@ export const deSignInRefusal: { [K in keyof typeof jaSignInRefusal]: string } = 
 	'signInStop.settingsInvalid': `${GENERAL} Die Einstellungen der Anmeldemethoden würden fehlen oder wären ungültig.`,
 	'signInStop.unsupportedMethod': `${GENERAL} Eine Anmeldemethode, die diese Umgebung nicht unterstützt, wäre eingeschaltet, zum Beispiel eine Authenticator-App, ein Verzeichnispasswort oder die Gastanmeldung.`,
 	'signInStop.externalProvider': `${GENERAL} Ein externer Anbieter wäre eingeschaltet, aber diese Umgebung hat keine Verbindung zu externen Anbietern. Wer die Umgebung betreibt, richtet sie ein.`,
-	'signInStop.humanVerification': `${GENERAL} Für die Anmeldung oder die erneute Anmeldung wäre der Bot-Schutz nötig, den diese Umgebung nicht unterstützt.`,
+	'signInStop.humanVerification': `${GENERAL} Für die Anmeldung, die Registrierung oder die erneute Anmeldung wäre der Bot-Schutz nötig, den diese Umgebung nicht unterstützt.`,
 	'signInStop.flowsOff': `${GENERAL} Die Funktion, die den Serviceablauf für die Anmeldung ausführt, wäre ausgeschaltet.`,
 	'signInStop.liteMode': `${GENERAL} Die Lite-Anmeldeoberfläche würde verwendet, die diese Umgebung nicht unterstützt.`,
 	'signInStop.registration': `${GENERAL} Bei prompt=create würde die Registrierungsseite geöffnet, aber diese Umgebung unterstützt keine Registrierung.`,

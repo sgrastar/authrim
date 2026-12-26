@@ -1,5 +1,6 @@
 import {
   AR_ERROR_CODES,
+  awsPresentedOrigin,
   buildIssuerUrl,
   createErrorResponse,
   csrfProtectionMiddleware,
@@ -12,11 +13,11 @@ import {
   requestContextMiddleware,
   type Env,
 } from '@authrim/ar-lib-core';
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
 import { cors } from 'hono/cors';
-import { secureHeaders } from 'hono/secure-headers';
 import {
+  callbackStartedElsewhere,
   handleExternalCallback,
   handleExternalProvisioningResume,
   handleExternalProvisioningStatus,
@@ -27,6 +28,7 @@ import { handleListProviders } from './handlers/list';
 import { handleRequestObject } from './handlers/request-object';
 import { handleExternalStart } from './handlers/start';
 import { getEncryptionKeyOrUndefined } from './utils/crypto';
+import { securityHeaders } from './utils/security-headers';
 
 /**
  * External IdP sign-in as an AWS ingress may expose it: the provider list, the start, the
@@ -90,26 +92,19 @@ const HANDOFF = /^\/(?:api|auth)\/external\/handoff\//u;
 const app = new Hono<{ Bindings: Env }>();
 
 app.use('*', requestContextMiddleware());
-app.use(
-  '*',
-  secureHeaders({
-    contentSecurityPolicy: {
-      defaultSrc: ["'self'"],
-      scriptSrc: ["'self'"],
-      styleSrc: ["'self'"],
-      imgSrc: ["'self'", 'data:', 'https:'],
-      connectSrc: ["'self'"],
-      fontSrc: ["'self'"],
-      objectSrc: ["'none'"],
-      mediaSrc: ["'self'"],
-      frameSrc: ["'none'"],
-    },
-    strictTransportSecurity: 'max-age=63072000; includeSubDomains; preload',
-    xFrameOptions: 'DENY',
-    xContentTypeOptions: 'nosniff',
-    referrerPolicy: 'strict-origin-when-cross-origin',
-  })
-);
+// The ingress names the login host for every request that arrived on it, whichever page sent it; a
+// handoff is redeemed by a page, so there the page's own origin (the ingress's evidence) is named.
+app.use('*', async (c: Context<{ Bindings: Env }>, next) => {
+  if (HANDOFF.test(c.req.path) && c.req.header('X-Authrim-Ui-Proxy') === 'login-ui') {
+    const presented = awsPresentedOrigin(c);
+    const headers = new Headers(c.req.raw.headers);
+    if (presented.kind === 'present') headers.set('X-Authrim-Browser-Origin', presented.origin);
+    else headers.delete('X-Authrim-Browser-Origin');
+    c.req.raw = new Request(c.req.raw, { headers });
+  }
+  await next();
+});
+app.use('*', securityHeaders);
 app.use('*', (c, next) => {
   const allowedOrigins = parseAllowedOrigins(c.env.ALLOWED_ORIGINS || c.env.ISSUER_URL);
   return cors({
@@ -131,7 +126,7 @@ app.use('*', (c, next) =>
   })(c as never, next)
 );
 // The provider posts its answer from its own origin (the state cookie binds it to the browser),
-// and a handoff checks its Origin against the client's own redirect URIs.
+// and a handoff checks its Origin against the client's redirect URIs and registered origins.
 app.use(
   '*',
   csrfProtectionMiddleware({
@@ -142,12 +137,16 @@ app.use(
     },
   })
 );
-app.use('*', async (c, next) => {
+// An answer that is only passed on to the host its sign-in started on is counted apart: the same
+// answer is counted there, and one sign-in must not spend the limit twice. It is still limited,
+// since what makes it one is read from the request alone.
+app.use('*', async (c: Context<{ Bindings: Env }>, next) => {
   const profile = await getRateLimitProfileAsync(c.env, 'moderate');
+  const passedOn = PROVIDER_ANSWER.test(c.req.path) && (await callbackStartedElsewhere(c)) !== null;
   return rateLimitMiddleware({
     ...profile,
     endpoints: PREFIXES.map((prefix) => `${prefix}/*`),
-    endpointClass: 'bridge_external',
+    endpointClass: passedOn ? 'bridge_external_pass_on' : 'bridge_external',
   })(c as never, next);
 });
 

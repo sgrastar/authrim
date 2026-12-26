@@ -70,6 +70,7 @@ import { SIGNING_KEY_RECORD, SIGNING_KEY_STACK } from './setup-signing-key-store
 import { CONSOLE_ROLES_STACK, CONSOLE_STACK } from './setup-console-config.mjs';
 import { EDGE_STACK, TENANT_EDGE_RECORD, TENANT_EDGE_STACK } from './setup-guided-hosts.mjs';
 import { LOGIN_UI_ROLES_STACK, LOGIN_UI_STACK } from './setup-login-ui-config.mjs';
+import { EGRESS_RELAY_STACK, EGRESS_RELAY_STAGE } from './setup-egress-relay.mjs';
 import { TEMPLATE_STORE_STACK, TEMPLATE_STORE_STAGE } from './setup-template-store.mjs';
 
 const HASH = /^[a-f0-9]{64}$/u;
@@ -113,6 +114,7 @@ function stageTemplates(config) {
       [AURORA_ROLES_STACK]: [AURORA_ROLES_RECORD],
       [ADMIN_TASK_ROLES_STACK]: [ADMIN_TASK_ROLES_RECORD],
       [SIGNING_KEY_STACK]: [SIGNING_KEY_RECORD],
+      [EGRESS_RELAY_STACK]: [EGRESS_RELAY_STAGE],
     },
     console: {
       [CONSOLE_ROLES_STACK]: ['console-bind'],

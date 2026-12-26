@@ -458,6 +458,7 @@ test("the tenant actions send exactly the job's input and check its exact answer
       loginClient: true,
       approvedOrigin: true,
       loginFlow: true,
+      signUpFlow: true,
       regionShard: false,
     },
   };

@@ -50,6 +50,7 @@ const BUILD_ENTRIES = [
   'db-bootstrap',
   'synthetic-backup-cli',
   'browser-sp',
+  'egress-relay',
 ];
 
 function configFor(caBundlePath) {

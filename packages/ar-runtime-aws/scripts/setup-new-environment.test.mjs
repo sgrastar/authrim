@@ -66,6 +66,7 @@ test('new-environment configuration has no fixture, issuer or access stack', () 
     'adminTaskRoles',
     'bootstrap',
     'database',
+    'egressRelay',
     'foundation',
     'templateStore',
     'workload',
@@ -74,6 +75,7 @@ test('new-environment configuration has no fixture, issuer or access stack', () 
     name: 'fresh-test-templates',
     disposition: 'create',
   });
+  assert.deepEqual(config.stacks.egressRelay, { name: 'fresh-test-relay', disposition: 'create' });
   // The admin task's schedule role: a create-only stack of the bootstrap administrator.
   assert.deepEqual(config.stacks.adminTaskRoles, {
     name: 'fresh-test-bootstrap-task',
@@ -441,6 +443,10 @@ async function runPipeline(t, input) {
       DatabaseEndpointAddress: `fresh.${region}.rds.amazonaws.com`,
       DatabaseMasterSecretArn: secret('master'),
     },
+    relay: {
+      EgressRelayFunctionArn: `arn:aws:lambda:${region}:${account}:function:relay`,
+      LambdaEndpointSecurityGroupId: 'sg-relay',
+    },
     db: {
       JobFunctionArn: `arn:aws:lambda:${region}:${account}:function:job`,
       RuntimeSecretArn: secret('runtime'),
@@ -579,6 +585,7 @@ async function runPipeline(t, input) {
         ...(p.SigningKeyKmsKeyArn
           ? { AUTHRIM_AWS_SIGNING_KEY_KMS_KEY_ARN: p.SigningKeyKmsKeyArn }
           : {}),
+        ...(p.EgressRelay === 'enabled' ? { AUTHRIM_AWS_EGRESS_RELAY: 'enabled' } : {}),
       };
       return okay({
         FunctionArn: input.FunctionName,
@@ -606,7 +613,7 @@ async function runPipeline(t, input) {
   };
   const prepare = async () => {
     const artifacts = {};
-    for (const name of ['job', 'idp']) {
+    for (const name of ['job', 'idp', 'relay']) {
       const path = join(directory, `${name}.zip`);
       await writeFile(path, name);
       artifacts[name] = { path, sha256: setupDigest(name), size: name.length };
@@ -677,11 +684,11 @@ test('new-environment runs the shared pipeline: no restore, a fresh job and serv
   assert.equal(state.stages.initialize.receipt.status, 'initialized');
   // One maintenance invocation (initialize), nothing restored.
   assert.equal(calls.filter((call) => call.action === 'invoke').length, 1);
-  // Only the two packages and the manifest are uploaded: no fixture, backup or supplement.
-  assert.deepEqual(Object.keys(state.uploads).sort(), ['idp', 'job']);
+  // Only the three packages and the manifest are uploaded: no fixture, backup or supplement.
+  assert.deepEqual(Object.keys(state.uploads).sort(), ['idp', 'job', 'relay']);
   assert.equal(
     calls.filter((call) => call.action === 'put-object' && !templateStore.owns(call.input)).length,
-    3
+    4
   );
   // Every template but the store's own is in the template store.
   assert.equal(templateStore.objects.size, Object.keys(plan.templates).length - 1);
@@ -789,20 +796,27 @@ test('the signing-key store opt-in reaches the database stack, the job and the r
   const created = calls
     .filter((call) => call.action === 'create-change-set')
     .map((call) => call.input.StackName.split('/').at(-2) ?? call.input.StackName);
-  assert.deepEqual(created.slice(0, 7), [
+  assert.deepEqual(created.slice(0, 8), [
     'fresh-test-templates',
     'fresh-test-bootstrap',
     'fresh-test-bootstrap-task',
     'fresh-test-bootstrap-kms',
     'fresh-test',
     'fresh-test-bootstrap',
+    'fresh-test-relay',
     'fresh-test-db',
   ]);
   const state = await readSetupJson(statePath);
   assert.equal(state.stages['bootstrap-signing-key'].status, 'complete');
   assert.deepEqual(
     Object.keys(plan.templates).sort(),
-    [...Object.keys(EXECUTION_TEMPLATES), 'adminTaskRoles', 'signingKey', 'templateStore'].sort()
+    [
+      ...Object.keys(EXECUTION_TEMPLATES),
+      'adminTaskRoles',
+      'egressRelay',
+      'signingKey',
+      'templateStore',
+    ].sort()
   );
   assert.equal(plan.config.stacks.signingKey.name, 'fresh-test-bootstrap-kms');
   for (const name of ['fresh-test', 'fresh-test-workload'])
@@ -847,7 +861,7 @@ test('the signing-key store opt-in reaches the database stack, the job and the r
   assert.equal(Object.hasOwn(plain.plan.config.stacks, 'signingKey'), false);
   assert.deepEqual(
     Object.keys(plain.plan.templates).sort(),
-    [...Object.keys(EXECUTION_TEMPLATES), 'adminTaskRoles', 'templateStore'].sort()
+    [...Object.keys(EXECUTION_TEMPLATES), 'adminTaskRoles', 'egressRelay', 'templateStore'].sort()
   );
   assert.ok(!plain.calls.some((call) => call.input?.StackName === 'fresh-test-bootstrap-kms'));
   assert.equal(Object.hasOwn(plain.parameters('fresh-test'), 'KmsInterfaceEndpoint'), false);

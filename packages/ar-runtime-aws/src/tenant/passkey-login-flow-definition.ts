@@ -1,6 +1,7 @@
 /**
- * Pure passkey-only OIDC login Flow definition used by tenant runtime preparation and online
- * multi-tenant creation.
+ * The OpenID Connect sign-in Flow used by tenant runtime preparation and online multi-tenant
+ * creation. It was passkey only once, and its stored ids and name still say so; its sign-in step
+ * takes every method the tenant's settings offer (a passkey, an emailed code, external providers).
  */
 import {
   FLOW_RUNTIME_CONTRACT_SCHEMA_VERSION,
@@ -18,7 +19,7 @@ export const BASELINE_LOGIN_FLOW_ID = 'flow-default-login-no-consent';
 export const BASELINE_LOGIN_FLOW_VERSION_ID = 'flow-version-default-login-no-consent-v1';
 export const BASELINE_LOGIN_ASSIGNMENT_ID = 'flow-assignment-default-login';
 
-/** The passkey-only Flow this module publishes, and its one version. */
+/** The Flow this module publishes, and its one version. */
 export const PASSKEY_LOGIN_FLOW_ID = 'flow-passkey-login';
 export const PASSKEY_LOGIN_FLOW_VERSION_ID = 'flow-version-passkey-login-v1';
 
@@ -40,10 +41,12 @@ function passkeyLoginEditor(): FlowEditorState {
         title: 'Authentication Method',
         position: { x: 360, y: 160 },
         // The login UI draws a sign-in step only from its screen; a step that names none shows
-        // "no screen is set" instead of the passkey entry. `login` is the built-in sign-in screen.
+        // "no screen is set" instead of the methods. `login` is the built-in sign-in screen.
+        // No method is named here and the step has no branch of its own: whichever offered method
+        // is chosen goes on to the next step, so a provider added later needs no new Flow. A
+        // branch per method would refuse every provider it does not name.
         config: {
           authentication_profile_ref: 'default',
-          output_handles: ['passkey'],
           screen_ref: LOGIN_FLOW_SCREEN_REF,
         },
       },
@@ -69,12 +72,6 @@ function passkeyLoginEditor(): FlowEditorState {
         source: 'request',
         source_handle: 'next',
         target: 'authentication',
-      },
-      {
-        id: 'authentication:passkey->oidc-authorization-complete',
-        source: 'authentication',
-        source_handle: 'passkey',
-        target: 'oidc-authorization-complete',
       },
     ],
   };

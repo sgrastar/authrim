@@ -145,6 +145,16 @@ describe("a tenant's save", () => {
       { 'authentication-methods.human_verification.login_enabled': true },
       'aws_human_verification_unsupported',
     ],
+    [
+      METHODS,
+      { 'authentication-methods.totp.signup_enabled': true },
+      'aws_login_methods_unsupported',
+    ],
+    [
+      METHODS,
+      { 'authentication-methods.human_verification.signup_enabled': true },
+      'aws_human_verification_unsupported',
+    ],
     ['feature-flags', { 'feature.flow_runtime.enabled': false }, 'aws_login_flow_feature_disabled'],
     ['login-ui', { 'login-ui.lite_mode': 'always' }, 'aws_login_ui_lite_mode_unsupported'],
     [

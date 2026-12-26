@@ -32,7 +32,12 @@ const fail = (code) => {
 };
 const HASH = /^[0-9a-f]{64}$/u;
 const MAX = 256 * 1024 * 1024;
-const packageFiles = { job: 'db-bootstrap.zip', idp: 'lambda.zip', sp: 'browser-sp.zip' };
+const packageFiles = {
+  job: 'db-bootstrap.zip',
+  idp: 'lambda.zip',
+  sp: 'browser-sp.zip',
+  relay: 'egress-relay.zip',
+};
 
 async function runLocal(root, script, args = []) {
   // Fixed Node entry points only. Output is intentionally not forwarded: build/fixture diagnostics
@@ -131,7 +136,8 @@ export async function prepareExecutionArtifacts({
   await runLocal(root, 'scripts/build.mjs');
   if (canonicalSetupJson(await readExecutionBuildPins(root)) !== canonicalSetupJson(build))
     fail('build_inputs_changed');
-  // A new environment has no fixture: only the job and the serving function are packaged.
+  // A new environment has no fixture: the job, the serving function and the egress relay are
+  // packaged.
   const fresh = config.mode === NEW_ENVIRONMENT_MODE;
   if (!fresh && config.fixture.generate) {
     const profile = createSyntheticExecutionProfile(config, origin);
@@ -193,8 +199,14 @@ export async function prepareExecutionArtifacts({
           ]
         : []),
     ]);
+  if (fresh) await runLocal(root, 'scripts/package-egress-relay.mjs');
   const artifacts = {};
-  for (const name of ['job', 'idp', ...(config.mode === 'browser-rehearsal' ? ['sp'] : [])]) {
+  for (const name of [
+    'job',
+    'idp',
+    ...(config.mode === 'browser-rehearsal' ? ['sp'] : []),
+    ...(fresh ? ['relay'] : []),
+  ]) {
     const bytes = await readSetupFile(
       join(root, 'packages/ar-runtime-aws/dist', packageFiles[name]),
       { maxBytes: 64 * 1024 * 1024 }
@@ -320,7 +332,7 @@ export async function uploadExecutionArtifacts({
   }
   if (config.mode === NEW_ENVIRONMENT_MODE) {
     // No fixture, backup or synthetic secret: the operator's input secret version must exist, and
-    // only the two packages are uploaded. The manifest is written by the manifest stage.
+    // only the prepared packages are uploaded. The manifest is written by the manifest stage.
     const secret = await aws('secretsmanager', 'describe-secret', { SecretId: inputSecretArn });
     if (
       secret.ARN !== inputSecretArn ||

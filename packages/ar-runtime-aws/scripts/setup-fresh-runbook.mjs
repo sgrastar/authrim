@@ -162,7 +162,10 @@ export function freshEnvironmentRunbook({ plan, planSha256, state, paths }) {
         'Repeat with `resume` until the status is complete. The first stage creates the templates ' +
         "bucket (`<foundation stack name>-<account>-<region>-tmpl`), which every other stack's " +
         'template is read from. Like the assets bucket it is retained when its stack is deleted: ' +
-        'on teardown, empty it (all object versions and delete markers) and delete it last.',
+        'on teardown, empty it (all object versions and delete markers) and delete it last. The ' +
+        'relay stage creates `<foundation stack name>-relay`, the function outside the VPC that ' +
+        'reaches external identity providers and its private Lambda endpoint (billed per hour): ' +
+        'delete that stack after the workload stack and before the foundation.',
       ...control,
       ...audit,
     },
