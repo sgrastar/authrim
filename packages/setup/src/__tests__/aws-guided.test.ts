@@ -952,6 +952,28 @@ describe('aws init', () => {
       expect(h.text()).toContain('code: aws_setup_guided_address_mismatch');
     });
 
+    it.each([
+      [0, 'https://id.example.com/authorize: was not ready yet, and gave no answer'],
+      [503, 'https://id.example.com/authorize: was not ready yet, and still answered 503'],
+    ])('names the address a run gave up waiting for (status %i)', async (statusCode, line) => {
+      const url = 'https://id.example.com/authorize';
+      const h = harness(root, {
+        scripted: {
+          run: [
+            {
+              ok: false,
+              code: 'aws_setup_guided_run_timeout',
+              addresses: [{ url, expected: 'served', statusCode, waiting: true }],
+            },
+          ],
+        },
+      });
+      expect(await h.execute()).toBe(2);
+      expect(h.text()).toContain('waited too long');
+      expect(h.text()).toContain(line);
+      expect(h.text()).toContain('code: aws_setup_guided_run_timeout');
+    });
+
     it('a missing AWS sign-in can be fixed and the call repeated', async () => {
       const h = harness(root, {
         scripted: { run: [{ ok: false, code: 'aws_setup_login_required' }] },

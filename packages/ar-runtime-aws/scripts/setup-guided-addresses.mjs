@@ -13,6 +13,7 @@ import { URL } from 'node:url';
 import {
   buildStage,
   hostRoles,
+  needsOtherLoginHost,
   readInventory,
   servedRoles,
   servesEntry,
@@ -56,7 +57,8 @@ export function probePath(entry) {
 
 /**
  * `{ url, expected }` for every host of `layout` and every inventory entry its roles cover:
- * `served` for one this build serves, `refused` for one AWS declares refused.
+ * `served` for one this build serves, `refused` for one AWS declares refused, and for one that only
+ * works on the login origin when the host is not one.
  */
 export function publicAddressProbes({ layout, stage = buildStage(), inventory = readInventory() }) {
   const probes = [];
@@ -64,8 +66,8 @@ export function publicAddressProbes({ layout, stage = buildStage(), inventory = 
     const roles = servedRoles(ownRoles);
     for (const entry of inventory.entries) {
       if (!hostAnswers(roles, entry)) continue;
-      const refused = entry.aws === 'refused';
-      if (!refused && !servesEntry(entry, stage)) continue;
+      if (entry.aws !== 'refused' && !servesEntry(entry, stage)) continue;
+      const refused = entry.aws === 'refused' || needsOtherLoginHost(entry, ownRoles);
       const path = probePath(entry);
       if (path === undefined) continue;
       probes.push({
@@ -107,7 +109,7 @@ export async function checkPublicAddresses(probes, get, check = () => undefined)
     const statusCode = (await get(url, { statusOnly: true }))?.statusCode ?? 0;
     check();
     const verdict = judgeAddress(expected, statusCode);
-    if (verdict === 'waiting') return { waitingFor: { url, statusCode } };
+    if (verdict === 'waiting') return { waitingFor: { url, expected, statusCode } };
     if (verdict === 'mismatch') mismatches.push({ url, expected, statusCode });
   }
   return { checked: probes.length, mismatches };

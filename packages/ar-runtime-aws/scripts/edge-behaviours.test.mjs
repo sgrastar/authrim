@@ -176,17 +176,18 @@ test('stage B2 per layout: the enrolment page on the login host, its API calls f
       ['id.test', 'api', 12],
       ['console.test', 'console-lambda', 3],
     ],
+    // The issuer host has no enrolment page when the login UI is on another host.
     issuerIsAdmin: [
-      ['id.test', 'api', 19],
+      ['id.test', 'api', 18],
       ['login.test', 'login-lambda', 6],
     ],
     allSeparate: [
-      ['id.test', 'api', 12],
+      ['id.test', 'api', 11],
       ['login.test', 'login-lambda', 6],
       ['console.test', 'console-lambda', 3],
     ],
     loginIsAdmin: [
-      ['id.test', 'api', 12],
+      ['id.test', 'api', 11],
       ['ui.test', 'login-lambda', 14],
     ],
   };
@@ -270,9 +271,9 @@ test('stage D end-state totals: 22 on the busiest host, 6 on a separate login ho
   assert.equal(total(LAYOUTS.issuerIsLogin, 'console.test'), 3);
   assert.equal(total(LAYOUTS.allSeparate, 'console.test'), 3);
   assert.equal(total(LAYOUTS.issuerIsLogin, 'id.test'), 15);
-  assert.equal(total(LAYOUTS.issuerIsAdmin, 'id.test'), 22);
-  assert.equal(total(LAYOUTS.allSeparate, 'id.test'), 15);
-  assert.equal(total(LAYOUTS.loginIsAdmin, 'id.test'), 15);
+  assert.equal(total(LAYOUTS.issuerIsAdmin, 'id.test'), 21);
+  assert.equal(total(LAYOUTS.allSeparate, 'id.test'), 14);
+  assert.equal(total(LAYOUTS.loginIsAdmin, 'id.test'), 14);
   const login = generateEdgeBehaviours({ layout: LAYOUTS.allSeparate, stage: 'D' }).find(
     (item) => item.host === 'login.test'
   );
@@ -283,7 +284,7 @@ test('stage D end-state totals: 22 on the busiest host, 6 on a separate login ho
   );
 });
 
-test('the issuer host serves every supported login UI path in every layout, and the API everything else', () => {
+test('the issuer host serves every supported login UI path in every layout but one bound to the login origin, and the API everything else', () => {
   for (const [name, layout] of Object.entries(LAYOUTS)) {
     const issuer = generateEdgeBehaviours({ layout, stage: 'D' }).find(
       (item) => item.host === 'id.test'
@@ -291,14 +292,22 @@ test('the issuer host serves every supported login UI path in every layout, and 
     const originOf = (path) =>
       issuer.behaviours.find((item) => patternMatches(item.pathPattern, path))?.origin ??
       issuer.defaultOrigin;
-    for (const entry of inventory.entries.filter((item) => item.role !== 'admin'))
+    for (const entry of inventory.entries.filter((item) => item.role !== 'admin')) {
+      const elsewhere =
+        entry.loginOriginOnly === true && layout.loginUiOrigin !== layout.issuerOrigin;
       assert.equal(
         originOf(entry.pattern.replace(/\*$/u, 'x')),
-        // A refused login path stays with the API, which answers it with 404.
-        entry.aws === 'supported' ? entry.origin : 'api',
+        // A refused login path, and one that only works on another login host, stay with the API,
+        // which answers them with 404.
+        entry.aws === 'supported' && !elsewhere ? entry.origin : 'api',
         `${name} ${entry.pattern}`
       );
+    }
   }
+  assert.deepEqual(
+    inventory.entries.filter((entry) => entry.loginOriginOnly).map((entry) => entry.pattern),
+    ['/enroll']
+  );
 });
 
 test('a host the login UI and the console share: the behaviours of both, the login UI by default, no issuer path', () => {

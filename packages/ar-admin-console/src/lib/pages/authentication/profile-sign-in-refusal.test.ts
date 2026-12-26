@@ -65,6 +65,43 @@ describe('a Default whose save would stop sign-in', () => {
 		expect(view.getByRole('button', { name: t('common.save') })).toBeEnabled();
 	});
 
+	it.each(['default', 'platform-strict'])(
+		'says what cannot be changed in this environment when saving %s',
+		async (id) => {
+			const code = 'aws_admin_human_verification_settings_unsupported';
+			const save = vi.fn().mockRejectedValue(
+				new ApiError(400, 'invalid_request', code, {
+					error: 'invalid_request',
+					error_description: code
+				})
+			);
+			const fake = createFakeAuthenticationMethodProfiles();
+			const [first] = await fake.list();
+			const client =
+				id === 'default'
+					? { ...fake, update: save }
+					: {
+							...fake,
+							// A profile of the platform: saving it makes the tenant's own copy.
+							get: async () => ({ ...first, id, is_system: false, layer: fakeLayer() }),
+							saveCopy: save
+						};
+			const view = render(AuthenticationMethodProfilePage, {
+				...page,
+				id,
+				client,
+				directoryStatusClient: { get: async () => 'unconfigured' as const }
+			});
+			const [passkey] = await view.findAllByRole('checkbox', {
+				name: new RegExp(t('am.methods.passkey'))
+			});
+			await fireEvent.click(passkey);
+			await fireEvent.click(await view.findByRole('button', { name: t('common.save') }));
+			await waitFor(() => expect(shown()).toEqual([t('unsupportedChange.humanVerification')]));
+			expect(save).toHaveBeenCalledOnce();
+		}
+	);
+
 	it('keeps the general failure for any other error', async () => {
 		const view = render(AuthenticationMethodProfilePage, {
 			...page,

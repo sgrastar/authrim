@@ -141,7 +141,7 @@ export async function adminTenantInfoHandler(c: Context<{ Bindings: Env }>) {
       tenant_id: tenantId,
       tenant_name: tenant.name,
       issuer,
-      components,
+      components: servedComponents(components, endpoints, c.env.TENANT_INFO_ISSUER),
       login_ui_url: tenantLoginUrl,
       // The UI base URL configured for this tenant (its own when allowed, else the platform's;
       // null: none). The per-request host choice of the login redirects is not applied.
@@ -384,6 +384,28 @@ async function servedEndpoints(
     served[group] = kept;
   }
   return served;
+}
+
+/**
+ * The component flags against the endpoints that are left: a component the bindings suggest is not
+ * available when the deployment serves none of its endpoints. Unchanged when the deployment does not
+ * say what it serves.
+ */
+function servedComponents(
+  components: ComponentAvailability,
+  endpoints: Record<string, Record<string, string>>,
+  port: Env['TENANT_INFO_ISSUER']
+): ComponentAvailability {
+  if (!port?.servesPath) return components;
+  const has = (group: string): boolean => Object.keys(endpoints[group] ?? {}).length > 0;
+  return {
+    ...components,
+    saml: components.saml && has('saml'),
+    vc: components.vc && has('vc'),
+    async:
+      components.async &&
+      (has('ciba') || endpoints.oauth_extensions?.device_authorization !== undefined),
+  };
 }
 
 /**

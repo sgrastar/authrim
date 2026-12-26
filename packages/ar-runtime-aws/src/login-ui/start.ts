@@ -21,11 +21,7 @@ import { timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingHttpHeaders, type Server } from 'node:http';
 import { GetSecretValueCommand, SecretsManagerClient } from '@aws-sdk/client-secrets-manager';
 import { parseViewerAddress, VIEWER_ADDRESS_HEADER } from '../admin/admin-http';
-import {
-  inventoryForStage,
-  loginUiRefusedPath,
-  matchesInventoryEntry,
-} from '../ingress/route-inventory';
+import { isServedLoginUiPath, loginUiRefusedPath } from '../ingress/route-inventory';
 import { AWS_RUNTIME_STAGE, type AwsRuntimeStage } from '../stage';
 import {
   EDGE_CONTEXT_HEADER,
@@ -137,16 +133,17 @@ function headerOrigin(value: string | null): string | null {
  * included. On a login-only host this function is CloudFront's default origin, and the UI's server
  * reaches the API through that same public host: an API path that has no behaviour of its own at
  * this stage would come back here, be sent to the public host again, and so on without end.
+ *
+ * `onLoginOrigin` is false on an issuer host apart from the login host: a path that only works on
+ * the login origin (a passkey enrolment link) is unknown there.
  */
 export function routeLoginUiPath(
   pathname: string,
-  stage: AwsRuntimeStage = AWS_RUNTIME_STAGE
+  stage: AwsRuntimeStage = AWS_RUNTIME_STAGE,
+  onLoginOrigin = true
 ): 'serve' | 'refused' | 'unknown' {
   if (loginUiRefusedPath(pathname)) return 'refused';
-  const served = inventoryForStage(stage).some(
-    (entry) => entry.role === 'login-ui' && matchesInventoryEntry(entry, pathname)
-  );
-  return served ? 'serve' : 'unknown';
+  return isServedLoginUiPath(pathname, stage, onLoginOrigin) ? 'serve' : 'unknown';
 }
 
 /**
@@ -212,7 +209,11 @@ export function createLoginUiRequestGate(config: LoginUiGateConfig) {
     if (!clientIp) return refuse('untrusted_ingress', 400);
     // The UI's own statement to the API is never something a request brings in.
     if (headers[LOGIN_UI_ASSERTION_HEADER] !== undefined) return refuse('not_found', 404);
-    const route = routeLoginUiPath(url.pathname, stage);
+    // The login host and a tenant's own subdomain are login origins; the issuer host is one only
+    // when it is the login host.
+    const onLoginOrigin =
+      verifiedHost === config.publicHost || verifiedHost !== config.tenantBaseHost;
+    const route = routeLoginUiPath(url.pathname, stage, onLoginOrigin);
     if (route === 'refused') return refuse('aws_login_ui_path_unsupported', 404);
     if (route !== 'serve') return refuse('not_found', 404);
     // The Cloudflare Router's rule for the same value: an unsafe request is verified only when its

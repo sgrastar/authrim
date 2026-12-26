@@ -860,6 +860,14 @@ export function createFakeAws(root, { bootstrap = 'role', zone = true } = {}) {
         world.addressRequests.push(url);
         if (!world.hostPointed(hostname)) return { statusCode: 0, body: '' };
         const refused = ['/discover', '/invite', '/device', '/ciba', '/callback'];
+        // An issuer host apart from the login UI's has no enrolment page.
+        const built = world.loginPackaged.at(-1);
+        if (
+          built &&
+          built.PUBLIC_API_BASE_URL !== built.PUBLIC_AUTHRIM_ISSUER &&
+          new URL(built.PUBLIC_AUTHRIM_ISSUER).hostname === hostname
+        )
+          refused.push('/enroll/passkey');
         const statusCode = world.addressStatus?.(url) ?? (refused.includes(pathname) ? 404 : 200);
         return { statusCode, body: '' };
       }

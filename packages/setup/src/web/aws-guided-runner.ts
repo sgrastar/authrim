@@ -217,7 +217,7 @@ export interface AwsGuidedSnapshot {
   signInRequired?: boolean;
   messageKey?: string;
   params?: Record<string, string | number>;
-  /** The public addresses that did not answer as declared, when that ended the job. */
+  /** The public addresses that did not answer as declared, or in time, when that ended the job. */
   addresses?: GuidedAddressMismatch[];
   dnsMode?: string;
   host?: string;

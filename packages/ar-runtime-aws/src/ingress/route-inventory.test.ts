@@ -11,6 +11,7 @@ import {
   isAdminPath,
   isLoginApiPath,
   isServedApiPath,
+  isServedLoginUiPath,
   loginUiRefusedPath,
   matchesInventoryEntry,
   parseAwsRouteInventory,
@@ -83,8 +84,14 @@ describe('route inventory against the Cloudflare router', () => {
     expect(byPattern.get('/enroll')).toMatchObject({
       aws: 'supported',
       servedFrom: 'B2',
+      loginOriginOnly: true,
       cloudflareRouterList: 'LOGIN_UI_PATHS',
     });
+    // It is the only path bound to the login origin, so an issuer host apart from it has all others.
+    expect(AWS_ROUTE_INVENTORY.filter((entry) => entry.loginOriginOnly)).toHaveLength(1);
+    expect(isServedLoginUiPath('/enroll/passkey', 'D')).toBe(true);
+    expect(isServedLoginUiPath('/enroll/passkey', 'D', false)).toBe(false);
+    expect(isServedLoginUiPath('/login', 'D', false)).toBe(true);
     expect(loginUiRefusedPath('/device/step')?.pattern).toBe('/device');
     expect(loginUiRefusedPath('/signup/step')).toBeUndefined();
     expect(loginUiRefusedPath('/login')).toBeUndefined();
@@ -152,6 +159,7 @@ describe('route inventory document', () => {
       'role',
       'origin',
       'servedOnSeparateLoginHost',
+      'loginOriginOnly',
       'servedFrom',
       'cloudflareRouterList',
       'aws',
@@ -184,6 +192,9 @@ describe('route inventory document', () => {
       { ...base, pattern: '/x*' },
       { ...base, match: 'exact', pattern: '/x/*' },
       { ...base, pattern: 'x' },
+      // Only a login UI path can be bound to the login origin, and the key is there only to say so.
+      { ...base, loginOriginOnly: true },
+      { ...base, role: 'login-ui', origin: 'login-lambda', loginOriginOnly: false },
     ]) {
       expect(() => parseAwsRouteInventory({ entries: [broken] })).toThrow(
         'aws_route_inventory_invalid'

@@ -235,7 +235,18 @@ export function guidedBlockedGroup(code: string): string | undefined {
 export interface GuidedAddressMismatch {
   url: string;
   expected: 'served' | 'refused';
+  /** 0 when nothing answered. */
   statusCode: number;
+  /** Not judged yet: the address the run was still waiting for when it ran out of time. */
+  waiting?: true;
+}
+
+/** The message (`awsGuided.address.<name>`) that says what is wrong with an address. */
+export function guidedAddressMessage(
+  item: GuidedAddressMismatch
+): 'served' | 'refused' | 'waiting' | 'noAnswer' {
+  if (!item.waiting) return item.expected;
+  return item.statusCode === 0 ? 'noAnswer' : 'waiting';
 }
 
 const PUBLIC_ADDRESS = /^https:\/\/[a-z0-9.-]{1,253}\/[A-Za-z0-9._/-]{0,200}$/u;
@@ -245,14 +256,19 @@ export function guidedAddressMismatches(value: unknown): GuidedAddressMismatch[]
   if (!Array.isArray(value)) return [];
   const found: GuidedAddressMismatch[] = [];
   for (const item of value as (Record<string, unknown> | null)[]) {
-    const { url, expected, statusCode } = item ?? {};
+    const { url, expected, statusCode, waiting } = item ?? {};
     if (
       typeof url === 'string' &&
       PUBLIC_ADDRESS.test(url) &&
       (expected === 'served' || expected === 'refused') &&
       Number.isInteger(statusCode)
     )
-      found.push({ url, expected, statusCode: statusCode as number });
+      found.push({
+        url,
+        expected,
+        statusCode: statusCode as number,
+        ...(waiting === true ? { waiting } : {}),
+      });
   }
   return found;
 }

@@ -643,6 +643,35 @@ describe('web wizard AWS path script', () => {
     );
     expect(lines[3]).toContain('aws_setup_guided_address_mismatch');
   });
+
+  it('names the address a run gave up waiting for, with or without an answer', () => {
+    const harness = scriptHarness();
+    const lines = (statusCode: number) =>
+      (
+        vm.runInContext(
+          `awsReasonText(${JSON.stringify({
+            code: 'aws_setup_guided_run_timeout',
+            group: 'timeout',
+            addresses: [
+              {
+                url: 'https://id.example.com/authorize',
+                expected: 'served',
+                statusCode,
+                waiting: true,
+              },
+            ],
+          })})`,
+          harness.context
+        ) as string
+      ).split('\n');
+    expect(lines(0).slice(0, 2)).toEqual([
+      en['awsWeb.blocked.timeout'],
+      'https://id.example.com/authorize: was not ready yet, and gave no answer',
+    ]);
+    expect(lines(503)[1]).toBe(
+      'https://id.example.com/authorize: was not ready yet, and still answered 503'
+    );
+  });
 });
 
 describe('web wizard AWS path wording', () => {

@@ -537,7 +537,8 @@ async function putStaticFile({ aws, bucket, owner, directory, file, codes = CONS
 
 /**
  * Runs the given guided stages in order, each at most once per call. Returns
- * `{ status: 'complete' }` or `{ status: 'inProgress', stage }` (something to wait for).
+ * `{ status: 'complete' }` or `{ status: 'inProgress', stage }` (something to wait for), with
+ * `waitingFor` when it is one public address (`{ url, expected, statusCode }`).
  */
 export async function runGuidedStages(stages, context) {
   const { state, save, progress = () => undefined } = context;
@@ -550,7 +551,12 @@ export async function runGuidedStages(stages, context) {
     progress({ stage, status: 'running' });
     try {
       const result = await runStage(stage, context);
-      if (result.status === 'inProgress') return { status: 'inProgress', stage };
+      if (result.status === 'inProgress')
+        return {
+          status: 'inProgress',
+          stage,
+          ...(result.waitingFor ? { waitingFor: result.waitingFor } : {}),
+        };
       state.stages[stage] = { ...state.stages[stage], ...result, status: 'complete' };
       await save();
     } catch (error) {
@@ -1015,7 +1021,7 @@ async function runStage(stage, context) {
     if (waitingFor) {
       state.stages[stage] = { waitingFor };
       await save();
-      return { status: 'inProgress' };
+      return { status: 'inProgress', waitingFor };
     }
     if (mismatches.length > 0) {
       state.stages[stage] = { checked, mismatches };

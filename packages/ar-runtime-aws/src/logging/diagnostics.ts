@@ -7,6 +7,9 @@
 /** Five characters, with a digit in it: Node's five-letter `EPIPE` is not a SQLSTATE. */
 const SQLSTATE = /^(?=[A-Z]*[0-9])[0-9A-Z]{5}$/u;
 
+/** `idle_session_timeout`: PostgreSQL closed a connection that sat unused for too long. */
+const IDLE_SESSION_TIMEOUT = '57P05';
+
 /** The SQLSTATE an error carries, as `code` (the driver's errors) or kept by `keepSqlState`. */
 export function sqlStateOf(error: unknown): string | undefined {
   if (typeof error !== 'object' || error === null) return undefined;
@@ -25,7 +28,7 @@ export function keepSqlState<Named extends Error>(named: Named, source: unknown)
   return sqlState === undefined ? named : Object.assign(named, { sqlState });
 }
 
-function writeLine(level: 'ERROR' | 'WARN', fields: Record<string, unknown>): void {
+function writeLine(level: 'ERROR' | 'WARN' | 'INFO', fields: Record<string, unknown>): void {
   try {
     process.stderr.write(
       JSON.stringify({ timestamp: new Date().toISOString(), level, ...fields }) + '\n'
@@ -59,11 +62,13 @@ export function logRequestFailure(
 /**
  * The `error` listener of a database client or pool: a connection was lost while nothing was
  * waiting for it. Its owner replaces it; without a listener the event would end the process.
+ * PostgreSQL ending an idle session is expected (the admin connection sets that timeout itself), so
+ * that one cause is information, and every other one a warning.
  */
 export function logDatabaseConnectionLost(connection: 'role' | 'state') {
   return (error: unknown): void => {
     const sqlState = sqlStateOf(error);
-    writeLine('WARN', {
+    writeLine(sqlState === IDLE_SESSION_TIMEOUT ? 'INFO' : 'WARN', {
       event: 'authrim.aws_database_connection_lost',
       connection,
       ...(sqlState !== undefined ? { sqlState } : {}),

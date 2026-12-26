@@ -639,8 +639,12 @@ describe('admin-info tenant base URL resolution', () => {
   });
 
   describe('endpoints the deployment serves', () => {
-    const endpointsOf = async (servesPath?: (tenantId: string, path: string) => boolean) => {
+    const endpointsOf = async (
+      servesPath?: (tenantId: string, path: string) => boolean,
+      variables: Record<string, string> = {}
+    ) => {
       const env = {
+        ...variables,
         TENANT_INFO_ISSUER: {
           issuerOriginOf: () => 'https://id.example.test',
           ...(servesPath ? { servesPath } : {}),
@@ -697,6 +701,28 @@ describe('admin-info tenant base URL resolution', () => {
       });
       expect(asked).toContain('default /scim/v2/');
       expect(asked).toContain('default /.well-known/jwks.json');
+    });
+
+    it('calls a component available only when one of its endpoints is served', async () => {
+      const componentsOf = async (...served: string[]) => {
+        const body = JSON.parse(await endpointsOf((_tenant, path) => served.includes(path))) as {
+          components: Record<string, boolean>;
+        };
+        return body.components;
+      };
+      const none = { login_ui: true, admin_ui: true, saml: false, async: false, vc: false };
+      expect(await componentsOf('/token')).toEqual(none);
+      expect(await componentsOf('/par', '/register')).toEqual(none);
+      expect(await componentsOf('/saml/idp/metadata')).toEqual({ ...none, saml: true });
+      expect(await componentsOf('/vci/credential')).toEqual({ ...none, vc: true });
+      expect(await componentsOf('/bc-authorize')).toEqual({ ...none, async: true });
+      expect(await componentsOf('/device_authorization')).toEqual({ ...none, async: true });
+    });
+
+    it('keeps a component that is switched off unavailable, whatever is served', async () => {
+      const off = { SAML_ENABLED: 'false', ASYNC_ENABLED: 'false', VC_ENABLED: 'false' };
+      const body = JSON.parse(await endpointsOf(() => true, off)) as Record<string, unknown>;
+      expect(body.components).toMatchObject({ saml: false, async: false, vc: false });
     });
   });
 });

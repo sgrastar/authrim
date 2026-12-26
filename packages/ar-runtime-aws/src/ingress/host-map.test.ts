@@ -151,6 +151,8 @@ describe('dispatch sweep', () => {
     expect(dispatchAwsRequest(login, 'POST', '/api/auth/passkey/verify', 'C')).toBe('tenant');
     // The login UI's own API path is never the API's.
     expect(dispatchAwsRequest(issuer, 'POST', '/api/set-language', 'D')).toBe('not_found');
+    // Nor is the enrolment page, which the edge leaves to the API on an issuer host of its own.
+    expect(dispatchAwsRequest(issuer, 'GET', '/enroll/passkey', 'D')).toBe('not_found');
   });
 
   it('answers the console and the login API, and no issuer path, on a host they share', () => {

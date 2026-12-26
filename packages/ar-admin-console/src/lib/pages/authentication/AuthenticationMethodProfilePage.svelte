@@ -2,6 +2,7 @@
 	import { onDestroy, tick, untrack } from 'svelte';
 	import { ApiError } from '#lib/api/api-error.js';
 	import { signInRefusalKey } from '#lib/api/sign-in-refusal.js';
+	import { unsupportedChangeKey } from '#lib/api/unsupported-change.js';
 	import type {
 		AuthenticationMethodProfile,
 		AuthenticationMethodProfilesClient,
@@ -252,7 +253,7 @@
 				void load();
 				return;
 			}
-			const refused = signInRefusalKey(error);
+			const refused = signInRefusalKey(error) ?? unsupportedChangeKey(error);
 			toast.error(
 				refused
 					? t(refused)
@@ -283,7 +284,7 @@
 			toast.success(t('pl.revertSuccess'));
 		} catch (error) {
 			if (gone || turn !== loads || id !== target) return;
-			const refused = signInRefusalKey(error);
+			const refused = signInRefusalKey(error) ?? unsupportedChangeKey(error);
 			// Long enough to need reading: it stays until it is closed.
 			toast.error(t(refused ?? 'pl.revertFailed'), refused ? { duration: 0 } : undefined);
 		} finally {

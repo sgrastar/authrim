@@ -48,6 +48,7 @@ import { deAuthMethods } from './auth-methods/de';
 import { deSessionProfiles } from './session-profiles/de';
 import { deProfileLayer } from './profile-layer/de';
 import { deSignInRefusal } from './sign-in-refusal/de';
+import { deUnsupportedChange } from './unsupported-change/de';
 import { dePlatformProfiles } from './platform-profiles/de';
 import { deLaunchers } from './launchers/de';
 import { deUsers } from './users/de';
@@ -124,6 +125,7 @@ export const de = {
 	...deSessionProfiles,
 	...deProfileLayer,
 	...deSignInRefusal,
+	...deUnsupportedChange,
 	...dePlatformProfiles,
 	...deLaunchers,
 	...deUsers,
