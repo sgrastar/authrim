@@ -150,12 +150,16 @@ async function loadIssuingCa(
     preferMdocIaca &&
     Boolean(
       env.VC_MDOC_IACA_PRIVATE_KEY_PEM?.trim() &&
-        env.VC_MDOC_IACA_CERTIFICATE?.trim() &&
-        env.VC_MDOC_IACA_SHA256?.trim()
+      env.VC_MDOC_IACA_CERTIFICATE?.trim() &&
+      env.VC_MDOC_IACA_SHA256?.trim()
     );
   const slot: 'default' | 'mdoc_iaca' = useMdocIaca ? 'mdoc_iaca' : 'default';
-  const pem = (useMdocIaca ? env.VC_MDOC_IACA_PRIVATE_KEY_PEM : env.VC_ISSUING_CA_PRIVATE_KEY_PEM)?.trim();
-  const certificate = (useMdocIaca ? env.VC_MDOC_IACA_CERTIFICATE : env.VC_ISSUING_CA_CERTIFICATE)?.trim();
+  const pem = (
+    useMdocIaca ? env.VC_MDOC_IACA_PRIVATE_KEY_PEM : env.VC_ISSUING_CA_PRIVATE_KEY_PEM
+  )?.trim();
+  const certificate = (
+    useMdocIaca ? env.VC_MDOC_IACA_CERTIFICATE : env.VC_ISSUING_CA_CERTIFICATE
+  )?.trim();
   const trusted = (useMdocIaca ? env.VC_MDOC_IACA_SHA256 : env.VC_X5C_ISSUING_CA_SHA256)?.trim();
   if (!pem || !certificate || !trusted) return null;
 
