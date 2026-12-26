@@ -429,7 +429,7 @@ export async function buildIssuerCrlDer(
   env: IssuerCaEnv,
   now: number = Date.now()
 ): Promise<Uint8Array | null> {
-  const loadedCa = await loadIssuingCa(env, now);
+  const loadedCa = await loadIssuingCa(env, now, true);
   if (!loadedCa || 'error' in loadedCa) return null;
   const { ca } = loadedCa;
   // Deterministic 1-hour publication window (clamped to CA notBefore) and strictly monotonic CRL number (RFC 5280 §5.2.3).
