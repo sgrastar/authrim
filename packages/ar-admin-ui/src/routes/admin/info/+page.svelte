@@ -307,37 +307,45 @@
 	<title>{$LL.admin_info_page_title()}</title>
 </svelte:head>
 
-<!-- Reusable URL row snippet -->
-{#snippet urlRow(label: string, value: string, urlKey: string, href?: string, monospace?: boolean)}
-	<div class="url-row">
-		<span class="url-label">{label}</span>
-		<div class="url-value-row">
-			{#if href}
-				<a
-					{href}
-					target="_blank"
-					rel="noopener noreferrer"
-					class="url-value url-link {monospace ? 'monospace' : ''}"
-				>
-					{value}
-					<i class="i-ph-arrow-square-out w-3 h-3 flex-shrink-0"></i>
-				</a>
-			{:else}
-				<span class="url-value {monospace ? 'monospace' : ''}">{value}</span>
-			{/if}
-			<button
-				class="copy-btn {copiedKey === urlKey ? 'copied' : ''}"
-				onclick={() => copy(value, urlKey)}
-				title={$LL.admin_info_copy_title()}
-			>
-				{#if copiedKey === urlKey}
-					<i class="i-ph-check w-4 h-4"></i>
+<!-- Reusable URL row snippet; no row for an address the deployment does not serve -->
+{#snippet urlRow(
+	label: string,
+	value: string | undefined,
+	urlKey: string,
+	href?: string,
+	monospace?: boolean
+)}
+	{#if value !== undefined}
+		<div class="url-row">
+			<span class="url-label">{label}</span>
+			<div class="url-value-row">
+				{#if href}
+					<a
+						{href}
+						target="_blank"
+						rel="noopener noreferrer"
+						class="url-value url-link {monospace ? 'monospace' : ''}"
+					>
+						{value}
+						<i class="i-ph-arrow-square-out w-3 h-3 flex-shrink-0"></i>
+					</a>
 				{:else}
-					<i class="i-ph-copy w-4 h-4"></i>
+					<span class="url-value {monospace ? 'monospace' : ''}">{value}</span>
 				{/if}
-			</button>
+				<button
+					class="copy-btn {copiedKey === urlKey ? 'copied' : ''}"
+					onclick={() => copy(value, urlKey)}
+					title={$LL.admin_info_copy_title()}
+				>
+					{#if copiedKey === urlKey}
+						<i class="i-ph-check w-4 h-4"></i>
+					{:else}
+						<i class="i-ph-copy w-4 h-4"></i>
+					{/if}
+				</button>
+			</div>
 		</div>
-	</div>
+	{/if}
 {/snippet}
 
 <AdminPageShell>

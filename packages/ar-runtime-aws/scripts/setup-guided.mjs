@@ -53,8 +53,9 @@
  * once and never stored.
  *
  * Every command prints exactly one JSON line on stdout; a refusal is `{ status: 'blocked', code }`
- * with exit status 2. Ctrl+C / SIGTERM: see setup-guided-interrupt.mjs (the request in flight
- * finishes, the locks are released, `aws_setup_guided_interrupted`; the same command resumes). `run` and `finalize` also print progress lines `{ stage, status }` on stderr.
+ * with exit status 2, plus `addresses` (`{ url, expected, statusCode }`) when public addresses do
+ * not answer as declared (`aws_setup_guided_address_mismatch`).
+ * Ctrl+C / SIGTERM: see setup-guided-interrupt.mjs (the request in flight finishes, the locks are released, `aws_setup_guided_interrupted`; the same command resumes). `run` and `finalize` also print progress lines `{ stage, status }` on stderr.
  * The setup token appears only in `issue-admin`'s stdout line; operator credentials appear nowhere.
  * Files live in the fixed layout of setup-guided-layout.mjs; digests are carried internally and
  * every apply/resume still re-derives the plan (verifyExecutionPlan).
@@ -1129,7 +1130,13 @@ const commands = {
 /** Where the tenant stages stand: absent, inProgress, blocked or complete. */
 function tenantStep(consoleState) {
   const stages = consoleState?.stages ?? {};
-  if (TENANT_STAGES.every((stage) => stages[stage]?.status === 'complete')) return 'complete';
+  // `status` is complete once the last stage was: an environment finished before a stage was added
+  // to the list stays complete (its next `run` goes through the added one).
+  if (
+    consoleState?.status === 'complete' ||
+    TENANT_STAGES.every((stage) => stages[stage]?.status === 'complete')
+  )
+    return 'complete';
   const current = consoleState?.currentStage;
   if (TENANT_STAGES.includes(current))
     return consoleState.status === 'blocked' ? 'blocked' : 'inProgress';

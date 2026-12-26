@@ -205,12 +205,12 @@
 			{
 				role: 'idp' as const,
 				label: $LL.admin_saml_local_authrim_idp_metadata(),
-				url: info.saml.idp_metadata
+				url: info.saml.idp_metadata ?? ''
 			},
 			{
 				role: 'sp' as const,
 				label: $LL.admin_saml_local_authrim_sp_metadata(),
-				url: info.saml.sp_metadata ?? info.saml.metadata
+				url: info.saml.sp_metadata ?? info.saml.metadata ?? ''
 			}
 		];
 		return await Promise.all(targets.map((target) => loadMetadataDocument(target)));
@@ -1130,28 +1130,30 @@
 	</div>
 {/snippet}
 
-{#snippet fieldRow(label: string, value: string, key: string, href?: string)}
-	<div class="form-field-row">
-		<span class="reference-label">{label}</span>
-		<div class="reference-value-row">
-			{#if href}
-				<a {href} target="_blank" rel="noopener noreferrer" class="reference-value">
-					{value}
-					<i class="i-ph-arrow-square-out"></i>
-				</a>
-			{:else}
-				<span class="reference-value">{value}</span>
-			{/if}
-			<button
-				class="icon-btn"
-				class:copied={copiedKey === key}
-				onclick={() => copy(value, key)}
-				title={$LL.admin_saml_local_copy()}
-			>
-				<i class={copiedKey === key ? 'i-ph-check' : 'i-ph-copy'}></i>
-			</button>
+{#snippet fieldRow(label: string, value: string | undefined, key: string, href?: string)}
+	{#if value !== undefined}
+		<div class="form-field-row">
+			<span class="reference-label">{label}</span>
+			<div class="reference-value-row">
+				{#if href}
+					<a {href} target="_blank" rel="noopener noreferrer" class="reference-value">
+						{value}
+						<i class="i-ph-arrow-square-out"></i>
+					</a>
+				{:else}
+					<span class="reference-value">{value}</span>
+				{/if}
+				<button
+					class="icon-btn"
+					class:copied={copiedKey === key}
+					onclick={() => copy(value, key)}
+					title={$LL.admin_saml_local_copy()}
+				>
+					<i class={copiedKey === key ? 'i-ph-check' : 'i-ph-copy'}></i>
+				</button>
+			</div>
 		</div>
-	</div>
+	{/if}
 {/snippet}
 
 {#snippet pageActions()}

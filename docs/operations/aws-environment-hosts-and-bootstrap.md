@@ -210,6 +210,17 @@ If the console itself is not ready the answer is 503 before the tenant is looked
 `tenant: bootstrapping` means the environment is healthy and waiting for you to finish the
 bootstrap, not that it is broken. Responses carry `Cache-Control: no-store`.
 
+## The check of the public addresses
+
+After the tenant is ready, the guided setup asks every public host for the addresses it should
+have, as an ordinary visitor without signing in. An address this release serves must not answer 404
+or 403, and one it does not serve yet (such as `/discover`) must answer 404. No answer, a 429 or a
+5xx means the host is not ready, and setup asks again. Addresses that answer something else stop the
+setup with `aws_setup_guided_address_mismatch` and are listed with the status they gave; running the
+same command checks them again. Endpoints that only take a POST (`/token`, `/revoke`,
+`/revoke/batch`, `/introspect`) are not part of the check. The tenant information in the console
+lists only the endpoints the issuer host serves.
+
 ## Readiness codes
 
 `tenant-bootstrap` and `tenant-enable` report the first failing code, and `tenant-status`

@@ -10,7 +10,8 @@
  *   (`ADMIN_UI_URL`) alone. Where the environment has an issuer (`issuerOrigin`, from the
  *   manifest's `oidc` block), `TENANT_INFO_ISSUER` supplies it for the read-only tenant info screen
  *   (`GET /api/admin/tenants/:id/info`) without setting `ISSUER_URL`. It also says which login UI
- *   pages this build serves, from the route inventory, so that screen links to no other.
+ *   pages and which endpoints of the issuer host this build serves, from the route inventory, so
+ *   that screen shows no other.
  * - `UI_URL`: the login UI's origin (the manifest's `oidc` block `loginUiOrigin`) where the
  *   environment has one, absent otherwise, with `LOGIN_UI_EXECUTION_HOST_MODE` `dedicated` and
  *   `LOGIN_UI_ENABLED` `true` (`false` otherwise). A
@@ -91,10 +92,11 @@ import {
   type AwsDynamicMultiTenantDataConfig,
 } from '../data-runtime';
 import { CONTROL_ROLLOUT_READER_TABLES } from '../control/control-rollout-tables';
-import { isServedLoginUiPath } from '../ingress/route-inventory';
+import { isAdminPath, isServedApiPath, isServedLoginUiPath } from '../ingress/route-inventory';
 import { AWS_RUNTIME_STAGE } from '../stage';
 import type { RateLimitStore } from '../storage/state-ports';
 import {
+  AWS_ADMIN_API_ALLOWLISTS,
   AWS_ADMIN_API_PROFILE_WRITES_CORE,
   AWS_ADMIN_API_PROFILE_WRITES_LOOKUP,
   AWS_ADMIN_API_PROFILE_WRITES_PII,
@@ -469,7 +471,7 @@ function httpsOriginOf(value: string): string {
 
 function createPlatformTenantInfoIssuer(
   issuerOrigin: string,
-  options: { multiTenant: boolean; loginUiOrigin?: string }
+  options: { multiTenant: boolean; loginUiOrigin?: string; adminApi: AwsAdminApiConfig }
 ): TenantInfoIssuerPort {
   return Object.freeze({
     issuerOriginOf: (tenantId: string): string | undefined => {
@@ -488,6 +490,23 @@ function createPlatformTenantInfoIssuer(
         }
       : {}),
     servesLoginUiPath: (path: string): boolean => isServedLoginUiPath(path, AWS_RUNTIME_STAGE),
+    // As the host dispatch answers it: an issuer host has the API and the login UI, and the console
+    // and its Admin API only where it is the console's host too (never a tenant's own subdomain).
+    // There the Admin API answers what the allowlist of this Env's own route profile has.
+    servesPath: async (tenantId: string, path: string): Promise<boolean> => {
+      if (!isAdminPath(path))
+        return (
+          isServedApiPath('GET', path, AWS_RUNTIME_STAGE) ||
+          isServedLoginUiPath(path, AWS_RUNTIME_STAGE)
+        );
+      if (tenantId !== PLATFORM_TENANT_ID || options.adminApi.origin !== issuerOrigin) return false;
+      // Where the Admin API begins: every profile serves paths below it, this info read among them.
+      if (path === '/api/admin/') return true;
+      // Loaded here, not at start-up: the module brings the whole Admin API, which only an admin
+      // request (the one asking) needs.
+      const { isAwsAdminApiRoute } = await import('@authrim/ar-management/aws-admin-api');
+      return isAwsAdminApiRoute('GET', path, AWS_ADMIN_API_ALLOWLISTS[options.adminApi.profile]);
+    },
   });
 }
 
@@ -635,6 +654,7 @@ export function createAwsFreshAdminEnv(input: CreateAwsFreshAdminEnvInput): Env 
       : {
           TENANT_INFO_ISSUER: createPlatformTenantInfoIssuer(verifiedIssuerOrigin, {
             multiTenant: writesTenants,
+            adminApi: input.config,
             ...(verifiedLoginOrigin ? { loginUiOrigin: verifiedLoginOrigin } : {}),
           }),
         };

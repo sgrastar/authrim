@@ -175,6 +175,8 @@ export const GUIDED_BLOCKED_GROUPS: Record<string, readonly string[]> = {
   writesDowngrade: ['aws_setup_guided_writes_downgrade_unsupported'],
   hostLayout: ['aws_setup_guided_multi_tenant_unsupported'],
   predatesOidc: ['aws_setup_guided_environment_predates_oidc'],
+  // The finished environment's hosts answer some address other than the route list declares.
+  addressMismatch: ['aws_setup_guided_address_mismatch'],
 };
 
 /**
@@ -227,6 +229,32 @@ export function guidedBlockedGroup(code: string): string | undefined {
     if (codes.includes(code)) return group;
   if (isTenantNotReadyCode(code)) return 'tenantNotReady';
   return undefined;
+}
+
+/** A public address that did not answer as declared, as the engine lists it with its refusal. */
+export interface GuidedAddressMismatch {
+  url: string;
+  expected: 'served' | 'refused';
+  statusCode: number;
+}
+
+const PUBLIC_ADDRESS = /^https:\/\/[a-z0-9.-]{1,253}\/[A-Za-z0-9._/-]{0,200}$/u;
+
+/** The well-formed entries of a refusal's `addresses` (empty for any other refusal). */
+export function guidedAddressMismatches(value: unknown): GuidedAddressMismatch[] {
+  if (!Array.isArray(value)) return [];
+  const found: GuidedAddressMismatch[] = [];
+  for (const item of value as (Record<string, unknown> | null)[]) {
+    const { url, expected, statusCode } = item ?? {};
+    if (
+      typeof url === 'string' &&
+      PUBLIC_ADDRESS.test(url) &&
+      (expected === 'served' || expected === 'refused') &&
+      Number.isInteger(statusCode)
+    )
+      found.push({ url, expected, statusCode: statusCode as number });
+  }
+  return found;
 }
 
 /**
@@ -372,6 +400,7 @@ export const GUIDED_RUN_STAGES: readonly string[] = [
   'tenant-bootstrap',
   'tenant-enable',
   'tenant-ready',
+  'address-check',
 ];
 
 /** The last stage of the console part: the infrastructure step runs `run` up to here. */

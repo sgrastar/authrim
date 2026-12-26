@@ -30,12 +30,19 @@ import {
 } from './aws-guided-engine.js';
 import { CaBundleError, digestCaFile, ensureCaBundle, type CaFetcher } from './aws-guided-ca.js';
 import { createGuidedIo, type GuidedIo, type GuidedSpinner } from './aws-guided-io.js';
-import { blockedMessage, box, phaseName, recordsTable } from './aws-guided-messages.js';
+import {
+  addressLines,
+  blockedMessage,
+  box,
+  phaseName,
+  recordsTable,
+} from './aws-guided-messages.js';
 import {
   afterInfrastructure,
   AWS_GUIDED_DATABASE_CLASSES,
   buildGuidedAnswers,
   DEFAULT_GUIDED_DATABASE_CLASS,
+  type GuidedAddressMismatch,
   guidedCapacityParams,
   isGuidedDatabaseClass,
   type AwsGuidedDatabaseClass,
@@ -136,7 +143,8 @@ class GuidedStop extends Error {
   constructor(
     readonly kind: 'blocked' | 'declined' | 'cancelled' | 'failed',
     readonly code?: string,
-    readonly detail?: string
+    readonly detail?: string,
+    readonly addresses: readonly GuidedAddressMismatch[] = []
   ) {
     super(kind);
   }
@@ -268,7 +276,7 @@ class Flow {
           });
           if (again === 'again') continue;
         }
-        throw new GuidedStop('blocked', result.code);
+        throw new GuidedStop('blocked', result.code, undefined, result.addresses);
       }
     } finally {
       this.activeSpinner = previous;
@@ -1132,7 +1140,12 @@ export async function runAwsInit(
         return signal.aborted ? 130 : 0;
       }
       if (error.kind === 'blocked' && error.code) {
-        flow.log('', chalk.red(blockedMessage(error.code)), chalk.gray(`  code: ${error.code}`));
+        flow.log(
+          '',
+          chalk.red(blockedMessage(error.code)),
+          ...addressLines(error.addresses),
+          chalk.gray(`  code: ${error.code}`)
+        );
         hint();
         return 2;
       }

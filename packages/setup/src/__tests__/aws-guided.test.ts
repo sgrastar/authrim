@@ -926,6 +926,32 @@ describe('aws init', () => {
       expect(h.subs()).not.toContain('signing-keys');
     });
 
+    it('lists the public addresses that do not answer as declared', async () => {
+      const h = harness(root, {
+        scripted: {
+          run: [
+            {
+              ok: false,
+              code: 'aws_setup_guided_address_mismatch',
+              addresses: [
+                { url: 'https://id.example.com/login', expected: 'served', statusCode: 404 },
+                { url: 'https://id.example.com/discover', expected: 'refused', statusCode: 200 },
+              ],
+            },
+          ],
+        },
+      });
+      expect(await h.execute()).toBe(2);
+      expect(h.text()).toContain('do not answer as they should');
+      expect(h.text()).toContain(
+        'https://id.example.com/login: should be available, but answered 404'
+      );
+      expect(h.text()).toContain(
+        'https://id.example.com/discover: should not be available (404), but answered 200'
+      );
+      expect(h.text()).toContain('code: aws_setup_guided_address_mismatch');
+    });
+
     it('a missing AWS sign-in can be fixed and the call repeated', async () => {
       const h = harness(root, {
         scripted: { run: [{ ok: false, code: 'aws_setup_login_required' }] },

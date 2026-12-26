@@ -33,6 +33,7 @@ import {
   afterInfrastructure,
   buildGuidedAnswers,
   type AwsGuidedDatabaseClass,
+  type GuidedAddressMismatch,
   certificatesIssued,
   DEFAULT_GUIDED_WRITES,
   DEFAULT_WEB_ADAPTER_LAYER_VERSION,
@@ -169,7 +170,8 @@ class Stop extends Error {
     readonly kind: 'blocked' | 'cancelled' | 'failed',
     readonly code: string,
     readonly messageKey?: string,
-    readonly params?: Record<string, string | number>
+    readonly params?: Record<string, string | number>,
+    readonly addresses?: GuidedAddressMismatch[]
   ) {
     super(kind);
   }
@@ -215,6 +217,8 @@ export interface AwsGuidedSnapshot {
   signInRequired?: boolean;
   messageKey?: string;
   params?: Record<string, string | number>;
+  /** The public addresses that did not answer as declared, when that ended the job. */
+  addresses?: GuidedAddressMismatch[];
   dnsMode?: string;
   host?: string;
   /** The hosts whose DNS records the user creates (manual mode). */
@@ -1079,7 +1083,7 @@ export class AwsGuidedWebRunner {
       result.code === ENGINE_STOPPED
     )
       throw new Stop('cancelled', 'interrupted');
-    throw new Stop('blocked', result.code);
+    throw new Stop('blocked', result.code, undefined, undefined, result.addresses);
   }
 
   private async wait(activity: Activity, ms: number) {
@@ -1171,6 +1175,7 @@ export class AwsGuidedWebRunner {
             snapshot.code = reason.code;
             snapshot.group = reason.group;
             snapshot.signInRequired = reason.signInRequired;
+            if (error.addresses) snapshot.addresses = error.addresses;
             if (error.messageKey) {
               snapshot.messageKey = error.messageKey;
               snapshot.params = error.params;

@@ -637,18 +637,27 @@ export function freshLookup(
   });
 }
 
-/** GET over HTTPS (no redirect followed, 10 s); the body is capped at `maxBytes` (4 KiB). */
-export function httpsGet(url, { maxBytes = 4096 } = {}) {
+/**
+ * GET over HTTPS (no redirect followed, 10 s); the body is capped at `maxBytes` (4 KiB).
+ * `statusOnly`: any kind of page, answered as soon as its status is known, the body not read.
+ */
+export function httpsGet(url, { maxBytes = 4096, statusOnly = false } = {}) {
   return new Promise((resolve) => {
     const req = request(
       url,
       {
         method: 'GET',
         timeout: 10_000,
-        headers: { accept: 'application/json' },
+        headers: { accept: statusOnly ? 'text/html, */*;q=0.8' : 'application/json' },
         lookup: freshLookup,
       },
       (response) => {
+        if (statusOnly) {
+          resolve({ statusCode: response.statusCode, body: '' });
+          response.on('error', () => undefined);
+          response.destroy();
+          return;
+        }
         let body = '';
         response.setEncoding('utf8');
         response.on('data', (chunk) => {

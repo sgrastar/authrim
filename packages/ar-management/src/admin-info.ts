@@ -130,7 +130,11 @@ export async function adminTenantInfoHandler(c: Context<{ Bindings: Env }>) {
     const apiBaseUrl = issuer;
 
     // Construct all standard endpoint URLs
-    const endpoints = buildEndpoints(issuer, apiBaseUrl);
+    const endpoints = await servedEndpoints(
+      buildEndpoints(issuer, apiBaseUrl),
+      tenantId,
+      c.env.TENANT_INFO_ISSUER
+    );
     const runtimeProfiles = await resolveRuntimeProfileInfo(c.env, tenantId, log);
 
     return c.json({
@@ -356,6 +360,30 @@ function buildEndpoints(issuer: string, apiBaseUrl: string) {
       webhooks: `${apiBaseUrl}/api/admin/webhooks`,
     },
   };
+}
+
+/**
+ * The endpoint groups without the addresses this deployment does not serve. Every group stays, empty
+ * when nothing in it is served, so a reader can rely on the group being there. `base` is not an
+ * endpoint of its own but where a group's paths begin, so it is kept when the paths below it are.
+ */
+async function servedEndpoints(
+  groups: ReturnType<typeof buildEndpoints>,
+  tenantId: string,
+  port: Env['TENANT_INFO_ISSUER']
+): Promise<Record<string, Record<string, string>>> {
+  if (!port?.servesPath) return groups;
+  const served: Record<string, Record<string, string>> = {};
+  for (const [group, urls] of Object.entries(groups)) {
+    const kept: Record<string, string> = {};
+    for (const [name, url] of Object.entries(urls)) {
+      const { pathname } = new URL(url);
+      if (await port.servesPath(tenantId, name === 'base' ? `${pathname}/` : pathname))
+        kept[name] = url;
+    }
+    served[group] = kept;
+  }
+  return served;
 }
 
 /**

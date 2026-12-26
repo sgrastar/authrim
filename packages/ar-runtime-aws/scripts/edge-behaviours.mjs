@@ -63,6 +63,12 @@ export function buildStage() {
 const stageIndex = (stage) => STAGES.indexOf(stage);
 const servedAt = (from, stage) => from === 'existing' || stageIndex(from) <= stageIndex(stage);
 
+/** Whether `stage` serves the entry: supported, reached, and its origin exists by then. */
+export const servesEntry = (entry, stage) =>
+  entry.aws === 'supported' &&
+  servedAt(entry.servedFrom, stage) &&
+  servedAt(ORIGIN_FROM[entry.origin], stage);
+
 /** The layout rules of the host map (src/ingress/host-map.ts), with the same error codes. */
 function canonicalHost(value) {
   let url;
@@ -90,6 +96,9 @@ export function hostRoles(layout) {
   }
   return hosts;
 }
+
+/** The issuer host serves the login UI's paths in every layout, on a login host of its own too. */
+export const servedRoles = (roles) => (roles.has('issuer') ? new Set([...roles, 'login']) : roles);
 
 function cloudFrontPattern(entry) {
   if (entry.match === 'exact' || entry.pattern.endsWith('/*')) return entry.pattern;
@@ -128,8 +137,7 @@ export function behavioursForRoles(roles, stage, inventory = readInventory()) {
   const defaultOrigin = defaultOriginFor(roles);
   const found = [];
   for (const entry of inventory.entries) {
-    if (entry.aws !== 'supported' || !servedAt(entry.servedFrom, stage)) continue;
-    if (!servedAt(ORIGIN_FROM[entry.origin], stage)) continue;
+    if (!servesEntry(entry, stage)) continue;
     let wanted = false;
     if (entry.role === 'admin') {
       // On a console-only host the console Lambda is the default, so only the paths that go
@@ -193,9 +201,7 @@ export function generateEdgeBehaviours({
     const loginByDefault = roles.has('login') && !roles.has('issuer');
     if (loginByDefault && !servedAt(ORIGIN_FROM['login-lambda'], stage))
       fail('aws_edge_login_origin_unavailable');
-    // The issuer host serves the login UI's paths in every layout, on a login host of its own too.
-    const served = roles.has('issuer') ? new Set([...roles, 'login']) : roles;
-    const { defaultOrigin, behaviours } = behavioursForRoles(served, stage, inventory);
+    const { defaultOrigin, behaviours } = behavioursForRoles(servedRoles(roles), stage, inventory);
     if (behaviours.length > quota) fail('aws_edge_behaviour_quota_exceeded');
     hosts.push({ host, roles: sortedRoles, defaultOrigin, behaviours });
   }
