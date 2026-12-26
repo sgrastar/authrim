@@ -248,6 +248,12 @@ export const awsGuidedEn = {
     'This environment was created by an earlier version of the setup, which had no issuer or login hosts. It cannot be updated: create a new environment.',
   'awsGuided.blocked.tenantNotReady':
     'The sign-in side of the environment did not become ready (code {{code}}). The administrator console is not affected. Run the same command to try again; if it repeats, report the code.',
+  'awsGuided.blocked.addressMismatch':
+    'The environment is built, but these public addresses do not answer as they should. The administrator console may still work. Run the same command to check them again; if it repeats, report the addresses below.',
+  'awsGuided.address.served': '{{url}}: should be available, but answered {{status}}',
+  'awsGuided.address.refused': '{{url}}: should not be available (404), but answered {{status}}',
+  'awsGuided.address.waiting': '{{url}}: was not ready yet, and still answered {{status}}',
+  'awsGuided.address.noAnswer': '{{url}}: was not ready yet, and gave no answer',
   'awsGuided.blocked.generic': 'The setup stopped with the code {{code}}.',
   'awsGuided.sourceMissing':
     'The setup engine was not found. Run this from the Authrim repository root, or pass --source.',
@@ -287,6 +293,7 @@ export const awsGuidedEn = {
   'awsGuided.phase.tenant-bootstrap': 'Preparing the sign-in side',
   'awsGuided.phase.tenant-enable': 'Enabling the sign-in side',
   'awsGuided.phase.tenant-ready': 'Waiting for the sign-in side to answer',
+  'awsGuided.phase.address-check': 'Checking the public addresses',
 
   'awsWeb.platformDescription': 'Build a new Authrim environment in your AWS account.',
   'awsWeb.stepKicker': 'AWS setup — Step',
@@ -429,6 +436,8 @@ export const awsGuidedEn = {
     'The setup engine was not found. Start the setup from the Authrim repository root.',
   'awsWeb.blocked.tenantNotReady':
     'The sign-in side of the environment did not become ready. The administrator console is not affected. Choose Try again; if it repeats, report the code below.',
+  'awsWeb.blocked.addressMismatch':
+    'The environment is built, but these public addresses do not answer as they should. The administrator console may still work. Choose Try again to check them again; if it repeats, report the addresses below.',
 
   'awsWeb.run.heading': 'Building on AWS',
   'awsWeb.log.title': 'Setup log',
@@ -473,6 +482,7 @@ export const awsGuidedEn = {
   'awsWeb.stage.tenant-bootstrap': 'Sign-in preparation',
   'awsWeb.stage.tenant-enable': 'Sign-in activation',
   'awsWeb.stage.tenant-ready': 'Sign-in response check',
+  'awsWeb.stage.address-check': 'Public address check',
   'awsWeb.summary.account': 'Account',
   'awsWeb.summary.region': 'Region',
   'awsWeb.summary.principal': 'Signed in as',
@@ -787,6 +797,12 @@ export const awsGuidedJa: Record<AwsGuidedKey, string> = {
     'この環境は、Issuerやログインのホストがなかったころのセットアップで作られました。更新はできないため、新しい環境を作ってください。',
   'awsGuided.blocked.tenantNotReady':
     '環境のサインイン側の準備ができませんでした（コード {{code}}）。管理コンソールには影響ありません。同じコマンドをもう一度実行してください。繰り返す場合はこのコードを報告してください。',
+  'awsGuided.blocked.addressMismatch':
+    '環境は作成できましたが、次の公開アドレスが想定どおりに応答しません。管理コンソールは使える場合があります。同じコマンドを実行すると、もう一度確認します。繰り返す場合は下のアドレスを報告してください。',
+  'awsGuided.address.served': '{{url}}: 表示できるはずですが、{{status}} が返りました',
+  'awsGuided.address.refused': '{{url}}: 提供していないはず（404）ですが、{{status}} が返りました',
+  'awsGuided.address.waiting': '{{url}}: まだ準備ができておらず、最後まで {{status}} が返りました',
+  'awsGuided.address.noAnswer': '{{url}}: まだ準備ができておらず、最後まで応答がありませんでした',
   'awsGuided.blocked.generic': 'セットアップがコード {{code}} で止まりました。',
   'awsGuided.sourceMissing':
     'セットアップの処理が見つかりません。Authrimのリポジトリ直下で実行するか、--source で場所を指定してください。',
@@ -826,6 +842,7 @@ export const awsGuidedJa: Record<AwsGuidedKey, string> = {
   'awsGuided.phase.tenant-bootstrap': 'サインイン側を準備中',
   'awsGuided.phase.tenant-enable': 'サインイン側を有効化中',
   'awsGuided.phase.tenant-ready': 'サインイン側の応答を待機中',
+  'awsGuided.phase.address-check': '公開アドレスを確認中',
 
   'awsWeb.platformDescription': 'AWSアカウントに、新しいAuthrim環境を作ります。',
   'awsWeb.stepKicker': 'AWSセットアップ — ステップ',
@@ -970,6 +987,8 @@ export const awsGuidedJa: Record<AwsGuidedKey, string> = {
     'セットアップの処理が見つかりません。Authrimのリポジトリ直下からセットアップを始めてください。',
   'awsWeb.blocked.tenantNotReady':
     '環境のサインイン側の準備ができませんでした。管理コンソールには影響ありません。「もう一度試す」を選んでください。繰り返す場合は下のコードを報告してください。',
+  'awsWeb.blocked.addressMismatch':
+    '環境は作成できましたが、次の公開アドレスが想定どおりに応答しません。管理コンソールは使える場合があります。「もう一度試す」を選ぶと、もう一度確認します。繰り返す場合は下のアドレスを報告してください。',
 
   'awsWeb.run.heading': 'リソースを作成中',
   'awsWeb.log.title': 'セットアップのログ',
@@ -1014,6 +1033,7 @@ export const awsGuidedJa: Record<AwsGuidedKey, string> = {
   'awsWeb.stage.tenant-bootstrap': 'サインインの準備',
   'awsWeb.stage.tenant-enable': 'サインインの有効化',
   'awsWeb.stage.tenant-ready': 'サインインの応答確認',
+  'awsWeb.stage.address-check': '公開アドレスの確認',
   'awsWeb.summary.account': 'アカウント',
   'awsWeb.summary.region': 'リージョン',
   'awsWeb.summary.principal': 'ログイン中',

@@ -526,6 +526,48 @@ describe('admin-info tenant base URL resolution', () => {
     });
   });
 
+  it.each([
+    ['refused', (path: string) => path !== '/discover', null],
+    ['served', () => true, 'https://login.example.test/discover'],
+    ['not declared', undefined, 'https://login.example.test/discover'],
+  ])(
+    'gives the tenant finder address only where its page is served: %s',
+    async (_name, servesLoginUiPath, expected) => {
+      const env = {
+        BASE_DOMAIN: 'id.example.test',
+        UI_URL: 'https://login.example.test',
+        TENANT_INFO_ISSUER: {
+          issuerOriginOf: () => 'https://id.example.test',
+          ...(servesLoginUiPath ? { servesLoginUiPath } : {}),
+        },
+        SETTINGS: { get: async () => null },
+        DB: {
+          prepare: vi.fn().mockReturnValue({
+            bind: vi.fn().mockReturnValue({
+              first: vi.fn().mockResolvedValue({ id: 'default', name: 'Default Tenant' }),
+            }),
+          }),
+        },
+      } as unknown as Env;
+      const response = await adminTenantInfoHandler({
+        req: { param: () => 'default' },
+        env,
+        json: (body: unknown, status = 200) => Response.json(body, { status }),
+        get: vi.fn((key: string) =>
+          key === 'adminAuth' ? { roles: ['ar_super_admin'], tenantScope: ['*'] } : undefined
+        ),
+      } as unknown as Parameters<typeof adminTenantInfoHandler>[0]);
+
+      expect(response.status).toBe(200);
+      const body = await response.json<{
+        global_login_ui_url: string | null;
+        discover_url: string | null;
+      }>();
+      expect(body.discover_url).toBe(expected);
+      expect(body.global_login_ui_url).toBe('https://login.example.test/login');
+    }
+  );
+
   it('uses TENANT_INFO_ISSUER when ISSUER_URL and BASE_DOMAIN are absent on a separate admin host', async () => {
     const env = {
       ADMIN_UI_URL: 'https://console.example.test',
@@ -594,5 +636,93 @@ describe('admin-info tenant base URL resolution', () => {
     expect(body.oidc.token).toBe('https://id.example.test/token');
     expect(body.scim.base).toBe('https://id.example.test/scim/v2');
     expect(body.admin_api.base).toBe('https://id.example.test/api/admin');
+  });
+
+  describe('endpoints the deployment serves', () => {
+    const endpointsOf = async (
+      servesPath?: (tenantId: string, path: string) => boolean,
+      variables: Record<string, string> = {}
+    ) => {
+      const env = {
+        ...variables,
+        TENANT_INFO_ISSUER: {
+          issuerOriginOf: () => 'https://id.example.test',
+          ...(servesPath ? { servesPath } : {}),
+        },
+        SETTINGS: { get: async () => null },
+        DB: {
+          prepare: vi.fn().mockReturnValue({
+            bind: vi.fn().mockReturnValue({
+              first: vi.fn().mockResolvedValue({ id: 'default', name: 'Default Tenant' }),
+            }),
+          }),
+        },
+      } as unknown as Env;
+      const response = await adminTenantInfoHandler({
+        req: { param: () => 'default' },
+        env,
+        json: (body: unknown, status = 200) => Response.json(body, { status }),
+        get: vi.fn((key: string) =>
+          key === 'adminAuth' ? { roles: ['ar_super_admin'], tenantScope: ['*'] } : undefined
+        ),
+      } as unknown as Parameters<typeof adminTenantInfoHandler>[0]);
+      expect(response.status).toBe(200);
+      return response.text();
+    };
+
+    it('lists every endpoint when the deployment does not say, as when it serves them all', async () => {
+      const all = await endpointsOf();
+      expect(await endpointsOf(() => true)).toBe(all);
+      const body = JSON.parse(all) as Record<string, Record<string, string>>;
+      expect(
+        ['well_known', 'oidc', 'oauth_extensions', 'saml', 'vc', 'ciba', 'scim', 'admin_api'].map(
+          (group) => Object.keys(body[group] ?? {}).length
+        )
+      ).toEqual([4, 6, 3, 6, 5, 1, 4, 10]);
+    });
+
+    it('leaves out what is not served and keeps the group, asking by tenant and path', async () => {
+      const asked: string[] = [];
+      const body = JSON.parse(
+        await endpointsOf((tenantId, path) => {
+          asked.push(`${tenantId} ${path}`);
+          return path === '/token' || path.startsWith('/scim/v2/');
+        })
+      ) as Record<string, unknown>;
+      expect(body.oidc).toEqual({ token: 'https://id.example.test/token' });
+      expect(body.saml).toEqual({});
+      expect(body.admin_api).toEqual({});
+      // The base of a group is kept for the paths below it.
+      expect(body.scim).toEqual({
+        base: 'https://id.example.test/scim/v2',
+        users: 'https://id.example.test/scim/v2/Users',
+        groups: 'https://id.example.test/scim/v2/Groups',
+        service_provider_config: 'https://id.example.test/scim/v2/ServiceProviderConfig',
+      });
+      expect(asked).toContain('default /scim/v2/');
+      expect(asked).toContain('default /.well-known/jwks.json');
+    });
+
+    it('calls a component available only when one of its endpoints is served', async () => {
+      const componentsOf = async (...served: string[]) => {
+        const body = JSON.parse(await endpointsOf((_tenant, path) => served.includes(path))) as {
+          components: Record<string, boolean>;
+        };
+        return body.components;
+      };
+      const none = { login_ui: true, admin_ui: true, saml: false, async: false, vc: false };
+      expect(await componentsOf('/token')).toEqual(none);
+      expect(await componentsOf('/par', '/register')).toEqual(none);
+      expect(await componentsOf('/saml/idp/metadata')).toEqual({ ...none, saml: true });
+      expect(await componentsOf('/vci/credential')).toEqual({ ...none, vc: true });
+      expect(await componentsOf('/bc-authorize')).toEqual({ ...none, async: true });
+      expect(await componentsOf('/device_authorization')).toEqual({ ...none, async: true });
+    });
+
+    it('keeps a component that is switched off unavailable, whatever is served', async () => {
+      const off = { SAML_ENABLED: 'false', ASYNC_ENABLED: 'false', VC_ENABLED: 'false' };
+      const body = JSON.parse(await endpointsOf(() => true, off)) as Record<string, unknown>;
+      expect(body.components).toMatchObject({ saml: false, async: false, vc: false });
+    });
   });
 });

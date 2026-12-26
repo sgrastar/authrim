@@ -7,7 +7,8 @@
  *   1. the Web Adapter's readiness path, answered here (GET of that exact path only, empty body);
  *   2. provenance: `x-authrim-ui-origin-verify` equals the secret CloudFront adds (constant time)
  *      → 403 `untrusted_ingress`; the execute-api endpoint reached directly has no such header;
- *   3. `x-authrim-public-host` (a fixed CloudFront origin header) is the login host → 403;
+ *   3. `x-authrim-public-host` (a fixed CloudFront origin header) is the login host, the issuer
+ *      host or the tenant wildcard → else 403;
  *   4. `cloudfront-viewer-address` parses (the API ingress's parser) → 400 `untrusted_ingress`;
  *   5. the path is a login UI path this stage serves → else 404 (see `routeLoginUiPath`);
  *   6. every inbound trust header is removed, then the verified edge context is set.
@@ -20,11 +21,7 @@ import { timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingHttpHeaders, type Server } from 'node:http';
 import { GetSecretValueCommand, SecretsManagerClient } from '@aws-sdk/client-secrets-manager';
 import { parseViewerAddress, VIEWER_ADDRESS_HEADER } from '../admin/admin-http';
-import {
-  inventoryForStage,
-  loginUiRefusedPath,
-  matchesInventoryEntry,
-} from '../ingress/route-inventory';
+import { isServedLoginUiPath, loginUiRefusedPath } from '../ingress/route-inventory';
 import { AWS_RUNTIME_STAGE, type AwsRuntimeStage } from '../stage';
 import {
   EDGE_CONTEXT_HEADER,
@@ -39,7 +36,7 @@ type Environment = Record<string, string | undefined>;
 export const LOGIN_UI_READINESS_PATH = '/__authrim_login_entry_ready';
 /** CloudFront origin custom header carrying the login UI's origin-verify secret. */
 export const LOGIN_UI_ORIGIN_VERIFY_HEADER = 'x-authrim-ui-origin-verify';
-/** CloudFront origin custom header carrying the login host (the execute-api Host is not it). */
+/** CloudFront origin custom header carrying the host it serves (the execute-api Host is not it). */
 export const LOGIN_UI_PUBLIC_HOST_HEADER = 'x-authrim-public-host';
 /** CloudFront viewer-request function header carrying the viewer Host on wildcard tenant domains. */
 export const LOGIN_UI_TENANT_HOST_HEADER = 'x-authrim-tenant-host';
@@ -77,8 +74,9 @@ export interface LoginUiGateConfig {
   /** The login host, lowercase, no scheme or port. */
   publicHost: string;
   /**
-   * Optional issuer host whose single-label tenant subdomains (`<tenant>.<tenantBaseHost>`) reach
-   * the login UI through the wildcard tenant distribution (`x-authrim-public-host: *.<base>`).
+   * Optional issuer host. It serves the login UI itself (`x-authrim-public-host: <base>`), and its
+   * single-label tenant subdomains (`<tenant>.<tenantBaseHost>`) reach the login UI through the
+   * wildcard tenant distribution (`x-authrim-public-host: *.<base>`).
    */
   tenantBaseHost?: string;
   /** Hosts (such as a separate admin console host) that must never match as a tenant subdomain. */
@@ -135,16 +133,17 @@ function headerOrigin(value: string | null): string | null {
  * included. On a login-only host this function is CloudFront's default origin, and the UI's server
  * reaches the API through that same public host: an API path that has no behaviour of its own at
  * this stage would come back here, be sent to the public host again, and so on without end.
+ *
+ * `onLoginOrigin` is false on an issuer host apart from the login host: a path that only works on
+ * the login origin (a passkey enrolment link) is unknown there.
  */
 export function routeLoginUiPath(
   pathname: string,
-  stage: AwsRuntimeStage = AWS_RUNTIME_STAGE
+  stage: AwsRuntimeStage = AWS_RUNTIME_STAGE,
+  onLoginOrigin = true
 ): 'serve' | 'refused' | 'unknown' {
   if (loginUiRefusedPath(pathname)) return 'refused';
-  const served = inventoryForStage(stage).some(
-    (entry) => entry.role === 'login-ui' && matchesInventoryEntry(entry, pathname)
-  );
-  return served ? 'serve' : 'unknown';
+  return isServedLoginUiPath(pathname, stage, onLoginOrigin) ? 'serve' : 'unknown';
 }
 
 /**
@@ -168,6 +167,7 @@ export function createLoginUiRequestGate(config: LoginUiGateConfig) {
   const resolveVerifiedHost = (headers: IncomingHttpHeaders): string | null => {
     const publicHost = single(headers[LOGIN_UI_PUBLIC_HOST_HEADER]);
     if (publicHost === config.publicHost) return config.publicHost;
+    if (config.tenantBaseHost && publicHost === config.tenantBaseHost) return config.tenantBaseHost;
     if (!wildcardMarker || !wildcardSuffix || publicHost !== wildcardMarker) return null;
     const rawTenantHost = single(headers[LOGIN_UI_TENANT_HOST_HEADER]);
     if (!rawTenantHost) return null;
@@ -209,7 +209,11 @@ export function createLoginUiRequestGate(config: LoginUiGateConfig) {
     if (!clientIp) return refuse('untrusted_ingress', 400);
     // The UI's own statement to the API is never something a request brings in.
     if (headers[LOGIN_UI_ASSERTION_HEADER] !== undefined) return refuse('not_found', 404);
-    const route = routeLoginUiPath(url.pathname, stage);
+    // The login host and a tenant's own subdomain are login origins; the issuer host is one only
+    // when it is the login host.
+    const onLoginOrigin =
+      verifiedHost === config.publicHost || verifiedHost !== config.tenantBaseHost;
+    const route = routeLoginUiPath(url.pathname, stage, onLoginOrigin);
     if (route === 'refused') return refuse('aws_login_ui_path_unsupported', 404);
     if (route !== 'serve') return refuse('not_found', 404);
     // The Cloudflare Router's rule for the same value: an unsafe request is verified only when its
@@ -352,8 +356,8 @@ export async function startLoginUi(options: {
     ...(tenantBaseHost ? { tenantBaseHost } : {}),
   });
   environment[LOGIN_UI_PROXY_SECRET_ENV] = secrets.proxySecret;
-  // adapter-node resolves each request's public origin from the gate's verified headers so both
-  // the primary login host and `<tenant>.<issuerHost>` receive matching origins for SSR and CSRF.
+  // adapter-node resolves each request's public origin from the gate's verified headers so the
+  // login host, the issuer host and `<tenant>.<issuerHost>` receive matching origins for SSR and CSRF.
   delete environment.ORIGIN;
   environment.PROTOCOL_HEADER = LOGIN_UI_VERIFIED_PROTO_HEADER;
   environment.HOST_HEADER = LOGIN_UI_VERIFIED_HOST_HEADER;

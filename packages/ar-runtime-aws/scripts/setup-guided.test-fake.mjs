@@ -123,6 +123,9 @@ export function createFakeAws(root, { bootstrap = 'role', zone = true } = {}) {
     // The manual mode: what the owner's DNS provider holds.
     externalDns: { validation: false, host: undefined },
     readyRequests: [],
+    // The address check's requests, and a status given for one of them (`(url) => 404`).
+    addressRequests: [],
+    addressStatus: undefined,
     packaged: 0,
     loginPackaged: [],
     // The tenant `default` as the job function sees it.
@@ -851,9 +854,24 @@ export function createFakeAws(root, { bootstrap = 'role', zone = true } = {}) {
       resolve4: async () => [],
       resolve6: async () => [],
     },
-    httpsGet: async (url) => {
-      world.readyRequests.push(url);
+    httpsGet: async (url, { statusOnly = false } = {}) => {
       const { hostname, pathname } = new URL(url);
+      if (statusOnly) {
+        world.addressRequests.push(url);
+        if (!world.hostPointed(hostname)) return { statusCode: 0, body: '' };
+        const refused = ['/discover', '/invite', '/device', '/ciba', '/callback'];
+        // An issuer host apart from the login UI's has no enrolment page.
+        const built = world.loginPackaged.at(-1);
+        if (
+          built &&
+          built.PUBLIC_API_BASE_URL !== built.PUBLIC_AUTHRIM_ISSUER &&
+          new URL(built.PUBLIC_AUTHRIM_ISSUER).hostname === hostname
+        )
+          refused.push('/enroll/passkey');
+        const statusCode = world.addressStatus?.(url) ?? (refused.includes(pathname) ? 404 : 200);
+        return { statusCode, body: '' };
+      }
+      world.readyRequests.push(url);
       if (!world.hostPointed(hostname)) return { statusCode: 0, body: '' };
       if (pathname === '/.well-known/jwks.json')
         return world.tenant.phase === 'enabled'

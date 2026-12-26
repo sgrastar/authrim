@@ -10,12 +10,13 @@ import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
-import { createAwsSetupCli } from './setup-aws-cli.mjs';
+import { AwsSetupError, createAwsSetupCli } from './setup-aws-cli.mjs';
 import { lockSetupState, readSetupJson } from './setup-execution-state.mjs';
 import { CONSOLE_RESOURCE_TYPES, consoleStaticBucketName } from './setup-console-config.mjs';
 import { LOGIN_UI_RESOURCE_TYPES, loginStaticBucketName } from './setup-login-ui-config.mjs';
 import { guidedRunStages, runGuidedCommand } from './setup-guided.mjs';
 import { GUIDED_STAGES } from './setup-guided-console.mjs';
+import { runWithSignals } from './setup-guided-interrupt.mjs';
 import { EDGE_RESOURCE_TYPES } from './setup-guided-hosts.mjs';
 import { writeGuidedFile } from './setup-guided-layout.mjs';
 import { ensureZoneRecords, zoneChangeInSync } from './setup-guided-domain.mjs';
@@ -606,7 +607,7 @@ test('every new stage boundary is a resumable stopping point', async (t) => {
   const stages = guidedRunStages(await read('config.json'));
   assert.deepEqual(stages.slice(0, 1), ['domain']);
   assert.equal(stages[stages.indexOf('manifest') + 1], 'certificates');
-  assert.deepEqual(stages.slice(-17), [
+  assert.deepEqual(stages.slice(-18), [
     'console-bind',
     'console-package',
     'console-upload',
@@ -624,6 +625,7 @@ test('every new stage boundary is a resumable stopping point', async (t) => {
     'tenant-bootstrap',
     'tenant-enable',
     'tenant-ready',
+    'address-check',
   ]);
   // The last stage is the end of the sequence (`complete`).
   for (const stage of stages.slice(0, -1).filter((name) => name !== 'complete')) {
@@ -1417,6 +1419,23 @@ test('separate issuer and login hosts: certificates, the edge, the login UI, eve
       `https://${ISSUER}/.well-known/jwks.json`,
     ]
   );
+  // Then the addresses of all three hosts, each with the paths of its own roles.
+  const asked = fake.world.addressRequests;
+  assert.deepEqual([...new Set(asked.map((url) => new URL(url).hostname))].sort(), [
+    LOGIN,
+    ISSUER,
+    HOST,
+  ]);
+  assert.deepEqual(
+    asked.filter((url) => new URL(url).hostname === HOST),
+    [`${CONSOLE}/admin`]
+  );
+  assert.ok(asked.includes(`https://${ISSUER}/login`));
+  assert.ok(asked.includes(`https://${LOGIN}/discover`));
+  // The API paths the login host forwards are asked for there too, the issuer's own are not.
+  assert.ok(asked.includes(`https://${LOGIN}/authorize`));
+  assert.ok(!asked.includes(`https://${LOGIN}/userinfo`));
+  assert.equal(state.stages['address-check'].checked, asked.length);
   const status = await command(['status', '--name', NAME]);
   assert.equal(status.steps.tenant, 'complete');
   assert.equal(status.steps.loginHost, undefined);
@@ -1574,6 +1593,116 @@ test('the tenant: bootstrap and enable are resumable, readiness waits', async (t
   assert.equal(fake.world.tenant.calls.length, calls);
 });
 
+test('the public addresses: all as declared completes, a wrong one blocks with its address, 5xx waits', async (t) => {
+  const { fake, command, refused, answersPath, read } = await environment(t);
+  await command(['configure', '--answers', answersPath]);
+  await command(['run', '--name', NAME, '--through', 'tenant-ready']);
+  assert.deepEqual(fake.world.addressRequests, []);
+  const blockedAt = async (addressStatus, addresses) => {
+    fake.world.addressStatus = addressStatus;
+    await assert.rejects(command(['run', '--name', NAME]), (error) => {
+      assert.equal(error.code, 'aws_setup_guided_address_mismatch');
+      assert.deepEqual(error.addresses, addresses);
+      return true;
+    });
+    const state = await read('console-state.json');
+    assert.equal(state.status, 'blocked');
+    assert.equal(state.code, 'aws_setup_guided_address_mismatch');
+    assert.equal(state.currentStage, 'address-check');
+    assert.deepEqual(state.stages['address-check'].mismatches, addresses);
+    assert.notEqual(state.stages['address-check'].status, 'complete');
+    assert.equal((await command(['status', '--name', NAME])).steps.tenant, 'blocked');
+  };
+  // A served page that is not there, and one the static origin refuses.
+  await blockedAt(
+    (url) => ({ '/login': 404, '/signup': 403 })[new URL(url).pathname],
+    [
+      { url: `${CONSOLE}/login`, expected: 'served', statusCode: 404 },
+      { url: `${CONSOLE}/signup`, expected: 'served', statusCode: 403 },
+    ]
+  );
+  // A page declared refused that answers.
+  await blockedAt(
+    (url) => (url.endsWith('/discover') ? 200 : undefined),
+    [{ url: `${CONSOLE}/discover`, expected: 'refused', statusCode: 200 }]
+  );
+  // An origin that is not up yet: waited for, with the address it waits for on record.
+  for (const statusCode of [0, 503]) {
+    fake.world.addressStatus = (url) => (url.endsWith('/authorize') ? statusCode : undefined);
+    const waitingFor = { url: `${CONSOLE}/authorize`, expected: 'served', statusCode };
+    // The refusal names the address the run was still waiting for.
+    await assert.rejects(command(['run', '--name', NAME]), (error) => {
+      assert.equal(error.code, 'aws_setup_guided_run_timeout');
+      assert.deepEqual(error.addresses, [{ ...waitingFor, waiting: true }]);
+      return true;
+    });
+    const waiting = await read('console-state.json');
+    assert.equal(waiting.currentStage, 'address-check');
+    assert.equal(waiting.status, 'inProgress');
+    assert.deepEqual(waiting.stages['address-check'], { waitingFor });
+  }
+  fake.world.addressStatus = undefined;
+  fake.world.addressRequests.length = 0;
+  assert.equal((await command(['run', '--name', NAME])).status, 'complete');
+  const state = await read('console-state.json');
+  // Only the count stays, nothing of the earlier observations.
+  assert.deepEqual(state.stages['address-check'], {
+    checked: fake.world.addressRequests.length,
+    status: 'complete',
+  });
+  assert.ok(fake.world.addressRequests.length > 25);
+  assert.equal(
+    new Set(fake.world.addressRequests).size,
+    fake.world.addressRequests.length,
+    'each address once'
+  );
+  // Complete: a later run asks nothing again.
+  fake.world.addressRequests.length = 0;
+  assert.equal((await command(['run', '--name', NAME])).status, 'complete');
+  assert.deepEqual(fake.world.addressRequests, []);
+});
+
+test('an environment finished before the address check existed stays complete; its next run checks', async (t) => {
+  const { fake, command, answersPath, read, directory } = await environment(t);
+  await command(['configure', '--answers', answersPath]);
+  await command(['run', '--name', NAME]);
+  const { 'address-check': _check, ...stages } = (await read('console-state.json')).stages;
+  await writeGuidedFile(join(directory, 'console-state.json'), {
+    ...(await read('console-state.json')),
+    stages,
+  });
+  assert.equal((await command(['status', '--name', NAME])).steps.tenant, 'complete');
+  fake.world.addressRequests.length = 0;
+  assert.equal((await command(['run', '--name', NAME])).status, 'complete');
+  assert.ok(fake.world.addressRequests.length > 0);
+  assert.equal((await read('console-state.json')).stages['address-check'].status, 'complete');
+});
+
+test('the refusal line carries the mismatching addresses', async () => {
+  const lines = [];
+  const host = {
+    on: () => undefined,
+    off: () => undefined,
+    exit: () => undefined,
+    stdout: { write: (line) => lines.push(line) },
+  };
+  const addresses = [{ url: `${CONSOLE}/login`, expected: 'served', statusCode: 404 }];
+  await runWithSignals(
+    async () => {
+      const error = new AwsSetupError('aws_setup_guided_address_mismatch');
+      error.addresses = addresses;
+      throw error;
+    },
+    { host }
+  );
+  assert.equal(host.exitCode, 2);
+  assert.deepEqual(JSON.parse(lines[0]), {
+    status: 'blocked',
+    code: 'aws_setup_guided_address_mismatch',
+    addresses,
+  });
+});
+
 test('while a run waits for the tenant, the administrator commands and another run go through', async (t) => {
   const { fake, home, command, answersPath, read } = await environment(t);
   await command(['configure', '--answers', answersPath]);
@@ -1612,7 +1741,7 @@ test('while a run waits for the tenant, the administrator commands and another r
   assert.deepEqual(during, ['issued', 'admin-status']);
   const state = await read('console-state.json');
   assert.equal(state.status, 'complete');
-  for (const stage of ['tenant-bootstrap', 'tenant-enable', 'tenant-ready'])
+  for (const stage of ['tenant-bootstrap', 'tenant-enable', 'tenant-ready', 'address-check'])
     assert.equal(state.stages[stage].status, 'complete');
   assert.equal((await command(['status', '--name', NAME])).steps.tenant, 'complete');
 });
@@ -1655,6 +1784,36 @@ test('while a run waits for the tenant, a lock another command holds at its next
     (await readdir(directory)).filter((name) => name.endsWith('.lock')),
     []
   );
+});
+
+test('a run out of time while another command holds the lock still names the address it waited for', async (t) => {
+  const { fake, home, directory, command, answersPath } = await environment(t);
+  await command(['configure', '--answers', answersPath]);
+  await command(['run', '--name', NAME, '--through', 'tenant-ready']);
+  fake.world.addressStatus = (url) => (url.endsWith('/authorize') ? 503 : undefined);
+  let clock = 0;
+  let unlock;
+  const dependencies = {
+    ...fake.dependencies(home, []),
+    now: () => clock,
+    sleep: async () => {
+      // The first wait ends with the lock taken, the second one past the deadline.
+      if (unlock) clock += 31 * 60_000;
+      else unlock = await lockSetupState(join(directory, 'guided.json'));
+    },
+    timeoutMs: 30 * 60_000,
+  };
+  await assert.rejects(
+    runGuidedCommand(['run', '--name', NAME], { root, home, dependencies }),
+    (error) => {
+      assert.equal(error.code, 'aws_setup_guided_run_timeout');
+      assert.deepEqual(error.addresses, [
+        { url: `${CONSOLE}/authorize`, expected: 'served', statusCode: 503, waiting: true },
+      ]);
+      return true;
+    }
+  );
+  await unlock();
 });
 
 test('while a run waits for the tenant, a stale or unreadable lock still stops it', async (t) => {

@@ -276,6 +276,71 @@ describe('login UI request gate', () => {
     }
   });
 
+  it('accepts the issuer host beside a login host of its own, with the origin it serves', () => {
+    const issuerGate = createLoginUiRequestGate({
+      originVerifySecret: VERIFY,
+      publicHost: HOST,
+      tenantBaseHost: 'id.example.test',
+    });
+    const onIssuer = (extra: IncomingHttpHeaders = {}) =>
+      trusted({ 'x-authrim-public-host': 'id.example.test', ...extra });
+    const issuer = 'https://id.example.test';
+    const result = issuerGate({
+      method: 'POST',
+      url: '/login',
+      headers: onIssuer({ origin: issuer }),
+    });
+    expect(context(result)).toEqual({
+      v: 1,
+      originVerified: true,
+      clientIp: '198.51.100.7',
+      publicOrigin: issuer,
+    });
+    if (result.kind !== 'forward') throw new Error('not forwarded');
+    expect(result.headers['x-authrim-verified-host']).toBe('id.example.test');
+    // The login host's origin is another origin there.
+    expect(
+      context(issuerGate({ method: 'POST', url: '/login', headers: onIssuer({ origin: ORIGIN }) }))
+        .originVerified
+    ).toBe(false);
+    // The secret is still required, a refused path still refused, and no other host accepted.
+    const get = (url: string, headers: IncomingHttpHeaders) =>
+      answer(issuerGate({ method: 'GET', url, headers }));
+    expect(get('/login', onIssuer({ 'x-authrim-ui-origin-verify': undefined })).status).toBe(403);
+    expect(get('/device', onIssuer())).toEqual({
+      status: 404,
+      body: { error: 'aws_login_ui_path_unsupported' },
+    });
+    expect(get('/login', trusted({ 'x-authrim-public-host': 'other.example.test' })).status).toBe(
+      403
+    );
+  });
+
+  it('has the enrolment page on every login origin, and not on an issuer host apart from it', () => {
+    const page = '/enroll/passkey';
+    const kindOn = (tenantBaseHost: string, extra: IncomingHttpHeaders) =>
+      createLoginUiRequestGate({ originVerifySecret: VERIFY, publicHost: HOST, tenantBaseHost })({
+        method: 'GET',
+        url: page,
+        headers: trusted(extra),
+      });
+    const issuer = 'id.example.test';
+    expect(answer(kindOn(issuer, { 'x-authrim-public-host': issuer }))).toEqual({
+      status: 404,
+      body: { error: 'not_found' },
+    });
+    expect(kindOn(issuer, {}).kind).toBe('forward');
+    // A tenant's own subdomain is its login origin.
+    expect(
+      kindOn(issuer, {
+        'x-authrim-public-host': `*.${issuer}`,
+        'x-authrim-tenant-host': `acme.${issuer}`,
+      }).kind
+    ).toBe('forward');
+    // The issuer host that is the login host too.
+    expect(kindOn(HOST, {}).kind).toBe('forward');
+  });
+
   it('refuses an unusable configuration', () => {
     expect(() =>
       createLoginUiRequestGate({ originVerifySecret: 'short', publicHost: HOST })

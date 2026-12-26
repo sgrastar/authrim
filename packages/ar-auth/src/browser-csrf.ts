@@ -40,15 +40,17 @@ function issuerOriginOf(value: string | undefined): string | null {
  *
  * Behind the AWS ingress the Origin header the handler sees has been rebuilt for the issuer, so
  * it says nothing about the browser. There the check reads the browser's own evidence and
- * accepts only the tenant's login page origin (and, where given, a registered client's origin):
+ * accepts only the tenant's login page origin (and, where given, the issuer's own origin or a
+ * registered client's origin):
  * absent or any other origin is refused with 403 before the handler runs.
  */
 export function browserCsrfProtection(
   options: {
     additionalOrigin?: OriginCheck;
     /**
-     * Also accept the issuer's own origin behind the ingress: for a route whose form the issuer
-     * itself serves (the logout confirmation page posts back to `/logout`).
+     * Also accept the issuer's own origin behind the ingress: for a route called from a page the
+     * issuer host itself serves (the login UI, and the logout confirmation page that posts back to
+     * `/logout`).
      */
     issuerOrigin?: boolean;
     /**

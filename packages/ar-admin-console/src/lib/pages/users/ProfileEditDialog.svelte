@@ -5,6 +5,7 @@
 		UserProfileField as Field
 	} from '#lib/api/admin-users.js';
 	import { ApiError } from '#lib/api/api-error.js';
+	import { unsupportedChangeKey } from '#lib/api/unsupported-change.js';
 	import { t } from '#lib/i18n/i18n.svelte.js';
 	import FormDialog from '#lib/ui/patterns/FormDialog.svelte';
 	import LoadingState from '#lib/ui/patterns/LoadingState.svelte';
@@ -106,8 +107,10 @@
 			onclose();
 			await onsaved();
 		} catch (error) {
-			formError =
-				error instanceof ApiError && [400, 409, 503].includes(error.status)
+			const unsupported = unsupportedChangeKey(error);
+			formError = unsupported
+				? t(unsupported)
+				: error instanceof ApiError && [400, 409, 503].includes(error.status)
 					? error.message
 					: t(actionErrorKey(error));
 		} finally {

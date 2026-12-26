@@ -104,6 +104,17 @@ describe('tenant info from the wire', () => {
 		expect(partial.endpoints.some((group) => group.id === 'vc')).toBe(false);
 		expect(partial.components.saml).toBe(false);
 	});
+
+	it('leaves out an empty group, and an address left out of a group', () => {
+		const row = wireRow();
+		row.saml = {};
+		row.oidc = { token: 'https://id.example.test/token' };
+		const partial = tenantInfoFromRow(row);
+		expect(partial.endpoints.some((group) => group.id === 'saml')).toBe(false);
+		const oidc = partial.endpoints.find((group) => group.id === 'oidc');
+		expect(JSON.stringify(oidc)).toContain('https://id.example.test/token');
+		expect(JSON.stringify(oidc)).not.toContain('undefined');
+	});
 });
 
 describe('the HTTP client', () => {

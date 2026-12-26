@@ -30,6 +30,8 @@
  *   tenant-enable    (operator)  maintenance `tenant-enable`: the tenant is `enabled`
  *   tenant-ready     (none)      the issuer host's /health/ready says `tenant: "ready"` and its
  *                                /.well-known/jwks.json has signing keys only
+ *   address-check    (none)      every public host answers its addresses as the route inventory
+ *                                declares them (setup-guided-addresses.mjs)
  *
  * The console sits after the executor's `complete` because the edge needs the workload's API
  * custom domains, and before `issue-admin`, which refuses until `console-ready` is complete: the
@@ -103,6 +105,7 @@ import {
   TENANT_EDGE_STACK,
   tenantEdgeStackParameters,
 } from './setup-guided-hosts.mjs';
+import { checkPublicAddresses, publicAddressProbes } from './setup-guided-addresses.mjs';
 import { readGuidedFile, writeGuidedFile } from './setup-guided-layout.mjs';
 import {
   LOGIN_UI_RESOURCE_TYPES,
@@ -138,8 +141,11 @@ export const CONSOLE_STAGES = [
   'hosts-dns',
   'console-ready',
 ];
-/** After the console: the tenant `default`, prepared, enabled and answering on the issuer host. */
-export const TENANT_STAGES = ['tenant-bootstrap', 'tenant-enable', 'tenant-ready'];
+/**
+ * After the console: the tenant `default`, prepared, enabled and answering on the issuer host, then
+ * every public address answering as declared (only an enabled tenant serves its routes).
+ */
+export const TENANT_STAGES = ['tenant-bootstrap', 'tenant-enable', 'tenant-ready', 'address-check'];
 export const GUIDED_STAGES = ['domain', 'certificates', ...CONSOLE_STAGES, ...TENANT_STAGES];
 /** The stage `issue-admin` waits for: the console answers on its host. */
 export const CONSOLE_READY_STAGE = 'console-ready';
@@ -531,7 +537,8 @@ async function putStaticFile({ aws, bucket, owner, directory, file, codes = CONS
 
 /**
  * Runs the given guided stages in order, each at most once per call. Returns
- * `{ status: 'complete' }` or `{ status: 'inProgress', stage }` (something to wait for).
+ * `{ status: 'complete' }` or `{ status: 'inProgress', stage }` (something to wait for), with
+ * `waitingFor` when it is one public address (`{ url, expected, statusCode }`).
  */
 export async function runGuidedStages(stages, context) {
   const { state, save, progress = () => undefined } = context;
@@ -544,7 +551,12 @@ export async function runGuidedStages(stages, context) {
     progress({ stage, status: 'running' });
     try {
       const result = await runStage(stage, context);
-      if (result.status === 'inProgress') return { status: 'inProgress', stage };
+      if (result.status === 'inProgress')
+        return {
+          status: 'inProgress',
+          stage,
+          ...(result.waitingFor ? { waitingFor: result.waitingFor } : {}),
+        };
       state.stages[stage] = { ...state.stages[stage], ...result, status: 'complete' };
       await save();
     } catch (error) {
@@ -997,6 +1009,27 @@ async function runStage(stage, context) {
   if (stage === 'console-ready') {
     if (!(await consoleReady(origin, dependencies.httpsGet))) return { status: 'inProgress' };
     return { origin };
+  }
+  if (stage === 'address-check') {
+    const { waitingFor, checked, mismatches } = await checkPublicAddresses(
+      publicAddressProbes({ layout: oidc }),
+      dependencies.httpsGet ?? httpsGet,
+      () => dependencies.interruption?.check()
+    );
+    // What an earlier observation recorded is replaced, never merged with this one's.
+    delete state.stages[stage];
+    if (waitingFor) {
+      state.stages[stage] = { waitingFor };
+      await save();
+      return { status: 'inProgress', waitingFor };
+    }
+    if (mismatches.length > 0) {
+      state.stages[stage] = { checked, mismatches };
+      const error = new AwsSetupError('aws_setup_guided_address_mismatch');
+      error.addresses = mismatches;
+      throw error;
+    }
+    return { checked };
   }
   if (TENANT_STAGES.includes(stage)) {
     // The job function of the deployment it currently follows (phase two once finalize started).

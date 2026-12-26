@@ -47,6 +47,7 @@ import { jaAuthMethods } from './auth-methods/ja';
 import { jaSessionProfiles } from './session-profiles/ja';
 import { jaProfileLayer } from './profile-layer/ja';
 import { jaSignInRefusal } from './sign-in-refusal/ja';
+import { jaUnsupportedChange } from './unsupported-change/ja';
 import { jaPlatformProfiles } from './platform-profiles/ja';
 import { jaLaunchers } from './launchers/ja';
 import { jaUsers } from './users/ja';
@@ -126,6 +127,7 @@ export const ja = {
 	...jaSessionProfiles,
 	...jaProfileLayer,
 	...jaSignInRefusal,
+	...jaUnsupportedChange,
 	...jaPlatformProfiles,
 	...jaLaunchers,
 	...jaUsers,

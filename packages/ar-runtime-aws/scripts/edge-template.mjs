@@ -3,15 +3,16 @@
  * The behaviours come from edge-behaviours.mjs (derived from the route inventory); this file only
  * decides how one behaviour or origin is written, and arranges the distributions:
  *
- * - the issuer host's distribution always exists; the admin console and the login UI join it when
- *   their host is the issuer's (conditions on the host parameters);
+ * - the issuer host's distribution always exists; the login UI joins it whenever its origin is
+ *   given (the issuer's own `/login` works in every layout), the admin console when its host is the
+ *   issuer's;
  * - a console-only host gets its own distribution when its host differs from the issuer's;
  * - a login host gets its own distribution when its host differs and the login origin is given; the
  *   admin console joins it when it is on that host too.
  *
  * The login UI's origin (its HTTP API's execute-api name) gets two fixed headers wherever it is
- * used: the origin-verify secret its start entry checks, and the login host, which the start entry
- * cannot learn from Host (the execute-api endpoint needs its own).
+ * used: the origin-verify secret its start entry checks, and the host the distribution serves,
+ * which the start entry cannot learn from Host (the execute-api endpoint needs its own).
  *
  * One template serves every layout: the layout is the three host parameters.
  */
@@ -132,7 +133,7 @@ const consoleOrigins = () => [
   customOrigin('console', ref('ConsoleOriginDomainName')),
   staticOrigin('console-static', 'ConsoleStaticBucketDomainName', 'ConsoleStaticAssetsPrefix'),
 ];
-const loginOrigins = () => [
+const loginOrigins = (host) => [
   customOrigin('login', ref('LoginOriginDomainName'), {
     OriginCustomHeaders: [
       {
@@ -146,7 +147,7 @@ const loginOrigins = () => [
           ref('LoginOriginVerifySecret')
         ),
       },
-      { HeaderName: 'x-authrim-public-host', HeaderValue: ref('LoginHost') },
+      { HeaderName: 'x-authrim-public-host', HeaderValue: ref(host) },
     ],
   }),
   staticOrigin('login-static', 'LoginStaticBucketDomainName'),
@@ -317,10 +318,11 @@ function conditions() {
     },
     LoginOnlyHost: not({ Condition: 'IssuerHostIsLogin' }),
     HasLoginOrigin: set('LoginOriginDomainName'),
-    HasLoginApi: set('LoginApiDomainName'),
-    IssuerHostServesLogin: {
+    // The issuer host is the login origin: it has the paths bound to that origin too.
+    HasIssuerLoginOrigin: {
       'Fn::And': [{ Condition: 'IssuerHostIsLogin' }, { Condition: 'HasLoginOrigin' }],
     },
+    HasLoginApi: set('LoginApiDomainName'),
     HasLoginDistribution: {
       'Fn::And': [{ Condition: 'LoginOnlyHost' }, { Condition: 'HasLoginOrigin' }],
     },
@@ -480,13 +482,16 @@ function rules(loginApiNeeded) {
 }
 
 /**
- * The issuer distribution's behaviours when the admin console and/or the login UI may share its
- * host: the union in specificity order, each wrapped in the condition of the role that brings it.
+ * The issuer distribution's behaviours with the admin console (when it shares the host) and the
+ * login UI (when it is deployed): the union in specificity order, each wrapped in the condition of
+ * the role that brings it. A login UI path the issuer host does not have when the login UI is on
+ * another host (it is missing from `issuerLoginApart`) also needs the two hosts to be one.
  */
-function issuerBehaviours({ issuerAdmin, issuerLogin, issuerBoth }) {
+function issuerBehaviours({ issuerAdmin, issuerLogin, issuerLoginApart, issuerBoth }) {
   const key = (item) => `${item.pathPattern}\n${item.origin}`;
   const admin = new Set(issuerAdmin.behaviours.map(key));
   const login = new Set(issuerLogin.behaviours.map(key));
+  const loginApart = new Set(issuerLoginApart.behaviours.map(key));
   const union = new Set([...admin, ...login]);
   if (
     union.size !== issuerBoth.behaviours.length ||
@@ -497,7 +502,11 @@ function issuerBehaviours({ issuerAdmin, issuerLogin, issuerBoth }) {
     const inAdmin = admin.has(key(item));
     const inLogin = login.has(key(item));
     if (inAdmin && inLogin) throw new Error('aws_edge_behaviour_groups_inconsistent');
-    return ifThen(inAdmin ? 'IssuerHostIsAdmin' : 'IssuerHostServesLogin', behaviour(item));
+    if (inAdmin) return ifThen('IssuerHostIsAdmin', behaviour(item));
+    return ifThen(
+      loginApart.has(key(item)) ? 'HasLoginOrigin' : 'HasIssuerLoginOrigin',
+      behaviour(item)
+    );
   });
 }
 
@@ -519,6 +528,7 @@ export function edgeTemplate({
   issuer,
   issuerAdmin,
   issuerLogin,
+  issuerLoginApart,
   issuerBoth,
   admin,
   login,
@@ -616,8 +626,8 @@ export function edgeTemplate({
       Condition: 'HasLoginOrigin',
       Metadata: {
         'com.aws.cloudformation.Context': {
-          why: 'Allows only the distribution that serves the login UI to read its static files, and requires TLS.',
-          must: ["The CloudFront condition uses that distribution's ARN, not a wildcard."],
+          why: 'Allows only the distributions that serve the login UI to read its static files, and requires TLS.',
+          must: ["The CloudFront condition uses those distributions' ARNs, not a wildcard."],
         },
       },
       Properties: {
@@ -633,30 +643,20 @@ export function edgeTemplate({
               Resource: { 'Fn::Sub': 'arn:${AWS::Partition}:s3:::${LoginStaticBucketName}/*' },
               Condition: {
                 StringEquals: {
-                  'AWS:SourceArn': (() => {
-                    const primary = ifThen(
-                      'IssuerHostIsLogin',
-                      {
-                        'Fn::Sub':
-                          'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${IssuerDistribution}',
-                      },
-                      {
-                        'Fn::Sub':
-                          'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${LoginDistribution}',
-                      }
-                    );
-                    return ifThen(
-                      'HasTenantDistribution',
-                      [
-                        primary,
-                        {
-                          'Fn::Sub':
-                            'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${TenantDistributionId}',
-                        },
-                      ],
-                      primary
-                    );
-                  })(),
+                  'AWS:SourceArn': [
+                    {
+                      'Fn::Sub':
+                        'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${IssuerDistribution}',
+                    },
+                    ifThen('HasLoginDistribution', {
+                      'Fn::Sub':
+                        'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${LoginDistribution}',
+                    }),
+                    ifThen('HasTenantDistribution', {
+                      'Fn::Sub':
+                        'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${TenantDistributionId}',
+                    }),
+                  ],
                 },
               },
             },
@@ -682,9 +682,9 @@ export function edgeTemplate({
       origins: [
         apiOrigin('IssuerApiDomainName'),
         ...consoleOrigins().map((origin) => ifThen('IssuerHostIsAdmin', origin)),
-        ...loginOrigins().map((origin) => ifThen('IssuerHostServesLogin', origin)),
+        ...loginOrigins('IssuerHost').map((origin) => ifThen('HasLoginOrigin', origin)),
       ],
-      behaviours: issuerBehaviours({ issuerAdmin, issuerLogin, issuerBoth }),
+      behaviours: issuerBehaviours({ issuerAdmin, issuerLogin, issuerLoginApart, issuerBoth }),
     }),
     AdminDistribution: distribution({
       host: 'AdminHost',
@@ -700,7 +700,7 @@ export function edgeTemplate({
       condition: 'HasLoginDistribution',
       defaultOrigin: login.defaultOrigin,
       origins: [
-        ...loginOrigins(),
+        ...loginOrigins('LoginHost'),
         ifThen('HasLoginApi', apiOrigin('LoginApiDomainName')),
         ...consoleOrigins().map((origin) => ifThen('LoginHostIsAdmin', origin)),
       ],

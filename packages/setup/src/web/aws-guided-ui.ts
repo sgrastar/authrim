@@ -429,6 +429,12 @@ export const AWS_GUIDED_SCRIPT = String.raw`
         const webKey = 'awsWeb.blocked.' + reason.group;
         text = _translations[webKey] ? t(webKey) : t('awsGuided.blocked.' + reason.group);
       } else text = t('awsWeb.blocked.generic');
+      // The public addresses that did not answer as declared, or in time, one per line.
+      for (const item of Array.isArray(reason?.addresses) ? reason.addresses : [])
+        if (item?.expected === 'served' || item?.expected === 'refused') {
+          const message = !item.waiting ? item.expected : item.statusCode === 0 ? 'noAnswer' : 'waiting';
+          text += '\n' + t('awsGuided.address.' + message, { url: item.url, status: item.statusCode });
+        }
       return code ? text + '\n' + t('awsWeb.code', { code }) : text;
     }
     /** The profile to sign in with: a saved environment's own one, else the one typed in step 1. */

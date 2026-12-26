@@ -120,21 +120,28 @@ export async function adminTenantInfoHandler(c: Context<{ Bindings: Env }>) {
       singleTenantMode,
     });
     const globalLoginUiUrl = !singleTenantMode && loginUiUrl ? `${loginUiUrl}/login` : null;
-    const discoverUrl = !singleTenantMode && loginUiUrl ? `${loginUiUrl}/discover` : null;
+    // No address for a page the deployment does not serve.
+    const servesDiscover = c.env.TENANT_INFO_ISSUER?.servesLoginUiPath?.('/discover') ?? true;
+    const discoverUrl =
+      !singleTenantMode && loginUiUrl && servesDiscover ? `${loginUiUrl}/discover` : null;
 
     // API base URL — same origin as the management API (relative construction)
     // We infer from the issuer since the API runs on the same Worker
     const apiBaseUrl = issuer;
 
     // Construct all standard endpoint URLs
-    const endpoints = buildEndpoints(issuer, apiBaseUrl);
+    const endpoints = await servedEndpoints(
+      buildEndpoints(issuer, apiBaseUrl),
+      tenantId,
+      c.env.TENANT_INFO_ISSUER
+    );
     const runtimeProfiles = await resolveRuntimeProfileInfo(c.env, tenantId, log);
 
     return c.json({
       tenant_id: tenantId,
       tenant_name: tenant.name,
       issuer,
-      components,
+      components: servedComponents(components, endpoints, c.env.TENANT_INFO_ISSUER),
       login_ui_url: tenantLoginUrl,
       // The UI base URL configured for this tenant (its own when allowed, else the platform's;
       // null: none). The per-request host choice of the login redirects is not applied.
@@ -352,6 +359,52 @@ function buildEndpoints(issuer: string, apiBaseUrl: string) {
       roles: `${apiBaseUrl}/api/admin/roles`,
       webhooks: `${apiBaseUrl}/api/admin/webhooks`,
     },
+  };
+}
+
+/**
+ * The endpoint groups without the addresses this deployment does not serve. Every group stays, empty
+ * when nothing in it is served, so a reader can rely on the group being there. `base` is not an
+ * endpoint of its own but where a group's paths begin, so it is kept when the paths below it are.
+ */
+async function servedEndpoints(
+  groups: ReturnType<typeof buildEndpoints>,
+  tenantId: string,
+  port: Env['TENANT_INFO_ISSUER']
+): Promise<Record<string, Record<string, string>>> {
+  if (!port?.servesPath) return groups;
+  const served: Record<string, Record<string, string>> = {};
+  for (const [group, urls] of Object.entries(groups)) {
+    const kept: Record<string, string> = {};
+    for (const [name, url] of Object.entries(urls)) {
+      const { pathname } = new URL(url);
+      if (await port.servesPath(tenantId, name === 'base' ? `${pathname}/` : pathname))
+        kept[name] = url;
+    }
+    served[group] = kept;
+  }
+  return served;
+}
+
+/**
+ * The component flags against the endpoints that are left: a component the bindings suggest is not
+ * available when the deployment serves none of its endpoints. Unchanged when the deployment does not
+ * say what it serves.
+ */
+function servedComponents(
+  components: ComponentAvailability,
+  endpoints: Record<string, Record<string, string>>,
+  port: Env['TENANT_INFO_ISSUER']
+): ComponentAvailability {
+  if (!port?.servesPath) return components;
+  const has = (group: string): boolean => Object.keys(endpoints[group] ?? {}).length > 0;
+  return {
+    ...components,
+    saml: components.saml && has('saml'),
+    vc: components.vc && has('vc'),
+    async:
+      components.async &&
+      (has('ciba') || endpoints.oauth_extensions?.device_authorization !== undefined),
   };
 }
 

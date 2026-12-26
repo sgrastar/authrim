@@ -12,6 +12,8 @@ import {
   createAwsTenantRuntimeProvisioner,
   tenantSubdomainOriginOf,
 } from './admin-tenant-provisioner';
+import { AWS_ROUTE_INVENTORY } from '../ingress/route-inventory';
+import { AWS_RUNTIME_STAGE, isServedAtStage } from '../stage';
 import { memoryKms } from '../__tests__/fresh-tenant-fixture';
 
 vi.mock('@authrim/ar-management/aws-admin-api', () => ({
@@ -127,6 +129,18 @@ beforeEach(() => {
 });
 
 describe('m6_tenants composition and single-store Control provisioning', () => {
+  it('tells the tenant info read which login UI pages are served, as the route inventory has them', () => {
+    const issuer = createAwsFreshAdminEnv(tenantsEnvInput()).TENANT_INFO_ISSUER;
+    const pages = AWS_ROUTE_INVENTORY.filter((entry) => entry.role === 'login-ui');
+    expect(new Set(pages.map((entry) => entry.aws))).toEqual(new Set(['supported', 'refused']));
+    for (const entry of pages)
+      expect(issuer?.servesLoginUiPath?.(entry.pattern.replace(/\*$/u, 'x')), entry.pattern).toBe(
+        entry.aws === 'supported' && isServedAtStage(entry.servedFrom, AWS_RUNTIME_STAGE)
+      );
+    // Not a login UI page at all.
+    expect(issuer?.servesLoginUiPath?.('/authorize')).toBe(false);
+  });
+
   it('exposes multi-tenant bindings on m6_tenants while keeping m5_users single-tenant', () => {
     const env = createAwsFreshAdminEnv(tenantsEnvInput()) as unknown as Record<string, unknown>;
     for (const key of EXPECTED_TENANTS_KEYS) expect(env[key]).toBeDefined();

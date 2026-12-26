@@ -21,7 +21,7 @@ import { isIP } from 'node:net';
 import type { AwsTenantRuntime } from '../http-runtime';
 import type { Env } from '@authrim/ar-lib-core';
 import type { AwsAdminRuntime } from './admin-env';
-import { sharesAwsAdminHost } from './admin-api-config';
+import { AWS_ADMIN_API_ALLOWLISTS, sharesAwsAdminHost } from './admin-api-config';
 import { PLATFORM_TENANT_ID } from './admin-setup-state';
 import { logRequestFailure } from '../logging/diagnostics';
 import type { AdminRouteProfiles } from '../logging/request-log';
@@ -131,22 +131,6 @@ const SIGN_IN_RATE_LIMIT_KEY_PREFIX = 'aws-admin-sign-in:ip:';
 const SETUP_RATE_LIMIT_MAX_REQUESTS = 10;
 const SETUP_RATE_LIMIT_WINDOW_SECONDS = 60;
 const SETUP_RATE_LIMIT_KEY_PREFIX = 'aws-admin-setup:ip:';
-
-/**
- * The ar-management Admin API profile each route profile serves. `m1_settings` (composed only with
- * mode `read_write`) is the one that reaches a write handler beyond sign-out: its allowlist is the
- * whole boundary, the shared read-only middleware no longer refuses anything under it.
- */
-const API_PROFILES = {
-  m0: 'm0',
-  m0_setup: 'm0',
-  m1_settings: 'm1_settings',
-  m2_admin: 'm2_admin',
-  m3_directory: 'm3_directory',
-  m4_clients: 'm4_clients',
-  m5_users: 'm5_users',
-  m6_tenants: 'm6_tenants',
-} as const;
 
 /** The in-process account directory's Env of a profile that writes users; none otherwise. */
 function accountDirectoryOption(admin: AwsAdminHost['admin']): { accountDirectoryEnv?: Env } {
@@ -319,7 +303,7 @@ export async function fetchAwsAdminRequest(
   }
 
   const routeProfile = admin.config.profile;
-  const profile = API_PROFILES[routeProfile];
+  const profile = AWS_ADMIN_API_ALLOWLISTS[routeProfile];
   let entries;
   try {
     // The request log is loaded here, not at the top: the login UI's start bundle takes two small

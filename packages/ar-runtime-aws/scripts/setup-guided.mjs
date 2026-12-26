@@ -53,8 +53,11 @@
  * once and never stored.
  *
  * Every command prints exactly one JSON line on stdout; a refusal is `{ status: 'blocked', code }`
- * with exit status 2. Ctrl+C / SIGTERM: see setup-guided-interrupt.mjs (the request in flight
- * finishes, the locks are released, `aws_setup_guided_interrupted`; the same command resumes). `run` and `finalize` also print progress lines `{ stage, status }` on stderr.
+ * with exit status 2, plus `addresses` (`{ url, expected, statusCode }`) when public addresses do
+ * not answer as declared (`aws_setup_guided_address_mismatch`), or when the run gave up waiting for
+ * one (`aws_setup_guided_run_timeout`; that entry also has `waiting: true`, and `statusCode` 0 when
+ * nothing answered).
+ * Ctrl+C / SIGTERM: see setup-guided-interrupt.mjs (the request in flight finishes, the locks are released, `aws_setup_guided_interrupted`; the same command resumes). `run` and `finalize` also print progress lines `{ stage, status }` on stderr.
  * The setup token appears only in `issue-admin`'s stdout line; operator credentials appear nowhere.
  * Files live in the fixed layout of setup-guided-layout.mjs; digests are carried internally and
  * every apply/resume still re-derives the plan (verifyExecutionPlan).
@@ -328,17 +331,24 @@ function runSegments(stages) {
 
 /**
  * The guided stages, polled until complete, blocked or out of time: `observe(progress)` runs them
- * once (runGuidedStages) and the phase waits between two observations.
+ * once (runGuidedStages) and the phase waits between two observations. Out of time while a public
+ * address was not ready, the refusal names it.
  */
 async function guidedPhase({ observe, dependencies }) {
   const now = dependencies.now ?? Date.now;
   const sleep = dependencies.sleep ?? ((ms) => new Promise((done) => setTimeout(done, ms)));
   const progress = dependencies.progress ?? (() => undefined);
   const deadline = now() + (dependencies.timeoutMs ?? GUIDED_RUN_TIMEOUT_MS);
+  let waitingFor;
   for (;;) {
-    if (now() > deadline) fail('run_timeout');
+    if (now() > deadline) {
+      const error = new AwsSetupError('aws_setup_guided_run_timeout');
+      if (waitingFor) error.addresses = [{ ...waitingFor, waiting: true }];
+      throw error;
+    }
     const result = await observe(progress);
     if (result.status === 'complete') return result;
+    waitingFor = result.waitingFor;
     progress({ stage: result.stage, status: 'waiting' });
     await sleep(dependencies.pollMs ?? GUIDED_POLL_MS);
   }
@@ -382,6 +392,7 @@ async function guidedStageContext({
  */
 function tenantPhase({ stages, paths, plan, planSha256, root, session, dependencies }) {
   let stage = stages[0];
+  let waitingFor;
   return guidedPhase({
     dependencies,
     observe: async (progress) => {
@@ -407,10 +418,11 @@ function tenantPhase({ stages, paths, plan, planSha256, root, session, dependenc
       } catch (error) {
         // Only the lock's own refusal for a live holder: this observation never started.
         if (!entered && error instanceof AwsSetupError && error.code === 'aws_setup_locked')
-          return { status: 'inProgress', stage };
+          return { status: 'inProgress', stage, waitingFor };
         throw error;
       }
       if (result.stage) stage = result.stage;
+      waitingFor = result.waitingFor;
       return result;
     },
   });
@@ -1129,7 +1141,13 @@ const commands = {
 /** Where the tenant stages stand: absent, inProgress, blocked or complete. */
 function tenantStep(consoleState) {
   const stages = consoleState?.stages ?? {};
-  if (TENANT_STAGES.every((stage) => stages[stage]?.status === 'complete')) return 'complete';
+  // `status` is complete once the last stage was: an environment finished before a stage was added
+  // to the list stays complete (its next `run` goes through the added one).
+  if (
+    consoleState?.status === 'complete' ||
+    TENANT_STAGES.every((stage) => stages[stage]?.status === 'complete')
+  )
+    return 'complete';
   const current = consoleState?.currentStage;
   if (TENANT_STAGES.includes(current))
     return consoleState.status === 'blocked' ? 'blocked' : 'inProgress';

@@ -8,6 +8,10 @@
  * an error. stderr is read as progress lines `{ stage, status }`; anything else is dropped.
  */
 import { spawn, type ChildProcess } from 'node:child_process';
+import {
+  guidedAddressMismatches,
+  type GuidedAddressMismatch,
+} from '../../core/aws-guided-steps.js';
 import { requireScript } from './aws.js';
 
 export interface GuidedProgressEvent {
@@ -17,7 +21,7 @@ export interface GuidedProgressEvent {
 
 export type GuidedEngineResult =
   | { ok: true; value: Record<string, unknown> }
-  | { ok: false; code: string };
+  | { ok: false; code: string; addresses?: GuidedAddressMismatch[] };
 
 /** Every user interrupt (Ctrl+C, SIGTERM, SIGHUP) calls the listeners once; returns the unsubscribe. */
 export interface InterruptSource {
@@ -74,7 +78,10 @@ function progressEvent(line: string): GuidedProgressEvent | undefined {
     : undefined;
 }
 
-/** The one JSON line the engine prints: a result, or `{ status: 'blocked', code }`. */
+/**
+ * The one JSON line the engine prints: a result, or `{ status: 'blocked', code }` (with `addresses`
+ * when public addresses do not answer as declared).
+ */
 export function readEngineResult(stdout: string, exitCode: number): GuidedEngineResult {
   const last = stdout
     .split('\n')
@@ -82,11 +89,14 @@ export function readEngineResult(stdout: string, exitCode: number): GuidedEngine
     .filter(Boolean)
     .at(-1);
   const value = last === undefined ? undefined : parseObject(last);
-  if (value?.status === 'blocked')
+  if (value?.status === 'blocked') {
+    const addresses = guidedAddressMismatches(value.addresses);
     return {
       ok: false,
       code: typeof value.code === 'string' ? value.code : ENGINE_PROCESS_FAILED,
+      ...(addresses.length > 0 ? { addresses } : {}),
     };
+  }
   if (exitCode === 0 && value) return { ok: true, value };
   return { ok: false, code: ENGINE_PROCESS_FAILED };
 }

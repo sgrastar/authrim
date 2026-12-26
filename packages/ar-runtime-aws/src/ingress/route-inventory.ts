@@ -27,6 +27,12 @@ export interface AwsRouteInventoryEntry {
   origin: AwsRouteOrigin;
   /** The separate login host (login origin other than the issuer's) routes this path. */
   servedOnSeparateLoginHost: boolean;
+  /**
+   * A login UI path that only works on the tenant's login origin, because what it does is bound to
+   * that origin (a passkey enrolment link). The issuer host has the other login UI paths in every
+   * layout, but this one only when it is the login host too.
+   */
+  loginOriginOnly?: true;
   servedFrom: AwsRouteServedFrom;
   /** The Cloudflare router list the path belongs to, when it is one of them. */
   cloudflareRouterList?: 'LOGIN_UI_PATHS' | 'ADMIN';
@@ -44,7 +50,7 @@ const REQUIRED_KEYS = [
   'servedFrom',
   'aws',
 ] as const;
-const OPTIONAL_KEYS = ['cloudflareRouterList', 'refusedUntil'] as const;
+const OPTIONAL_KEYS = ['loginOriginOnly', 'cloudflareRouterList', 'refusedUntil'] as const;
 const ROLES: readonly string[] = ['admin', 'login-ui', 'api'];
 const ORIGINS: readonly string[] = [
   'console-static',
@@ -76,6 +82,8 @@ function parseEntry(value: unknown): AwsRouteInventoryEntry {
   if (typeof servedOnSeparateLoginHost !== 'boolean') invalid();
   if (typeof servedFrom !== 'string' || !SERVED_FROM.includes(servedFrom)) invalid();
   if (aws !== 'supported' && aws !== 'refused') invalid();
+  const { loginOriginOnly } = record;
+  if ('loginOriginOnly' in record && (loginOriginOnly !== true || role !== 'login-ui')) invalid();
   const list = record.cloudflareRouterList;
   if (list !== undefined && list !== 'LOGIN_UI_PATHS' && list !== 'ADMIN') invalid();
   const refusedUntil = record.refusedUntil;
@@ -87,6 +95,7 @@ function parseEntry(value: unknown): AwsRouteInventoryEntry {
     role: role as AwsRouteRole,
     origin: origin as AwsRouteOrigin,
     servedOnSeparateLoginHost,
+    ...(loginOriginOnly === true ? { loginOriginOnly } : {}),
     servedFrom: servedFrom as AwsRouteServedFrom,
     ...(list !== undefined ? { cloudflareRouterList: list } : {}),
     aws,
@@ -155,6 +164,24 @@ export function isAdminPath(path: string): boolean {
 export function isLoginUiPath(path: string): boolean {
   return AWS_ROUTE_INVENTORY.some(
     (entry) => entry.role === 'login-ui' && matchesInventoryEntry(entry, path)
+  );
+}
+
+/**
+ * A path the login UI answers at `stage`: supported, and reached by it. `onLoginOrigin` is whether
+ * the host asked is a login origin: false for an issuer host apart from the login host, which has
+ * no path bound to the login origin.
+ */
+export function isServedLoginUiPath(
+  path: string,
+  stage: AwsRuntimeStage,
+  onLoginOrigin = true
+): boolean {
+  return inventoryForStage(stage).some(
+    (entry) =>
+      entry.role === 'login-ui' &&
+      (onLoginOrigin || !entry.loginOriginOnly) &&
+      matchesInventoryEntry(entry, path)
   );
 }
 

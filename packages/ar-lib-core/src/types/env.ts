@@ -534,6 +534,17 @@ export type AdminSignInChangeGuard = (input: {
 export interface TenantInfoIssuerPort {
   issuerOriginOf(tenantId: string): string | undefined;
   loginOriginOf?(tenantId: string): string | undefined;
+  /**
+   * Whether this deployment serves the login UI page at `path` (a URL pathname), so the info read
+   * offers no address that answers 404. Absent: every login UI page is served.
+   */
+  servesLoginUiPath?(path: string): boolean;
+  /**
+   * Whether the tenant's issuer address answers at `path` (a URL pathname; one ending in `/` asks
+   * for the paths below it). The info read leaves out an endpoint it does not answer. Absent:
+   * every endpoint is served.
+   */
+  servesPath?(tenantId: string, path: string): boolean | Promise<boolean>;
 }
 
 /**
