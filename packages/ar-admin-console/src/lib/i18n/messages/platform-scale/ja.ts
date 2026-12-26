@@ -89,6 +89,10 @@ export const jaPlatformScale = {
 	'psc.refresh.about': '認可コードと同じ数になります。',
 	'psc.refresh.confirm':
 		'リフレッシュトークンの新しい世代を作成します。保持する以前の世代は5つまでです。',
+	'psc.map.label': 'リージョンの世界地図。データを置く地域：{regions}',
+	'psc.map.places': 'データを置く拠点。{places}',
+	'psc.map.chosen': '選択中のリージョン',
+	'psc.map.place': 'データを置く拠点',
 	'psc.region.name.apac': 'アジア太平洋',
 	'psc.region.name.enam': '北米東部',
 	'psc.region.name.wnam': '北米西部',
