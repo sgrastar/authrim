@@ -123,7 +123,14 @@ export async function runWithSignals(run, { host = process, graceMs = INTERRUPT_
       error.differences.every((item) => typeof item === 'string')
         ? { differences: error.differences }
         : {};
-    host.stdout.write(`${JSON.stringify({ status: 'blocked', code, ...differences })}\n`);
+    // The public addresses that did not answer as declared (setup-guided-addresses.mjs).
+    const addresses =
+      code !== INTERRUPTED && error instanceof AwsSetupError && Array.isArray(error.addresses)
+        ? { addresses: error.addresses }
+        : {};
+    host.stdout.write(
+      `${JSON.stringify({ status: 'blocked', code, ...differences, ...addresses })}\n`
+    );
     host.exitCode = 2;
   } finally {
     clearTimeout(timer);

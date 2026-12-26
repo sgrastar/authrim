@@ -102,6 +102,37 @@ describe('guided engine runner', () => {
   });
 });
 
+describe('guided engine runner: addresses that do not answer as declared', () => {
+  const blocked = (addresses: unknown) =>
+    readEngineResult(
+      JSON.stringify({ status: 'blocked', code: 'aws_setup_guided_address_mismatch', addresses }),
+      2
+    );
+
+  it('carries the well-formed addresses of a refusal and drops anything else', () => {
+    const good = { url: 'https://id.example.com/login', expected: 'served', statusCode: 404 };
+    expect(
+      blocked([
+        { ...good, more: 'x' },
+        { ...good, url: 'http://id.example.com/login' },
+        { ...good, url: 'https://id.example.com/login?token=x' },
+        { ...good, expected: 'other' },
+        { ...good, statusCode: '404' },
+        null,
+        'text',
+      ])
+    ).toEqual({ ok: false, code: 'aws_setup_guided_address_mismatch', addresses: [good] });
+  });
+
+  it('is only the code when the refusal lists none', () => {
+    for (const addresses of [undefined, [], 'text'])
+      expect(blocked(addresses)).toEqual({
+        ok: false,
+        code: 'aws_setup_guided_address_mismatch',
+      });
+  });
+});
+
 describe('aws init registration', () => {
   it('is a subcommand with the documented options', () => {
     const program = new Command();

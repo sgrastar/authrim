@@ -539,6 +539,12 @@ export interface TenantInfoIssuerPort {
    * offers no address that answers 404. Absent: every login UI page is served.
    */
   servesLoginUiPath?(path: string): boolean;
+  /**
+   * Whether the tenant's issuer address answers at `path` (a URL pathname; one ending in `/` asks
+   * for the paths below it). The info read leaves out an endpoint it does not answer. Absent:
+   * every endpoint is served.
+   */
+  servesPath?(tenantId: string, path: string): boolean | Promise<boolean>;
 }
 
 /**

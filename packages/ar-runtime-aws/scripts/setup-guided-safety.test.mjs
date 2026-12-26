@@ -274,6 +274,28 @@ test('a signal during an in-flight request: it finishes, nothing new starts, the
   );
 });
 
+test('a signal during the address check: no further request, no lock left, the same command resumes', async (t) => {
+  const { fake, command, answersPath, read, locks } = await environment(t);
+  await command(['configure', '--answers', answersPath]);
+  await command(['run', '--name', NAME, '--through', 'tenant-ready']);
+  const interruption = createInterruption();
+  // Ctrl+C arrives while the third request is in flight; that request still gets its answer.
+  fake.world.addressStatus = () => {
+    if (fake.world.addressRequests.length === 3) interruption.request();
+    return undefined;
+  };
+  await rejectsWith(command(['run', '--name', NAME], { interruption }), INTERRUPTED);
+  assert.equal(fake.world.addressRequests.length, 3);
+  assert.deepEqual(await locks(), []);
+  const stopped = await read('console-state.json');
+  assert.equal(stopped.currentStage, 'address-check');
+  assert.notEqual(stopped.stages['address-check']?.status, 'complete');
+  fake.world.addressStatus = undefined;
+  fake.world.addressRequests.length = 0;
+  assert.equal((await command(['run', '--name', NAME])).status, 'complete');
+  assert.ok(fake.world.addressRequests.length > 3);
+});
+
 test("a crashed process's lock is still reported for review", async (t) => {
   const { command, answersPath, directory } = await environment(t);
   await command(['configure', '--answers', answersPath]);

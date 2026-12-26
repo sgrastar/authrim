@@ -81198,7 +81198,31 @@ components:
           type:
             - string
             - 'null'
+        well_known:
+          $ref: '#/components/schemas/TenantInfoEndpointGroup'
+        oidc:
+          $ref: '#/components/schemas/TenantInfoEndpointGroup'
+        oauth_extensions:
+          $ref: '#/components/schemas/TenantInfoEndpointGroup'
+        saml:
+          $ref: '#/components/schemas/TenantInfoEndpointGroup'
+        vc:
+          $ref: '#/components/schemas/TenantInfoEndpointGroup'
+        ciba:
+          $ref: '#/components/schemas/TenantInfoEndpointGroup'
+        scim:
+          $ref: '#/components/schemas/TenantInfoEndpointGroup'
+        admin_api:
+          $ref: '#/components/schemas/TenantInfoEndpointGroup'
       additionalProperties: true
+    TenantInfoEndpointGroup:
+      type: object
+      description: >-
+        Endpoint addresses by name. An address this deployment does not serve is left out, so a
+        name may be absent and a group may be empty.
+      additionalProperties:
+        type: string
+        format: uri
     TenantInvitationCreateRequest:
       type: object
       properties:

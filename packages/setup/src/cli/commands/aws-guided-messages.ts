@@ -1,7 +1,11 @@
 /** Text helpers of `aws init`: blocked codes, phase names, the records table and the setup box. */
 import chalk from 'chalk';
 import { t } from '../../i18n/index.js';
-import { guidedBlockedGroup, type GuidedRecord } from '../../core/aws-guided-steps.js';
+import {
+  guidedBlockedGroup,
+  type GuidedAddressMismatch,
+  type GuidedRecord,
+} from '../../core/aws-guided-steps.js';
 
 export {
   CONSOLE_BUILD_MISSING,
@@ -22,6 +26,13 @@ export function blockedMessage(code: string): string {
     ? t('awsGuided.sourceMissing')
     : t(`awsGuided.blocked.${group}`, { code });
 }
+
+/** One line per public address that did not answer as declared. */
+export const addressLines = (addresses: readonly GuidedAddressMismatch[]): string[] =>
+  addresses.map(
+    ({ url, expected, statusCode }) =>
+      `  ${t(`awsGuided.address.${expected}`, { url, status: statusCode })}`
+  );
 
 /** The translated phase for an engine stage, or the stage name when it has no translation. */
 export function phaseName(stage: string): string {

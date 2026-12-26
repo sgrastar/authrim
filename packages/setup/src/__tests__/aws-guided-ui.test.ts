@@ -621,6 +621,28 @@ describe('web wizard AWS path script', () => {
     expect(principal.split('aws_setup_guided_bootstrap_principal_unsupported')).toHaveLength(2);
     expect(ja['awsGuided.blocked.principalUnsupported']).toMatch(/IAMユーザーかIAMロール/u);
   });
+
+  it('lists the public addresses that do not answer as declared, one per line', () => {
+    const harness = scriptHarness();
+    const text = vm.runInContext(
+      `awsReasonText(${JSON.stringify({
+        code: 'aws_setup_guided_address_mismatch',
+        group: 'addressMismatch',
+        addresses: [
+          { url: 'https://id.example.com/login', expected: 'served', statusCode: 404 },
+          { url: 'https://id.example.com/discover', expected: 'refused', statusCode: 200 },
+        ],
+      })})`,
+      harness.context
+    ) as string;
+    const lines = text.split('\n');
+    expect(lines[0]).toBe(en['awsWeb.blocked.addressMismatch']);
+    expect(lines[1]).toBe('https://id.example.com/login: should be available, but answered 404');
+    expect(lines[2]).toBe(
+      'https://id.example.com/discover: should not be available (404), but answered 200'
+    );
+    expect(lines[3]).toContain('aws_setup_guided_address_mismatch');
+  });
 });
 
 describe('web wizard AWS path wording', () => {
