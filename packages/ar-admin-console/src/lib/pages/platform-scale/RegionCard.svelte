@@ -10,6 +10,7 @@
 	import Slider from '#lib/ui/primitives/Slider.svelte';
 	import type { Draft } from '#lib/ui/save/draft.svelte.js';
 	import DateTime from '#lib/ui/time/DateTime.svelte';
+	import RegionMap from './RegionMap.svelte';
 	import {
 		adjustDistribution,
 		regionBlock,
@@ -40,6 +41,12 @@
 
 	const name = (key: ScaleRegion) => t(`psc.region.name.${key}`);
 
+	/** Whether this region may be chosen or taken away now: the rule of its checkbox. */
+	function open(key: ScaleRegion): boolean {
+		if (!write) return false;
+		return key in shares ? chosen > 1 : regionBlock(key, region.allowedRegions) === null;
+	}
+
 	function blocked(key: ScaleRegion): string | undefined {
 		const reason = regionBlock(key, region.allowedRegions);
 		return reason ? t(`psc.region.blocked.${reason}`) : undefined;
@@ -59,6 +66,8 @@
 			</Callout>
 		{/if}
 
+		<RegionMap chosen={Object.keys(shares)} canToggle={open} {ontoggle} />
+
 		<ul class="regions" aria-label={t('psc.region.title')}>
 			{#each SCALE_REGIONS as key (key)}
 				{@const on = key in shares}
@@ -67,7 +76,7 @@
 					<!-- A stored region that may no longer be chosen can still be taken away. -->
 					<Checkbox
 						bind:checked={() => on, () => ontoggle(key)}
-						disabled={!write || (on ? chosen === 1 : reason !== undefined)}
+						disabled={!open(key)}
 						description={reason}
 						changed={on !== key in draft.saved.shares}
 						changeMark="box"

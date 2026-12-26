@@ -95,6 +95,10 @@ export const dePlatformScale: Record<keyof typeof jaPlatformScale, string> = {
 	'psc.refresh.about': 'Immer dieselbe Anzahl wie bei den Autorisierungscodes.',
 	'psc.refresh.confirm':
 		'Eine neue Refresh-Token-Generation wird angelegt. Bis zu fünf frühere Generationen werden aufbewahrt.',
+	'psc.map.label': 'Weltkarte der Regionen. Daten liegen in: {regions}',
+	'psc.map.places': 'Datenstandorte. {places}',
+	'psc.map.chosen': 'Gewählte Region',
+	'psc.map.place': 'Datenstandort',
 	'psc.region.name.apac': 'Asien-Pazifik',
 	'psc.region.name.enam': 'Östliches Nordamerika',
 	'psc.region.name.wnam': 'Westliches Nordamerika',

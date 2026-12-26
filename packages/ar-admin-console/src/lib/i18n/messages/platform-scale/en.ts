@@ -91,6 +91,10 @@ export const enPlatformScale: Record<keyof typeof jaPlatformScale, string> = {
 	'psc.refresh.about': 'Always the same number as for authorization codes.',
 	'psc.refresh.confirm':
 		'A new refresh token generation is created. Up to five earlier generations are kept.',
+	'psc.map.label': 'World map of the regions. Data is kept in: {regions}',
+	'psc.map.places': 'Data locations. {places}',
+	'psc.map.chosen': 'Chosen region',
+	'psc.map.place': 'Data location',
 	'psc.region.name.apac': 'Asia Pacific',
 	'psc.region.name.enam': 'Eastern North America',
 	'psc.region.name.wnam': 'Western North America',
