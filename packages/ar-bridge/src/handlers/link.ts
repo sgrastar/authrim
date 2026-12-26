@@ -15,6 +15,7 @@ import {
   createErrorResponse,
   AR_ERROR_CODES,
   buildIssuerUrl,
+  createAuthContextFromHono,
   ensureDatabaseAdapter,
   getTenantIdFromContext,
   getLogger,
@@ -34,6 +35,7 @@ import {
 } from '../services/linked-identity-store';
 import { getProvider, getProviderByIdOrSlug } from '../services/provider-store';
 import { revokeLinkedIdentityTokens } from '../services/token-revocation';
+import { separateLoginOrigin } from '../utils/browser-origin';
 import { createLinkIntent, recordSocialAccountActivity } from '../services/link-intent';
 import type { LinkedIdentityListResponse } from '../types';
 
@@ -151,8 +153,15 @@ export async function handleLinkIdentity(c: Context<{ Bindings: Env }>): Promise
       sessionId: session.sessionId,
       providerId: provider.id,
     });
+    // Where this browser's session is: the start checks it again.
+    const origin =
+      (await separateLoginOrigin(
+        c,
+        tenantId,
+        () => createAuthContextFromHono(c, tenantId).coreAdapter
+      )) ?? buildIssuerUrl(c.env, tenantId);
     const startUrl = new URL(
-      `${buildIssuerUrl(c.env, tenantId)}/auth/external/${encodeURIComponent(provider.slug || provider.id)}/start`
+      `${origin}/auth/external/${encodeURIComponent(provider.slug || provider.id)}/start`
     );
     startUrl.searchParams.set('link_intent', intent);
 

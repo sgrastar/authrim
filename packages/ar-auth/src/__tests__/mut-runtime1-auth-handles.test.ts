@@ -177,6 +177,51 @@ describe('a guest sign-in', () => {
   });
 });
 
+describe('the ways out of a selection step', () => {
+  const methods = {
+    ...none,
+    'authentication-methods.passkey.enabled': true,
+    'authentication-methods.email_otp.enabled': true,
+    'authentication-methods.passkey.signup_enabled': true,
+    'authentication-methods.email_otp.signup_enabled': true,
+    'authentication-methods.external_provider_usage': [{ id: 'google' }],
+  };
+  const editor = (...edges: [source: string, handle: string][]) => ({
+    nodes: [],
+    edges: edges.map(([source, handle]) => ({
+      id: `${source}:${handle}`,
+      source,
+      target: 'complete',
+      source_handle: handle,
+    })),
+  });
+
+  it.each([
+    ['a sign-in', loginRuntime],
+    ['a sign-up', registrationRuntime],
+  ])('limit %s to the methods they name', async (_name, runtime) => {
+    const offered = (flow: ReturnType<typeof editor>) => {
+      clearLoginRuntimeFlowVersionCacheForTests();
+      return handlesOf({ methods, runtime, editor: flow });
+    };
+    expect(await offered(editor(['auth', 'passkey']))).toEqual(['passkey']);
+    expect(await offered(editor(['auth', 'passkey'], ['auth', 'google']))).toEqual([
+      'passkey',
+      'google',
+    ]);
+    // A way out named for a method the tenant has off offers nothing by itself.
+    expect(await offered(editor(['auth', 'passkey'], ['auth', 'totp']))).toEqual(['passkey']);
+  });
+
+  it('limit nothing when the step has none of its own', async () => {
+    expect(await handlesOf({ methods, editor: editor(['request', 'next']) })).toEqual([
+      'mail_otp',
+      'passkey',
+      'google',
+    ]);
+  });
+});
+
 describe('the external providers of the settings', () => {
   it('offers each provider its usage turns on, under a handle made of its id', async () => {
     const handles = await handlesOf({

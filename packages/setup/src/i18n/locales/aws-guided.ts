@@ -248,6 +248,8 @@ export const awsGuidedEn = {
     'This environment was created by an earlier version of the setup, which had no issuer or login hosts. It cannot be updated: create a new environment.',
   'awsGuided.blocked.predatesTemplateStore':
     'This environment was created by an earlier version of the setup, which did not keep its CloudFormation templates in a bucket. It cannot be continued or updated: create a new environment.',
+  'awsGuided.blocked.predatesEgressRelay':
+    'This environment was created by an earlier version of the setup, which had no way to reach external identity providers such as Google. It cannot be continued or updated: create a new environment.',
   'awsGuided.blocked.tenantNotReady':
     'The sign-in side of the environment did not become ready (code {{code}}). The administrator console is not affected. Run the same command to try again; if it repeats, report the code.',
   'awsGuided.blocked.addressMismatch':
@@ -269,6 +271,7 @@ export const awsGuidedEn = {
   'awsGuided.phase.access-bind': 'Binding the access rules',
   'awsGuided.phase.prepare': 'Preparing the programs',
   'awsGuided.phase.upload': 'Uploading the programs',
+  'awsGuided.phase.relay': 'Preparing the connection to external sign-in services',
   'awsGuided.phase.database': 'Creating the database',
   'awsGuided.phase.initialize': 'Initializing the database',
   'awsGuided.phase.restore': 'Loading the initial data',
@@ -459,6 +462,7 @@ export const awsGuidedEn = {
   'awsWeb.stage.access-bind': 'Access rule binding',
   'awsWeb.stage.prepare': 'Program preparation',
   'awsWeb.stage.upload': 'Program upload',
+  'awsWeb.stage.relay': 'Connection to external sign-in services',
   'awsWeb.stage.database': 'Database',
   'awsWeb.stage.initialize': 'Database initialization',
   'awsWeb.stage.restore': 'Initial data',
@@ -801,6 +805,8 @@ export const awsGuidedJa: Record<AwsGuidedKey, string> = {
     'この環境は、Issuerやログインのホストがなかったころのセットアップで作られました。更新はできないため、新しい環境を作ってください。',
   'awsGuided.blocked.predatesTemplateStore':
     'この環境は、CloudFormationのテンプレートをバケットに置く前のセットアップで作られました。続きの実行も更新もできないため、新しい環境を作ってください。',
+  'awsGuided.blocked.predatesEgressRelay':
+    'この環境は、Googleなどの外部サインインサービスへ接続する機能ができる前のセットアップで作られました。続きの実行も更新もできないため、新しい環境を作ってください。',
   'awsGuided.blocked.tenantNotReady':
     '環境のサインイン側の準備ができませんでした（コード {{code}}）。管理コンソールには影響ありません。同じコマンドをもう一度実行してください。繰り返す場合はこのコードを報告してください。',
   'awsGuided.blocked.addressMismatch':
@@ -822,6 +828,7 @@ export const awsGuidedJa: Record<AwsGuidedKey, string> = {
   'awsGuided.phase.access-bind': 'アクセスの規則を結び付け中',
   'awsGuided.phase.prepare': 'プログラムを準備中',
   'awsGuided.phase.upload': 'プログラムをアップロード中',
+  'awsGuided.phase.relay': '外部サインインサービスへの接続を準備中',
   'awsGuided.phase.database': 'データベースを作成中',
   'awsGuided.phase.initialize': 'データベースを初期化中',
   'awsGuided.phase.restore': '初期データを読み込み中',
@@ -1014,6 +1021,7 @@ export const awsGuidedJa: Record<AwsGuidedKey, string> = {
   'awsWeb.stage.access-bind': 'アクセスの規則の結び付け',
   'awsWeb.stage.prepare': 'プログラムの準備',
   'awsWeb.stage.upload': 'プログラムのアップロード',
+  'awsWeb.stage.relay': '外部サインインサービスへの接続',
   'awsWeb.stage.database': 'データベース',
   'awsWeb.stage.initialize': 'データベースの初期化',
   'awsWeb.stage.restore': '初期データ',

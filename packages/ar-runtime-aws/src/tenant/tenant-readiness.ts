@@ -147,6 +147,7 @@ const METHOD_CODES = [
   'aws_passkey_settings_invalid',
   'aws_passkey_method_disabled',
   'aws_login_methods_unsupported',
+  'aws_external_providers_unsupported',
   'aws_human_verification_unsupported',
 ];
 
@@ -188,6 +189,8 @@ export interface AwsTenantSignInSettingsInput {
   loginUiOrigin: string;
   /** Whether the tenant runtime of this deployment creates accounts (its `ACCOUNT_PROVISIONER`). */
   provisionsAccounts: boolean;
+  /** Whether that runtime can reach external identity providers (its `EXTERNAL_IDP`). */
+  reachesExternalProviders: boolean;
 }
 
 /**
@@ -203,6 +206,8 @@ export async function assertAwsTenantSignInSettingsReady(
   await step(AWS_TENANT_SETTINGS_UNAVAILABLE, METHOD_CODES, () =>
     assertPasskeyLoginMethodsReady(settings, tenantId, {
       allowEmailOtp: input.provisionsAccounts,
+      allowExternalProviders: input.reachesExternalProviders,
+      loginUiPages: true,
     })
   );
   // A new environment has no older configuration store: only the feature flags apply.
@@ -377,6 +382,7 @@ export async function assertAwsFreshTenantReady(input: AwsTenantReadinessInput):
     tenantId,
     loginUiOrigin: input.loginUiOrigin,
     provisionsAccounts: Boolean(env.ACCOUNT_PROVISIONER),
+    reachesExternalProviders: Boolean(env.EXTERNAL_IDP),
   });
   await assertAwsTenantLoginFlowReady({
     coreDb: input.coreEndUserDb,

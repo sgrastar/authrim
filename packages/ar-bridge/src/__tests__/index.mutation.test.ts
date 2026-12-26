@@ -134,6 +134,7 @@ vi.mock('../services/token-refresh', () => ({
   refreshExpiringTokensForScheduledTenants: m.refresh,
 }));
 
+import { handleExternalStart } from '../handlers/start';
 import worker, {
   EXTERNAL_IDP_ADMIN_AUDIENCE,
   ExternalIdpAdminEntrypoint,
@@ -217,6 +218,54 @@ const ADMIN_ROUTES: Array<[string, string, string]> = [
   ['GET', '/api/admin/external-token-refresh/runs', 'handleAdminListTokenRefreshRuns'],
   ['POST', '/api/admin/external-token-refresh/run', 'handleAdminRunTokenRefresh'],
 ];
+
+describe('internal headers on the public bridge fetch', () => {
+  const forward = {
+    caller: 'ar-router',
+    environmentId: 'test',
+    audience: 'authrim-external-idp-forward-v1',
+  };
+  const told = async (p: unknown, e: unknown = { ...ENV, AUTHRIM_ENVIRONMENT_NAME: 'test' }) => {
+    const response = await worker.fetch(
+      new Request('https://external-idp/auth/external/corp/start', {
+        headers: {
+          'X-Authrim-Ui-Proxy': 'login-ui',
+          'x-authrim-browser-origin': 'https://login.example.com',
+          'X-Authrim-Forwarded-Host': 'external-idp',
+        },
+      }),
+      e as never,
+      ctx(p)
+    );
+    expect(response.status).toBe(200);
+    const [c] = vi.mocked(handleExternalStart).mock.calls.at(-1) ?? [];
+    return ['X-Authrim-Ui-Proxy', 'X-Authrim-Browser-Origin', 'X-Authrim-Forwarded-Host'].map(
+      (name) => c?.req.header(name) ?? null
+    );
+  };
+
+  it.each(['ar-router', 'ar-auth', 'ar-management'])('believes %s', async (caller) => {
+    expect(await told({ ...forward, caller })).toEqual([
+      'login-ui',
+      'https://login.example.com',
+      'external-idp',
+    ]);
+  });
+
+  it.each([
+    ['a visitor (no props)', undefined],
+    ['empty props', {}],
+    ['another caller', { ...forward, caller: 'ar-token' }],
+    ["another entry's audience", { ...forward, audience: EXTERNAL_IDP_ADMIN_AUDIENCE }],
+    ['another environment', { ...forward, environmentId: 'prod' }],
+  ])('removes them for %s', async (_name, p) => {
+    expect(await told(p ?? null)).toEqual([null, null, null]);
+  });
+
+  it('removes them when the Worker has no environment name', async () => {
+    expect(await told({ ...forward, environmentId: undefined }, ENV)).toEqual([null, null, null]);
+  });
+});
 
 describe('routing', () => {
   it.each(ROUTES)('%s %s reaches %s', async (method, path, handler) => {
@@ -352,6 +401,23 @@ describe('security headers', () => {
 
   it('does not loosen a path that merely contains the frontchannel segment', async () => {
     const res = await call('/api/external/google/frontchannel-logout/extra');
+    expect(res.headers.get('X-Frame-Options')).toBe('DENY');
+  });
+});
+
+describe("a handler's own policy", () => {
+  it('stays on its answer, beside the other headers', async () => {
+    vi.mocked(handleExternalStart).mockImplementationOnce(async (c) => {
+      c.header('Content-Security-Policy', "script-src 'nonce-n1'");
+      c.header('Referrer-Policy', 'no-referrer');
+      c.header('Cache-Control', 'no-store');
+      return c.redirect('https://login.example.com/auth/external/corp/callback?code=c1');
+    });
+    const res = await call('/auth/external/corp/start');
+    expect(res.status).toBe(302);
+    expect(res.headers.get('Content-Security-Policy')).toBe("script-src 'nonce-n1'");
+    expect(res.headers.get('Referrer-Policy')).toBe('no-referrer');
+    expect(res.headers.get('Cache-Control')).toBe('no-store');
     expect(res.headers.get('X-Frame-Options')).toBe('DENY');
   });
 });

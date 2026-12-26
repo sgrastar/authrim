@@ -28,14 +28,15 @@ export type AwsAccountProvisioner = AuthAccountProvisioningServiceBinding & {
   prepareAuthPasskeyRoute(input: unknown): Promise<PasskeyRouteOutboxInput>;
 };
 
-export function createAwsAccountProvisioner(
+/** The in-process account directory of one call, with that call's deadline. */
+export function createInProcessDirectoryResolver(
   input: AwsAccountProvisionerInput
-): AwsAccountProvisioner {
+): () => NonNullable<Env['ACCOUNT_DIRECTORY']> {
   if (!Number.isSafeInteger(input.directoryBudgetMs) || input.directoryBudgetMs < 1) {
     throw new Error('aws_account_provisioner_invalid');
   }
   const nowMs = input.nowMs ?? Date.now;
-  const resolveDirectory = () => {
+  return () => {
     const directoryEnv = (input.getDirectoryEnv ?? input.getEnv)();
     if (!directoryEnv.ACCOUNT_STORES) {
       throw new Error('auth_account_provisioning_directory_unavailable');
@@ -45,6 +46,12 @@ export function createAwsAccountProvisioner(
       { deadlineMs: nowMs() + input.directoryBudgetMs }
     );
   };
+}
+
+export function createAwsAccountProvisioner(
+  input: AwsAccountProvisionerInput
+): AwsAccountProvisioner {
+  const resolveDirectory = createInProcessDirectoryResolver(input);
   return {
     provisionAuthAccount: (request) =>
       runProvisionAuthAccount(input.getEnv(), resolveDirectory, request),

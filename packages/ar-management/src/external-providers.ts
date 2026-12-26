@@ -9,6 +9,7 @@
  */
 
 import type { Context } from 'hono';
+import type { AdminAuthContext, ExternalProviderWritePort } from '@authrim/ar-lib-core';
 import type { Env } from '@authrim/ar-lib-core/types/env';
 import {
   createErrorResponse,
@@ -23,6 +24,7 @@ import {
   safeFetch,
   bumpAuthenticationMethodsCacheRevision,
 } from '@authrim/ar-lib-core';
+import { runAuditedCoreBatch } from './admin-audited-core-batch';
 import { requireAdminStepUp } from './admin-step-up-gate';
 
 /**
@@ -86,7 +88,44 @@ function bridgeUnavailable(c: Context<{ Bindings: Env }>): Response {
 
 /** True when neither bridge binding exists, i.e. the bridge component is not deployed at all. */
 function bridgeAbsent(c: Context<{ Bindings: Env }>): boolean {
-  return !c.env.EXTERNAL_IDP && !c.env.EXTERNAL_IDP_ADMIN;
+  return !c.env.EXTERNAL_IDP && !providerAdminBound(c);
+}
+
+/** Whether provider administration is reachable: the bridge's admin entrypoint, or in-process. */
+function providerAdminBound(c: Context<{ Bindings: Env }>): boolean {
+  return Boolean(c.env.EXTERNAL_IDP_ADMIN ?? c.env.EXTERNAL_IDP_ADMIN_LOCAL);
+}
+
+/** Commits a provider change in one batch with its audit marker. */
+function auditedProviderWrites(c: Context<{ Bindings: Env }>): ExternalProviderWritePort {
+  return {
+    commit: (write) =>
+      runAuditedCoreBatch(c, {
+        action: `external_provider.${write.action}`,
+        resourceId: write.providerId,
+        core: write.core,
+        statements: [{ ...write.statement, expectedRowsAffected: 1 }],
+        metadata: { tenant_id: write.tenantId },
+      }),
+  };
+}
+
+async function sendToProviderAdmin(
+  c: Context<{ Bindings: Env }>,
+  url: string,
+  init: RequestInit
+): Promise<Response> {
+  const local = c.env.EXTERNAL_IDP_ADMIN_LOCAL;
+  if (!local) return c.env.EXTERNAL_IDP_ADMIN!.fetch(url, init);
+  const adminAuth = (c as unknown as { get(key: 'adminAuth'): AdminAuthContext | undefined }).get(
+    'adminAuth'
+  );
+  if (!adminAuth) return createErrorResponse(c, AR_ERROR_CODES.ADMIN_AUTH_REQUIRED);
+  return local.handle(new Request(url, init), {
+    env: { ...c.env, EXTERNAL_PROVIDER_WRITE_PORT: auditedProviderWrites(c) },
+    tenantId: getTenantIdFromContext(c),
+    adminAuth,
+  });
 }
 
 async function proxyToExternalIdp(
@@ -99,7 +138,7 @@ async function proxyToExternalIdp(
 
   // The admin routes are served only by the bridge's named admin entrypoint. Never fall back to
   // the plain EXTERNAL_IDP binding: the bridge's public fetch refuses /api/admin/*.
-  if (!c.env.EXTERNAL_IDP_ADMIN) {
+  if (!providerAdminBound(c)) {
     log.error('EXTERNAL_IDP_ADMIN service binding not configured');
     return bridgeUnavailable(c);
   }
@@ -159,7 +198,7 @@ async function proxyToExternalIdp(
     }
 
     // Call ar-bridge via service binding
-    const response = await c.env.EXTERNAL_IDP_ADMIN.fetch(targetUrl, requestInit);
+    const response = await sendToProviderAdmin(c, targetUrl, requestInit);
 
     // Return response with appropriate status
     const responseBody = await readResponseTextWithLimit(
@@ -295,7 +334,7 @@ export async function adminExternalProvidersListHandler(c: Context<{ Bindings: E
  * POST /api/admin/external-providers - Create a new external IdP provider
  */
 export async function adminExternalProvidersCreateHandler(c: Context<{ Bindings: Env }>) {
-  if (!c.env.EXTERNAL_IDP_ADMIN) {
+  if (!providerAdminBound(c)) {
     return bridgeUnavailable(c);
   }
   const body = await readExternalIdpAdminBody(c);

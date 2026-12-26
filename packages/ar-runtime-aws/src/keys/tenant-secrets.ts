@@ -8,6 +8,8 @@
  * - `field-mapping-hash`: the key of a mapping's hash step.
  * - `tenant:<tenant>:subject-reference`: the key material of the sealed account reference a
  *   token carries when its sub is not the user's id.
+ * - `tenant:<tenant>:external-idp:token-key`: the key of the external providers' secrets and the
+ *   tokens they issue. Read by external sign-in alone.
  *
  * Each is made as the KeyManager makes a secret (32 random bytes, base64url) and only when it is
  * missing: a secret already there is never replaced, so a re-run, or a state imported with its own
@@ -38,7 +40,7 @@ import {
   KeyStateRowMismatchError,
   keyStateWriteError,
 } from './key-state-store';
-import { tenantSignInSecretRefs } from './tenant-secret-refs';
+import { tenantSetupSecretRefs, tenantSignInSecretRefs } from './tenant-secret-refs';
 
 export { tenantSignInSecretRefs };
 
@@ -90,7 +92,7 @@ function newSecret(
 }
 
 /**
- * Write every sign-in secret the tenant's key state lacks. Needs existing key state (the tenant's
+ * Write every setup secret the tenant's key state lacks. Needs existing key state (the tenant's
  * signing keys are written first). Idempotent: when every secret is there nothing is sealed,
  * written or audited.
  */
@@ -110,7 +112,7 @@ export async function initializeTenantSecrets(
   });
   if (opened.revision !== row.revision) throw new KeyStateRowMismatchError();
   const secrets = opened.snapshot.rsa.secrets;
-  const missing = tenantSignInSecretRefs(context.tenantId).filter(
+  const missing = tenantSetupSecretRefs(context.tenantId).filter(
     (secretRef) => !Object.hasOwn(secrets, secretRef)
   );
   if (missing.length === 0) return { changed: false, created: [], revision: row.revision };

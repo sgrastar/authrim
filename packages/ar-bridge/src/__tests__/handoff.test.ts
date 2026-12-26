@@ -108,6 +108,10 @@ vi.mock('@authrim/ar-lib-core', async () => ({
   })),
   hasPIIDatabase: vi.fn().mockReturnValue(true),
   isAllowedOriginForClient: vi.fn().mockReturnValue(true),
+  getWebOriginRegistry: vi.fn(async () => ({ origins: [] })),
+  cloudflarePresentedOrigin: (
+    await vi.importActual<typeof import('@authrim/ar-lib-core')>('@authrim/ar-lib-core')
+  ).cloudflarePresentedOrigin,
   getChallengeStoreByChallengeId: vi.fn().mockResolvedValue({
     consumeChallengeRpc: mocks.consumeChallengeRpc,
     storeChallengeRpc: mocks.storeChallengeRpc,

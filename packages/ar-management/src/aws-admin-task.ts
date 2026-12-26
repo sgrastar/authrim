@@ -437,6 +437,8 @@ export interface AwsAdminTaskPlatformMaintenanceHooks {
   }) => Promise<{ registered: number; more: boolean }>;
   /** Prunes completed or expired backup mutation permits from `control_backup_boundaries`. */
   pruneControlPermits?: (nowMs: number) => Promise<number>;
+  /** Removes external sign-in states past their use, one bounded page. */
+  pruneExternalSignInStates?: (nowMs: number) => Promise<number>;
 }
 
 /**
@@ -1269,12 +1271,23 @@ export async function runAwsScheduledPlatformMaintenance(input: {
     }
   };
 
+  // 6. External sign-in state cleanup.
+  const runExternalSignInStatesSubstage = async (): Promise<void> => {
+    if (!hooks?.pruneExternalSignInStates || clock() >= effectiveDeadlineMs) return;
+    try {
+      units += await hooks.pruneExternalSignInStates(clock());
+    } catch (error) {
+      recordFailure('external_sign_in_state_cleanup_failed', error);
+    }
+  };
+
   const substages: ReadonlyArray<() => Promise<void>> = [
     runAuditDrainSubstage,
     runLogIcebergSubstage,
     runAdminSweepsSubstage,
     runTenantCorePiiSubstage,
     runControlPermitsSubstage,
+    runExternalSignInStatesSubstage,
   ];
   const rawSubstage =
     (await state.get(AWS_ADMIN_TASK_PLATFORM_MAINTENANCE_SUBSTAGE_KEY).catch(() => null)) ?? '';

@@ -248,6 +248,84 @@ listed with the status they gave; running the same command checks them again. En
 `/revoke/batch`, `/introspect`) are not part of the check. The tenant information in the console
 lists only the endpoints the issuer host serves.
 
+## External identity providers
+
+A user can sign in with an external provider (Google, Microsoft, GitHub, Apple, Facebook, X,
+LinkedIn or any OpenID Connect provider), get an account on the first sign-in, and link a provider to
+an existing account. This needs an environment that writes users and has a relay for outbound
+requests: the functions run in private subnets with no route to the internet, so every request to a
+provider goes through the relay.
+
+- **Redirect URI.** Register `<issuer origin>/auth/external/<slug>/callback` at the provider
+  (`<provider id>` in place of `<slug>` for a provider without one). It is on the issuer host, also when the
+  login UI has a host of its own. The browser then returns to the login UI's `/callback` page.
+- **Where requests may go.** Only HTTPS, and only to the hosts of the provider in use: its issuer,
+  the endpoints it is configured with, the ones its discovery document names, and the fixed ones of a
+  built-in kind. Redirects are not followed.
+- **The key that protects provider secrets and upstream tokens** is one of the tenant's sealed secrets.
+  `tenant-bootstrap` creates it, and saving a provider in the console creates it where it is missing.
+  Without it external sign-in answers 503 (`temporarily_unavailable`); other sign-in is not affected.
+- **Without a relay** no provider is listed, saving one answers 503 (`service_unavailable`), and
+  settings that turn a provider on are refused with `aws_external_providers_unsupported`.
+- **Not served yet:** signing out here when the user signs out at the provider, Facebook's
+  data-deletion and deauthorize callbacks, the refresh of upstream tokens, removing a link,
+  the console's lookup of an issuer's discovery document, and sign-in started by the provider.
+
+`tenant-bootstrap`, `tenant-enable` and `tenant-status` send nothing to a provider themselves. Setup
+tells the maintenance job that the environment has a relay (`AUTHRIM_AWS_EGRESS_RELAY=enabled`). With
+that and the Admin database profile they judge providers, Email OTP and registration as the serving
+runtime does: the last two need an environment that creates users (`users` or `tenants`), a provider
+needs the relay as well.
+
+### The relay
+
+Setup creates the relay in every new environment, in its `relay` stage, after the programs are
+uploaded. The stage runs as the bootstrap administrator and creates one stack, `<name>-relay`
+(`deploy/egress-relay.yaml`), with:
+
+- **A small function outside the VPC**, `<name>-relay`. Outside the VPC a function can reach the internet
+  and nothing private. Its role can write to its own log group and do nothing else: it has no access to a
+  database, a secret, a key or a bucket, and it holds no secret of its own. Request bodies pass through
+  it, including a provider's client secret when a code is exchanged; it neither stores nor logs them.
+- **A private endpoint for the Lambda service** in the two private subnets, through which the serving
+  function calls the relay. The endpoint's policy lets only the serving function's role call only this
+  function, and its security group lets only the serving function connect.
+
+What the relay can reach: HTTPS on port 443 of hosts whose addresses are all public. It looks the name up
+itself, refuses the request when any address is private, local or reserved, and connects to an address it
+has just checked. It sends a request once, returns a redirect without following it, and stops at the
+time and size limits of the request (at most 25 seconds). Which provider hosts are allowed is decided
+before that, in the serving function.
+
+All calls of one browser request share one deadline, 27 seconds after API Gateway received it, so that
+the serving function can still answer within the 30 seconds it and API Gateway allow. Each call also has
+its own limit: 10 seconds for most, 5 for reading keys. Two seconds of it are kept for calling the relay,
+so the provider has 8 or 3 seconds to answer, or less near the deadline. The relay stops first, then the
+wait for it, then the sign-in, so no answer arrives after its reader has left. A relay that starts late
+gets less time and, when too little is left for an answer, sends nothing. A call that no longer
+has enough time is not sent, and the person sees the usual "please try again" sign-in error.
+
+What is logged: one line per request in `/authrim/aws-egress-relay/<name>-relay`, kept for 14 days, with
+the destination host, the status or error code, and the duration. Paths, queries, headers and bodies are
+never logged. When the relay itself cannot be called, the serving function logs
+`authrim.egress_relay_unavailable`.
+
+Who can call it: only the serving function, `<name>-workload-serving`, with its own role. The role's
+permissions boundary names that function, so another function given the same role is refused. An administrator of the AWS account
+who may invoke any Lambda function can still invoke this one from outside the VPC.
+
+Cost: the endpoint is billed per hour in each of its two Availability Zones, whether or not anyone signs
+in with a provider. In Tokyo (`ap-northeast-1`) that is an estimated 0.014 USD an hour per zone, or about
+0.67 USD a day, plus about 0.01 USD per GB. The endpoint exists only so that sign-in can reach external
+providers; a NAT gateway for the same purpose would cost several times as much. The function is billed
+per request, a negligible amount for sign-in. Check the current prices before relying on these figures.
+
+Teardown: delete the stack `<name>-relay` after `<name>-workload` and before the foundation stack `<name>`.
+Deleting it removes the function, its role, its log group, the endpoint (and its hourly cost) and the
+endpoint's security group; nothing of it is retained. Deleted earlier, the endpoint's security group
+cannot be removed, because the workload's rules still refer to it. The foundation's VPC cannot be
+deleted while the endpoint is in it.
+
 ## Readiness codes
 
 `tenant-bootstrap` and `tenant-enable` report the first failing code, and `tenant-status`
@@ -276,10 +354,11 @@ managed first (the admin console, or the Admin API: tenant settings are
 | `signing_keys_unavailable`                                                                                                                                                                                                                                                                                                    | See the next section.                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | `aws_region_shard_unavailable`                                                                                                                                                                                                                                                                                                | The region shard document is missing or invalid. If none is stored, run `tenant-bootstrap` (it writes the default, or the document you pass). A stored document is never replaced by the bootstrap: correct it with the region shard settings of the Admin API (`/api/admin/settings/region-shards`), then retry. The same code is reported when the document cannot be read at all; if the stored document is correct, check the runtime's access to the configuration store and retry. |
 | `aws_tenant_settings_unavailable`                                                                                                                                                                                                                                                                                             | Settings could not be read. Retry; if it persists check database connectivity.                                                                                                                                                                                                                                                                                                                                                                                                           |
-| `aws_passkey_settings_missing`, `aws_passkey_settings_invalid`, `aws_passkey_method_disabled`, `aws_login_methods_unsupported`, `aws_human_verification_unsupported`                                                                                                                                                          | The sign-in settings are not passkey only. A setting that is not stored is added by `tenant-bootstrap`; one that is stored with another value is kept. Set passkey sign-in and re-authentication on and every other method, external provider and human verification off in the tenant's `authentication-methods` settings, then retry.                                                                                                                                                  |
+| `aws_passkey_settings_missing`, `aws_passkey_settings_invalid`, `aws_passkey_method_disabled`, `aws_login_methods_unsupported`, `aws_human_verification_unsupported`                                                                                                                                                          | The sign-in settings are not passkey only (Email OTP is accepted where the environment creates users). A setting that is not stored is added by `tenant-bootstrap`; one that is stored with another value is kept. Set passkey sign-in and re-authentication on and every other method, external provider and human verification off in the tenant's `authentication-methods` settings, then retry.                                                                                      |
+| `aws_external_providers_unsupported`                                                                                                                                                                                                                                                                                          | An external provider is turned on in the tenant's `authentication-methods` settings and this environment has no relay for outbound requests, or accounts are not created here. Turn the provider off. An environment without a relay cannot be given one; create a new environment (see "External identity providers").                                                                                                                                                                  |
 | `aws_login_flow_feature_disabled`                                                                                                                                                                                                                                                                                             | A login flow feature flag is turned off in the tenant's `feature-flags` settings. The bootstrap does not write feature flags: turn the login flow flags back on there, then retry.                                                                                                                                                                                                                                                                                                       |
 | `aws_login_ui_lite_mode_unsupported`                                                                                                                                                                                                                                                                                          | Login UI lite mode is on. Set `login-ui.lite_mode` to `off` in the tenant's `login-ui` settings; this environment does not support it yet.                                                                                                                                                                                                                                                                                                                                               |
-| `aws_registration_unsupported`                                                                                                                                                                                                                                                                                                | Account creation at sign-in is on. Turn `oauth.prompt_create_enabled` off in the tenant's `oauth` settings.                                                                                                                                                                                                                                                                                                                                                                              |
+| `aws_registration_unsupported`                                                                                                                                                                                                                                                                                                | Account creation at sign-in is on, in an environment that does not create users. Turn `oauth.prompt_create_enabled` off in the tenant's `oauth` settings.                                                                                                                                                                                                                                                                                                                                |
 | `aws_par_required_policy_unsupported`                                                                                                                                                                                                                                                                                         | A FAPI or required pushed-authorization policy is on. Turn `security.fapi_enabled` and `security.par_required` off in the tenant's `security` settings.                                                                                                                                                                                                                                                                                                                                  |
 | `aws_login_ui_profile_unsupported`                                                                                                                                                                                                                                                                                            | The login UI settings (`tenant.ui_*`, for the tenant or the platform) do not point at the login UI origin with the `/login` and `/reauth` paths. The bootstrap does not write them: remove or correct those values, then retry.                                                                                                                                                                                                                                                          |
 | `aws_login_flow_profile_unsupported`, `aws_login_flow_assignment_missing`, `aws_login_flow_version_missing`                                                                                                                                                                                                                   | The tenant login flow is not the published passkey-only flow. The bootstrap assigns it only while the original flow is still assigned, enabled and at its first version; it never changes an assignment someone changed or turned off. Assign the published passkey-only flow to the tenant (or turn its assignment back on) in the console's flow settings or with `/api/admin/flow-assignments`, then retry.                                                                           |
@@ -309,6 +388,7 @@ tick has left after its other work: authorization codes (the revocations a repla
 owes are settled first, and a code is removed only once it owes nothing), revocation records
 whose tokens have expired, and the session records of ended sessions. Every removal checks the
 expiry again, so it is safe while requests run. The tick's summary reports it as `state-sweep`.
+The state of external sign-ins is removed from the Core database by the task's platform maintenance.
 
 ## The key-management readiness probe
 
@@ -339,5 +419,7 @@ record and a different host arrangement. Create a new environment with the curre
 move over; do not run the bootstrap actions against the old one.
 
 An environment whose setup had no `templates` stage cannot be resumed or updated either: setup
-refuses it with `aws_setup_environment_predates_template_store`. One that had already finished is
-still reported as finished by `status`.
+refuses it with `aws_setup_environment_predates_template_store`. The same holds for one whose setup had
+no `relay` stage, which is refused with `aws_setup_environment_predates_egress_relay`. One that had
+already finished is still reported as finished by `status`; it keeps running, without external identity
+providers.

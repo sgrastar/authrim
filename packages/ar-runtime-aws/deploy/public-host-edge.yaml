@@ -791,6 +791,24 @@ Resources:
           - Ref: AWS::NoValue
         - Fn::If:
           - HasLoginOrigin
+          - PathPattern: /callback*
+            TargetOriginId: login
+            ViewerProtocolPolicy: redirect-to-https
+            AllowedMethods: [GET, HEAD, OPTIONS, PUT, POST, PATCH, DELETE]
+            Compress: true
+            CachePolicyId:
+              Fn::FindInMap:
+              - ManagedPolicies
+              - Ids
+              - CachingDisabled
+            OriginRequestPolicyId:
+              Fn::FindInMap:
+              - ManagedPolicies
+              - Ids
+              - AllViewerExceptHostHeader
+          - Ref: AWS::NoValue
+        - Fn::If:
+          - HasLoginOrigin
           - PathPattern: /discover*
             TargetOriginId: login
             ViewerProtocolPolicy: redirect-to-https

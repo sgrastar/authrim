@@ -363,6 +363,8 @@ export async function startLoginUi(options: {
   delete environment.ORIGIN;
   environment.PROTOCOL_HEADER = LOGIN_UI_VERIFIED_PROTO_HEADER;
   environment.HOST_HEADER = LOGIN_UI_VERIFIED_HOST_HEADER;
+  // The edge forwards `/auth/*` to the API and has no `/handoff/*` behaviour.
+  environment.PUBLIC_HANDOFF_PATH_PREFIX = '/auth/external';
   // Before the UI loads: from now on it reads the edge context header, which only the gate sets.
   markEdgeEntry();
   let loaded: { handler?: unknown };

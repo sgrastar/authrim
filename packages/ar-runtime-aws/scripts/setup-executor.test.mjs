@@ -299,6 +299,7 @@ test('effective build pins include shared dist inputs rather than trusting sourc
     'db-bootstrap',
     'synthetic-backup-cli',
     'browser-sp',
+    'egress-relay',
   ]) {
     outputs[`dist/${name}.mjs`] = {};
     await writeFile(join(runtime, `${name}.mjs`), 'export {};');

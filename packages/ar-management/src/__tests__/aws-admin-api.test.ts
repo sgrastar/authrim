@@ -925,6 +925,9 @@ describe('AWS Admin API M6 service flow and screen surface', () => {
     ['POST', '/api/admin/settings/bulk-apply'],
     ['GET', '/api/admin/settings/meta'],
     ['GET', '/api/admin/settings/meta/oauth'],
+    // Looks a host up before any provider names it
+    ['POST', '/api/admin/external-providers/discover-oidc'],
+    ['GET', '/api/admin/external-providers/discover-oidc'],
   ])('refuses %s %s under m6_tenants', (method, path) => {
     expect(isAwsAdminApiRoute(method, path, 'm6_tenants')).toBe(false);
   });

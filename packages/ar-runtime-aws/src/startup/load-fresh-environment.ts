@@ -17,13 +17,13 @@ import { KMSClient } from '@aws-sdk/client-kms';
 import { type Env } from '@authrim/ar-lib-core';
 import type { AwsAdminTaskPlatformMaintenanceHooks } from '@authrim/ar-management/aws-admin-api';
 import { createAwsAccountProvisioner } from '@authrim/ar-management/aws-account-provisioner';
+import { createAwsExternalIdpAccountProvisioner } from '@authrim/ar-management/aws-external-idp-account-provisioner';
 import type { AwsAccountSelfServiceOverlay } from '@authrim/ar-management/aws-account-self-service';
 import type { LookupBlindIndexKey } from '@authrim/ar-lib-core/services/lookup-directory/blind-index';
 import type { DatabaseAdapter } from '@authrim/ar-lib-core/db/adapter';
 import { withReplicationSqlQueries } from '@authrim/ar-lib-core/services/deployment-replication/write-effects';
 import { withTenantBackupBackgroundMutation } from '@authrim/ar-lib-core/services/tenant-portability/covered-mutation';
 import { createAwsMaintenanceAccountStoreResolver } from '../admin/admin-account-stores';
-import { AWS_ADMIN_API_PROFILE_WRITES_PII } from '../admin/admin-api-config';
 import {
   AWS_ADMIN_AUDIT_STORE_ENV_KEYS,
   type AwsAdminDatabases,
@@ -33,6 +33,9 @@ import { createAwsAdminSettingsStore } from '../admin/admin-settings-store';
 import { createAwsAdminTenantConfigStore } from '../admin/admin-tenant-provisioner';
 import { createAuthRuntimePorts } from '../auth-runtime';
 import type { AwsTenantAdminApiInput } from '../bootstrap';
+import { createAwsExternalIdpHttpPort } from '../egress/external-idp-http';
+import type { EgressRelayInvoker } from '../egress/relay-contract';
+import { createAwsExternalIdpOverlay, pruneExternalSignInStates } from '../tenant/external-idp';
 import {
   createAwsSesClient,
   createAwsSesNotificationDeliveryPort,
@@ -76,6 +79,7 @@ import { createKmsKeyStateDataKeys, type KmsKeyStateClient } from '../keys/kms-d
 import { logDatabaseConnectionLost } from '../logging/diagnostics';
 import { createServingConnectionBudget } from './connection-budget';
 import type { AwsFreshEmailManifest, AwsFreshOidcManifest } from './deployment-config';
+import { awsSignInCapabilities } from './sign-in-capabilities';
 import {
   createAwsFreshTenantRuntime,
   type AwsFreshTenantRuntime,
@@ -171,6 +175,11 @@ export interface LoadAwsFreshEnvironmentDependencies {
   createKmsClient?: () => KmsKeyStateClient;
   /** The SES v2 client when `email.provider === 'ses'`; production: the SDK client. */
   createSesClient?: (region: string) => AwsSesEmailClient;
+  /**
+   * The relay requests to external identity providers leave through (egress/relay-contract.ts).
+   * Absent: external sign-in is not served and a tenant that asks for it is not ready.
+   */
+  externalIdpRelay?: EgressRelayInvoker;
   /** See tenant/tenant-readiness.ts; default: the passkey-only tenant-default Flow check. */
   tenantLoginFlow?: AwsTenantLoginFlowCheck;
   tenantOptions?: AwsFreshTenantRuntimeOptions;
@@ -347,6 +356,7 @@ export async function loadAwsFreshEnvironment(
               : {}),
           }
         : {}),
+      ...(dependencies.externalIdpRelay ? { externalIdpRelay: dependencies.externalIdpRelay } : {}),
       assertStateReady: () => assertAwsRuntimeSchemaReady(stateDb),
       createDatabase: dependencies.createDatabase ?? openRoleDatabase,
       ...(dependencies.assertAdminGrantsReady
@@ -458,6 +468,7 @@ export async function loadAwsFreshEnvironment(
             environmentId: input.environmentName,
             nowMs,
           }),
+        pruneExternalSignInStates: (nowMs) => pruneExternalSignInStates(coreMaint, nowMs),
       };
     }
     // Built after the console is ready and never asked for readiness here: nothing it does can
@@ -495,6 +506,30 @@ export async function loadAwsFreshEnvironment(
   }
 }
 
+/**
+ * The tenant's Env with the admin side's writer connections and what a user's change needs beside
+ * them (the account directory's keys, the audit log store).
+ */
+function withAdminWriters(tenantEnv: Env, writer: Env): Env {
+  const adminEnv = writer as unknown as Record<string, unknown>;
+  const merged: Record<string, unknown> = {
+    ...(tenantEnv as unknown as Record<string, unknown>),
+    RUNTIME_DATA_PORTS: adminEnv.RUNTIME_DATA_PORTS,
+    ACCOUNT_STORES: adminEnv.ACCOUNT_STORES,
+    LOOKUP_HMAC_KEYS: adminEnv.LOOKUP_HMAC_KEYS,
+    ACCOUNT_EVENT_TARGETS: adminEnv.ACCOUNT_EVENT_TARGETS,
+    TOMBSTONE_HMAC_KEYRING: adminEnv.TOMBSTONE_HMAC_KEYRING,
+    DB_ADMIN: adminEnv.DB_ADMIN,
+    LOGGING_CURSOR_HMAC_SECRET: adminEnv.LOGGING_CURSOR_HMAC_SECRET,
+  };
+  for (const key of AWS_ADMIN_AUDIT_STORE_ENV_KEYS) {
+    if (adminEnv[key] !== undefined) {
+      merged[key] = adminEnv[key];
+    }
+  }
+  return merged as unknown as Env;
+}
+
 function openTenant(
   input: LoadAwsFreshEnvironmentInput,
   tenant: LoadAwsFreshTenantInput,
@@ -530,35 +565,29 @@ function openTenant(
     checkDrainedReceipt: true,
   });
   const assertStateReady = () => assertAwsRuntimeSchemaReady(stateDb);
-  const writesUsers = AWS_ADMIN_API_PROFILE_WRITES_PII[input.adminApi.config.profile];
-  const accountProvisioner = writesUsers
-    ? createAwsAccountProvisioner({
-        getEnv: () => admin.env(),
-        getDirectoryEnv: () => admin.accountDirectoryEnv?.() ?? admin.env(),
-        directoryBudgetMs: 20_000,
-      })
+  const { provisionsAccounts, reachesExternalProviders } = awsSignInCapabilities({
+    profile: input.adminApi.config.profile,
+    egressRelay: dependencies.externalIdpRelay !== undefined,
+  });
+  const provisionerInput = {
+    getEnv: () => admin.env(),
+    getDirectoryEnv: () => admin.accountDirectoryEnv?.() ?? admin.env(),
+    directoryBudgetMs: 20_000,
+  };
+  const accountProvisioner = provisionsAccounts
+    ? createAwsAccountProvisioner(provisionerInput)
     : undefined;
-  const selfServiceOverlay: AwsAccountSelfServiceOverlay | undefined = writesUsers
+  const externalIdpOverlay =
+    reachesExternalProviders && dependencies.externalIdpRelay
+      ? createAwsExternalIdpOverlay({
+          writerEnv: (tenantEnv) => withAdminWriters(tenantEnv, admin.env()),
+          provisioner: createAwsExternalIdpAccountProvisioner(provisionerInput),
+          http: createAwsExternalIdpHttpPort(dependencies.externalIdpRelay),
+        })
+      : undefined;
+  const selfServiceOverlay: AwsAccountSelfServiceOverlay | undefined = provisionsAccounts
     ? {
-        getSelfServiceEnv(tenantEnv: Env): Env {
-          const adminEnv = admin.env() as unknown as Record<string, unknown>;
-          const merged: Record<string, unknown> = {
-            ...(tenantEnv as unknown as Record<string, unknown>),
-            RUNTIME_DATA_PORTS: adminEnv.RUNTIME_DATA_PORTS,
-            ACCOUNT_STORES: adminEnv.ACCOUNT_STORES,
-            LOOKUP_HMAC_KEYS: adminEnv.LOOKUP_HMAC_KEYS,
-            ACCOUNT_EVENT_TARGETS: adminEnv.ACCOUNT_EVENT_TARGETS,
-            TOMBSTONE_HMAC_KEYRING: adminEnv.TOMBSTONE_HMAC_KEYRING,
-            DB_ADMIN: adminEnv.DB_ADMIN,
-            LOGGING_CURSOR_HMAC_SECRET: adminEnv.LOGGING_CURSOR_HMAC_SECRET,
-          };
-          for (const key of AWS_ADMIN_AUDIT_STORE_ENV_KEYS) {
-            if (adminEnv[key] !== undefined) {
-              merged[key] = adminEnv[key];
-            }
-          }
-          return merged as unknown as Env;
-        },
+        getSelfServiceEnv: (tenantEnv: Env): Env => withAdminWriters(tenantEnv, admin.env()),
         getDirectoryEnv(_tenantEnv: Env): Env {
           return admin.accountDirectoryEnv?.() ?? admin.env();
         },
@@ -568,6 +597,7 @@ function openTenant(
     ...emailEnvConfig,
     ...(accountProvisioner ? { accountProvisioner } : {}),
     ...(selfServiceOverlay ? { selfServiceOverlay } : {}),
+    ...(externalIdpOverlay ? { externalIdpOverlay } : {}),
   };
   const issuerHost = new URL(tenant.manifest.issuerOrigin).host;
   const dynamicCache = new Map<

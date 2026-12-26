@@ -3,10 +3,18 @@
  * sealed, browser-bound continuation.
  */
 import { createHash } from 'node:crypto';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { Hono } from 'hono';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type { Env } from '@authrim/ar-lib-core';
 import { argRec, callArg } from './helpers/mock-args';
 import { M, TOKENS, setupCallbackMocks } from './helpers/callback-mocks';
 import { ENV, authState, callback, locationOf, paramsOf } from './helpers/callback-harness';
+import {
+  handleExternalProvisioningResume,
+  handleExternalProvisioningStatus,
+} from '../handlers/callback';
+import { completeExternalIdpJIT } from '../services/identity-stitching';
+import { MAX_AUTH_STATE_LENGTH, withClientState, withStartOrigin } from '../utils/state';
 
 const pending = (extra: Record<string, unknown> = {}) => ({
   status: 'pending',
@@ -166,5 +174,62 @@ describe('continuing an account that is still being provisioned', () => {
     const response = await callback();
     expect(paramsOf(response).code).toBeUndefined();
     expect(M.createSession).not.toHaveBeenCalled();
+  });
+
+  it('continues a sign-in whose state is as long as a start allows', async () => {
+    const start = withStartOrigin(
+      withClientState('r'.repeat(43), 'c'.repeat(512), 'openid'),
+      'https://login.example.com'
+    );
+    const state = `${'r'.repeat(MAX_AUTH_STATE_LENGTH - start.length)}${start}`;
+    expect(state).toHaveLength(MAX_AUTH_STATE_LENGTH);
+    M.consumeAuthState.mockResolvedValue(authState({ state }));
+    const begun = await callback();
+    const { provisioning_token: token } = paramsOf(begun);
+    const stored = argRec(M.store.storeChallengeRpc);
+    M.decrypt.mockResolvedValue(callArg(M.encrypt, 0, 0));
+    M.getStore.mockResolvedValue({
+      ...M.store,
+      getChallengeRpc: async () => ({ ...stored, consumed: false, expiresAt: Date.now() + 60_000 }),
+      consumeChallengeRpc: async () => ({ userId: 'user-new' }),
+    });
+    vi.mocked(completeExternalIdpJIT).mockResolvedValue({
+      linkedIdentityId: 'link-1',
+      roles_assigned: [],
+      groups_joined: [],
+    });
+    let status = 'pending';
+    const env = {
+      ...ENV,
+      EXTERNAL_IDP_ACCOUNT_PROVISIONER: {
+        getExternalIdpAccountProvisioningStatus: async () => ({ ...pending(), status }),
+      },
+    } as unknown as Env;
+    const app = new Hono<{ Bindings: Env }>();
+    app.post('/status', handleExternalProvisioningStatus);
+    app.get('/resume', handleExternalProvisioningResume);
+    const cookie = begun.headers
+      .getSetCookie()
+      .find((line) => line.startsWith('authrim_external_provisioning_'))
+      ?.split(';')[0];
+    const headers = { 'Content-Type': 'application/json', Cookie: cookie ?? '' };
+    const ask = () =>
+      app.request(
+        '/status',
+        {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ provisioning_token: token, tenant_id: 'default' }),
+        },
+        env
+      );
+    expect((await ask()).status).toBe(202);
+    status = 'ready';
+    const ready = await ask();
+    expect(ready.status, await ready.clone().text()).toBe(200);
+    const resumed = await app.request(`/resume?token=${token}&tenant=default`, { headers }, env);
+    const back = paramsOf(resumed);
+    expect(back.error, JSON.stringify(back)).toBeUndefined();
+    expect(back.state).toBe('c'.repeat(512));
   });
 });

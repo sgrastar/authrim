@@ -1,3 +1,9 @@
+/**
+ * What a published sign-in Flow must look like for the page that runs it. The SAML page offers a
+ * passkey and nothing else. The OpenID Connect sign-in is drawn by the login UI, which also offers
+ * an emailed code and the tenant's external providers: its Flow needs a passkey, not only one (the
+ * exported names and the error codes date from when it did).
+ */
 import type { DatabaseAdapter } from '@authrim/ar-lib-core/db/adapter';
 import { resolveRuntimeScreenRow } from '@authrim/ar-lib-core/services/runtime-screen-resolution';
 
@@ -41,11 +47,35 @@ function empty(value: unknown): boolean {
   return value === undefined || (item !== null && Object.keys(item).length === 0);
 }
 
+/** Methods the login UI has a form for that no runtime this check guards serves. */
+const UNSERVED_METHODS: ReadonlySet<string> = new Set(['totp', 'directory_password', 'guest']);
+/** A handle as the runtime names one (a method, or a provider's slug or id). */
+const METHOD_HANDLE = /^[a-z0-9_-]{1,200}$/u;
+
+/** The methods a sign-in step names as its branches. */
+function namesUsableMethods(handles: unknown, completion: LoginFlowCompletion): boolean {
+  // None named: the step goes on to the one after it with whichever method the tenant offers.
+  if (handles === undefined) return completion === 'oidc';
+  return (
+    Array.isArray(handles) &&
+    handles.includes('passkey') &&
+    new Set(handles).size === handles.length &&
+    handles.every(
+      (handle) =>
+        typeof handle === 'string' &&
+        (completion === 'oidc'
+          ? METHOD_HANDLE.test(handle) && !UNSERVED_METHODS.has(handle)
+          : handle === 'passkey')
+    )
+  );
+}
+
 /** The protocol a login Flow's completion step may name: the one the caller serves. */
 export type LoginFlowCompletion = 'saml' | 'oidc';
 
 /**
- * The small login page executes the published Flow, but renders only a passkey selector.
+ * The SAML login page executes the published Flow, but renders only a passkey selector; the login
+ * UI renders the sign-in step's screen with the methods the tenant offers.
  * Reject anything whose policy or user-visible input it cannot represent. The completion step may
  * carry a completion block only for `options.completion`'s protocol (or none at all).
  */
@@ -110,8 +140,6 @@ export function assertPasskeyOnlyLoginRuntimeProfile(
     options.completion === 'oidc'
       ? ['output_handles', 'on_cancel', 'authentication_profile_ref', 'screen_ref']
       : ['output_handles', 'on_cancel'];
-  const allowedHandles =
-    options.completion === 'oidc' ? new Set(['passkey', 'email_otp']) : new Set(['passkey']);
   if (
     !authConfig ||
     Object.keys(authConfig).some((key) => !configKeys.includes(key)) ||
@@ -122,12 +150,7 @@ export function assertPasskeyOnlyLoginRuntimeProfile(
     (authConfig.on_cancel !== undefined &&
       authConfig.on_cancel !== 'stay' &&
       authConfig.on_cancel !== 'error') ||
-    !Array.isArray(handles) ||
-    handles.length < 1 ||
-    handles.length > allowedHandles.size ||
-    new Set(handles).size !== handles.length ||
-    handles.some((handle) => typeof handle !== 'string' || !allowedHandles.has(handle)) ||
-    !handles.includes('passkey')
+    !namesUsableMethods(handles, options.completion)
   ) {
     unsupported();
   }
@@ -177,8 +200,10 @@ function assertEditorMatchesProfile(runtime: RecordValue, value: unknown): void 
     unsupported();
   }
   const authStep = record(steps.length === 3 ? steps[1] : steps[0]);
-  const authHandles = record(authStep?.config)?.output_handles;
-  if (!Array.isArray(authHandles) || authHandles.length === 0) unsupported();
+  // A step that names no methods has no branch of its own either (any branch would refuse the
+  // methods it does not name).
+  const authHandles = record(authStep?.config)?.output_handles ?? [];
+  if (!Array.isArray(authHandles)) unsupported();
   const expectedAuthEdges = nodes.length === 3 ? 1 + authHandles.length : authHandles.length;
   if (editor.edges.length !== expectedAuthEdges) unsupported();
   let seenEntryEdge = false;
@@ -348,8 +373,8 @@ export async function assertPasskeyOnlySamlFlowReady(
 }
 
 /**
- * Assert the tenant's default login Flow (the tenant-wide assignment) is published and passkey
- * only, with no completion block or an OpenID Connect one, and that the login client and its
+ * Assert the tenant's default login Flow (the tenant-wide assignment) is published and one the
+ * login UI can run with a passkey (and the other methods the tenant offers), with no completion block or an OpenID Connect one, and that the login client and its
  * approved origin are usable (assertLoginClientAndOrigin), and that the sign-in screen the Flow
  * names resolves. Reads `flow_assignments`, `flows`, `flow_versions`, `screens`, `oauth_clients`
  * and `web_origin_registry` only, so a SELECT-only connection on the Core database is enough.

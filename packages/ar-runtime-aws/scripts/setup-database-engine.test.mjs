@@ -101,10 +101,13 @@ test('aurora-postgresql is accepted in every mode: foundation engine parameters 
       };
     };
     assert.deepEqual(strip(aurora), strip(postgres), mode);
-    // A new environment also pins the admin task roles template, whatever its engine.
+    // A new environment also pins the admin task roles and relay templates, whatever its engine.
     const task =
       postgres.mode === 'new-environment'
-        ? { adminTaskRoles: 'saml-idp-admin-task-roles.yaml' }
+        ? {
+            adminTaskRoles: 'saml-idp-admin-task-roles.yaml',
+            egressRelay: 'egress-relay.yaml',
+          }
         : {};
     const store = { templateStore: 'setup-template-store.yaml' };
     assert.deepEqual(executionTemplates(postgres), { ...EXECUTION_TEMPLATES, ...store, ...task });

@@ -33,6 +33,7 @@ import {
   getDiagnosticSessionId,
   DIAGNOSTIC_FLOW_ID_HEADER,
   createAccountAuthContextFromHono,
+  createAuthContextFromHono,
   createPIIContextFromHono,
   CanonicalRuntimeUserStore,
   resolveAccountDataContextByIdentifier,
@@ -60,7 +61,10 @@ import {
   getAuthStateCookieName,
   isPendingAuthState,
   matchesAuthStateCookie,
+  MAX_AUTH_STATE_LENGTH,
+  startOriginOf,
 } from '../utils/state';
+import { addressedHost, isLoginUiOrigin, isLoginUiProxied } from '../utils/browser-origin';
 import {
   boundedRelayParams,
   CALLBACK_RELAY_PARAM,
@@ -68,6 +72,7 @@ import {
   relayedCallbackUrl,
   takeRelayedCallback,
 } from '../services/callback-relay';
+import { providerHttp, type ProviderHttp } from '../services/provider-http';
 import { getProviderByIdOrSlug } from '../services/provider-store';
 import {
   assertExternalProviderUsageAllowed,
@@ -158,6 +163,70 @@ async function getCallbackParams(c: Context<{ Bindings: Env }>): Promise<{
 
 type CallbackParams = Awaited<ReturnType<typeof getCallbackParams>>;
 
+/** The state an answer carries, itself or inside its (unverified) signed response. */
+function answeredState(params: { state?: string; responseJwt?: string }): string | undefined {
+  if (params.state || !params.responseJwt) return params.state;
+  try {
+    return extractUnverifiedJarmState(params.responseJwt);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The other host the provider's answer names as the one its sign-in started on (utils/state.ts),
+ * for a browser that is not there yet; null when the answer is handled where it is. Read from the
+ * request alone: the caller checks that the state is one this server stored.
+ *
+ * One hop only: an answer that arrived on the login UI's host, on the named host, or with the
+ * state's cookie is where it belongs.
+ */
+export async function callbackStartedElsewhere(
+  c: Context<{ Bindings: Env }>
+): Promise<string | null> {
+  if (isLoginUiProxied(c)) return null;
+  const state = answeredState(await getCallbackParams(c));
+  const origin = state ? startOriginOf(state) : undefined;
+  if (!state || !origin || new URL(origin).host === addressedHost(c)) return null;
+  const cookie = getCookie(c, await getAuthStateCookieName(state));
+  return matchesAuthStateCookie(state, cookie) ? null : origin;
+}
+
+/** Whether the login UI may still be sent answers on `origin`: it may be withdrawn after a start. */
+function mayPassOnTo(
+  c: Context<{ Bindings: Env }>,
+  tenantId: string,
+  origin: string
+): Promise<boolean> {
+  return isLoginUiOrigin(createAuthContextFromHono(c, tenantId).coreAdapter, tenantId, origin);
+}
+
+/**
+ * Passes the browser on to the same callback on `origin`, where its sign-in started and its
+ * cookies are; nothing is consumed and the provider is not asked here. A form post goes by the
+ * relay below. Null when no sign-in is waiting under that state, or when that host is no longer
+ * the login UI's: the answer is then refused here.
+ */
+async function passCallbackOn(
+  c: Context<{ Bindings: Env }>,
+  origin: string,
+  providerIdOrSlug: string
+): Promise<Response | null> {
+  if (c.req.method === 'POST') return relayCallbackToCanonicalOrigin(c, origin, providerIdOrSlug);
+  const params = await getCallbackParams(c);
+  const state = answeredState(params);
+  const provider = await getProviderByIdOrSlug(c.env, providerIdOrSlug, params.tenantId);
+  if (!state || !provider) return null;
+  if (!(await isPendingAuthState(c.env, params.tenantId, provider.id, state))) return null;
+  if (!(await mayPassOnTo(c, params.tenantId, origin))) return null;
+  const target = `${origin}/auth/external/${encodeURIComponent(providerIdOrSlug)}/callback`;
+  return c.newResponse(null, 302, {
+    Location: `${target}${new URL(c.req.url).search}`,
+    'Cache-Control': 'no-store',
+    'Referrer-Policy': 'no-referrer',
+  });
+}
+
 /**
  * The callback on the platform issuer host for a tenant whose sign-ins start on its primary
  * custom domain (services/callback-relay.ts): a provider's form post is kept for the sign-in it
@@ -183,19 +252,17 @@ async function relayCallbackToCanonicalOrigin(
       user: params.user,
     });
     if (!kept) return redirectWithError(c, 'invalid_request', 'Invalid provider response');
-    let state = kept.state;
-    if (!state && kept.responseJwt) {
-      try {
-        state = extractUnverifiedJarmState(kept.responseJwt);
-      } catch {
-        state = undefined;
-      }
-    }
+    const state = answeredState(kept);
     if (!state) return redirectWithError(c, 'invalid_request', 'Missing state');
     const provider = await getProviderByIdOrSlug(c.env, providerIdOrSlug, params.tenantId);
     if (!provider) return redirectWithError(c, 'unknown_provider', 'Provider not found');
     if (!(await isPendingAuthState(c.env, params.tenantId, provider.id, state))) {
       return redirectWithError(c, 'invalid_state', 'State validation failed or expired');
+    }
+    // The state, found stored, may name a login UI host apart from the canonical one.
+    const startedOn = startOriginOf(state);
+    if (startedOn && !(await mayPassOnTo(c, params.tenantId, startedOn))) {
+      return redirectWithError(c, 'invalid_state', 'State is not bound to this browser');
     }
     const handle = await keepRelayedCallback(c.env, {
       tenantId: params.tenantId,
@@ -207,7 +274,7 @@ async function relayCallbackToCanonicalOrigin(
       return redirectWithError(c, 'invalid_state', 'The provider response was already received');
     }
     return c.newResponse(null, 303, {
-      Location: relayedCallbackUrl(providerIdOrSlug, canonicalOrigin, handle),
+      Location: relayedCallbackUrl(providerIdOrSlug, startedOn ?? canonicalOrigin, handle),
       'Cache-Control': 'no-store',
       'Referrer-Policy': 'no-referrer',
     });
@@ -699,7 +766,7 @@ function parseContinuation(value: string): ExternalIdpProvisioningContinuation {
     !boundedString(authState.tenantId, 256) ||
     !SAFE_CONTINUATION_TENANT.test(authState.tenantId) ||
     !boundedString(authState.providerId, 256) ||
-    !boundedString(authState.state, 2048) ||
+    !boundedString(authState.state, MAX_AUTH_STATE_LENGTH) ||
     !boundedString(authState.redirectUri, 4096) ||
     !boundedString(authState.clientId, 256) ||
     !boundedString(authState.codeChallenge, 2048) ||
@@ -733,7 +800,7 @@ async function loadExternalIdpContinuation(
 ): Promise<{
   digest: string;
   id: string;
-  store: ProvisioningChallengeStore;
+  challengeStore: ProvisioningChallengeStore;
   continuation: ExternalIdpProvisioningContinuation;
 }> {
   if (!EXTERNAL_PROVISIONING_TOKEN.test(token) || !SAFE_CONTINUATION_TENANT.test(tenantId)) {
@@ -744,8 +811,8 @@ async function loadExternalIdpContinuation(
     throw new Error('external_idp_provisioning_browser_binding_failed');
   }
   const id = `external_idp_provisioning:${digest}`;
-  const store = await getProvisioningChallengeStore(c.env, id, tenantId);
-  const challenge = await store.getChallengeRpc(id);
+  const challengeStore = await getProvisioningChallengeStore(c.env, id, tenantId);
+  const challenge = await challengeStore.getChallengeRpc(id);
   const encryptedPayload = challenge?.metadata?.encrypted_payload;
   if (
     !challenge ||
@@ -767,7 +834,7 @@ async function loadExternalIdpContinuation(
   ) {
     throw new Error('external_idp_provisioning_continuation_invalid');
   }
-  return { digest, id, store, continuation };
+  return { digest, id, challengeStore, continuation };
 }
 
 export async function handleExternalProvisioningStatus(
@@ -815,7 +882,7 @@ export async function handleExternalProvisioningStatus(
       throw new Error('external_idp_provisioning_status_mismatch');
     }
     if (status.status === 'failed') {
-      const consumed = await loaded.store.consumeChallengeRpc({
+      const consumed = await loaded.challengeStore.consumeChallengeRpc({
         id: loaded.id,
         tenantId: loaded.continuation.authState.tenantId,
         type: 'external_idp_provisioning_resume',
@@ -926,7 +993,7 @@ export async function handleExternalProvisioningResume(
       providerId: expected.providerId,
       providerUserId: expected.providerUserId,
     });
-    const consumed = await loaded.store
+    const consumed = await loaded.challengeStore
       .consumeChallengeRpc({
         id: loaded.id,
         tenantId,
@@ -1072,6 +1139,18 @@ export async function handleExternalCallback(c: Context<{ Bindings: Env }>): Pro
   if (!providerIdOrSlug) return redirectWithError(c, 'invalid_request', 'Missing provider');
   const relayOrigin = getExternalCallbackRelayOrigin(c);
   if (relayOrigin) return relayCallbackToCanonicalOrigin(c, relayOrigin, providerIdOrSlug);
+  const startedOn = await callbackStartedElsewhere(c);
+  if (startedOn) {
+    try {
+      const passedOn = await passCallbackOn(c, startedOn, providerIdOrSlug);
+      if (passedOn) return passedOn;
+    } catch (failure) {
+      log.warn('Failed to pass the provider response on to the host its sign-in started on', {
+        errorName: failure instanceof Error ? failure.name : 'Unknown',
+      });
+      return redirectWithError(c, 'server_error', 'The sign-in could not be completed');
+    }
+  }
   const callbackParams = await readCallbackParams(c, providerIdOrSlug);
   if (!callbackParams) {
     return redirectWithError(
@@ -1256,7 +1335,8 @@ export async function handleExternalCallback(c: Context<{ Bindings: Env }>): Pro
     const providerIdentifier = provider.slug || provider.id;
     const callbackTenantId = authState.tenantId || tenantId;
     const callbackUri = `${buildIssuerUrl(c.env, callbackTenantId)}/auth/external/${providerIdentifier}/callback`;
-    const client = OIDCRPClient.fromProvider(provider, callbackUri, clientSecret);
+    const http = providerHttp(c.env, provider);
+    const client = OIDCRPClient.fromProvider(provider, callbackUri, clientSecret, undefined, http);
 
     const fapi2Enabled = fapi2Flow;
     let fapi2Config: Fapi2ProviderConfig | undefined;
@@ -1285,6 +1365,7 @@ export async function handleExternalCallback(c: Context<{ Bindings: Env }>): Pro
         redirectUri: callbackUri,
         clientAssertionPrivateJwk: fapi2Config.clientAssertionPrivateJwk,
         dpopPrivateJwk: fapi2Config.dpopPrivateJwk,
+        http,
       });
       fapi2Stage = 'authorization-response';
       if (fapi2Config.jarm) {
@@ -1298,6 +1379,7 @@ export async function handleExternalCallback(c: Context<{ Bindings: Env }>): Pro
           throw new Error('FAPI2 JARM provider metadata has no jwks_uri');
         }
         const jwks = await safeFetchJson<jose.JSONWebKeySet>(fapi2Metadata.jwks_uri, {
+          ...http,
           timeoutMs: 5_000,
           maxResponseSize: 256 * 1024,
         });
@@ -1732,7 +1814,8 @@ export async function handleExternalCallback(c: Context<{ Bindings: Env }>): Pro
       if (fetchPrimaryEmail) {
         const emailInfo = await fetchGitHubPrimaryEmail(
           tokens.access_token,
-          quirks?.allowUnverifiedEmail || false
+          quirks?.allowUnverifiedEmail || false,
+          http
         );
         if (emailInfo) {
           userInfo.email = emailInfo.email;
@@ -1748,7 +1831,8 @@ export async function handleExternalCallback(c: Context<{ Bindings: Env }>): Pro
         const facebookUserInfo = await fetchFacebookUserInfo(
           tokens.access_token,
           clientSecret,
-          quirks
+          quirks,
+          http
         );
         if (facebookUserInfo) {
           userInfo = { ...userInfo, ...facebookUserInfo };
@@ -1763,7 +1847,8 @@ export async function handleExternalCallback(c: Context<{ Bindings: Env }>): Pro
         const twitterUserInfo = await fetchTwitterUserInfo(
           tokens.access_token,
           quirks.userFields,
-          quirks.expansions
+          quirks.expansions,
+          http
         );
         if (twitterUserInfo) {
           userInfo = { ...userInfo, ...twitterUserInfo };
@@ -1777,10 +1862,10 @@ export async function handleExternalCallback(c: Context<{ Bindings: Env }>): Pro
     const inbound = await mapOIDCInboundUserInfo(c.env, authState.tenantId, provider, userInfo);
     userInfo = inbound?.userInfo ?? normalizeUserInfo(userInfo, provider.attributeMapping);
 
-    // The subject must be a non-empty string (a number is taken as its text): an object or
-    // another type names no account.
+    // The subject must be a non-empty string (an integer is taken as its text): an object or
+    // another type names no account, nor does a number too large to have been read exactly.
     const mappedSub: unknown = userInfo.sub;
-    if (typeof mappedSub === 'number' && Number.isFinite(mappedSub)) {
+    if (typeof mappedSub === 'number' && Number.isSafeInteger(mappedSub)) {
       userInfo = { ...userInfo, sub: String(mappedSub) };
     }
     if (typeof userInfo.sub !== 'string' || userInfo.sub.trim() === '') {
@@ -2308,6 +2393,9 @@ async function recordExternalProviderSession(
   env: Env,
   options: ExternalProviderSessionRecord
 ): Promise<void> {
+  // Only upstream logout reads the index, and a runtime that revokes sessions through a port
+  // keeps none.
+  if (env.AUTH_RUNTIME_PORTS?.sessionRevocation) return;
   try {
     await registerExternalProviderSession(env, {
       tenantId: options.tenantId,
@@ -2372,7 +2460,7 @@ function normalizeUserInfo(userInfo: UserInfo, attributeMapping: Record<string, 
     const value = getNestedValue(userInfo, sourcePath);
     if (value !== undefined) {
       // Convert numbers to strings for sub (required for OIDC compatibility)
-      if (targetClaim === 'sub' && typeof value === 'number' && Number.isFinite(value)) {
+      if (targetClaim === 'sub' && typeof value === 'number' && Number.isSafeInteger(value)) {
         (normalized as Record<string, unknown>)[targetClaim] = String(value);
       } else {
         (normalized as Record<string, unknown>)[targetClaim] = value;
@@ -2463,14 +2551,17 @@ function isGitHubProvider(provider: UpstreamProvider): boolean {
  *
  * @param accessToken - GitHub access token
  * @param allowUnverified - Whether to accept unverified emails (not recommended)
+ * @param http - How the request reaches the provider
  * @returns Primary email info or null if not found
  */
 async function fetchGitHubPrimaryEmail(
   accessToken: string,
-  allowUnverified: boolean = false
+  allowUnverified: boolean = false,
+  http?: ProviderHttp
 ): Promise<{ email: string; verified: boolean } | null> {
   try {
     const emails = await safeFetchJson<GitHubEmail[]>(GITHUB_USER_EMAILS_ENDPOINT, {
+      ...http,
       timeoutMs: 5000,
       maxResponseSize: 64 * 1024,
       headers: {
@@ -2536,12 +2627,14 @@ function isFacebookProvider(provider: UpstreamProvider): boolean {
  * @param accessToken - Facebook access token
  * @param appSecret - Facebook app secret (for app_secret_proof)
  * @param quirks - Facebook provider quirks
+ * @param http - How the request reaches the provider
  * @returns User info or null if failed
  */
 async function fetchFacebookUserInfo(
   accessToken: string,
   appSecret: string,
-  quirks: FacebookProviderQuirks
+  quirks: FacebookProviderQuirks,
+  http?: ProviderHttp
 ): Promise<Record<string, unknown> | null> {
   try {
     const apiVersion = quirks.apiVersion || 'v20.0';
@@ -2555,6 +2648,7 @@ async function fetchFacebookUserInfo(
     url.searchParams.set('appsecret_proof', await generateAppSecretProof(accessToken, appSecret));
 
     const data = await safeFetchJson<Record<string, unknown>>(url.toString(), {
+      ...http,
       timeoutMs: 5000,
       maxResponseSize: 64 * 1024,
     });
@@ -2596,12 +2690,14 @@ function isTwitterProvider(provider: UpstreamProvider): boolean {
  * @param accessToken - Twitter access token
  * @param userFields - The `user.fields` the provider is configured to ask for
  * @param expansions - The `expansions` to ask for, if any
+ * @param http - How the request reaches the provider
  * @returns User info or null if failed
  */
 async function fetchTwitterUserInfo(
   accessToken: string,
   userFields: string,
-  expansions?: string
+  expansions?: string,
+  http?: ProviderHttp
 ): Promise<Record<string, unknown> | null> {
   try {
     const url = new URL('https://api.twitter.com/2/users/me');
@@ -2611,6 +2707,7 @@ async function fetchTwitterUserInfo(
     }
 
     const data = await safeFetchJson<Record<string, unknown>>(url.toString(), {
+      ...http,
       timeoutMs: 5000,
       maxResponseSize: 64 * 1024,
       headers: {

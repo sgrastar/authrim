@@ -24,6 +24,7 @@ describe('signInRefusalKey', () => {
 		[SETTINGS, 'aws_passkey_settings_invalid', 'signInStop.settingsInvalid'],
 		[SETTINGS, 'aws_tenant_settings_unavailable', 'signInStop.settingsInvalid'],
 		[SETTINGS, 'aws_login_methods_unsupported', 'signInStop.unsupportedMethod'],
+		[SETTINGS, 'aws_external_providers_unsupported', 'signInStop.externalProvider'],
 		[SETTINGS, 'aws_human_verification_unsupported', 'signInStop.humanVerification'],
 		[SETTINGS, 'aws_login_flow_feature_disabled', 'signInStop.flowsOff'],
 		[SETTINGS, 'aws_login_ui_lite_mode_unsupported', 'signInStop.liteMode'],

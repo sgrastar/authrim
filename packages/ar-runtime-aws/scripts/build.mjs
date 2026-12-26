@@ -20,6 +20,7 @@ const options = {
     'replication-authority': 'src/replication/authority-lambda.ts',
     'admin-console-start': 'src/console/start.ts',
     'login-ui-start': 'src/login-ui/start.ts',
+    'egress-relay': 'src/egress/relay-lambda.ts',
   },
   outdir: 'dist',
   outExtension: { '.js': '.mjs' },
@@ -102,6 +103,16 @@ for (const [outputPath, output] of Object.entries(result.metafile.outputs)) {
   )
     throw new Error('login_ui_start_bundle_unexpected_input');
 }
+// The egress relay is the one function with internet access: it holds the relay's own files and
+// nothing else, no AWS client and no other part of this package.
+const EGRESS_RELAY_INPUTS = new Set([
+  'src/egress/relay-lambda.ts',
+  'src/egress/relay-handler.ts',
+  'src/egress/relay-contract.ts',
+  'src/egress/public-address.ts',
+]);
+for (const input of Object.keys(result.metafile.outputs['dist/egress-relay.mjs'].inputs))
+  if (!EGRESS_RELAY_INPUTS.has(input)) throw new Error('egress_relay_bundle_unexpected_input');
 await mkdir(new URL('../dist/', import.meta.url), { recursive: true });
 await writeFile(new URL('../dist/metafile.json', import.meta.url), JSON.stringify(result.metafile));
 const storageOutput = new URL('../dist/storage/', import.meta.url);

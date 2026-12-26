@@ -258,6 +258,8 @@ async function fixture(t, { withUi = false, admin, adminConsole, cloudAdminApi, 
       artifacts: Object.fromEntries(['idp', 'job', 'sp'].map((n) => [n, uploads[n]])),
     },
   };
+  // A browser rehearsal has no egress relay.
+  stages.relay = { status: 'complete', skipped: true };
   const environment = {
     AUTHRIM_AWS_DB_HOST: 'db.example.test',
     AUTHRIM_AWS_DB_PORT: '5432',

@@ -2258,6 +2258,7 @@ describe('platform-maintenance backup permit fencing, invitation constraint, cur
         nowMs += 1_000;
         return 2;
       }),
+      pruneExternalSignInStates: vi.fn(async () => 1),
     };
 
     const sliceBudget = AWS_ADMIN_TASK_FIRST_PLACE_MS['platform-maintenance'].slice;
@@ -2316,9 +2317,10 @@ describe('platform-maintenance backup permit fencing, invitation constraint, cur
     expect(executedSql.some((s) => s.includes('DELETE FROM password_reset_tokens'))).toBe(true);
     expect(executedSql.some((s) => s.includes('DELETE FROM idempotency_records'))).toBe(true);
     expect(prunedControlPermits).toBe(1);
+    expect(hooks.pruneExternalSignInStates).toHaveBeenCalledTimes(1);
     expect(state.values.get(AWS_ADMIN_TASK_PLATFORM_MAINTENANCE_SUBSTAGE_KEY)).toBe('0');
 
-    // Unstarved full window (120 s budget): all 5 sub-stages complete in one pass and reset cursor to ''.
+    // Unstarved full window (120 s budget): all 6 sub-stages complete in one pass and reset cursor to ''.
     const t4 = START + 2_700_000;
     nowMs = t4;
     const fullWindow = await runAwsScheduledPlatformMaintenance({

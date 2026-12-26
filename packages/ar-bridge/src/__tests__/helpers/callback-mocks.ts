@@ -33,6 +33,8 @@ const M = vi.hoisted(() => ({
   encrypt: vi.fn(),
   getKey: vi.fn(),
   coreAdapter: { id: 'account-core' },
+  /** The tenant's own store: what the login UI's registered origins are read from. */
+  tenantQuery: vi.fn(),
   piiAdapter: { id: 'pii' },
   runtimeStoreArgs: vi.fn(),
   reauthPolicy: vi.fn(),
@@ -73,6 +75,7 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => ({
   getChallengeStoreByChallengeId: M.getStore,
   getSessionStoreForNewSession: M.getSessionStore,
   registerExternalProviderSession: M.registerProviderSession,
+  createAuthContextFromHono: vi.fn(() => ({ coreAdapter: { query: M.tenantQuery } })),
   createAccountAuthContextFromHono: vi.fn(() => ({ coreAdapter: M.coreAdapter })),
   createPIIContextFromHono: vi.fn(() => ({ defaultPiiAdapter: M.piiAdapter })),
   CanonicalRuntimeUserStore: class {

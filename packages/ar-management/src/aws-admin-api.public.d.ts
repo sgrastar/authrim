@@ -111,6 +111,7 @@ export interface AwsAdminTaskPlatformMaintenanceHooks {
     clock: () => number;
   }) => Promise<{ registered: number; more: boolean }>;
   pruneControlPermits?: (nowMs: number) => Promise<number>;
+  pruneExternalSignInStates?: (nowMs: number) => Promise<number>;
 }
 
 export interface AwsAdminTaskTickInput {

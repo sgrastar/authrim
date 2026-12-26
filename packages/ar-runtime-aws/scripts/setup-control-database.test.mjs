@@ -45,10 +45,11 @@ const base = (extra = {}) => ({
   ...extra,
 });
 const configure = (input) => createSetupConfiguration(input, '/tmp/config-id/config.json');
-// The template store, which every configuration gained after these digests were pinned, is left out.
+// The template store and the egress relay, which every new environment gained after these digests
+// were pinned, are left out.
 const digest = (input) => {
   const config = configure(input);
-  const { templateStore: _store, ...stacks } = config.stacks;
+  const { templateStore: _store, egressRelay: _relay, ...stacks } = config.stacks;
   return setupDigest(canonicalSetupJson({ ...config, stacks }));
 };
 

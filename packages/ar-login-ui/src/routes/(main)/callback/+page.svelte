@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
+	import { PUBLIC_HANDOFF_PATH_PREFIX } from '$app/env/public';
 	import AuthPageShell from '#lib/components/AuthPageShell.svelte';
 	import CallbackView from '#lib/views/CallbackView.svelte';
 	import { LL } from '$i18n/i18n-svelte';
@@ -9,6 +10,7 @@
 	import { auth } from '#lib/stores/auth.js';
 	import { API_BASE_URL } from '#lib/api/client.js';
 	import { authrimFetch } from '#lib/authrim/fetch.js';
+	import { handoffFinalizePath } from '#lib/authrim/handoff-path.js';
 	import { assertNoBrowserTokenMaterial } from '#lib/authrim/session-profile.js';
 	import { getDiagnosticLogger } from '#lib/stores/diagnostic.js';
 	import {
@@ -57,7 +59,7 @@
 			}
 
 			const authConfig = getAuthConfig();
-			const finalizeResponse = await authrimFetch('/handoff/finalize', {
+			const finalizeResponse = await authrimFetch(handoffFinalizePath(PUBLIC_HANDOFF_PATH_PREFIX), {
 				baseUrl: API_BASE_URL,
 				method: 'POST',
 				headers: {

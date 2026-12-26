@@ -150,3 +150,39 @@ describe('url-security SSRF host classification', () => {
     expect(isInternalUrl('https://example.com/')).toBe(false);
   });
 });
+
+describe('safeFetch with a transport', () => {
+  it('sends through it, after the address check, without following a redirect', async () => {
+    const transport = vi.fn(async () => new Response('ok'));
+    vi.stubGlobal('fetch', vi.fn());
+    const response = await safeFetch('https://idp.example.com/token', {
+      method: 'POST',
+      body: 'a=b',
+      timeoutMs: 1_000,
+      maxResponseSize: 10,
+      transport,
+    });
+    expect(await response.text()).toBe('ok');
+    expect(transport).toHaveBeenCalledExactlyOnceWith(
+      'https://idp.example.com/token',
+      expect.objectContaining({ method: 'POST', body: 'a=b', redirect: 'manual' }),
+      { timeoutMs: 1_000, maxResponseSize: 10 }
+    );
+    await expect(safeFetch('https://169.254.169.254/', { transport })).rejects.toThrow();
+    expect(transport).toHaveBeenCalledTimes(1);
+    expect(fetch).not.toHaveBeenCalled();
+    vi.unstubAllGlobals();
+  });
+
+  it('refuses a redirect it answers, and an answer over the size', async () => {
+    const redirect = async () =>
+      new Response(null, { status: 302, headers: { location: 'https://elsewhere.example/' } });
+    await expect(
+      safeFetch('https://idp.example.com/', { redirect: 'error', transport: redirect })
+    ).rejects.toThrow();
+    const large = async () => new Response('x', { headers: { 'content-length': '11' } });
+    await expect(
+      safeFetch('https://idp.example.com/', { maxResponseSize: 10, transport: large })
+    ).rejects.toThrow();
+  });
+});

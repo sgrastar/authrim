@@ -1,6 +1,7 @@
 import { ensureDatabaseAdapter, type DatabaseAdapter, type DatabaseSource } from '../db';
 import type { RuntimeProfileResolverEnv } from './runtime-profile-resolver';
 import type { RuntimeDataPorts } from '../types/runtime-data-ports';
+import type { AccountRouteSource, AccountStoreResolver } from '../types/account-stores';
 import type { Env } from '../types/env';
 import { resolveTenantMetadataContext } from './runtime-data-context';
 import {
@@ -10,6 +11,7 @@ import {
 
 export interface AuthCorePersistenceEnv extends RuntimeProfileResolverEnv {
   RUNTIME_DATA_PORTS?: RuntimeDataPorts;
+  ACCOUNT_STORES?: AccountStoreResolver;
   DB: DatabaseSource;
   DB_PII?: DatabaseSource;
   DB_ADMIN?: DatabaseSource;
@@ -58,11 +60,29 @@ export async function resolveAuthCorePersistenceAdapterFromEnv(
   return ensureDatabaseAdapter(source, partition);
 }
 
+/** The one store of the role: with several, none of them is the tenant's default. */
+async function onlyAccountStore(
+  stores: AccountStoreResolver,
+  tenantId: string,
+  dataRole: AccountRouteSource['dataRole']
+): Promise<DatabaseSource> {
+  const sources = await stores.activeSources(tenantId, dataRole);
+  if (sources.length !== 1) throw new Error('tenant_user_store_not_unique');
+  return sources[0].store;
+}
+
 export async function resolveTenantUserStoreSourcesFromEnv(
   env: AuthCorePersistenceEnv,
   tenantId: string,
   requestCache?: TenantDatabaseRequestCache
 ): Promise<{ coreDb: DatabaseSource; piiDb: DatabaseSource }> {
+  if (env.ACCOUNT_STORES) {
+    const [coreDb, piiDb] = await Promise.all([
+      onlyAccountStore(env.ACCOUNT_STORES, tenantId, 'tenant_core/users'),
+      onlyAccountStore(env.ACCOUNT_STORES, tenantId, 'tenant_pii'),
+    ]);
+    return { coreDb, piiDb };
+  }
   const [core, pii] = await Promise.all([
     resolveTenantDatabaseSourceFromRegistry(env, {
       tenantId,

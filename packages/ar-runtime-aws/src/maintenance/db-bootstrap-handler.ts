@@ -60,6 +60,7 @@ import {
   countLegacyAuditSessionIds,
   repairLegacyAuditSessionIds,
 } from '../storage/repair-audit-session-ids';
+import { servingSignInCapabilities } from './serving-sign-in';
 import { normalizeAwsRuntimeUiConfig, type AwsRuntimeUiConfig } from '../ui/runtime-ui-config';
 import { normalizeAwsAuthStateConfig, type AwsAuthStateConfig } from '../storage/auth-state-config';
 import {
@@ -124,6 +125,12 @@ export interface MaintenanceConfiguration {
    * actions refuse with `aws_signing_keys_kms_key_not_configured`.
    */
   signingKeyKmsKeyArn?: string;
+  /**
+   * The environment has the relay external sign-in goes out through
+   * (`AUTHRIM_AWS_EGRESS_RELAY=enabled`, fresh environments only). The tenant actions' readiness
+   * then accepts external providers, as the serving function's does; the job never calls the relay.
+   */
+  egressRelay?: true;
   initializationId: string;
   databasePrefix: string;
   bucket: string;
@@ -220,6 +227,7 @@ export function parseMaintenanceConfiguration(
     ...(environment.AUTHRIM_AWS_SIGNING_KEY_KMS_KEY_ARN
       ? { signingKeyKmsKeyArn: environment.AUTHRIM_AWS_SIGNING_KEY_KMS_KEY_ARN }
       : {}),
+    ...(environment.AUTHRIM_AWS_EGRESS_RELAY ? { egressRelay: true as const } : {}),
     initializationId: read('INITIALIZATION_ID'),
     databasePrefix: read('DATABASE_PREFIX'),
     bucket: read('ASSETS_BUCKET'),
@@ -258,6 +266,9 @@ export function parseMaintenanceConfiguration(
     ![undefined, '', 'enabled'].includes(environment.AUTHRIM_AWS_ADMIN_AUDIT_STORE) ||
     // The audit store's records live in the Admin database of a fresh environment.
     (value.adminAuditStore && (!fresh || !value.adminDatabase)) ||
+    ![undefined, '', 'enabled'].includes(environment.AUTHRIM_AWS_EGRESS_RELAY) ||
+    // Only a fresh environment serves external sign-in.
+    (value.egressRelay && !fresh) ||
     // The settings, administration, directory, clients, users and tenants grants serve writes that commit
     // only with their audit record and pass the release rollout fence: both families must be there.
     ((value.adminDatabaseProfile === 'settings' ||
@@ -1415,6 +1426,7 @@ export async function handler(event: unknown) {
           adminAuditLogStore: runtime.adminAuditLogStore,
           kmsClient: (kmsClient ??= new KMSClient(sdkConfiguration())),
           kmsKeyArn: config.signingKeyKmsKeyArn ?? invalid(),
+          signIn: servingSignInCapabilities(config),
         });
         try {
           return await runTenantBootstrapAction(opened.context, input);

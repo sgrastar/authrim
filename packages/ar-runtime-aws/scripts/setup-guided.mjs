@@ -154,6 +154,11 @@ import {
   phaseTwoWrites,
 } from './setup-guided-phase-two.mjs';
 import {
+  EGRESS_RELAY_STACK,
+  ENVIRONMENT_PREDATES_EGRESS_RELAY,
+  hasEgressRelay,
+} from './setup-egress-relay.mjs';
+import {
   ENVIRONMENT_PREDATES_TEMPLATE_STORE,
   TEMPLATE_STORE_STACK,
 } from './setup-template-store.mjs';
@@ -629,10 +634,16 @@ const commands = {
     const given = await readSetupJson(resolve(options.answers));
     let answers = normalizeGuidedAnswers(given);
     const paths = guidedPaths(home, answers.name);
-    // A name only an environment older than the template store can have: never a new one's.
+    // A name only an environment older than the template store or the egress relay can have: never
+    // a new one's.
     if (!ENVIRONMENT_NAME.test(answers.name)) {
-      if ((await readGuidedFile(paths.config)) === undefined) fail('answers_invalid');
-      throw new AwsSetupError(ENVIRONMENT_PREDATES_TEMPLATE_STORE);
+      const older = await readGuidedFile(paths.config);
+      if (older === undefined) fail('answers_invalid');
+      throw new AwsSetupError(
+        older.stacks?.[TEMPLATE_STORE_STACK] === undefined
+          ? ENVIRONMENT_PREDATES_TEMPLATE_STORE
+          : ENVIRONMENT_PREDATES_EGRESS_RELAY
+      );
     }
     return withGuidedLock(paths, dependencies, async () => {
       const saved = await readGuidedFile(paths.answers);
@@ -681,6 +692,8 @@ const commands = {
         existing !== undefined && existing.stacks?.[TENANT_EDGE_STACK] === undefined;
       const olderThanTemplateStore =
         existing !== undefined && existing.stacks?.[TEMPLATE_STORE_STACK] === undefined;
+      const olderThanEgressRelay =
+        existing !== undefined && existing.stacks?.[EGRESS_RELAY_STACK] === undefined;
       if (olderThanAdminTask && (options.writes === 'users' || options.writes === 'tenants'))
         throw new AwsSetupError(SETUP_USERS_REQUIRES_NEW_ENVIRONMENT);
       // The console package first, before any AWS write: its digests go into the config and so
@@ -764,6 +777,7 @@ const commands = {
       if (olderThanTenantEdge) delete config.stacks[TENANT_EDGE_STACK];
       // Compares equal as before; its next `run` is refused by name (createExecutionPlan).
       if (olderThanTemplateStore) delete config.stacks[TEMPLATE_STORE_STACK];
+      if (olderThanEgressRelay) delete config.stacks[EGRESS_RELAY_STACK];
       if (existing && !same(existing, config)) fail('config_changed');
       // Every check has passed. The choice is saved before the config: a configure stopped between
       // the two is run again (no config yet) and repeats the choice, instead of leaving a
@@ -809,6 +823,7 @@ const commands = {
     // Refused before any stage: the first one (domain) already writes DNS records.
     if (config.stacks?.[TEMPLATE_STORE_STACK] === undefined)
       throw new AwsSetupError(ENVIRONMENT_PREDATES_TEMPLATE_STORE);
+    if (!hasEgressRelay(config)) throw new AwsSetupError(ENVIRONMENT_PREDATES_EGRESS_RELAY);
     const stages = guidedRunStages(config);
     // `complete` is the end of the whole sequence (the console included).
     if (!stages.includes(through)) fail('arguments_invalid');

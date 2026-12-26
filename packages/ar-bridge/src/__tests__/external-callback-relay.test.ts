@@ -201,7 +201,7 @@ vi.mock('../clients/oidc-client', () => ({
 
 import { handleExternalCallback } from '../handlers/callback';
 import { LITE_EXTERNAL_FLOW_PREFIX } from '../services/lite-start';
-import { getAuthStateCookieName } from '../utils/state';
+import { getAuthStateCookieName, MAX_AUTH_STATE_LENGTH } from '../utils/state';
 
 const CUSTOM_ORIGIN = 'https://login.customer.example';
 const PLATFORM_ORIGIN = 'https://default.authrim.example';
@@ -471,6 +471,17 @@ describe('external callback: a form post relayed from the platform issuer host',
         'invalid_state'
       );
       expect(relayEntries()).toHaveLength(0);
+    });
+
+    it('keeps an answer to the longest state a start gives out, and to none longer', async () => {
+      const longest = 's'.repeat(MAX_AUTH_STATE_LENGTH);
+      expect((await providerFormPost({ state: longest })).status).toBe(303);
+      expect(relayEntries()).toHaveLength(1);
+      const response = await providerFormPost({ state: `${longest}s` });
+      expect(new URL(response.headers.get('location') ?? '').searchParams.get('error')).toBe(
+        'invalid_request'
+      );
+      expect(relayEntries()).toHaveLength(1);
     });
 
     it('keeps nothing without a state, or for an answer longer than any provider sends', async () => {

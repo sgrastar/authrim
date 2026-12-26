@@ -56,6 +56,13 @@ import {
 import { isSesEmailEnabled, normalizeSetupEmail } from './setup-email-delivery.mjs';
 import { normalizeSetupLogArchive } from './setup-log-archive.mjs';
 import {
+  EGRESS_RELAY_STACK,
+  EGRESS_RELAY_STAGE,
+  EGRESS_RELAY_TEMPLATE,
+  ENVIRONMENT_PREDATES_EGRESS_RELAY,
+  hasEgressRelay,
+} from './setup-egress-relay.mjs';
+import {
   ENVIRONMENT_PREDATES_TEMPLATE_STORE,
   TEMPLATE_STORE_STACK,
   TEMPLATE_STORE_STAGE,
@@ -85,18 +92,20 @@ export const ENVIRONMENT_STACK_SUFFIXES = Object.freeze([
   '-login',
   '-login-roles',
   '-templates',
+  '-relay',
 ]);
 const environmentName = (reserved) =>
   new RegExp(`^(?!.*(?:${reserved.join('|')})$)[a-z][a-z0-9-]{0,27}$`, 'u');
 /** A new environment's name: the foundation stack's name rule, without the reserved suffixes. */
 export const ENVIRONMENT_NAME = environmentName(ENVIRONMENT_STACK_SUFFIXES);
 /**
- * A name accepted when reading an environment that exists: one created before the template store
- * may end in the store's suffix, which was not reserved then.
+ * A name accepted when reading an environment that exists: one created before the template store or
+ * the egress relay may end in that stack's suffix, which was not reserved then.
  */
-export const EXISTING_ENVIRONMENT_NAME = environmentName(
-  ENVIRONMENT_STACK_SUFFIXES.filter((suffix) => suffix !== '-templates')
-);
+const nameReadableWithout = (...suffixes) =>
+  environmentName(ENVIRONMENT_STACK_SUFFIXES.filter((suffix) => !suffixes.includes(suffix)));
+export const EXISTING_ENVIRONMENT_NAME = nameReadableWithout('-templates', '-relay');
+const NAME_BEFORE_EGRESS_RELAY = nameReadableWithout('-relay');
 
 export const EXECUTION_TEMPLATES = Object.freeze({
   bootstrap: 'saml-idp-bootstrap-roles.yaml',
@@ -124,6 +133,8 @@ export const EXECUTION_STAGES = Object.freeze([
   'access-bind',
   'prepare',
   'upload',
+  // After the upload of its package, before the job that is told of it.
+  EGRESS_RELAY_STAGE,
   'database',
   'initialize',
   'restore',
@@ -168,6 +179,7 @@ const PARAMETERS = {
   access: ['InputSecretName', 'SpSecretName'],
   database: [],
   [TEMPLATE_STORE_STACK]: [],
+  [EGRESS_RELAY_STACK]: [],
   workload: ['ReservedConcurrency', 'ApiRateLimit', 'ApiBurstLimit', 'AlarmTopicArn'],
   [AURORA_ROLES_STACK]: [],
   [ADMIN_TASK_ROLES_STACK]: [],
@@ -183,7 +195,8 @@ const PARAMETERS = {
 /**
  * The templates a plan pins: the template store's own (absent from a config older than the store,
  * which createExecutionPlan refuses), the Aurora roles template only for an Aurora plan, the admin task
- * roles template only for a new environment, the signing-key template only with the signing-key
+ * roles template only for a new environment, the egress relay template only for one configured with
+ * it, the signing-key template only with the signing-key
  * store, the console templates only with the console.
  */
 export function executionTemplates(config) {
@@ -200,6 +213,7 @@ export function executionTemplates(config) {
       : { [TEMPLATE_STORE_STACK]: TEMPLATE_STORE_TEMPLATE }),
     ...(aurora ? { [AURORA_ROLES_STACK]: AURORA_ROLES_TEMPLATE } : {}),
     ...(taskRoles ? { [ADMIN_TASK_ROLES_STACK]: ADMIN_TASK_ROLES_TEMPLATE } : {}),
+    ...(hasEgressRelay(config) ? { [EGRESS_RELAY_STACK]: EGRESS_RELAY_TEMPLATE } : {}),
     ...(signingKeys ? { [SIGNING_KEY_STACK]: SIGNING_KEY_TEMPLATE } : {}),
     ...(withConsole
       ? { [CONSOLE_STACK]: CONSOLE_TEMPLATE, [CONSOLE_ROLES_STACK]: CONSOLE_ROLES_TEMPLATE }
@@ -309,6 +323,7 @@ export function normalizeExecutionConfig(input) {
     AURORA_ROLES_STACK,
     ADMIN_TASK_ROLES_STACK,
     SIGNING_KEY_STACK,
+    EGRESS_RELAY_STACK,
     CONSOLE_STACK,
     CONSOLE_ROLES_STACK,
     EDGE_STACK,
@@ -340,6 +355,10 @@ export function normalizeExecutionConfig(input) {
   const taskRoles = input.stacks[ADMIN_TASK_ROLES_STACK] !== undefined;
   if (taskRoles && (!fresh || input.stacks[ADMIN_TASK_ROLES_STACK].disposition !== 'create'))
     fail();
+  // The egress relay exists only in a new environment, and is always created there. Absent from a
+  // config older than the relay: still readable, never deployable (createExecutionPlan).
+  const relay = hasEgressRelay(input);
+  if (relay && (!fresh || input.stacks[EGRESS_RELAY_STACK].disposition !== 'create')) fail();
   // The `users` grant profile (with or without the Admin API) only in a new environment that has
   // the admin task roles stack: refused by name before any AWS change, not at a later stage.
   if ((adminDatabase?.profile === 'users' || adminDatabase?.profile === 'tenants') && !taskRoles)
@@ -369,6 +388,7 @@ export function normalizeExecutionConfig(input) {
     ...(input.mode === 'browser-rehearsal' ? ['access'] : []),
     ...(aurora ? [AURORA_ROLES_STACK] : []),
     ...(taskRoles ? [ADMIN_TASK_ROLES_STACK] : []),
+    ...(relay ? [EGRESS_RELAY_STACK] : []),
     ...(signingKeyStore === undefined ? [] : [SIGNING_KEY_STACK]),
     ...(withConsole
       ? [
@@ -386,13 +406,15 @@ export function normalizeExecutionConfig(input) {
     text(stack.name, /^[A-Za-z][A-Za-z0-9-]{0,44}$/u);
     // The foundation name is the environment name, used verbatim in its S3 bucket's physical name
     // and as the prefix of every other stack's name (ENVIRONMENT_NAME). A config without the
-    // template store is an older environment's.
+    // template store or the egress relay is an older environment's.
     if (
       name === 'foundation' &&
       !(
         input.stacks[TEMPLATE_STORE_STACK] === undefined
           ? EXISTING_ENVIRONMENT_NAME
-          : ENVIRONMENT_NAME
+          : fresh && !relay
+            ? NAME_BEFORE_EGRESS_RELAY
+            : ENVIRONMENT_NAME
       ).test(stack.name)
     )
       fail();
@@ -599,6 +621,8 @@ export async function createExecutionPlan(config, root, { rebuild = true } = {})
   config = normalizeExecutionConfig(config);
   if (config.stacks[TEMPLATE_STORE_STACK] === undefined)
     throw new AwsSetupError(ENVIRONMENT_PREDATES_TEMPLATE_STORE);
+  if (config.mode === NEW_ENVIRONMENT_MODE && !hasEgressRelay(config))
+    throw new AwsSetupError(ENVIRONMENT_PREDATES_EGRESS_RELAY);
   const templates = {};
   for (const [id, filename] of Object.entries(executionTemplates(config))) {
     const bytes = await readSetupFile(join(root, 'packages/ar-runtime-aws/deploy', filename), {

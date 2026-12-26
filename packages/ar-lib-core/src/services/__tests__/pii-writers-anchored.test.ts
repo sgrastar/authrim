@@ -35,7 +35,7 @@ const PINNED_SITES: Record<string, Partial<Record<(typeof TABLES)[number], numbe
   'ar-management/src/auth-account-provisioning-core.ts': {
     linked_identities: 1,
   },
-  'ar-management/src/auth-account-provisioning-entrypoint.ts': {
+  'ar-management/src/external-idp-account-provisioning-core.ts': {
     pii_identity_operations: 1,
   },
   'ar-management/src/identifier-replacement-operation.ts': {

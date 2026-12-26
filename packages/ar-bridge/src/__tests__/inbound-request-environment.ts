@@ -13,7 +13,7 @@ export async function withRequestEnvironment<T>(run: (env: Env) => Promise<T>): 
     }
     return c.text('done');
   });
-  await app.request('/synthetic');
+  await app.request('/synthetic', {}, {});
   if (!outcome) throw new Error('Synthetic request did not execute');
   if ('error' in outcome) throw outcome.error;
   return outcome.value;

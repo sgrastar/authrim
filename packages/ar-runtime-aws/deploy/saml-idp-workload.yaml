@@ -216,6 +216,16 @@ Parameters:
     Default: ''
     AllowedPattern: '^$|^sg-[0-9a-f]+$'
     Description: SesEndpointSecurityGroupId output of the foundation stack; required exactly when SesDeliveryEnabled is true.
+  EgressRelayFunctionArn:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^arn:(aws|aws-cn|aws-us-gov):lambda:[a-z0-9-]+:[0-9]{12}:function:[A-Za-z0-9-]{1,64}$'
+    Description: EgressRelayFunctionArn output of the egress relay stack, through which the serving function reaches external identity providers (fresh_environment only, with LambdaEndpointSecurityGroupId).
+  LambdaEndpointSecurityGroupId:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^sg-[0-9a-f]+$'
+    Description: LambdaEndpointSecurityGroupId output of the egress relay stack; required exactly when EgressRelayFunctionArn is set.
   LogArchiveBucketName:
     Type: String
     Default: ''
@@ -289,6 +299,18 @@ Rules:
     Assertions:
       - Assert: !Equals [!Ref SesEndpointSecurityGroupId, '']
         AssertDescription: The SES endpoint security group is used only when SesDeliveryEnabled is true.
+  RequireLambdaEndpointForRelay:
+    RuleCondition: !Not [!Equals [!Ref EgressRelayFunctionArn, '']]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref LambdaEndpointSecurityGroupId, '']]
+        AssertDescription: Calling the egress relay requires its private Lambda endpoint security group.
+      - Assert: !Equals [!Ref DeploymentKind, fresh_environment]
+        AssertDescription: The egress relay exists in a new environment only.
+  RejectUnusedLambdaEndpoint:
+    RuleCondition: !Equals [!Ref EgressRelayFunctionArn, '']
+    Assertions:
+      - Assert: !Equals [!Ref LambdaEndpointSecurityGroupId, '']
+        AssertDescription: The Lambda endpoint security group is used only with the egress relay.
   LogArchiveOnlyForFreshEnvironment:
     RuleCondition: !Not [!Equals [!Ref LogArchiveBucketName, '']]
     Assertions:
@@ -326,6 +348,7 @@ Conditions:
   HasAdminTask: !Equals [!Ref AdminTaskEnabled, 'true']
   HasTenantWildcardDomain: !Equals [!Ref TenantWildcardEnabled, 'true']
   HasSesDelivery: !Equals [!Ref SesDeliveryEnabled, 'true']
+  HasEgressRelay: !Not [!Equals [!Ref EgressRelayFunctionArn, '']]
   HasLogArchiveBucket: !Not [!Equals [!Ref LogArchiveBucketName, '']]
   HasAdminTaskRole: !And [!Condition HasAdminTask, !Condition HasLogArchiveBucket]
   HasAdminTaskAlarm: !And [!Condition HasAdminTask, !Condition HasAlarmTopic]
@@ -436,6 +459,38 @@ Resources:
           - Keep source bound to RuntimeSecurityGroup and port at 443.
     Properties:
       GroupId: !Ref SesEndpointSecurityGroupId
+      Description: HTTPS from the Authrim serving Lambda only
+      IpProtocol: tcp
+      FromPort: 443
+      ToPort: 443
+      SourceSecurityGroupId: !Ref RuntimeSecurityGroup
+
+  RuntimeEgressRelayEgress:
+    Type: AWS::EC2::SecurityGroupEgress
+    Condition: HasEgressRelay
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Lets the serving function reach the private Lambda endpoint, to invoke the egress relay.
+        must:
+          - Limit egress to TCP 443 and the egress relay stack's endpoint security group.
+    Properties:
+      GroupId: !Ref RuntimeSecurityGroup
+      Description: Lambda through the private VPC endpoint of the egress relay
+      IpProtocol: tcp
+      FromPort: 443
+      ToPort: 443
+      DestinationSecurityGroupId: !Ref LambdaEndpointSecurityGroupId
+
+  RuntimeEgressRelayIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: HasEgressRelay
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Lets only this stack's serving Lambda use the private Lambda endpoint.
+        must:
+          - Keep source bound to RuntimeSecurityGroup and port at 443.
+    Properties:
+      GroupId: !Ref LambdaEndpointSecurityGroupId
       Description: HTTPS from the Authrim serving Lambda only
       IpProtocol: tcp
       FromPort: 443
@@ -760,6 +815,30 @@ Resources:
               - !Sub 'arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:identity/*'
               - !Sub 'arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:configuration-set/*'
 
+  RuntimeEgressRelayPolicy:
+    Type: AWS::IAM::Policy
+    Condition: HasEgressRelay
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Lets the serving function send requests to external identity providers through the relay.
+        must:
+          - Exactly the relay function, and exactly the serving function as the caller.
+          - Not the admin task's role; the task contacts no external identity provider.
+    Properties:
+      PolicyName: runtime-invoke-egress-relay
+      Roles:
+        - !Ref RuntimeRole
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action: lambda:InvokeFunction
+            Resource: !Ref EgressRelayFunctionArn
+            Condition:
+              ArnEquals:
+                # The admin task shares the role when there is no log archive.
+                lambda:SourceFunctionArn: !GetAtt RuntimeFunction.Arn
+
   RuntimeFunction:
     Type: AWS::Lambda::Function
     Metadata:
@@ -769,7 +848,12 @@ Resources:
           - ZIP, runtime secret version, and manifest version must refer to the same approved restore release.
           - Never migrate, restore, or contact Cloudflare from this serving function.
           - Restore activation evidence must be checked before any request is served.
+          - Timeout and the integration's TimeoutInMillis bound a sign-in's calls (src/egress/request-deadline.ts).
     Properties:
+      # With a relay the name is fixed: the runtime permissions boundary, made before this stack,
+      # names the one function that may call the relay. Without one it stays CloudFormation's own,
+      # because a name given to an existing function replaces it.
+      FunctionName: !If [HasEgressRelay, !Sub '${AWS::StackName}-serving', !Ref 'AWS::NoValue']
       Description: Authrim emergency SAML IdP for one issuer host
       Runtime: nodejs24.x
       Handler: lambda.handler
@@ -800,6 +884,8 @@ Resources:
             !If [IsFreshEnvironment, !Ref 'AWS::NoValue', !Sub 'https://${IssuerHost}']
           AUTHRIM_AWS_DEPLOYMENT_KIND:
             !If [IsFreshEnvironment, fresh_environment, !Ref 'AWS::NoValue']
+          AUTHRIM_AWS_EGRESS_RELAY_FUNCTION_ARN:
+            !If [HasEgressRelay, !Ref EgressRelayFunctionArn, !Ref 'AWS::NoValue']
           AUTHRIM_AWS_LOG_ARCHIVE_BUCKET:
             !If [HasLogArchiveBucket, !Ref LogArchiveBucketName, !Ref 'AWS::NoValue']
           NODE_EXTRA_CA_CERTS: /var/task/certs/rds-ca.pem

@@ -14,6 +14,7 @@ import {
 } from '@authrim/ar-lib-core';
 import type { LinkedIdentity, TokenResponse } from '../types';
 import { encrypt, decrypt, getEncryptionKey } from '../utils/crypto';
+import { databaseInteger } from '../utils/database-values';
 
 async function getTenantLinkedIdentityAdapter(
   _env: Env,
@@ -469,7 +470,7 @@ export async function countLinkedIdentities(
     [tenantId, userId]
   );
 
-  return result?.count || 0;
+  return Number(result?.count ?? 0);
 }
 
 /**
@@ -524,14 +525,14 @@ function mapDbToLinkedIdentity(db: DbLinkedIdentity): LinkedIdentity {
     providerId: db.provider_id,
     providerUserId: db.provider_user_id,
     providerEmail: db.provider_email || undefined,
-    emailVerified: db.email_verified === 1,
+    emailVerified: databaseInteger(db.email_verified) === 1,
     accessTokenEncrypted: db.access_token_encrypted || undefined,
     refreshTokenEncrypted: db.refresh_token_encrypted || undefined,
-    tokenExpiresAt: db.token_expires_at || undefined,
+    tokenExpiresAt: databaseInteger(db.token_expires_at) || undefined,
     rawClaims: db.raw_claims ? JSON.parse(db.raw_claims) : undefined,
     profileData: db.profile_data ? JSON.parse(db.profile_data) : undefined,
-    linkedAt: db.linked_at,
-    lastLoginAt: db.last_login_at || undefined,
-    updatedAt: db.updated_at,
+    linkedAt: databaseInteger(db.linked_at),
+    lastLoginAt: databaseInteger(db.last_login_at) || undefined,
+    updatedAt: databaseInteger(db.updated_at),
   };
 }

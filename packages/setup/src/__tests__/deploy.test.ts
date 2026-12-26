@@ -294,6 +294,18 @@ async function acquireManagedDeployProof(rootDir: string, env = 'test'): Promise
   return acquireDeployConfigLock({ baseDir: rootDir, env, operation: 'deploy-test' });
 }
 
+/** A version of a Worker that forwards to ar-bridge, with or without its binding's props. */
+function versionOfCaller(id: string | undefined, marked: boolean) {
+  return workersApiResult({
+    id,
+    resources: {
+      bindings: marked
+        ? [{ type: 'plain_text', name: 'EXTERNAL_IDP_CALLER_PROPS', text: 'v1' }]
+        : [],
+    },
+  });
+}
+
 function createDeferred<T>() {
   let resolve!: (value: T | PromiseLike<T>) => void;
   let reject!: (reason?: unknown) => void;
@@ -4680,6 +4692,99 @@ describe('deployAll', () => {
     expect(summary.failedCount).toBe(0);
   });
 
+  describe('ar-bridge and the Workers that forward to it', () => {
+    const CALLERS = ['ar-auth', 'ar-management', 'ar-router'] as const;
+    const NEW_VERSION = '00000000-0000-4000-8000-000000000001';
+
+    /** The live versions of the callers; `marked` are those whose binding has the props. */
+    function live(marked: readonly string[], components: readonly string[], regenerated = true) {
+      const rootDir = createTempRoot();
+      const promoted: string[] = [];
+      for (const component of components) {
+        createWorkerPackage(rootDir, component, '1.0.0');
+        if (regenerated)
+          writeFileSync(
+            join(rootDir, 'packages', component, 'wrangler.toml'),
+            `name = "test-${component}"\n[env.test.vars]\nEXTERNAL_IDP_CALLER_PROPS = "v1"\n${
+              component === 'ar-lib-core' ? IMMEDIATE_CODE_UPDATE_TOML : ''
+            }`
+          );
+      }
+      workersApi.handle = (call) => {
+        const component = call.workerName.replace(/^test-/u, '');
+        if (call.op === 'deployments.create') promoted.push(component);
+        if (call.op === 'deployments.list')
+          return workersApiResult({
+            deployments: [
+              { id: 'live', versions: [{ version_id: `old-${component}`, percentage: 100 }] },
+            ],
+          });
+        if (call.op === 'versions.view')
+          return versionOfCaller(call.versionId, marked.includes(component));
+        return undefined;
+      };
+      vi.mocked(execa).mockImplementation(async (_command, args, options) => {
+        if ((args ?? []).includes('upload'))
+          writeFileSync(
+            join(String(options?.env?.WRANGLER_OUTPUT_FILE_DIRECTORY), 'wrangler-output.ndjson'),
+            `${JSON.stringify({ type: 'version-upload', version_id: NEW_VERSION })}\n`
+          );
+        return successfulCommandResult();
+      });
+      const options = {
+        env: 'test',
+        rootDir,
+        deploymentStrategy: 'staged' as const,
+        existingComponents: CORE_WORKER_COMPONENTS,
+      };
+      return { options, promoted };
+    }
+
+    it('promotes the callers before ar-bridge while they cannot identify themselves', async () => {
+      const { options, promoted } = live([], CORE_WORKER_COMPONENTS);
+      const summary = await deployAll(options, [...CORE_WORKER_COMPONENTS]);
+      expect(summary.failedCount).toBe(0);
+      expect(promoted).toHaveLength(CORE_WORKER_COMPONENTS.length);
+      for (const caller of CALLERS)
+        expect(promoted.indexOf(caller), caller).toBeLessThan(promoted.indexOf('ar-bridge'));
+    });
+
+    it.each([
+      ['deployAll', []],
+      ['deployWorker', []],
+      ['deployWorkerGradually', []],
+      ['deployAll', ['ar-auth', 'ar-management']],
+    ])('refuses ar-bridge alone with %s while only %j have the props', async (how, marked) => {
+      const { options, promoted } = live(marked, ['ar-bridge']);
+      const left = CALLERS.filter((caller) => !marked.includes(caller)).sort();
+      const attempt = async () => {
+        if (how === 'deployAll') return deployAll(options, ['ar-bridge']);
+        if (how === 'deployWorker') return deployWorker('ar-bridge', options);
+        return deployWorkerGradually('ar-bridge', options, { stages: [100] } as never);
+      };
+      const refused = (await attempt().catch((error: unknown) => error)) as Error;
+      expect(refused).toBeInstanceOf(Error);
+      const code = /^bridge_deploy_requires_callers:([^:]+):/u.exec(refused.message)?.[1];
+      expect(code?.split(',').sort()).toEqual(left);
+      expect(promoted).toEqual([]);
+      expect(execa).not.toHaveBeenCalled();
+    });
+
+    it('deploys ar-bridge alone once every caller has the props', async () => {
+      const { options, promoted } = live(CALLERS, ['ar-bridge']);
+      expect((await deployAll(options, ['ar-bridge'])).failedCount).toBe(0);
+      expect(promoted).toEqual(['ar-bridge']);
+    });
+
+    it('refuses callers whose settings were not generated again', async () => {
+      const { options, promoted } = live([], CORE_WORKER_COMPONENTS, false);
+      await expect(deployAll(options, [...CORE_WORKER_COMPONENTS])).rejects.toThrow(
+        'bridge_deploy_requires_regenerated_callers:ar-router,ar-auth,ar-management'
+      );
+      expect(promoted).toEqual([]);
+    });
+  });
+
   it('uploads every staged version before promoting in dependency order and applying triggers', async () => {
     const rootDir = createTempRoot();
     const selected = ['ar-lib-core', 'ar-bridge', 'ar-auth', 'ar-management', 'ar-router'] as const;
@@ -4712,6 +4817,8 @@ describe('deployAll', () => {
             },
           ],
         });
+      } else if (call.op === 'versions.view') {
+        return versionOfCaller(call.versionId, true);
       }
       return undefined;
     };

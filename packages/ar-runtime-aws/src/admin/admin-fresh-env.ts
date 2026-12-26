@@ -94,6 +94,7 @@ import {
 import { CONTROL_ROLLOUT_READER_TABLES } from '../control/control-rollout-tables';
 import { isAdminPath, isServedApiPath, isServedLoginUiPath } from '../ingress/route-inventory';
 import { AWS_RUNTIME_STAGE } from '../stage';
+import { awsSignInCapabilities } from '../startup/sign-in-capabilities';
 import type { RateLimitStore } from '../storage/state-ports';
 import {
   AWS_ADMIN_API_ALLOWLISTS,
@@ -131,6 +132,9 @@ import {
   type AwsAdminDatabases,
   type AwsAdminRuntime,
 } from './admin-env';
+import { createAwsExternalIdpAdmin } from './admin-external-idp';
+import { createAwsExternalIdpHttpPort } from '../egress/external-idp-http';
+import type { EgressRelayInvoker } from '../egress/relay-contract';
 import { PLATFORM_SUPER_ADMIN_ROLE_ID, PLATFORM_TENANT_ID } from './admin-setup-state';
 import type { AwsAdminChallengeKeyStore } from './admin-webauthn-challenge-store';
 
@@ -447,6 +451,11 @@ export interface CreateAwsFreshAdminEnvInput {
     dataKeys: KeyStateDataKeyPort;
     registryKeys?: AwsLocalRuntimeRegistryKeys;
   };
+  /**
+   * The relay requests to external identity providers leave through. Absent: none can be reached,
+   * and none can be set up.
+   */
+  externalIdpRelay?: EgressRelayInvoker;
   /** Optional outbound notification delivery port (disabled by default; Amazon SES when enabled). */
   notificationDeliveryPort?: NotificationDeliveryPort;
   emailFrom?: string;
@@ -711,6 +720,17 @@ export function createAwsFreshAdminEnv(input: CreateAwsFreshAdminEnvInput): Env 
           }),
         }
       : {};
+  // Providers are managed under the profile that has the data keys their secrets are sealed with.
+  const externalIdpEnv =
+    input.externalIdpRelay && input.tenantProvisioning
+      ? {
+          EXTERNAL_IDP_ADMIN_LOCAL: createAwsExternalIdpAdmin({
+            core: input.databases.core,
+            dataKeys: input.tenantProvisioning.dataKeys,
+            http: createAwsExternalIdpHttpPort(input.externalIdpRelay),
+          }),
+        }
+      : {};
   const emailEnv = {
     ...(input.notificationDeliveryPort !== undefined
       ? { NOTIFICATION_DELIVERY_PORT: input.notificationDeliveryPort }
@@ -728,7 +748,7 @@ export function createAwsFreshAdminEnv(input: CreateAwsFreshAdminEnvInput): Env 
       : {}
   );
   return composeAwsAdminEnv(
-    { ...base, ...login, ...issuer, ...tenantsEnv, ...emailEnv },
+    { ...base, ...login, ...issuer, ...tenantsEnv, ...externalIdpEnv, ...emailEnv },
     {
       tenantId: PLATFORM_TENANT_ID,
       config: input.config,
@@ -744,7 +764,10 @@ export function createAwsFreshAdminEnv(input: CreateAwsFreshAdminEnvInput): Env 
               dataPorts,
               issuerOrigin: verifiedIssuerOrigin,
               loginUiOrigin: verifiedLoginOrigin,
-              provisionsAccounts: writesUsers,
+              ...awsSignInCapabilities({
+                profile: input.config.profile,
+                egressRelay: input.externalIdpRelay !== undefined,
+              }),
               ...(input.tenantProvisioning ? { dataKeys: input.tenantProvisioning.dataKeys } : {}),
             }),
           }
@@ -1325,6 +1348,8 @@ export interface CreateAwsFreshAdminRuntimeInput {
   loginUiOrigin?: string;
   /** Required under `m6_tenants`: KMS data keys and token family id for new tenant provisioning. */
   tenantProvisioning?: CreateAwsFreshAdminEnvInput['tenantProvisioning'];
+  /** See CreateAwsFreshAdminEnvInput. */
+  externalIdpRelay?: EgressRelayInvoker;
   /** Optional outbound notification delivery port (disabled by default; Amazon SES when enabled). */
   notificationDeliveryPort?: NotificationDeliveryPort;
   emailFrom?: string;
@@ -1456,6 +1481,7 @@ export function createAwsFreshAdminRuntime(
       ...(input.config.profile === 'm6_tenants' && input.tenantProvisioning
         ? { tenantProvisioning: input.tenantProvisioning }
         : {}),
+      ...(input.externalIdpRelay ? { externalIdpRelay: input.externalIdpRelay } : {}),
       ...(input.notificationDeliveryPort !== undefined
         ? { notificationDeliveryPort: input.notificationDeliveryPort }
         : {}),

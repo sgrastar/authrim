@@ -93,6 +93,8 @@ export * from './types/openid4vci';
 export * from './types/vc-service';
 export * from './types/vc-runtime-ports';
 export * from './types/key-runtime-ports';
+export * from './types/external-idp-http';
+export * from './types/external-provider-admin';
 export * from './types/account-stores';
 export * from './types/wallet-provider-ports';
 export * from './types/credential-profile';

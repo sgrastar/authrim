@@ -268,8 +268,9 @@ describe('AWS SAML tenant bootstrap', () => {
             'authentication-methods.external_provider_usage': [{ id: 'saml:external' }],
           })
         : providerGet(key);
+    // No way out to a provider is composed here, so one in use is refused by its own name.
     await expect(createAwsSamlTenant(providerFallback).assertReady()).rejects.toThrow(
-      'aws_login_methods_unsupported'
+      'aws_external_providers_unsupported'
     );
   });
 

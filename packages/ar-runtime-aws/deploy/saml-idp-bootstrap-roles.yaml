@@ -74,6 +74,14 @@ Parameters:
     Type: String
     Default: ''
     AllowedPattern: '^$|^sg-[0-9a-f]+$'
+  LambdaEndpointSecurityGroupId:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^sg-[0-9a-f]+$'
+  EgressRelayFunctionArn:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^arn:(aws|aws-cn|aws-us-gov):lambda:[a-z0-9-]+:[0-9]{12}:function:[A-Za-z0-9-]{1,64}$'
   HttpApiId:
     Type: String
     Default: ''
@@ -152,6 +160,8 @@ Conditions:
   HasSecretsEndpointSecurityGroup: !Not [!Equals [!Ref SecretsEndpointSecurityGroupId, '']]
   HasKmsEndpointSecurityGroup: !Not [!Equals [!Ref KmsEndpointSecurityGroupId, '']]
   HasSesEndpointSecurityGroup: !Not [!Equals [!Ref SesEndpointSecurityGroupId, '']]
+  HasLambdaEndpointSecurityGroup: !Not [!Equals [!Ref LambdaEndpointSecurityGroupId, '']]
+  HasEgressRelay: !Not [!Equals [!Ref EgressRelayFunctionArn, '']]
   HasHttpApiId: !Not [!Equals [!Ref HttpApiId, '']]
   HasIssuerHost: !Not [!Equals [!Ref IssuerHost, '']]
   HasFoundationIngressBinding: !And
@@ -256,6 +266,17 @@ Resources:
               Action: ses:SendEmail
               # prettier-ignore
               Resource: [!Sub 'arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:identity/*', !Sub 'arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:configuration-set/*']
+            - !Ref 'AWS::NoValue'
+          - !If
+            - HasEgressRelay
+            - Sid: BoundEgressRelay
+              Effect: Allow
+              Action: lambda:InvokeFunction
+              Resource: !Ref EgressRelayFunctionArn
+              # The serving function by its fixed name, not whatever else is given the serving role:
+              # the workload's deployment role can change the grant there, but not this.
+              # prettier-ignore
+              Condition: { ArnEquals: { lambda:SourceFunctionArn: !Sub 'arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${WorkloadStackName}-serving' } }
             - !Ref 'AWS::NoValue'
           - Sid: BoundLogArchiveReadOnly
             Effect: Allow
@@ -539,6 +560,10 @@ Resources:
                     - !If
                       - HasSesEndpointSecurityGroup
                       - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/${SesEndpointSecurityGroupId}'
+                      - !Ref 'AWS::NoValue'
+                    - !If
+                      - HasLambdaEndpointSecurityGroup
+                      - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/${LambdaEndpointSecurityGroupId}'
                       - !Ref 'AWS::NoValue'
                 - !Ref 'AWS::NoValue'
               - Sid: InspectWorkloadNetwork

@@ -30,7 +30,6 @@ import {
 } from '@authrim/ar-lib-core/services/tenant-portability/saml-dr-writer';
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
-import { secureHeaders } from 'hono/secure-headers';
 import { logger } from 'hono/logger';
 import type {
   Env,
@@ -106,6 +105,7 @@ import {
 
 // Import maintenance utilities
 import { cleanupExpiredStates } from './utils/state';
+import { securityHeaders } from './utils/security-headers';
 import { refreshExpiringTokensForScheduledTenants } from './services/token-refresh';
 
 // Create Hono app with Cloudflare Workers types
@@ -133,23 +133,7 @@ app.use('*', async (c, next) => {
     c.res.headers.set('Referrer-Policy', 'no-referrer');
     return c.res;
   }
-  return secureHeaders({
-    contentSecurityPolicy: {
-      defaultSrc: ["'self'"],
-      scriptSrc: ["'self'"],
-      styleSrc: ["'self'"],
-      imgSrc: ["'self'", 'data:', 'https:'],
-      connectSrc: ["'self'"],
-      fontSrc: ["'self'"],
-      objectSrc: ["'none'"],
-      mediaSrc: ["'self'"],
-      frameSrc: ["'none'"],
-    },
-    strictTransportSecurity: 'max-age=63072000; includeSubDomains; preload',
-    xFrameOptions: 'DENY',
-    xContentTypeOptions: 'nosniff',
-    referrerPolicy: 'strict-origin-when-cross-origin',
-  })(c, next);
+  return securityHeaders(c, next);
 });
 
 // CORS configuration with origin validation
@@ -465,13 +449,45 @@ export class ExternalIdpAdminEntrypoint extends WorkerEntrypoint<Env, ExternalId
   }
 }
 
+const EXTERNAL_IDP_FORWARD_AUDIENCE = 'authrim-external-idp-forward-v1';
+const FORWARDING_CALLERS = ['ar-router', 'ar-auth', 'ar-management'];
+
+/** What only the services in front of this one may say about a request. */
+const FORWARDED_BY_SERVICE_HEADERS = [
+  'X-Authrim-Ui-Proxy',
+  'X-Authrim-Browser-Origin',
+  'X-Authrim-Forwarded-Host',
+] as const;
+
+/**
+ * The request as the app may believe it. This entry answers both the services bound to it, which
+ * their binding's props name, and (with a workers.dev address) the network, which has no props: a
+ * visitor's own copy of the internal headers is removed.
+ */
+function withTrustedHeadersOnly(request: Request, env: Env, context: ExecutionContext): Request {
+  const props = (context as { props?: Partial<ExternalIdpAdminProps> | null }).props;
+  if (
+    props?.audience === EXTERNAL_IDP_FORWARD_AUDIENCE &&
+    FORWARDING_CALLERS.includes(props.caller ?? '') &&
+    Boolean(env.AUTHRIM_ENVIRONMENT_NAME) &&
+    props.environmentId === env.AUTHRIM_ENVIRONMENT_NAME
+  ) {
+    return request;
+  }
+  if (!FORWARDED_BY_SERVICE_HEADERS.some((name) => request.headers.has(name))) return request;
+  const headers = new Headers(request.headers);
+  for (const name of FORWARDED_BY_SERVICE_HEADERS) headers.delete(name);
+  return new Request(request, { headers });
+}
+
 export default {
   fetch(request: Request, env: Env, context: ExecutionContext) {
     if (isAdminApiPath(new URL(request.url).pathname)) {
       return Promise.resolve(notFound());
     }
+    const believed = withTrustedHeadersOnly(request, env, context);
     return runSamlDrCoveredFetch(env, context, (coveredEnv, coveredContext) =>
-      Promise.resolve(app.fetch(request, coveredEnv, coveredContext))
+      Promise.resolve(app.fetch(believed, coveredEnv, coveredContext))
     );
   },
   scheduled(controller: ScheduledController, env: Env, context: ExecutionContext) {

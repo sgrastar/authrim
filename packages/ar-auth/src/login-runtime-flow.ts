@@ -2030,6 +2030,21 @@ export async function resolveSignUpScreen(
   return { kind: 'invalid', reason: 'not_a_sign_up_step' };
 }
 
+/**
+ * The enabled methods a selection step's published Flow can go on with. A step with ways out of its
+ * own goes on only by the one its method names (`resolveNextStep` refuses any other), so a method
+ * with none is not offered; a step with none goes on to the next step with every method.
+ */
+function routedMethodHandles(
+  step: FlowRuntimeStep,
+  editor: FlowEditorState | null,
+  handles: string[]
+): string[] {
+  const outgoing = (editor?.edges ?? []).filter((edge) => edge.source === step.source_node_id);
+  if (outgoing.length === 0) return handles;
+  return handles.filter((handle) => outgoing.some((edge) => edge.source_handle === handle));
+}
+
 async function hydrateRuntimeContract(
   c: AuthContext,
   db: DatabaseAdapter,
@@ -2060,13 +2075,16 @@ async function hydrateRuntimeContract(
         step.component === 'registration_method_selector' ||
         (step.component === 'screen' && hasSignInMethodPart(nextConfig.screen))
       ) {
-        const handles = await resolveRuntimeAuthenticationHandles(
+        const enabledHandles = await resolveRuntimeAuthenticationHandles(
           c,
           tenantId,
           runtime.flow_kind,
           step.component,
           readString(config.authentication_profile_ref, 200)
         );
+        const handles = isMethodSelectorStep(step)
+          ? routedMethodHandles(step, editor, enabledHandles)
+          : enabledHandles;
         // Never advertise a guest action that has no route through the published Flow.
         if (
           editor &&

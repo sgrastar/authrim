@@ -4,9 +4,12 @@ import {
   loadAwsSamlDeployment,
 } from './startup/aws-assets';
 import {
+  parseAwsEgressRelayFunctionArn,
   parseAwsFreshEnvironmentLocation,
   parseAwsSamlDeploymentLocation,
 } from './startup/deployment-config';
+import { createEgressRelayInvoker, createEgressRelayLambdaClient } from './egress/relay-invoker';
+import { withRequestDeadline } from './egress/request-deadline';
 import { createLazyAwsSamlLambdaHandler } from './startup/lazy-lambda-handler';
 import { loadAwsFreshEnvironment } from './startup/load-fresh-environment';
 import {
@@ -45,10 +48,22 @@ function apiHandler() {
               accountId: location.bucketOwner,
               region: location.region,
             });
+            const relayArn = parseAwsEgressRelayFunctionArn(process.env, location);
             const loaded = await loadAwsFreshEnvironmentDeployment({
               location,
               reader,
               ...(logArchive ? { logArchive } : {}),
+              ...(relayArn === undefined
+                ? {}
+                : {
+                    loadEnvironment: (input) =>
+                      loadAwsFreshEnvironment(input, {
+                        externalIdpRelay: createEgressRelayInvoker(
+                          relayArn,
+                          createEgressRelayLambdaClient(location.region)
+                        ),
+                      }),
+                  }),
             });
             return {
               tenants: loaded.tenant ? [loaded.tenant] : [],
@@ -70,7 +85,7 @@ function apiHandler() {
               return { tenants: [loaded.runtime], close: () => loaded.close() };
             },
           });
-  return withAwsRequestLog(lambda.handler);
+  return withAwsRequestLog(withRequestDeadline(lambda.handler));
 }
 
 /**

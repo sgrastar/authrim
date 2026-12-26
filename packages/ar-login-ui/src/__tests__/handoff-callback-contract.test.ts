@@ -15,7 +15,7 @@ const callbackViewSource = readFileSync(
 
 describe('hosted handoff callback contract', () => {
 	it('uses cookie-only finalize instead of the JSON token verification path', () => {
-		expect(callbackSource).toContain('/handoff/finalize');
+		expect(callbackSource).toContain('handoffFinalizePath(PUBLIC_HANDOFF_PATH_PREFIX)');
 		expect(callbackSource).not.toContain('/handoff/verify');
 		expect(callbackSource).not.toContain('verifyToken(');
 		expect(callbackSource).not.toContain('/api/v1/auth/direct/token');

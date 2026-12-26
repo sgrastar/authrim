@@ -3,12 +3,13 @@
  * CRUD operations for upstream provider configurations
  */
 
-import type { Env } from '@authrim/ar-lib-core';
+import type { Env, ExternalProviderWrite } from '@authrim/ar-lib-core';
 import {
   type DatabaseAdapter,
   resolveAuthCorePersistenceAdapterFromEnv,
 } from '@authrim/ar-lib-core';
 import type { UpstreamProvider, TokenEndpointAuthMethod } from '../types';
+import { databaseInteger } from '../utils/database-values';
 
 async function getCoreAdapter(
   env: Env,
@@ -124,6 +125,18 @@ export async function listAllProviders(env: Env, tenantId: string): Promise<Upst
   return result.map(mapDbToProvider);
 }
 
+/** Runs one provider change, with its audit record where the runtime commits them together. */
+async function writeProvider(
+  env: Env,
+  write: Omit<ExternalProviderWrite, 'statement'>,
+  sql: string,
+  params: unknown[]
+): Promise<boolean> {
+  const port = env.EXTERNAL_PROVIDER_WRITE_PORT;
+  if (port) return (await port.commit({ ...write, statement: { sql, params } })).applied;
+  return (await write.core.execute(sql, params)).rowsAffected > 0;
+}
+
 /**
  * Create new provider
  */
@@ -135,7 +148,9 @@ export async function createProvider(
   const now = Date.now();
 
   const coreAdapter = await getCoreAdapter(env, 'bridge-provider-store:create', provider.tenantId);
-  await coreAdapter.execute(
+  await writeProvider(
+    env,
+    { action: 'create', tenantId: provider.tenantId, providerId: id, core: coreAdapter },
     `INSERT INTO external_identity_providers (
       id, tenant_id, slug, name, protocol, provider_type, enabled, priority,
       issuer, client_id, client_secret_encrypted,
@@ -237,7 +252,8 @@ export async function updateProvider(
     );
     if (
       !existingRow ||
-      (expectedUpdatedAt !== undefined && existingRow.updated_at !== expectedUpdatedAt)
+      (expectedUpdatedAt !== undefined &&
+        databaseInteger(existingRow.updated_at) !== expectedUpdatedAt)
     ) {
       return null;
     }
@@ -255,7 +271,9 @@ export async function updateProvider(
     };
     const expectedQuirks = existingRow.provider_quirks ?? '{}';
 
-    const result = await coreAdapter.execute(
+    const applied = await writeProvider(
+      env,
+      { action: 'update', tenantId, providerId: id, core: coreAdapter },
       `UPDATE external_identity_providers SET
         slug = ?, name = ?, protocol = ?, provider_type = ?, enabled = ?, priority = ?,
         issuer = ?, client_id = ?, client_secret_encrypted = ?,
@@ -307,7 +325,7 @@ export async function updateProvider(
       ]
     );
 
-    if (result.rowsAffected > 0) {
+    if (applied) {
       return updated;
     }
   }
@@ -320,12 +338,13 @@ export async function updateProvider(
  */
 export async function deleteProvider(env: Env, tenantId: string, id: string): Promise<boolean> {
   const coreAdapter = await getCoreAdapter(env, 'bridge-provider-store:delete', tenantId);
-  const result = await coreAdapter.execute(
+  return writeProvider(
+    env,
+    { action: 'delete', tenantId, providerId: id, core: coreAdapter },
     `DELETE FROM external_identity_providers
       WHERE id = ? AND tenant_id = ? AND protocol IN ('oidc', 'oauth2')`,
     [id, tenantId]
   );
-  return result.rowsAffected > 0;
 }
 
 // =============================================================================
@@ -414,8 +433,8 @@ function mapDbToProvider(db: DbUpstreamProvider): UpstreamProvider {
     slug: db.slug || undefined,
     name: db.name,
     providerType: db.provider_type as 'oidc' | 'oauth2',
-    enabled: db.enabled === 1,
-    priority: db.priority,
+    enabled: databaseInteger(db.enabled) === 1,
+    priority: databaseInteger(db.priority),
     issuer: db.issuer || undefined,
     clientId: db.client_id,
     clientSecretEncrypted: db.client_secret_encrypted,
@@ -427,12 +446,12 @@ function mapDbToProvider(db: DbUpstreamProvider): UpstreamProvider {
     tokenEndpointAuthMethod:
       (db.token_endpoint_auth_method as TokenEndpointAuthMethod) || undefined,
     attributeMapping: JSON.parse(db.attribute_mapping || '{}'),
-    autoLinkEmail: db.auto_link_email === 1,
-    jitProvisioning: db.jit_provisioning === 1,
-    requireEmailVerified: db.require_email_verified === 1,
+    autoLinkEmail: databaseInteger(db.auto_link_email) === 1,
+    jitProvisioning: databaseInteger(db.jit_provisioning) === 1,
+    requireEmailVerified: databaseInteger(db.require_email_verified) === 1,
     trustEmail,
-    alwaysFetchUserinfo: db.always_fetch_userinfo === 1,
-    enableSso: db.enable_sso === 1,
+    alwaysFetchUserinfo: databaseInteger(db.always_fetch_userinfo) === 1,
+    enableSso: databaseInteger(db.enable_sso) === 1,
     providerQuirks,
     iconUrl: db.icon_url || undefined,
     iconName: db.icon_name || undefined,
@@ -440,12 +459,12 @@ function mapDbToProvider(db: DbUpstreamProvider): UpstreamProvider {
     buttonColorDark: db.button_color_dark || undefined,
     buttonText: db.button_text || undefined,
     // Request Object (JAR - RFC 9101) fields
-    useRequestObject: db.use_request_object === 1,
+    useRequestObject: databaseInteger(db.use_request_object) === 1,
     requestObjectSigningAlg: db.request_object_signing_alg || undefined,
     privateKeyJwkEncrypted: db.private_key_jwk_encrypted || undefined,
     publicKeyJwk: db.public_key_jwk ? JSON.parse(db.public_key_jwk) : undefined,
     profileUpdateFields: parseStoredProfileUpdateFields(db.profile_update_fields),
-    createdAt: db.created_at,
-    updatedAt: db.updated_at,
+    createdAt: databaseInteger(db.created_at),
+    updatedAt: databaseInteger(db.updated_at),
   };
 }

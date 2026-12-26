@@ -27,11 +27,12 @@ const LOGIN_PAGES = [
   '/signup',
   '/verify-email-code',
   '/invite',
+  '/callback',
   '/discover?invite_token=address-check',
 ];
 const ENROLMENT_PAGE = '/enroll/passkey';
 /** `/discover` opens an invitation link only: without its token it is refused. */
-const REFUSED_PAGES = ['/discover', '/device', '/ciba', '/callback'];
+const REFUSED_PAGES = ['/discover', '/device', '/ciba'];
 const API_PATHS = [
   '/.well-known/openid-configuration',
   '/.well-known/oauth-authorization-server',
