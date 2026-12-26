@@ -175,7 +175,7 @@ describe('the stage B1 mounts against the route inventory', () => {
     const signIn = AWS_OIDC_END_USER_ROUTES.filter(
       (route) => !route.includes('/passkey-enrolment/') && !route.includes('/consent-statements/')
     );
-    expect(signIn).toHaveLength(25);
+    expect(signIn).toHaveLength(28);
     for (const route of signIn) {
       const path = concrete(route.split(' ')[1]);
       expect(servedApiEntry(path, 'C'), route).toBeDefined();
@@ -360,6 +360,8 @@ async function expectAnswers(app: Served, origin: string) {
   expect(await discovery.json()).toMatchObject({
     single_tenant_mode: true,
     is_common_entry_host: false,
+    // Tells the discovery page that an invitation link is this host's own tenant's.
+    invitation_tenant: 'host_tenant',
     default_candidate: { tenant_id: TENANT, tenant_code: TENANT, source: 'tenant_slug' },
   });
 

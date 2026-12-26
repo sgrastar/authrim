@@ -13,6 +13,7 @@ import {
   resolveTenantDatabaseSourceFromRegistry,
   type Env,
   type LookupAliasDirectoryPort,
+  type LookupAliasIndex,
   type LookupAliasKind,
   type LookupAliasRow,
   type LookupAliasWrite,
@@ -195,16 +196,27 @@ async function preparedAliases(
 async function preparedDiscoveryAlias(
   input: TenantDiscoveryAliasDirectoryInput
 ): Promise<PreparedLookupAlias[]> {
-  if (!SAFE_ID.test(input.tenantId)) throw new Error('tenant_alias_tenant_id_invalid');
-  const projectionJson = JSON.stringify(canonicalTenantAliasRouteProjection(input.routeProjection));
   return [
-    {
-      index: await createLookupAliasIndex(input.aliasKind, input.aliasValue),
-      projectionJson,
-      uniqueOwner: input.aliasKind === 'invitation_token' || input.aliasKind === 'custom_domain',
-      reusable: true,
-    },
+    discoveryAliasOf(
+      input.tenantId,
+      await createLookupAliasIndex(input.aliasKind, input.aliasValue),
+      input.routeProjection
+    ),
   ];
+}
+
+function discoveryAliasOf(
+  tenantId: string,
+  index: LookupAliasIndex,
+  routeProjection: TenantAliasRouteProjection
+): PreparedLookupAlias {
+  if (!SAFE_ID.test(tenantId)) throw new Error('tenant_alias_tenant_id_invalid');
+  return {
+    index,
+    projectionJson: JSON.stringify(canonicalTenantAliasRouteProjection(routeProjection)),
+    uniqueOwner: index.aliasKind === 'invitation_token' || index.aliasKind === 'custom_domain',
+    reusable: true,
+  };
 }
 
 function writePreparedAliases(
@@ -436,6 +448,34 @@ export function disableTenantDiscoveryAliasDirectory(
 }
 
 /**
+ * disableTenantDiscoveryAliasDirectoryIfPublished for a caller that kept the alias's index (its
+ * one-way digest) rather than the value, such as an invitation's token once its row is gone.
+ */
+export async function disableTenantDiscoveryAliasIndexIfPublished(
+  env: Env,
+  input: { tenantId: string; index: LookupAliasIndex }
+): Promise<void> {
+  const routeProjection = await aliasDirectory(env).discoveryRouteProjection(input.tenantId);
+  await ignoreUnpublishedAlias(
+    writePreparedAliases(
+      env,
+      { tenantId: input.tenantId, routeProjection },
+      [discoveryAliasOf(input.tenantId, input.index, routeProjection)],
+      'disabled'
+    )
+  );
+}
+
+async function ignoreUnpublishedAlias(disabling: Promise<void>): Promise<void> {
+  try {
+    await disabling;
+  } catch (error) {
+    if (error instanceof Error && error.message === 'tenant_alias_not_prepared') return;
+    throw error;
+  }
+}
+
+/**
  * Deactivates a discovery alias for deletion of its destination. A tenant that has no alias row
  * for the value (the seeded Login UI client is never published to discovery) has nothing to
  * deactivate: that is a normal end. Every other failure (ownership, projection, signature,
@@ -445,10 +485,5 @@ export async function disableTenantDiscoveryAliasDirectoryIfPublished(
   env: Env,
   input: TenantDiscoveryAliasDirectoryInput
 ): Promise<void> {
-  try {
-    await disableTenantDiscoveryAliasDirectory(env, input);
-  } catch (error) {
-    if (error instanceof Error && error.message === 'tenant_alias_not_prepared') return;
-    throw error;
-  }
+  await ignoreUnpublishedAlias(disableTenantDiscoveryAliasDirectory(env, input));
 }

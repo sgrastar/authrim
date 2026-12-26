@@ -53,6 +53,7 @@ import {
   type DatabaseAdapter,
   type Env,
   type FencedOutsideWrite,
+  type LookupAliasIndex,
   type OutsideWriteFence,
   type PreparedStatement,
 } from '@authrim/ar-lib-core';
@@ -61,6 +62,7 @@ import { buildAdminAuditRow } from './admin-shared';
 import {
   activateLiveTenantDiscoveryAliasDirectory,
   disableTenantDiscoveryAliasDirectoryIfPublished,
+  disableTenantDiscoveryAliasIndexIfPublished,
   resolveTenantDiscoveryAliasDirectoryInput,
 } from './tenant-alias-directory';
 
@@ -75,6 +77,15 @@ export const ADMIN_DIRECTORY_ACTIONS = {
   // The created client's ID is the intent's UUID (see runAdminDirectoryAuditedWrite's intentUuid).
   'client.created': { code: 'client-created', resourceType: 'client' },
   'client.deleted': { code: 'client-deleted', resourceType: 'client' },
+  // Invitations to sign up to a tenant.
+  'tenant_invitation.create': {
+    code: 'tenant-invitation-create',
+    resourceType: 'tenant_invitation',
+  },
+  'tenant_invitation.cancel': {
+    code: 'tenant-invitation-cancel',
+    resourceType: 'tenant_invitation',
+  },
   // Service flows, their assignments and screens: what a sign-in runs through.
   flow_create: { code: 'flow-create', resourceType: 'flow' },
   flow_update: { code: 'flow-update', resourceType: 'flow' },
@@ -148,6 +159,10 @@ type AdminDirectoryFollowUp = (input: {
   core: DatabaseAdapter;
   tenantId: string;
   resourceId: string;
+  /** Whether the change is in the Core database. */
+  applied: boolean;
+  /** The discovery alias the write named (AdminDirectoryWriteInput.discoveryAlias). */
+  discoveryAlias?: LookupAliasIndex;
 }) => Promise<void>;
 
 /** How often the client alias follow-up re-reads the Core database before it gives up. */
@@ -218,18 +233,73 @@ const clientAliasFollowUp: AdminDirectoryFollowUp = async ({ env, core, tenantId
   throw new Error(ADMIN_DIRECTORY_CLIENT_ALIAS_UNSETTLED);
 };
 
+/**
+ * A created invitation's discovery alias, prepared `pending` inside the change, activated once the
+ * invitation is there. An invitation that is gone (never committed, or cancelled since) leaves its
+ * alias as it is: the alias is keyed by the token, which only the row holds, and one that is
+ * `pending` or `disabled` resolves nothing. The activation never takes an alias out of `disabled`,
+ * so a cancellation that ran meanwhile stands.
+ */
+const invitationAliasFollowUp: AdminDirectoryFollowUp = async ({
+  env,
+  core,
+  tenantId,
+  resourceId,
+}) => {
+  const invitation = await core.queryOne<{ token: string }>(
+    'SELECT token FROM tenant_invitations WHERE tenant_id = ? AND id = ?',
+    [tenantId, resourceId],
+    { consistencyClass: 'primary_required' }
+  );
+  if (!invitation) return;
+  await activateLiveTenantDiscoveryAliasDirectory(
+    env,
+    await resolveTenantDiscoveryAliasDirectoryInput(env, {
+      tenantId,
+      aliasKind: 'invitation_token',
+      aliasValue: invitation.token,
+    })
+  );
+};
+
+/**
+ * A cancelled invitation's discovery alias, disabled once the row is gone, and left as it is when
+ * the cancellation did not commit: the invitation then still stands (or another cancellation took
+ * it, whose own follow-up this is). The deleted row held the token, so the alias is found by the
+ * index the write named, which the marker keeps. Final: an invitation never comes back, and no
+ * follow-up takes an alias out of `disabled`.
+ */
+const cancelledInvitationAliasFollowUp: AdminDirectoryFollowUp = async ({
+  env,
+  tenantId,
+  applied,
+  discoveryAlias,
+}) => {
+  if (!applied) return;
+  if (!discoveryAlias) throw new Error(ADMIN_DIRECTORY_MARKER_INVALID);
+  await disableTenantDiscoveryAliasIndexIfPublished(env, { tenantId, index: discoveryAlias });
+};
+
 const FOLLOW_UPS: Partial<Record<AdminDirectoryAction, AdminDirectoryFollowUp>> = {
   // The created client's alias was prepared (pending) inside the change, before its Core batch.
   'client.created': clientAliasFollowUp,
   // The delete touches the alias only here, after the Core database has decided.
   'client.deleted': clientAliasFollowUp,
+  'tenant_invitation.create': invitationAliasFollowUp,
+  // The cancellation touches the alias only here, after the Core database has decided.
+  'tenant_invitation.cancel': cancelledInvitationAliasFollowUp,
 };
 
 async function followUp(
   env: Env,
   core: DatabaseAdapter,
   action: AdminDirectoryAction,
-  input: { tenantId: string; resourceId: string | null; applied: boolean }
+  input: {
+    tenantId: string;
+    resourceId: string | null;
+    applied: boolean;
+    discoveryAlias?: LookupAliasIndex;
+  }
 ): Promise<void> {
   const run = FOLLOW_UPS[action];
   if (!run) return;
@@ -240,7 +310,7 @@ async function followUp(
     if (!input.applied) return;
     throw new Error(ADMIN_DIRECTORY_MARKER_INVALID);
   }
-  await run({ env, core, tenantId: input.tenantId, resourceId: input.resourceId });
+  await run({ ...input, env, core, resourceId: input.resourceId });
 }
 
 /** Admin audit IDs: `<prefix><code>-<uuid>`. The intents are found by this prefix alone. */
@@ -329,6 +399,11 @@ interface MarkerBody {
   action: AdminDirectoryAction;
   resourceType: string;
   resourceId: string | null;
+  /**
+   * For a change whose follow-up can no longer read the alias's value: its index, as the Lookup
+   * database keeps it (a one-way digest). It is in no audit record.
+   */
+  discoveryAlias?: LookupAliasIndex;
 }
 
 async function digest(body: string): Promise<string> {
@@ -605,6 +680,7 @@ async function settleOneAdminDirectoryIntent(input: {
     tenantId: intent.tenant_id,
     resourceId,
     applied: result.applied,
+    ...(result.applied ? { discoveryAlias: result.marker.discoveryAlias } : {}),
   });
   const outcomeId = adminDirectoryOutcomeRecordId(intent.id);
   const actor = {
@@ -713,6 +789,11 @@ export interface AdminDirectoryWriteInput<T> {
    * other: the resource's own fresh UUID, equal to `resourceId`, used as the intent's UUID.
    */
   intentUuid?: string;
+  /**
+   * The index of the discovery alias the follow-up acts on, where the change removes the row that
+   * holds the alias's value (`tenant_invitation.cancel`).
+   */
+  discoveryAlias?: LookupAliasIndex;
   /** Moved with the intent, naming it; when it was lost, AdminDirectoryFenceLostError is thrown. */
   fence?: OutsideWriteFence;
   /**
@@ -809,6 +890,7 @@ export async function runAdminDirectoryAuditedWrite<T>(
     action: input.action,
     resourceType,
     resourceId: input.resourceId,
+    ...(input.discoveryAlias ? { discoveryAlias: input.discoveryAlias } : {}),
   } satisfies MarkerBody);
   const marker = markerFactory({
     uuid,
@@ -854,6 +936,7 @@ export async function runAdminDirectoryAuditedWrite<T>(
         tenantId,
         resourceId: input.resourceId,
         applied: settled.applied,
+        discoveryAlias: input.discoveryAlias,
       });
       await outcome(settled.applied, settled.applied ? { settled_after_error: true } : {});
       if (settled.applied) await acknowledgeMarker(input.core, uuid, Date.now());
@@ -880,6 +963,7 @@ export async function runAdminDirectoryAuditedWrite<T>(
       tenantId,
       resourceId: input.resourceId,
       applied,
+      discoveryAlias: input.discoveryAlias,
     });
   } catch (error) {
     log.error('Directory write follow-up left for reconciliation', { action: input.action });

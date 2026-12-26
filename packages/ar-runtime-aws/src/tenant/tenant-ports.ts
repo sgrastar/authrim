@@ -81,6 +81,7 @@ export function tenantDataPorts(input: AwsTenantPortsInput) {
     },
   ]);
   return {
+    invitationTenant: ports.invitationTenant,
     resolveTenant: (tenantId: string) => ports.resolveTenant(tenantId),
     resolveAccountCore: (request: Parameters<RuntimeDataPorts['resolveAccountCore']>[0]) =>
       ports.resolveAccountCore(request),

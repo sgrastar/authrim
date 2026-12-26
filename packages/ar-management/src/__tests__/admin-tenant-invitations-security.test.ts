@@ -373,7 +373,8 @@ describe('tenant invitation security behavior', () => {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ group_id: 'group-a' }),
-      }
+      },
+      {}
     );
     expect(response.status).toBe(201);
     expect(await response.json()).toMatchObject({ group_id: 'group-a' });
@@ -497,9 +498,11 @@ describe('tenant invitation security behavior', () => {
     expect(mocks.execute).not.toHaveBeenCalled();
 
     mocks.queryOne.mockResolvedValue({ id: 'invitation-a' });
-    const response = await app().request('/tenants/tenant-a/invitations/invitation-a', {
-      method: 'DELETE',
-    });
+    const response = await app().request(
+      '/tenants/tenant-a/invitations/invitation-a',
+      { method: 'DELETE' },
+      {}
+    );
     expect(response.status).toBe(200);
     expect(mocks.queryOne).toHaveBeenCalledWith(
       expect.stringContaining('id = ? AND tenant_id = ?'),

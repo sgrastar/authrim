@@ -16,8 +16,10 @@ import {
   createAuthContextFromHono,
   createErrorResponse,
   AR_ERROR_CODES,
+  createLookupAliasIndex,
   getLogger,
   produceNotificationDelivery,
+  resolveTenantLoginOrigin,
 } from '@authrim/ar-lib-core';
 import { z } from './zod';
 import { ensureSupportedTenantId } from './single-tenant-guard';
@@ -37,6 +39,11 @@ import {
   resolveTenantDiscoveryAliasDirectoryInput,
 } from './tenant-alias-directory';
 import { recordAdminOperationAudit } from './admin-operation-audit';
+import { BATCH_ROWS_AFFECTED_MISMATCH } from './admin-audited-core-batch';
+import {
+  adminDirectoryAuditCoCommitEnabled,
+  runAdminDirectoryAuditedWrite,
+} from './admin-directory-audited-mutation';
 
 // =============================================================================
 // Constants
@@ -100,13 +107,24 @@ function formatInvitation(row: TenantInvitationRow) {
     invited_by: row.invited_by,
     role_id: row.role_id,
     group_id: row.group_id ?? null,
-    max_uses: row.max_uses,
-    use_count: row.use_count,
-    expires_at: row.expires_at,
-    created_at: row.created_at,
-    updated_at: row.updated_at,
+    // A PostgreSQL driver returns a BIGINT column as a string.
+    max_uses: Number(row.max_uses),
+    use_count: Number(row.use_count),
+    expires_at: Number(row.expires_at),
+    created_at: Number(row.created_at),
+    updated_at: Number(row.updated_at),
     // token is intentionally omitted from list responses
   };
+}
+
+/**
+ * The origin an invitation link opens. Where each host serves one tenant, the origin of the
+ * tenant's sign-in pages: a passkey made there is bound to it.
+ */
+async function invitationLinkOrigin(env: Env, tenantId: string): Promise<string> {
+  return env.RUNTIME_DATA_PORTS?.invitationTenant === 'host_tenant'
+    ? resolveTenantLoginOrigin(env, tenantId)
+    : getCanonicalTenantBaseUrl(env, tenantId);
 }
 
 function getAdminUserId(c: Context<{ Bindings: Env }>): string {
@@ -217,12 +235,13 @@ export async function createTenantInvitationHandler(c: Context<{ Bindings: Env }
       now,
     });
 
-    await prepareTenantDiscoveryAliasDirectory(c.env, discoveryAlias);
-    await adapter.execute(
-      `INSERT INTO tenant_invitations
+    const inviteUrl = `${await invitationLinkOrigin(c.env, tenantId)}/discover?invite_token=${token}`;
+
+    const insert = {
+      sql: `INSERT INTO tenant_invitations
         (id, token, tenant_id, invited_email, invited_by, role_id, group_id, max_uses, use_count, expires_at, created_at, updated_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
-      [
+      params: [
         invitationId,
         token,
         tenantId,
@@ -234,11 +253,36 @@ export async function createTenantInvitationHandler(c: Context<{ Bindings: Env }
         expiresAt,
         now,
         now,
-      ]
-    );
-    await ensureActiveTenantDiscoveryAliasDirectory(c.env, discoveryAlias);
-
-    const inviteUrl = `${getCanonicalTenantBaseUrl(c.env, tenantId)}/discover?invite_token=${token}`;
+      ],
+    };
+    const coCommit = adminDirectoryAuditCoCommitEnabled(c.env);
+    if (coCommit) {
+      // The invitation and its audit marker in one batch. The record is settled before the mail is
+      // sent, so it says that one was asked for, not that it left.
+      const metadata = {
+        tenant_id: tenantId,
+        invited_email,
+        role_id,
+        group_id,
+        email_requested: Boolean(invited_email),
+      };
+      await runAdminDirectoryAuditedWrite(c, {
+        action: 'tenant_invitation.create',
+        resourceId: invitationId,
+        tenantId,
+        core: adapter,
+        intentMetadata: metadata,
+        change: async (marker) => {
+          await prepareTenantDiscoveryAliasDirectory(c.env, discoveryAlias);
+          await adapter.batch([insert, marker().statement]);
+          return { value: undefined, applied: true, metadata };
+        },
+      });
+    } else {
+      await prepareTenantDiscoveryAliasDirectory(c.env, discoveryAlias);
+      await adapter.execute(insert.sql, insert.params);
+      await ensureActiveTenantDiscoveryAliasDirectory(c.env, discoveryAlias);
+    }
 
     // Conditionally enqueue email if invited_email is specified.
     let emailSent = false;
@@ -285,18 +329,20 @@ export async function createTenantInvitationHandler(c: Context<{ Bindings: Env }
       }
     }
 
-    await recordAdminOperationAudit(c, {
-      action: 'tenant_invitation.create',
-      resourceType: 'tenant_invitation',
-      resourceId: invitationId,
-      metadata: {
-        tenant_id: tenantId,
-        invited_email,
-        role_id,
-        group_id,
-        email_sent: emailSent,
-      },
-    });
+    if (!coCommit) {
+      await recordAdminOperationAudit(c, {
+        action: 'tenant_invitation.create',
+        resourceType: 'tenant_invitation',
+        resourceId: invitationId,
+        metadata: {
+          tenant_id: tenantId,
+          invited_email,
+          role_id,
+          group_id,
+          email_sent: emailSent,
+        },
+      });
+    }
 
     return c.json(
       {
@@ -362,7 +408,7 @@ export async function listTenantInvitationsHandler(c: Context<{ Bindings: Env }>
 
     return c.json({
       items: rows.map(formatInvitation),
-      total: total?.count ?? 0,
+      total: Number(total?.count ?? 0),
       limit,
       offset,
     });
@@ -398,6 +444,41 @@ export async function cancelTenantInvitationHandler(c: Context<{ Bindings: Env }
     );
     if (!invitation) {
       return createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND);
+    }
+
+    if (adminDirectoryAuditCoCommitEnabled(c.env)) {
+      const cancelled = await runAdminDirectoryAuditedWrite(c, {
+        action: 'tenant_invitation.cancel',
+        resourceId: invId,
+        tenantId,
+        core: adapter,
+        intentMetadata: { tenant_id: tenantId },
+        // The alias is disabled by the follow-up, once the row is gone: an invitation that stays
+        // keeps its alias. The row holds the token, so what names the alias is taken from it now.
+        discoveryAlias: await createLookupAliasIndex('invitation_token', invitation.token),
+        change: async (marker) => {
+          let applied = true;
+          try {
+            await adapter.batch([
+              {
+                sql: 'DELETE FROM tenant_invitations WHERE id = ? AND tenant_id = ?',
+                params: [invId, tenantId],
+                expectedRowsAffected: 1,
+              },
+              marker().statement,
+            ]);
+          } catch (error) {
+            // A concurrent cancellation took the row first: nothing was written here.
+            if (!(error instanceof Error && error.message === BATCH_ROWS_AFFECTED_MISMATCH))
+              throw error;
+            applied = false;
+          }
+          return { value: applied, applied, metadata: { tenant_id: tenantId } };
+        },
+      });
+      return cancelled
+        ? c.json({ success: true })
+        : createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND);
     }
 
     await disableTenantDiscoveryAliasDirectory(

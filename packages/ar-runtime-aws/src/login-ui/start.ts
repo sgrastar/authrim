@@ -135,15 +135,17 @@ function headerOrigin(value: string | null): string | null {
  * this stage would come back here, be sent to the public host again, and so on without end.
  *
  * `onLoginOrigin` is false on an issuer host apart from the login host: a path that only works on
- * the login origin (a passkey enrolment link) is unknown there.
+ * the login origin (a passkey enrolment link) is unknown there. A path that needs a query parameter
+ * (`/discover`, which only opens an invitation link) is refused without it in `query`.
  */
 export function routeLoginUiPath(
   pathname: string,
   stage: AwsRuntimeStage = AWS_RUNTIME_STAGE,
-  onLoginOrigin = true
+  onLoginOrigin = true,
+  query?: URLSearchParams
 ): 'serve' | 'refused' | 'unknown' {
-  if (loginUiRefusedPath(pathname)) return 'refused';
-  return isServedLoginUiPath(pathname, stage, onLoginOrigin) ? 'serve' : 'unknown';
+  if (loginUiRefusedPath(pathname, query)) return 'refused';
+  return isServedLoginUiPath(pathname, stage, onLoginOrigin, query) ? 'serve' : 'unknown';
 }
 
 /**
@@ -213,7 +215,7 @@ export function createLoginUiRequestGate(config: LoginUiGateConfig) {
     // when it is the login host.
     const onLoginOrigin =
       verifiedHost === config.publicHost || verifiedHost !== config.tenantBaseHost;
-    const route = routeLoginUiPath(url.pathname, stage, onLoginOrigin);
+    const route = routeLoginUiPath(url.pathname, stage, onLoginOrigin, url.searchParams);
     if (route === 'refused') return refuse('aws_login_ui_path_unsupported', 404);
     if (route !== 'serve') return refuse('not_found', 404);
     // The Cloudflare Router's rule for the same value: an unsafe request is verified only when its

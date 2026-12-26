@@ -434,4 +434,86 @@ describe('public invitation handlers', () => {
       expect(mocks.findActiveInvitationByToken).not.toHaveBeenCalled();
     });
   });
+
+  describe('on a runtime whose hosts each serve one tenant', () => {
+    const verificationId = '11111111-2222-3333-4444-555555555555';
+    const check = vi.fn();
+    const hostTenantEnv = {
+      OTP_HMAC_SECRET: 'otp-test-secret',
+      RUNTIME_DATA_PORTS: { invitationTenant: 'host_tenant' },
+      AUTH_RUNTIME_PORTS: { rateLimit: { check } },
+    };
+    const calls = (runtime: object): Promise<Response>[] => {
+      const request = async (path: string, init?: RequestInit) =>
+        createApp().request(path, init, runtime);
+      return [
+        request(`/validate?token=${token}`),
+        ...['send', 'verify'].map((step) =>
+          request(`/email-verification/${step}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ token, verification_id: verificationId, code: '123456' }),
+          })
+        ),
+      ];
+    };
+    /** The answer without what differs per request. */
+    const answer = async (response: Response) => {
+      const body = await response.json<Record<string, unknown>>();
+      return { status: response.status, error: body.error, code: body.error_code };
+    };
+
+    beforeEach(() => {
+      check.mockResolvedValue({ allowed: true, resetAt: Date.now() / 1000 + 900 });
+    });
+
+    it("answers another tenant's token exactly as an unknown one, and sends and counts nothing", async () => {
+      mocks.findActiveInvitationByToken.mockResolvedValue(null);
+      const unknown = await Promise.all((await Promise.all(calls(hostTenantEnv))).map(answer));
+      mocks.findActiveInvitationByToken.mockResolvedValue(invitation);
+      mocks.tenantFromContext.mockReturnValue('other-tenant');
+      const foreign = await Promise.all((await Promise.all(calls(hostTenantEnv))).map(answer));
+      expect(foreign).toEqual(unknown);
+      expect(foreign.map((item) => item.status)).toEqual([404, 404, 404]);
+      expect(check).not.toHaveBeenCalled();
+      expect(mocks.adapter.queryOne).not.toHaveBeenCalled();
+      expect(mocks.produceNotificationDelivery).not.toHaveBeenCalled();
+    });
+
+    it('still answers for another tenant where the tenant directory resolves the link', async () => {
+      mocks.tenantFromContext.mockReturnValue('other-tenant');
+      const response = await createApp().request(`/validate?token=${token}`, undefined, env);
+      expect(response.status).toBe(200);
+    });
+
+    it('counts sends and attempts through the rate limit port, and says when to retry', async () => {
+      const [validated, sent] = await Promise.all(calls(hostTenantEnv));
+      expect([validated.status, sent.status]).toEqual([200, 200]);
+      expect(check).toHaveBeenCalledWith({
+        tenantId: 'tenant-1',
+        key: expect.stringMatching(/invitation-email-code.*:invitation:invitation-1$/u) as string,
+        windowSeconds: 900,
+        maxRequests: 3,
+      });
+      expect(check).toHaveBeenCalledWith({
+        tenantId: 'tenant-1',
+        key: expect.stringMatching(
+          new RegExp(`invitation-email-verify.*:verify:${verificationId}$`, 'u')
+        ) as string,
+        windowSeconds: 600,
+        maxRequests: 5,
+      });
+      expect(mocks.incrementRpc).not.toHaveBeenCalled();
+
+      vi.clearAllMocks();
+      check.mockResolvedValue({ allowed: false, resetAt: Date.now() / 1000 + 30 });
+      const [, refusedSend, refusedVerify] = await Promise.all(calls(hostTenantEnv));
+      expect([refusedSend.status, refusedVerify.status]).toEqual([429, 429]);
+      expect(mocks.produceNotificationDelivery).not.toHaveBeenCalled();
+      // The code ends with its last attempt.
+      expect(mocks.store.deleteChallengeRpc).toHaveBeenCalledWith(
+        `invitation_email_code:${verificationId}`
+      );
+    });
+  });
 });

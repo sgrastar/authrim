@@ -140,6 +140,7 @@ describe('the Admin API Core writer role at the users level', () => {
       `GRANT UPDATE ("status", "attempt_count", "lease_owner", "lease_expires_at", "next_attempt_at", "last_error_code", "completed_at", "dead_lettered_at", "metadata_json", "updated_at") ON TABLE "core_event_outbox" TO "${CORE_WRITER}"`,
       `GRANT INSERT ON TABLE "core_coordination_state" TO "${CORE_WRITER}"`,
       `GRANT UPDATE ("status", "epoch_or_version", "fencing_token", "correlation_id", "value_json", "expires_at", "created_at", "updated_at") ON TABLE "core_coordination_state" TO "${CORE_WRITER}"`,
+      `GRANT INSERT, DELETE ON TABLE "tenant_invitations" TO "${CORE_WRITER}"`,
       `GRANT DELETE ON TABLE "role_assignments" TO "${CORE_WRITER}"`,
       `GRANT DELETE ON TABLE "group_memberships" TO "${CORE_WRITER}"`,
       `GRANT INSERT, DELETE ON TABLE "dynamic_group_evaluations" TO "${CORE_WRITER}"`,

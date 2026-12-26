@@ -149,6 +149,7 @@ import {
   bindSignupInvitation,
   completeSignupInvitation,
   invitationDatabase,
+  invitationUnknownOnHost,
   releaseSignupInvitation,
   signupInvitationErrorResponse,
   signupInvitationFromMetadata,
@@ -3764,7 +3765,7 @@ export async function directEmailCodeSendHandler(c: Context<{ Bindings: Env }>) 
       const nowTs = Math.floor(Date.now() / 1000);
       const invitation = await findActiveInvitationByToken(routingCoreAdapter, invite_token, nowTs);
 
-      if (!invitation) {
+      if (!invitation || invitationUnknownOnHost(c, invitation)) {
         return createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND);
       }
       // If invitation is restricted to a specific email, enforce it

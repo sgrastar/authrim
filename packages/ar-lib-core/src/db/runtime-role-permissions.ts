@@ -1837,6 +1837,12 @@ export const CORE_RUNTIME_PERMISSION_MANIFEST = {
       ],
     },
     {
+      // Creating and cancelling an invitation (admin-tenant-invitations.ts). No UPDATE: its uses
+      // are counted by the sign-up, under the end-user role.
+      table: 'tenant_invitations',
+      tablePrivileges: ['INSERT', 'DELETE'],
+    },
+    {
       // deleteAccountAuthorizationRows.
       table: 'role_assignments',
       tablePrivileges: ['DELETE'],
@@ -2148,8 +2154,11 @@ export const CORE_RUNTIME_PERMISSION_MANIFEST = {
   //   `expires_at` (nor the lease columns), which an enrolment link row must carry to be consumed,
   //   so the role cannot make a link of its own. PostgreSQL cannot narrow an INSERT by row, so
   //   which namespace it writes is held by its statements (pinned by
-  //   end-user-coordination-inserts.test.ts).
-  // No DELETE anywhere.
+  //   end-user-coordination-inserts.test.ts);
+  // - signing up with an invitation (invitation-auth-core.ts): the use it reserves, applies or
+  //   gives back and the invitation's count of them, then the role and the group the invitation
+  //   names. The invitation itself is never created, changed or removed here.
+  // No DELETE but that of a reserved use that expired or was given back.
   endUserWriteExceptions: [
     {
       table: 'identity_accounts',
@@ -2278,6 +2287,46 @@ export const CORE_RUNTIME_PERMISSION_MANIFEST = {
       table: 'idempotency_records',
       tablePrivileges: ['INSERT'],
       updatableColumns: ['status', 'response_body', 'updated_at'],
+    },
+    { table: 'tenant_invitations', updatableColumns: ['use_count', 'updated_at'] },
+    {
+      table: 'tenant_invitation_redemptions',
+      tablePrivileges: ['INSERT', 'DELETE'],
+      updatableColumns: ['status', 'user_id', 'expires_at', 'updated_at'],
+    },
+    {
+      // assignTenantRoleToUser. PostgreSQL cannot narrow an INSERT by row, so which role is given
+      // to whom is held by the statement; the columns it leaves out (the grantor, an expiry) stay
+      // at their defaults.
+      table: 'role_assignments',
+      insertableColumns: [
+        'id',
+        'tenant_id',
+        'subject_id',
+        'role_id',
+        'scope_type',
+        'scope_target',
+        'created_at',
+        'updated_at',
+      ],
+    },
+    {
+      // joinInvitationGroup (upsertGroupMembership: INSERT ... ON CONFLICT DO UPDATE).
+      table: 'group_memberships',
+      insertableColumns: [
+        'id',
+        'tenant_id',
+        'group_id',
+        'subject_id',
+        'assignment_source',
+        'source_ref',
+        'starts_at',
+        'expires_at',
+        'stale_after',
+        'created_at',
+        'updated_at',
+      ],
+      updatableColumns: ['lifecycle_state', 'starts_at', 'expires_at', 'stale_after', 'updated_at'],
     },
   ],
   // The tenant runtime's publication role (`<core database>_end_user_route`): publishing the

@@ -101,7 +101,13 @@ describe('login UI request gate', () => {
   });
 
   it('answers a refused login path with its own code', () => {
-    for (const path of ['/invite', '/device/x', '/callback', '/discover'])
+    for (const path of [
+      '/device/x',
+      '/callback',
+      '/discover',
+      '/discover?invite_token=',
+      '/discover?token=abc',
+    ])
       expect(answer(ask(path))).toEqual({
         status: 404,
         body: { error: 'aws_login_ui_path_unsupported' },
@@ -142,6 +148,9 @@ describe('login UI request gate', () => {
       '/login',
       '/login/passkey?x=1',
       '/signup',
+      '/signup?invite_token=abc',
+      '/invite?token=abc',
+      '/discover?invite_token=abc',
       '/verify-email-code',
       '/reauth',
       '/account',

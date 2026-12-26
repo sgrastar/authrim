@@ -42,6 +42,13 @@ export interface RuntimeDataPorts {
    * registry or D1 shard bindings. Absent: callers keep their registry-backed path.
    */
   accountDirectory?: RuntimeAccountDirectoryReadPort;
+  /**
+   * How an invitation link finds its tenant. `host_tenant`: each host serves one tenant and there
+   * is no tenant directory to ask, so the link opens the sign-up of the host it names, and another
+   * tenant's invitation is unknown there. Absent: the tenant directory resolves the link and an
+   * invitation may lead to another tenant.
+   */
+  invitationTenant?: 'host_tenant';
 }
 
 /** A keyset position in the admin user list: the last entry shown (created_at DESC, id DESC). */

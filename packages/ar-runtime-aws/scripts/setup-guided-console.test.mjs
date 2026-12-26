@@ -1432,6 +1432,7 @@ test('separate issuer and login hosts: certificates, the edge, the login UI, eve
   );
   assert.ok(asked.includes(`https://${ISSUER}/login`));
   assert.ok(asked.includes(`https://${LOGIN}/discover`));
+  assert.ok(asked.includes(`https://${LOGIN}/discover?invite_token=address-check`));
   // The API paths the login host forwards are asked for there too, the issuer's own are not.
   assert.ok(asked.includes(`https://${LOGIN}/authorize`));
   assert.ok(!asked.includes(`https://${LOGIN}/userinfo`));

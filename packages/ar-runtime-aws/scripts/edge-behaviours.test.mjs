@@ -262,19 +262,19 @@ test('an API path a broader behaviour of the same origin covers gets none of its
   );
 });
 
-test('stage D end-state totals: 22 on the busiest host, 6 on a separate login host, 3 on a console-only host', () => {
+test('stage D end-state totals: 24 on the busiest host, 6 on a separate login host, 3 on a console-only host', () => {
   const total = (layout, host) =>
     generateEdgeBehaviours({ layout, stage: 'D' }).find((item) => item.host === host).behaviours
       .length;
-  assert.equal(total(LAYOUTS.allEqual, 'id.test'), 22);
+  assert.equal(total(LAYOUTS.allEqual, 'id.test'), 24);
   assert.equal(total(LAYOUTS.issuerIsAdmin, 'login.test'), 6);
   assert.equal(total(LAYOUTS.allSeparate, 'login.test'), 6);
   assert.equal(total(LAYOUTS.issuerIsLogin, 'console.test'), 3);
   assert.equal(total(LAYOUTS.allSeparate, 'console.test'), 3);
-  assert.equal(total(LAYOUTS.issuerIsLogin, 'id.test'), 15);
-  assert.equal(total(LAYOUTS.issuerIsAdmin, 'id.test'), 21);
-  assert.equal(total(LAYOUTS.allSeparate, 'id.test'), 14);
-  assert.equal(total(LAYOUTS.loginIsAdmin, 'id.test'), 14);
+  assert.equal(total(LAYOUTS.issuerIsLogin, 'id.test'), 17);
+  assert.equal(total(LAYOUTS.issuerIsAdmin, 'id.test'), 23);
+  assert.equal(total(LAYOUTS.allSeparate, 'id.test'), 16);
+  assert.equal(total(LAYOUTS.loginIsAdmin, 'id.test'), 16);
   const login = generateEdgeBehaviours({ layout: LAYOUTS.allSeparate, stage: 'D' }).find(
     (item) => item.host === 'login.test'
   );
@@ -398,12 +398,12 @@ test('the login origins appear with their stage: none before B1, the enrolment p
 
 test('the quota refuses a host above it, and 25 is the default', () => {
   const busiest = { layout: LAYOUTS.allEqual, stage: 'D' };
-  assert.equal(generateEdgeBehaviours({ ...busiest, quota: 22 })[0].behaviours.length, 22);
-  assert.throws(() => generateEdgeBehaviours({ ...busiest, quota: 21 }), {
+  assert.equal(generateEdgeBehaviours({ ...busiest, quota: 24 })[0].behaviours.length, 24);
+  assert.throws(() => generateEdgeBehaviours({ ...busiest, quota: 23 }), {
     code: 'aws_edge_behaviour_quota_exceeded',
   });
   // An inventory with enough supported entries to reach 26 behaviours on one host.
-  const extra = Array.from({ length: 4 }, (_, index) => ({
+  const extra = Array.from({ length: 2 }, (_, index) => ({
     pattern: `/extra-${index}/*`,
     match: 'prefix',
     role: 'admin',
@@ -449,7 +449,7 @@ test('an invalid layout is refused with the host map codes, and an unknown stage
 
 test('every refused login entry has no behaviour, at any stage and layout', () => {
   const refused = inventory.entries.filter((entry) => entry.aws === 'refused');
-  assert.equal(refused.length, 5);
+  assert.equal(refused.length, 3);
   for (const stage of STAGES)
     for (const layout of Object.values(LAYOUTS))
       for (const host of hostsAt(layout, stage))

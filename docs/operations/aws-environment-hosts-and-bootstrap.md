@@ -62,6 +62,13 @@ invalidate everything already issued.
 A disaster-recovery twin of the environment must use the same three hosts. Plan the host names
 before you run setup.
 
+### Invitation links
+
+An invitation link (`/discover?invite_token=…`, and the older `/invite?token=…`) opens on the
+tenant's sign-in host and leads to its sign-up page (`/signup`). A host serves one tenant, so a
+link of another tenant is answered there like one that does not exist. `/discover` without a token
+is not served: there is no tenant directory to choose from.
+
 ### A separate login host
 
 When the login UI has a host of its own, setup prepares its DNS and two certificates (one for
@@ -230,7 +237,9 @@ bootstrap, not that it is broken. Responses carry `Cache-Control: no-store`.
 
 After the tenant is ready, the guided setup asks every public host for the addresses it should
 have, as an ordinary visitor without signing in. An address this release serves must not answer 404
-or 403, and one it does not serve yet (such as `/discover`) must answer 404. On an issuer host
+or 403, and one it does not serve yet (such as `/device`) must answer 404. The tenant discovery
+page is asked for twice: `/discover` alone must answer 404, and with an invitation token
+(`/discover?invite_token=…`) it must answer. On an issuer host
 apart from the login UI's, the page of a passkey enrolment link (`/enroll/passkey`) must answer 404
 too. No answer, a 429 or a 5xx means the host is not ready, and setup asks again; if it runs out of
 time (`aws_setup_guided_run_timeout`), it names the address it was still waiting for.

@@ -10,8 +10,11 @@ import { readFile, readdir } from 'node:fs/promises';
 import { Client, Pool } from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
+  assignTenantRoleToUser,
+  claimInvitationReservation,
   consumeEnrolmentLink,
   deriveEnrolmentPasskeyId,
+  findActiveInvitationByToken,
   generateEnrolmentToken,
   hashEnrolmentToken,
   issueEnrolmentLink,
@@ -20,6 +23,8 @@ import {
   passkeyRouteOutboxId,
   readAccountGateSnapshot,
   readEnrolmentLink,
+  releaseInvitationReservation,
+  reserveInvitationUse,
   ensureActiveAccountPiiAnchorStatement,
 } from '@authrim/ar-lib-core';
 import { recordLastLoginStatement } from '../../../ar-lib-core/src/db/protected-identity-mutations';
@@ -666,6 +671,184 @@ async function migrate(url: string, family: Family) {
       await coreOwner.close();
     }
   });
+
+  it('reserves, applies and gives back a use of an invitation with its role as the Core end-user role', async () => {
+    const coreOwner = createAwsAdminDatabaseAdapter(urlOf(names.core));
+    try {
+      const id = randomUUID().replaceAll('-', '').slice(0, 12);
+      const tenantId = `invite-${id}`;
+      const userId = `user-${id}`;
+      const roleId = `role-${id}`;
+      const invitationId = `invitation-${id}`;
+      const token = `token-${id}`;
+      await coreOwner.execute(
+        `INSERT INTO tenants (id, tenant_code, tenant_key, name, created_at, updated_at)
+         VALUES (?, ?, ?, 'Invites', 1, 1)`,
+        [tenantId, tenantId, tenantId]
+      );
+      await coreOwner.execute(
+        `INSERT INTO identity_accounts (id, tenant_id, account_type, lifecycle_state, user_id,
+           metadata_json, created_at, updated_at, directory_publication_state, account_route_generation)
+         VALUES (?, ?, 'user', 'active', ?, '{}', 1, 1, 'active', 1)`,
+        [`account-${id}`, tenantId, userId]
+      );
+      await coreOwner.execute(
+        `INSERT INTO roles (id, tenant_id, name, permissions_json, created_at)
+         VALUES (?, ?, 'member', '[]', 1)`,
+        [roleId, tenantId]
+      );
+      await coreOwner.execute(
+        `INSERT INTO tenant_invitations (id, token, tenant_id, invited_by, role_id, max_uses,
+           use_count, expires_at, created_at, updated_at)
+         VALUES (?, ?, ?, 'admin-1', ?, 1, 0, 9999999999, 1, 1)`,
+        [invitationId, token, tenantId, roleId]
+      );
+      const core = adapters.core;
+      const uses = async () => (await findActiveInvitationByToken(core, token))?.use_count;
+      const reserve = (holder: string) =>
+        reserveInvitationUse(core, { invitationId, tenantId, holder });
+
+      const first = await reserve('email:a');
+      if (first.status !== 'reserved') throw new Error(`unexpected ${first.status}`);
+      expect(await uses()).toBe(1);
+      expect(await reserve('email:a')).toMatchObject({ status: 'held' });
+      expect((await reserve('email:b')).status).toBe('unavailable');
+      await releaseInvitationReservation(core, {
+        reservationId: first.reservationId,
+        invitationId,
+        tenantId,
+      });
+      expect(await uses()).toBe(0);
+
+      const second = await reserve('email:b');
+      if (second.status !== 'reserved') throw new Error(`unexpected ${second.status}`);
+      expect(
+        await claimInvitationReservation(core, {
+          reservationId: second.reservationId,
+          invitationId,
+          tenantId,
+          userId,
+        })
+      ).toBe(true);
+      expect(
+        await assignTenantRoleToUser({ metadata: core, account: core }, userId, roleId, tenantId)
+      ).toMatchObject({ success: true });
+
+      // Never an invitation of its own, nor a change of what one gives.
+      for (const sql of [
+        "UPDATE tenant_invitations SET role_id = 'other' WHERE id = ?",
+        'UPDATE tenant_invitations SET max_uses = -1 WHERE id = ?',
+        'DELETE FROM tenant_invitations WHERE id = ?',
+      ])
+        await expect(core.execute(sql, [invitationId]), sql).rejects.toThrow(REFUSED);
+    } finally {
+      await coreOwner.close();
+    }
+  });
+
+  it('lets concurrent sign-ups on two connections take only the uses an invitation has', async () => {
+    const coreOwner = createAwsAdminDatabaseAdapter(urlOf(names.core));
+    const connections = [
+      createAwsAdminDatabaseAdapter(urlOf(names.core, roles.core)),
+      createAwsAdminDatabaseAdapter(urlOf(names.core, roles.core)),
+    ];
+    try {
+      const id = randomUUID().replaceAll('-', '').slice(0, 12);
+      const tenantId = `race-${id}`;
+      await coreOwner.execute(
+        `INSERT INTO tenants (id, tenant_code, tenant_key, name, created_at, updated_at)
+         VALUES (?, ?, ?, 'Races', 1, 1)`,
+        [tenantId, tenantId, tenantId]
+      );
+      const createInvitation = async (invitationId: string, maxUses: number) => {
+        await coreOwner.execute(
+          `INSERT INTO tenant_invitations (id, token, tenant_id, invited_by, max_uses, use_count,
+             expires_at, created_at, updated_at)
+           VALUES (?, ?, ?, 'admin-1', ?, 0, 9999999999, 1, 1)`,
+          [invitationId, `token-${invitationId}`, tenantId, maxUses]
+        );
+      };
+      const uses = async (invitationId: string) =>
+        (await findActiveInvitationByToken(coreOwner, `token-${invitationId}`))?.use_count;
+      const held = async (invitationId: string) =>
+        Number(
+          (
+            await coreOwner.queryOne<{ n: string | number }>(
+              'SELECT COUNT(*) AS n FROM tenant_invitation_redemptions WHERE invitation_id = ?',
+              [invitationId]
+            )
+          )?.n
+        );
+
+      // Two sign-ups start together with one use left. Many rounds, since each only may overlap.
+      for (let round = 0; round < 25; round += 1) {
+        const invitationId = `last-use-${id}-${round}`;
+        await createInvitation(invitationId, 1);
+        const results = await Promise.all(
+          connections.map((connection, index) =>
+            reserveInvitationUse(connection, { invitationId, tenantId, holder: `user:${index}` })
+          )
+        );
+        expect(results.map(({ status }) => status).sort()).toEqual(['reserved', 'unavailable']);
+        expect(await uses(invitationId)).toBe(1);
+        expect(await held(invitationId)).toBe(1);
+      }
+
+      // The overlap made certain: the owner holds the invitation while both sign-ups start.
+      const invitationId = `held-${id}`;
+      await createInvitation(invitationId, 1);
+      const holder = await owners.core.connect();
+      try {
+        await holder.query('BEGIN');
+        await holder.query('UPDATE tenant_invitations SET use_count = use_count WHERE id = $1', [
+          invitationId,
+        ]);
+        const both = Promise.all(
+          connections.map((connection, index) =>
+            reserveInvitationUse(connection, { invitationId, tenantId, holder: `user:${index}` })
+          )
+        );
+        await new Promise((settle) => setTimeout(settle, 300));
+        await holder.query('COMMIT');
+        const results = await both;
+        expect(results.map(({ status }) => status).sort()).toEqual(['reserved', 'unavailable']);
+        expect(await uses(invitationId)).toBe(1);
+      } finally {
+        await holder.query('ROLLBACK').catch(() => undefined);
+        holder.release();
+      }
+
+      // One reservation given back twice at once returns one use, not the other sign-up's too.
+      for (let round = 0; round < 25; round += 1) {
+        const releasedId = `released-${id}-${round}`;
+        await createInvitation(releasedId, 2);
+        const given = await reserveInvitationUse(connections[0], {
+          invitationId: releasedId,
+          tenantId,
+          holder: 'user:given-back',
+        });
+        await reserveInvitationUse(connections[0], {
+          invitationId: releasedId,
+          tenantId,
+          holder: 'user:kept',
+        });
+        if (given.status !== 'reserved') throw new Error(`unexpected ${given.status}`);
+        await Promise.all(
+          connections.map((connection) =>
+            releaseInvitationReservation(connection, {
+              reservationId: given.reservationId,
+              invitationId: releasedId,
+              tenantId,
+            })
+          )
+        );
+        expect(await uses(releasedId)).toBe(1);
+        expect(await held(releasedId)).toBe(1);
+      }
+    } finally {
+      await Promise.allSettled([...connections, coreOwner].map((connection) => connection.close()));
+    }
+  }, 60_000);
 
   it('consumes an enrolment link as the Core end-user role, and readies its route as the publication role', async () => {
     const coreOwner = createAwsAdminDatabaseAdapter(urlOf(names.core));
