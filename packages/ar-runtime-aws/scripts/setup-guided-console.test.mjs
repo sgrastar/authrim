@@ -1629,13 +1629,17 @@ test('the public addresses: all as declared completes, a wrong one blocks with i
   // An origin that is not up yet: waited for, with the address it waits for on record.
   for (const statusCode of [0, 503]) {
     fake.world.addressStatus = (url) => (url.endsWith('/authorize') ? statusCode : undefined);
-    await refused(['run', '--name', NAME], 'aws_setup_guided_run_timeout');
+    const waitingFor = { url: `${CONSOLE}/authorize`, expected: 'served', statusCode };
+    // The refusal names the address the run was still waiting for.
+    await assert.rejects(command(['run', '--name', NAME]), (error) => {
+      assert.equal(error.code, 'aws_setup_guided_run_timeout');
+      assert.deepEqual(error.addresses, [{ ...waitingFor, waiting: true }]);
+      return true;
+    });
     const waiting = await read('console-state.json');
     assert.equal(waiting.currentStage, 'address-check');
     assert.equal(waiting.status, 'inProgress');
-    assert.deepEqual(waiting.stages['address-check'], {
-      waitingFor: { url: `${CONSOLE}/authorize`, statusCode },
-    });
+    assert.deepEqual(waiting.stages['address-check'], { waitingFor });
   }
   fake.world.addressStatus = undefined;
   fake.world.addressRequests.length = 0;
@@ -1780,6 +1784,36 @@ test('while a run waits for the tenant, a lock another command holds at its next
     (await readdir(directory)).filter((name) => name.endsWith('.lock')),
     []
   );
+});
+
+test('a run out of time while another command holds the lock still names the address it waited for', async (t) => {
+  const { fake, home, directory, command, answersPath } = await environment(t);
+  await command(['configure', '--answers', answersPath]);
+  await command(['run', '--name', NAME, '--through', 'tenant-ready']);
+  fake.world.addressStatus = (url) => (url.endsWith('/authorize') ? 503 : undefined);
+  let clock = 0;
+  let unlock;
+  const dependencies = {
+    ...fake.dependencies(home, []),
+    now: () => clock,
+    sleep: async () => {
+      // The first wait ends with the lock taken, the second one past the deadline.
+      if (unlock) clock += 31 * 60_000;
+      else unlock = await lockSetupState(join(directory, 'guided.json'));
+    },
+    timeoutMs: 30 * 60_000,
+  };
+  await assert.rejects(
+    runGuidedCommand(['run', '--name', NAME], { root, home, dependencies }),
+    (error) => {
+      assert.equal(error.code, 'aws_setup_guided_run_timeout');
+      assert.deepEqual(error.addresses, [
+        { url: `${CONSOLE}/authorize`, expected: 'served', statusCode: 503, waiting: true },
+      ]);
+      return true;
+    }
+  );
+  await unlock();
 });
 
 test('while a run waits for the tenant, a stale or unreadable lock still stops it', async (t) => {

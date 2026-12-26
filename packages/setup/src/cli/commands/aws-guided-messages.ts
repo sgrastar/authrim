@@ -2,6 +2,7 @@
 import chalk from 'chalk';
 import { t } from '../../i18n/index.js';
 import {
+  guidedAddressMessage,
   guidedBlockedGroup,
   type GuidedAddressMismatch,
   type GuidedRecord,
@@ -27,11 +28,11 @@ export function blockedMessage(code: string): string {
     : t(`awsGuided.blocked.${group}`, { code });
 }
 
-/** One line per public address that did not answer as declared. */
+/** One line per public address that did not answer as declared, or was still waited for. */
 export const addressLines = (addresses: readonly GuidedAddressMismatch[]): string[] =>
   addresses.map(
-    ({ url, expected, statusCode }) =>
-      `  ${t(`awsGuided.address.${expected}`, { url, status: statusCode })}`
+    (item) =>
+      `  ${t(`awsGuided.address.${guidedAddressMessage(item)}`, { url: item.url, status: item.statusCode })}`
   );
 
 /** The translated phase for an engine stage, or the stage name when it has no translation. */

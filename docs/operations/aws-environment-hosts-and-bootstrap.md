@@ -43,7 +43,9 @@ certificates, one custom domain on the API and one CloudFront distribution.
 The issuer host also serves the login UI's pages (`/login` and the others this release has) in
 every layout, once the login UI is deployed. A sign-in that starts at an application still goes to
 the login UI's own host. A passkey belongs to the host name it was registered on, so one registered
-on a separate login host cannot be used on the issuer host's pages.
+on a separate login host cannot be used on the issuer host's pages. The page of a
+[passkey enrolment link](#passkey-enrolment-links) is the exception: it only works on the login
+UI's own host, so an issuer host apart from it answers `/enroll` with 404.
 
 The login UI and the console then share a browser origin, as they do when all three are on one
 host: cookies set for the host reach both, and passkeys of end users and of administrators are
@@ -214,10 +216,12 @@ bootstrap, not that it is broken. Responses carry `Cache-Control: no-store`.
 
 After the tenant is ready, the guided setup asks every public host for the addresses it should
 have, as an ordinary visitor without signing in. An address this release serves must not answer 404
-or 403, and one it does not serve yet (such as `/discover`) must answer 404. No answer, a 429 or a
-5xx means the host is not ready, and setup asks again. Addresses that answer something else stop the
-setup with `aws_setup_guided_address_mismatch` and are listed with the status they gave; running the
-same command checks them again. Endpoints that only take a POST (`/token`, `/revoke`,
+or 403, and one it does not serve yet (such as `/discover`) must answer 404. On an issuer host
+apart from the login UI's, the page of a passkey enrolment link (`/enroll/passkey`) must answer 404
+too. No answer, a 429 or a 5xx means the host is not ready, and setup asks again; if it runs out of
+time (`aws_setup_guided_run_timeout`), it names the address it was still waiting for.
+Addresses that answer something else stop the setup with `aws_setup_guided_address_mismatch` and are
+listed with the status they gave; running the same command checks them again. Endpoints that only take a POST (`/token`, `/revoke`,
 `/revoke/batch`, `/introspect`) are not part of the check. The tenant information in the console
 lists only the endpoints the issuer host serves.
 

@@ -48,6 +48,7 @@ import { enAuthMethods } from './auth-methods/en';
 import { enSessionProfiles } from './session-profiles/en';
 import { enProfileLayer } from './profile-layer/en';
 import { enSignInRefusal } from './sign-in-refusal/en';
+import { enUnsupportedChange } from './unsupported-change/en';
 import { enPlatformProfiles } from './platform-profiles/en';
 import { enLaunchers } from './launchers/en';
 import { enUsers } from './users/en';
@@ -124,6 +125,7 @@ export const en = {
 	...enSessionProfiles,
 	...enProfileLayer,
 	...enSignInRefusal,
+	...enUnsupportedChange,
 	...enPlatformProfiles,
 	...enLaunchers,
 	...enUsers,

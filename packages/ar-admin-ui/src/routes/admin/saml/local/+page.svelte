@@ -785,17 +785,8 @@
 	}
 
 	function discoverUrl() {
-		if (tenantInfo?.discover_url) return tenantInfo.discover_url;
-		const base = tenantInfo?.global_login_ui_url || tenantInfo?.login_ui_url || tenantInfo?.issuer;
-		if (!base) return '-';
-		try {
-			const url = new SvelteURL(base);
-			url.pathname = '/discover';
-			url.search = '';
-			return url.toString();
-		} catch {
-			return `${base}/discover`;
-		}
+		// Null when the deployment has no such page: there is no address to show then.
+		return tenantInfo?.discover_url || '-';
 	}
 
 	function discoverUrlWithTenantReturn() {

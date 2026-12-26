@@ -131,6 +131,8 @@ describe('tenant info addresses on AWS', () => {
       tenantId === 'default' && adminUiOrigin === ISSUER
     );
     expect(info).toMatchObject({ saml: {}, vc: {}, ciba: {}, scim: {}, oauth_extensions: {} });
+    // A component whose endpoints are not served is not shown as available.
+    expect(info.components).toMatchObject({ saml: false, vc: false, async: false });
     expect(Object.keys(info.well_known as object)).toHaveLength(4);
     expect(Object.keys(info.oidc as object)).toHaveLength(6);
   });

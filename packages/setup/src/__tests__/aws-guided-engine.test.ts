@@ -124,6 +124,14 @@ describe('guided engine runner: addresses that do not answer as declared', () =>
     ).toEqual({ ok: false, code: 'aws_setup_guided_address_mismatch', addresses: [good] });
   });
 
+  it('marks the address a run gave up waiting for, and only with a true mark', () => {
+    const address = { url: 'https://id.example.com/authorize', expected: 'served', statusCode: 0 };
+    expect(blocked([{ ...address, waiting: true }])).toMatchObject({
+      addresses: [{ ...address, waiting: true }],
+    });
+    expect(blocked([{ ...address, waiting: 'yes' }])).toMatchObject({ addresses: [address] });
+  });
+
   it('is only the code when the refusal lists none', () => {
     for (const addresses of [undefined, [], 'text'])
       expect(blocked(addresses)).toEqual({

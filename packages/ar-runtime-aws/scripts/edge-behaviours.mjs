@@ -100,6 +100,13 @@ export function hostRoles(layout) {
 /** The issuer host serves the login UI's paths in every layout, on a login host of its own too. */
 export const servedRoles = (roles) => (roles.has('issuer') ? new Set([...roles, 'login']) : roles);
 
+/**
+ * Whether the entry only works on the login origin and a host whose own roles are `ownRoles` is
+ * not one: an issuer host apart from the login host has the login UI's paths, but not this one.
+ */
+export const needsOtherLoginHost = (entry, ownRoles) =>
+  entry.loginOriginOnly === true && !ownRoles.has('login');
+
 function cloudFrontPattern(entry) {
   if (entry.match === 'exact' || entry.pattern.endsWith('/*')) return entry.pattern;
   return `${entry.pattern}*`;
@@ -132,8 +139,11 @@ function bySpecificity(a, b) {
   return b.pathPattern.length - a.pathPattern.length || (a.pathPattern < b.pathPattern ? -1 : 1);
 }
 
-/** The behaviours of a host with `roles` at `stage`, before the quota. */
-export function behavioursForRoles(roles, stage, inventory = readInventory()) {
+/**
+ * The behaviours of a host with `roles` at `stage`, before the quota. `ownRoles` are the roles the
+ * layout gives the host, without the login UI that every issuer host serves (`servedRoles`).
+ */
+export function behavioursForRoles(roles, stage, inventory = readInventory(), ownRoles = roles) {
   const defaultOrigin = defaultOriginFor(roles);
   const found = [];
   for (const entry of inventory.entries) {
@@ -144,7 +154,7 @@ export function behavioursForRoles(roles, stage, inventory = readInventory()) {
       // elsewhere are listed.
       wanted = roles.has('admin') && (roles.has('issuer') || defaultOrigin !== entry.origin);
     } else if (entry.role === 'login-ui') {
-      wanted = roles.has('login');
+      wanted = roles.has('login') && !needsOtherLoginHost(entry, ownRoles);
     } else if (!roles.has('issuer')) {
       // The API's own paths only reach a host that is not the issuer's: the login host's
       // forwarded paths, and readiness on a console host.
@@ -201,7 +211,12 @@ export function generateEdgeBehaviours({
     const loginByDefault = roles.has('login') && !roles.has('issuer');
     if (loginByDefault && !servedAt(ORIGIN_FROM['login-lambda'], stage))
       fail('aws_edge_login_origin_unavailable');
-    const { defaultOrigin, behaviours } = behavioursForRoles(servedRoles(roles), stage, inventory);
+    const { defaultOrigin, behaviours } = behavioursForRoles(
+      servedRoles(roles),
+      stage,
+      inventory,
+      roles
+    );
     if (behaviours.length > quota) fail('aws_edge_behaviour_quota_exceeded');
     hosts.push({ host, roles: sortedRoles, defaultOrigin, behaviours });
   }
@@ -215,8 +230,13 @@ export function generatePublicHostEdgeTemplate({
   inventory = readInventory(),
 } = {}) {
   if (!STAGES.includes(stage)) fail('aws_edge_stage_unknown');
-  const slot = (roles) => {
-    const { defaultOrigin, behaviours } = behavioursForRoles(new Set(roles), stage, inventory);
+  const slot = (roles, ownRoles = roles) => {
+    const { defaultOrigin, behaviours } = behavioursForRoles(
+      new Set(roles),
+      stage,
+      inventory,
+      new Set(ownRoles)
+    );
     if (behaviours.length > quota) fail('aws_edge_behaviour_quota_exceeded');
     return { defaultOrigin, behaviours };
   };
@@ -225,6 +245,7 @@ export function generatePublicHostEdgeTemplate({
     issuer: slot(['issuer']),
     issuerAdmin: slot(['issuer', 'admin']),
     issuerLogin: slot(['issuer', 'login']),
+    issuerLoginApart: slot(['issuer', 'login'], ['issuer']),
     issuerBoth: slot(['issuer', 'admin', 'login']),
     admin: slot(['admin']),
     login: slot(['login']),

@@ -316,6 +316,31 @@ describe('login UI request gate', () => {
     );
   });
 
+  it('has the enrolment page on every login origin, and not on an issuer host apart from it', () => {
+    const page = '/enroll/passkey';
+    const kindOn = (tenantBaseHost: string, extra: IncomingHttpHeaders) =>
+      createLoginUiRequestGate({ originVerifySecret: VERIFY, publicHost: HOST, tenantBaseHost })({
+        method: 'GET',
+        url: page,
+        headers: trusted(extra),
+      });
+    const issuer = 'id.example.test';
+    expect(answer(kindOn(issuer, { 'x-authrim-public-host': issuer }))).toEqual({
+      status: 404,
+      body: { error: 'not_found' },
+    });
+    expect(kindOn(issuer, {}).kind).toBe('forward');
+    // A tenant's own subdomain is its login origin.
+    expect(
+      kindOn(issuer, {
+        'x-authrim-public-host': `*.${issuer}`,
+        'x-authrim-tenant-host': `acme.${issuer}`,
+      }).kind
+    ).toBe('forward');
+    // The issuer host that is the login host too.
+    expect(kindOn(HOST, {}).kind).toBe('forward');
+  });
+
   it('refuses an unusable configuration', () => {
     expect(() =>
       createLoginUiRequestGate({ originVerifySecret: 'short', publicHost: HOST })

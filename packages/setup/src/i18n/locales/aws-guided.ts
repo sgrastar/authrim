@@ -252,6 +252,8 @@ export const awsGuidedEn = {
     'The environment is built, but these public addresses do not answer as they should. The administrator console may still work. Run the same command to check them again; if it repeats, report the addresses below.',
   'awsGuided.address.served': '{{url}}: should be available, but answered {{status}}',
   'awsGuided.address.refused': '{{url}}: should not be available (404), but answered {{status}}',
+  'awsGuided.address.waiting': '{{url}}: was not ready yet, and still answered {{status}}',
+  'awsGuided.address.noAnswer': '{{url}}: was not ready yet, and gave no answer',
   'awsGuided.blocked.generic': 'The setup stopped with the code {{code}}.',
   'awsGuided.sourceMissing':
     'The setup engine was not found. Run this from the Authrim repository root, or pass --source.',
@@ -799,6 +801,8 @@ export const awsGuidedJa: Record<AwsGuidedKey, string> = {
     '環境は作成できましたが、次の公開アドレスが想定どおりに応答しません。管理コンソールは使える場合があります。同じコマンドを実行すると、もう一度確認します。繰り返す場合は下のアドレスを報告してください。',
   'awsGuided.address.served': '{{url}}: 表示できるはずですが、{{status}} が返りました',
   'awsGuided.address.refused': '{{url}}: 提供していないはず（404）ですが、{{status}} が返りました',
+  'awsGuided.address.waiting': '{{url}}: まだ準備ができておらず、最後まで {{status}} が返りました',
+  'awsGuided.address.noAnswer': '{{url}}: まだ準備ができておらず、最後まで応答がありませんでした',
   'awsGuided.blocked.generic': 'セットアップがコード {{code}} で止まりました。',
   'awsGuided.sourceMissing':
     'セットアップの処理が見つかりません。Authrimのリポジトリ直下で実行するか、--source で場所を指定してください。',

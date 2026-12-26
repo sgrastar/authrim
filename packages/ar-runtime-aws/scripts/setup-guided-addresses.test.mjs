@@ -27,6 +27,7 @@ const LOGIN_PAGES = [
   '/signup',
   '/verify-email-code',
 ];
+const ENROLMENT_PAGE = '/enroll/passkey';
 const REFUSED_PAGES = ['/discover', '/invite', '/device', '/ciba', '/callback'];
 const API_PATHS = [
   '/.well-known/openid-configuration',
@@ -83,13 +84,20 @@ test('all roles on one host: every path once, on that host', () => {
   );
 });
 
-test('three hosts: the issuer has the login pages too, the login host the API paths it forwards', () => {
+test('three hosts: the issuer has the login pages too but the enrolment one, the login host the API paths it forwards', () => {
   assert.deepEqual(
     byHost(
       publicAddressProbes({ layout: layoutOf('id.test', 'login.test', 'admin.test'), stage: 'D' })
     ),
     {
-      'id.test': { served: sorted(LOGIN_PAGES, API_PATHS), refused: sorted(REFUSED_PAGES) },
+      // A passkey enrolment link only works on the login host.
+      'id.test': {
+        served: sorted(
+          LOGIN_PAGES.filter((path) => path !== ENROLMENT_PAGE),
+          API_PATHS
+        ),
+        refused: sorted(REFUSED_PAGES, ENROLMENT_PAGE),
+      },
       'login.test': {
         served: sorted(LOGIN_PAGES, LOGIN_API_PATHS),
         refused: sorted(REFUSED_PAGES),
@@ -106,6 +114,7 @@ test('the login UI and the console on one host, the issuer apart', () => {
   assert.deepEqual(Object.keys(hosts).sort(), ['id.test', 'ui.test']);
   assert.deepEqual(hosts['ui.test'].served, sorted('/admin', LOGIN_PAGES, LOGIN_API_PATHS));
   assert.ok(!hosts['id.test'].served.includes('/admin'));
+  assert.ok(hosts['id.test'].refused.includes(ENROLMENT_PAGE));
 });
 
 test('only what the build has reached is asked for as served', () => {
@@ -183,7 +192,7 @@ test('collects every mismatch, and stops at an address that cannot be judged yet
       probes,
       answers({ '/login': 200, '/discover': 503, '/authorize': 400 })
     ),
-    { waitingFor: { url: 'https://id.test/discover', statusCode: 503 } }
+    { waitingFor: { url: 'https://id.test/discover', expected: 'refused', statusCode: 503 } }
   );
   assert.equal(asked.length, 2);
 });

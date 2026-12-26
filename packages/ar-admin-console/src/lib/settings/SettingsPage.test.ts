@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, waitFor } from '@testing-library/svelte';
 import { ApiError } from '#lib/api/api-error.js';
 import { createFakeSettings } from '#lib/api/fake/settings-fake.js';
-import { t } from '#lib/i18n/i18n.svelte.js';
+import { t, type MessageKey } from '#lib/i18n/i18n.svelte.js';
 import { toast } from '#lib/ui/toast/toast.svelte.js';
 import SettingsPage from './SettingsPage.svelte';
 
@@ -27,12 +27,25 @@ afterEach(() => {
 	vi.unstubAllGlobals();
 });
 
-it('says why a save that would stop sign-in was refused, and keeps the edit', async () => {
+it.each<[string, string, string | undefined, MessageKey]>([
+	[
+		'that would stop sign-in',
+		'aws_admin_settings_would_stop_sign_in',
+		'aws_par_required_policy_unsupported',
+		'signInStop.par'
+	],
+	[
+		'this environment cannot carry out',
+		'aws_admin_human_verification_settings_unsupported',
+		undefined,
+		'unsupportedChange.humanVerification'
+	]
+])('says why a save %s was refused, and keeps the edit', async (_name, code, reason, message) => {
 	const patch = vi.fn().mockRejectedValue(
-		new ApiError(400, 'invalid_request', 'aws_admin_settings_would_stop_sign_in', {
+		new ApiError(400, 'invalid_request', code, {
 			error: 'invalid_request',
-			error_description: 'aws_admin_settings_would_stop_sign_in',
-			reason: 'aws_par_required_policy_unsupported'
+			error_description: code,
+			reason
 		})
 	);
 	const view = render(SettingsPage, {
@@ -57,9 +70,7 @@ it('says why a save that would stop sign-in was refused, and keeps the edit', as
 	const field = await view.findByRole('checkbox');
 	await fireEvent.click(field);
 	await fireEvent.click(await view.findByRole('button', { name: t('common.save') }));
-	await waitFor(() =>
-		expect(toast.items.map((item) => item.message)).toEqual([t('signInStop.par')])
-	);
+	await waitFor(() => expect(toast.items.map((item) => item.message)).toEqual([t(message)]));
 	expect(patch).toHaveBeenCalledOnce();
 	expect(view.getByRole('checkbox')).toBeChecked();
 });

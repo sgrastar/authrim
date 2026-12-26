@@ -181,6 +181,7 @@
       "role": "login-ui",
       "origin": "login-lambda",
       "servedOnSeparateLoginHost": true,
+      "loginOriginOnly": true,
       "servedFrom": "B2",
       "cloudflareRouterList": "LOGIN_UI_PATHS",
       "aws": "supported"

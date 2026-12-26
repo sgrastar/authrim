@@ -318,6 +318,10 @@ Conditions:
     - Fn::Equals:
       - Ref: LoginOriginDomainName
       - ''
+  HasIssuerLoginOrigin:
+    Fn::And:
+    - Condition: IssuerHostIsLogin
+    - Condition: HasLoginOrigin
   HasLoginApi:
     Fn::Not:
     - Fn::Equals:
@@ -840,7 +844,7 @@ Resources:
               - AllViewerExceptHostHeader
           - Ref: AWS::NoValue
         - Fn::If:
-          - HasLoginOrigin
+          - HasIssuerLoginOrigin
           - PathPattern: /enroll*
             TargetOriginId: login
             ViewerProtocolPolicy: redirect-to-https

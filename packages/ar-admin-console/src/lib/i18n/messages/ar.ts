@@ -48,6 +48,7 @@ import { arAuthMethods } from './auth-methods/ar';
 import { arSessionProfiles } from './session-profiles/ar';
 import { arProfileLayer } from './profile-layer/ar';
 import { arSignInRefusal } from './sign-in-refusal/ar';
+import { arUnsupportedChange } from './unsupported-change/ar';
 import { arPlatformProfiles } from './platform-profiles/ar';
 import { arLaunchers } from './launchers/ar';
 import { arUsers } from './users/ar';
@@ -124,6 +125,7 @@ export const ar = {
 	...arSessionProfiles,
 	...arProfileLayer,
 	...arSignInRefusal,
+	...arUnsupportedChange,
 	...arPlatformProfiles,
 	...arLaunchers,
 	...arUsers,

@@ -78,4 +78,16 @@ describe('failure diagnostics', () => {
       },
     ]);
   });
+
+  it('logs a connection closed for being idle as information, any other cause as a warning', () => {
+    const lines = capture();
+    // The idle session timeout, then a timeout inside a transaction and an administrator's command.
+    for (const code of ['57P05', '25P03', '57P01'])
+      logDatabaseConnectionLost('role')(Object.assign(new Error('terminating'), { code }));
+    expect(lines()).toMatchObject([
+      { level: 'INFO', connection: 'role', sqlState: '57P05' },
+      { level: 'WARN', connection: 'role', sqlState: '25P03' },
+      { level: 'WARN', connection: 'role', sqlState: '57P01' },
+    ]);
+  });
 });

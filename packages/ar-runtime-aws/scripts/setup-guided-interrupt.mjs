@@ -123,7 +123,8 @@ export async function runWithSignals(run, { host = process, graceMs = INTERRUPT_
       error.differences.every((item) => typeof item === 'string')
         ? { differences: error.differences }
         : {};
-    // The public addresses that did not answer as declared (setup-guided-addresses.mjs).
+    // The public addresses that did not answer as declared, or the one a run gave up waiting for
+    // (setup-guided-addresses.mjs).
     const addresses =
       code !== INTERRUPTED && error instanceof AwsSetupError && Array.isArray(error.addresses)
         ? { addresses: error.addresses }

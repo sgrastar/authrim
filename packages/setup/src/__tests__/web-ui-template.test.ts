@@ -1708,6 +1708,15 @@ describe('getHtmlTemplate', () => {
     expect(SETUP_WEB_UI_STYLE).toContain('.deploy-ready-card');
     expect(SETUP_WEB_UI_STYLE).toContain('.stage-list .stage-row.running .st');
     expect(SETUP_WEB_UI_STYLE).toContain('.stage-list .stage-row.skipped .nm');
+    // The running mark is the spinner, still for those who asked for less motion; the waiting mark
+    // keeps its character.
+    expect(SETUP_WEB_UI_STYLE).toMatch(
+      /\.stage-list \.stage-row\.running \.st \.mk \{[^}]*animation: authrim-spin /u
+    );
+    expect(SETUP_WEB_UI_STYLE).toMatch(
+      /@media \(prefers-reduced-motion: reduce\) \{\s*\.inline-action-spinner,\s*\.stage-list \.stage-row\.running \.st \.mk \{\s*animation: none;/u
+    );
+    expect(SETUP_WEB_UI_STYLE).not.toContain('.stage-row.waiting .st .mk');
     expect(SETUP_WEB_UI_STYLE).not.toContain('.deploy-phase-rail');
     expect(SETUP_WEB_UI_STYLE).not.toContain('.ora-log-line');
   });

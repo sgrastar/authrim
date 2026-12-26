@@ -473,6 +473,10 @@ function createPlatformTenantInfoIssuer(
   issuerOrigin: string,
   options: { multiTenant: boolean; loginUiOrigin?: string; adminApi: AwsAdminApiConfig }
 ): TenantInfoIssuerPort {
+  // A tenant's own subdomain is its login origin too; the platform's issuer host is one only when
+  // the login UI has no host of its own.
+  const isLoginOrigin = (tenantId: string): boolean =>
+    tenantId !== PLATFORM_TENANT_ID || (options.loginUiOrigin ?? issuerOrigin) === issuerOrigin;
   return Object.freeze({
     issuerOriginOf: (tenantId: string): string | undefined => {
       if (tenantId === PLATFORM_TENANT_ID) return issuerOrigin;
@@ -497,7 +501,7 @@ function createPlatformTenantInfoIssuer(
       if (!isAdminPath(path))
         return (
           isServedApiPath('GET', path, AWS_RUNTIME_STAGE) ||
-          isServedLoginUiPath(path, AWS_RUNTIME_STAGE)
+          isServedLoginUiPath(path, AWS_RUNTIME_STAGE, isLoginOrigin(tenantId))
         );
       if (tenantId !== PLATFORM_TENANT_ID || options.adminApi.origin !== issuerOrigin) return false;
       // Where the Admin API begins: every profile serves paths below it, this info read among them.
