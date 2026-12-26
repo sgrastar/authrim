@@ -63,6 +63,10 @@ export interface VcSigningCertificateStateView {
   mdocCaSha256?: string | null;
   mdocChainNotAfter?: number | null;
   mdocLeafHasCrlDistributionPoints?: boolean;
+  mdocStatusIssuerHost?: string | null;
+  mdocStatusCaSha256?: string | null;
+  mdocStatusChainNotAfter?: number | null;
+  mdocStatusLeafHasCrlDistributionPoints?: boolean;
 }
 
 export interface HaipLoginVerifierView {
@@ -77,8 +81,8 @@ export interface VcCertificateChainInput {
   issuerHost: string;
   /** Base64 DER certificates, leaf first, trust anchor excluded. */
   chain: string[];
-  /** Target certificate slot: `'sd_jwt'` (default) or `'mdoc'` (ISO 18013-5 DS with mDL EKU). */
-  purpose?: 'sd_jwt' | 'mdoc';
+  /** Target certificate slot: `'sd_jwt'` (default), `'mdoc'` (DS), or `'mdoc_status'` (status list). */
+  purpose?: 'sd_jwt' | 'mdoc' | 'mdoc_status';
 }
 
 export interface VcCertificateChainRegistered {

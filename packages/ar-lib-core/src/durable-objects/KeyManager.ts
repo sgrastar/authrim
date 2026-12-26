@@ -160,6 +160,11 @@ interface StoredECKey {
   mdocCertificateNotAfter?: number;
   mdocCertificateIssuerHost?: string;
   mdocCertificateCaSha256?: string;
+  /** Separate ISO 18013-5 Table B.9 MSO Revocation List Signer certificate chain (non-critical EKU). */
+  mdocStatusCertificateChain?: string[];
+  mdocStatusCertificateNotAfter?: number;
+  mdocStatusCertificateIssuerHost?: string;
+  mdocStatusCertificateCaSha256?: string;
 }
 
 /**
@@ -244,6 +249,10 @@ export interface VcSigningCertificateState {
   mdocCaSha256?: string | null;
   mdocChainNotAfter?: number | null;
   mdocLeafHasCrlDistributionPoints?: boolean;
+  mdocStatusIssuerHost?: string | null;
+  mdocStatusCaSha256?: string | null;
+  mdocStatusChainNotAfter?: number | null;
+  mdocStatusLeafHasCrlDistributionPoints?: boolean;
 }
 
 /** Options of the two VC signing RPCs. */
@@ -288,8 +297,8 @@ export interface SetVcIssuerKeyCertificateChainInput {
   chain: string[];
   /** The credential issuer host the leaf must name. */
   issuerHost: string;
-  /** Certificate slot: `'sd_jwt'` (default) or `'mdoc'` (ISO 18013-5 DS with mDL EKU). */
-  purpose?: 'sd_jwt' | 'mdoc';
+  /** Certificate slot: `'sd_jwt'` (default), `'mdoc'` (DS with critical EKU), or `'mdoc_status'` (non-critical EKU). */
+  purpose?: 'sd_jwt' | 'mdoc' | 'mdoc_status';
 }
 
 /**
@@ -309,6 +318,10 @@ function withoutVcCertificateChains(
     delete key.mdocCertificateNotAfter;
     delete key.mdocCertificateIssuerHost;
     delete key.mdocCertificateCaSha256;
+    delete key.mdocStatusCertificateChain;
+    delete key.mdocStatusCertificateNotAfter;
+    delete key.mdocStatusCertificateIssuerHost;
+    delete key.mdocStatusCertificateCaSha256;
   }
   return snapshot;
 }
@@ -341,13 +354,33 @@ function x5cHeader(
   now: number,
   payload: JWTPayload,
   trustedCas: string[],
-  purpose: 'sd_jwt' | 'mdoc' = 'sd_jwt'
+  purpose: 'sd_jwt' | 'mdoc' | 'mdoc_status' = 'sd_jwt'
 ): { x5c: string[] } | undefined {
   const host = issuerHostOf(payload.iss);
-  const chain = purpose === 'mdoc' ? key.mdocCertificateChain : key.certificateChain;
-  const notAfter = purpose === 'mdoc' ? key.mdocCertificateNotAfter : key.certificateNotAfter;
-  const issuerHost = purpose === 'mdoc' ? key.mdocCertificateIssuerHost : key.certificateIssuerHost;
-  const caSha256 = purpose === 'mdoc' ? key.mdocCertificateCaSha256 : key.certificateCaSha256;
+  const chain =
+    purpose === 'mdoc_status'
+      ? key.mdocStatusCertificateChain
+      : purpose === 'mdoc'
+        ? key.mdocCertificateChain
+        : key.certificateChain;
+  const notAfter =
+    purpose === 'mdoc_status'
+      ? key.mdocStatusCertificateNotAfter
+      : purpose === 'mdoc'
+        ? key.mdocCertificateNotAfter
+        : key.certificateNotAfter;
+  const issuerHost =
+    purpose === 'mdoc_status'
+      ? key.mdocStatusCertificateIssuerHost
+      : purpose === 'mdoc'
+        ? key.mdocCertificateIssuerHost
+        : key.certificateIssuerHost;
+  const caSha256 =
+    purpose === 'mdoc_status'
+      ? key.mdocStatusCertificateCaSha256
+      : purpose === 'mdoc'
+        ? key.mdocCertificateCaSha256
+        : key.certificateCaSha256;
   if (
     !chain ||
     chain.length === 0 ||
@@ -1919,9 +1952,13 @@ export class KeyManager extends DurableObject<Env> {
           ...(typeof input.exp === 'number' ? { exp: input.exp } : {}),
         };
         const trustedCas = trustedIssuingCaFingerprints(this.env.VC_X5C_ISSUING_CA_SHA256);
+        const trustedMdocCas = [
+          ...trustedIssuingCaFingerprints(this.env.VC_MDOC_IACA_SHA256),
+          ...trustedCas,
+        ];
         const nowMs = Date.now();
         const x5c =
-          x5cHeader(activeKey, nowMs, payloadForX5c, trustedCas, 'mdoc') ??
+          x5cHeader(activeKey, nowMs, payloadForX5c, trustedMdocCas, 'mdoc') ??
           x5cHeader(activeKey, nowMs, payloadForX5c, trustedCas, 'sd_jwt');
         if (requireX5c && !x5c) return { refused: 'x5c_required' };
         const privateKey = await importPKCS8(activeKey.privatePEM, 'ES256');
@@ -1996,9 +2033,14 @@ export class KeyManager extends DurableObject<Env> {
           ...(typeof input.exp === 'number' ? { exp: input.exp } : {}),
         };
         const trustedCas = trustedIssuingCaFingerprints(this.env.VC_X5C_ISSUING_CA_SHA256);
+        const trustedMdocCas = [
+          ...trustedIssuingCaFingerprints(this.env.VC_MDOC_IACA_SHA256),
+          ...trustedCas,
+        ];
         const nowMs = Date.now();
         const x5c =
-          x5cHeader(activeKey, nowMs, payloadForX5c, trustedCas, 'mdoc') ??
+          x5cHeader(activeKey, nowMs, payloadForX5c, trustedMdocCas, 'mdoc_status') ??
+          x5cHeader(activeKey, nowMs, payloadForX5c, trustedMdocCas, 'mdoc') ??
           x5cHeader(activeKey, nowMs, payloadForX5c, trustedCas, 'sd_jwt');
         if (requireX5c && !x5c) return { refused: 'x5c_required' };
         const privateKey = await importPKCS8(activeKey.privatePEM, 'ES256');
@@ -2356,10 +2398,15 @@ export class KeyManager extends DurableObject<Env> {
         const target = findKey();
         if (!target) return { refused: 'vc_issuer_key_not_found' };
 
+        const purpose = input.purpose ?? 'sd_jwt';
+        const isMdocFamily = purpose === 'mdoc' || purpose === 'mdoc_status';
         const trusted = trustedIssuingCaFingerprints(this.env.VC_X5C_ISSUING_CA_SHA256);
-        if (trusted.length === 0) return { refused: 'vc_x5c_trust_anchor_not_configured' };
+        const mdocIacaTrusted = isMdocFamily
+          ? trustedIssuingCaFingerprints(this.env.VC_MDOC_IACA_SHA256)
+          : [];
+        const allowedCas = isMdocFamily ? [...mdocIacaTrusted, ...trusted] : trusted;
+        if (allowedCas.length === 0) return { refused: 'vc_x5c_trust_anchor_not_configured' };
 
-        const isMdoc = input.purpose === 'mdoc';
         // Only a failed save (an unknown outcome) throws from inside the permit.
         let info: Awaited<ReturnType<typeof validateVcSigningChain>>;
         try {
@@ -2369,8 +2416,9 @@ export class KeyManager extends DurableObject<Env> {
             now: Date.now(),
             expectedLength: 2,
             authrimProfile: true,
-            mdocDocumentSigner: isMdoc,
-            trustedFinalCertificateSha256: trusted,
+            mdocDocumentSigner: isMdocFamily,
+            trustedFinalCertificateSha256: allowedCas,
+            allowSelfSignedFinalCa: mdocIacaTrusted.length > 0,
           });
         } catch (error) {
           return { refused: error instanceof Error ? error.message : 'invalid_certificate_chain' };
@@ -2395,8 +2443,17 @@ export class KeyManager extends DurableObject<Env> {
           mdocCertificateNotAfter: key.mdocCertificateNotAfter,
           mdocCertificateIssuerHost: key.mdocCertificateIssuerHost,
           mdocCertificateCaSha256: key.mdocCertificateCaSha256,
+          mdocStatusCertificateChain: key.mdocStatusCertificateChain,
+          mdocStatusCertificateNotAfter: key.mdocStatusCertificateNotAfter,
+          mdocStatusCertificateIssuerHost: key.mdocStatusCertificateIssuerHost,
+          mdocStatusCertificateCaSha256: key.mdocStatusCertificateCaSha256,
         };
-        if (isMdoc) {
+        if (purpose === 'mdoc_status') {
+          key.mdocStatusCertificateChain = info.x5c;
+          key.mdocStatusCertificateNotAfter = info.chainNotAfter;
+          key.mdocStatusCertificateIssuerHost = host;
+          key.mdocStatusCertificateCaSha256 = info.finalCertificateSha256;
+        } else if (purpose === 'mdoc') {
           key.mdocCertificateChain = info.x5c;
           key.mdocCertificateNotAfter = info.chainNotAfter;
           key.mdocCertificateIssuerHost = host;
@@ -2466,6 +2523,22 @@ export class KeyManager extends DurableObject<Env> {
             mdocLeafHasCrlDistributionPoints = false;
           }
         }
+        let mdocStatusLeafHasCrlDistributionPoints = false;
+        const mdocStatusLeafBase64 = key.mdocStatusCertificateChain?.[0];
+        if (mdocStatusLeafBase64) {
+          try {
+            const parsedMdocStatus = parseCertificate(base64ToBytes(mdocStatusLeafBase64), {
+              profile: 'mdoc',
+            });
+            mdocStatusLeafHasCrlDistributionPoints =
+              parsedMdocStatus.hasCrlDistributionPoints &&
+              parsedMdocStatus.hasIssuerAltName === true &&
+              !parsedMdocStatus.basicConstraintsCritical &&
+              !parsedMdocStatus.extendedKeyUsageCritical;
+          } catch {
+            mdocStatusLeafHasCrlDistributionPoints = false;
+          }
+        }
         return {
           kid: key.kid,
           publicJWK: { kty: 'EC', crv: 'P-256', x: jwk.x, y: jwk.y },
@@ -2477,6 +2550,10 @@ export class KeyManager extends DurableObject<Env> {
           mdocCaSha256: key.mdocCertificateCaSha256 ?? null,
           mdocChainNotAfter: key.mdocCertificateNotAfter ?? null,
           mdocLeafHasCrlDistributionPoints,
+          mdocStatusIssuerHost: key.mdocStatusCertificateIssuerHost ?? null,
+          mdocStatusCaSha256: key.mdocStatusCertificateCaSha256 ?? null,
+          mdocStatusChainNotAfter: key.mdocStatusCertificateNotAfter ?? null,
+          mdocStatusLeafHasCrlDistributionPoints,
         };
       }
     );

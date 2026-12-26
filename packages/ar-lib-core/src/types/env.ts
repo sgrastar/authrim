@@ -849,6 +849,11 @@ export interface Env extends LogIcebergSettingsEnv {
    * VC signing key's `x5c` chain may end in. Unset or empty: no chain can be attached to a key.
    */
   VC_X5C_ISSUING_CA_SHA256?: string;
+  /**
+   * Optional comma-separated lower-case hex SHA-256 fingerprints of dedicated 2-tier ISO/IEC
+   * 18013-5 IACA root certificates used to sign mdoc DS and CWT status list leaf certificates.
+   */
+  VC_MDOC_IACA_SHA256?: string;
   /** Opt-in cross-provider writer authority. Partial configuration fails closed. */
   AUTHRIM_REPLICATION_WRITER?: string;
   AUTHRIM_REPLICATION_WRITER_SECRET?: string;

@@ -241,7 +241,8 @@ async function generateTokenStatusListCWT(
     issuerUrl,
     listData.tenant_id,
     Date.now(),
-    exp * 1000
+    exp * 1000,
+    'mdoc_status'
   );
   const signer = env.KEY_MANAGER.get(keyManagerId) as unknown as typeof stub;
   const input = {

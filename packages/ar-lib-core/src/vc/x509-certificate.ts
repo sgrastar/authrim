@@ -673,6 +673,7 @@ export interface ParsedCertificate {
   hasIssuerAltName?: boolean;
   /** Parsed OIDs from Extended Key Usage (2.5.29.37), populated when parsed under `mdoc` profile. */
   extendedKeyUsageOids?: string[];
+  extendedKeyUsageCritical?: boolean;
 }
 
 export interface ParseCertificateOptions {
@@ -812,6 +813,7 @@ export function parseCertificate(der: Bytes, options?: ParseCertificateOptions):
   let hasCrlDistributionPoints = false;
   let hasIssuerAltName = false;
   let extendedKeyUsageOids: string[] | undefined;
+  let extendedKeyUsageCritical = false;
 
   if (at < fields.length) {
     const extWrapper = expectTag(next(), 0xa3);
@@ -838,6 +840,7 @@ export function parseCertificate(der: Bytes, options?: ParseCertificateOptions):
       // A restricted extended key usage applies whether or not it is marked critical.
       if (oid === OID_EXTENDED_KEY_USAGE) {
         hasExtendedKeyUsage = true;
+        extendedKeyUsageCritical = critical;
         if (isMdocProfile) {
           const ekuValue = content(der, valueTlv);
           const ekuBody = expectTag(readTlv(ekuValue, 0), 0x30);
@@ -965,6 +968,7 @@ export function parseCertificate(der: Bytes, options?: ParseCertificateOptions):
     hasCrlDistributionPoints,
     hasIssuerAltName,
     ...(extendedKeyUsageOids ? { extendedKeyUsageOids } : {}),
+    extendedKeyUsageCritical,
   };
 }
 
@@ -1086,6 +1090,13 @@ export interface VcSigningChainCheck {
    * DER). This ties the chain to the CA the wallets are configured to trust.
    */
   trustedFinalCertificateSha256?: string[];
+  /**
+   * When true, the final CA certificate in `chain` may be a self-signed root (e.g. a 2-tier
+   * ISO/IEC 18013-5 IACA root with `pathLen: 0`). The leaf is still forbidden from being
+   * self-signed, and the self-signed final CA is omitted from the returned `x5c` so trust anchors
+   * are never delivered in `x5c`/`x5chain`.
+   */
+  allowSelfSignedFinalCa?: boolean;
 }
 
 export interface VcSigningChainInfo {
@@ -1233,12 +1244,17 @@ export async function validateVcSigningChain(
     }
   }
 
+  let finalIsSelfSigned = false;
   for (let index = 0; index < certificates.length; index += 1) {
     const certificate = certificates[index];
     // Self-signed means signed by its own key, whatever the names say. A renewed CA that keeps its
     // name but is signed by an older key is self-issued, not self-signed, and is judged below.
     if (await verifyCertificateSignature(certificate, certificate.publicPoint)) {
-      throw new Error('self_signed_certificate_in_chain');
+      if (check.allowSelfSignedFinalCa && index > 0 && index === certificates.length - 1) {
+        finalIsSelfSigned = true;
+      } else {
+        throw new Error('self_signed_certificate_in_chain');
+      }
     }
     if (check.now < certificate.notBefore.getTime() || check.now > certificate.notAfter.getTime()) {
       throw new Error('certificate_not_valid_now');
@@ -1265,11 +1281,12 @@ export async function validateVcSigningChain(
   ) {
     throw new Error('untrusted_issuing_ca');
   }
+  const deliveredCertificates = finalIsSelfSigned ? certificates.slice(0, -1) : certificates;
   return {
     finalCertificateSha256,
     leafNotAfter: leaf.notAfter.getTime(),
     chainNotAfter: Math.min(...certificates.map((certificate) => certificate.notAfter.getTime())),
     // Re-encoded from the parsed DER: whatever spelling the caller used, `x5c` is canonical.
-    x5c: certificates.map((certificate) => bytesToBase64(certificate.der)),
+    x5c: deliveredCertificates.map((certificate) => bytesToBase64(certificate.der)),
   };
 }
