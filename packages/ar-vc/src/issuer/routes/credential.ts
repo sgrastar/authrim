@@ -672,8 +672,11 @@ export async function credentialRoute(c: Context<{ Bindings: Env }>): Promise<Re
     const issuedCredentialRepo = new IssuedCredentialRepository(adapter);
     const holderJkt = holderBinding ? await calculateJwkThumbprint(holderBinding) : null;
 
+    // Round issuance timestamps to the 5-minute UTC boundary (RFC 9901 §10.1 unlinkability,
+    // staying within KeyManager's 300s iat skew bound).
+    const issuedAt = Math.floor(Date.now() / 300_000) * 300;
     // The signed `exp`, recorded with the credential so a list entry's lifetime is known.
-    const expiresAt = Math.floor(Date.now() / 1000) + configuration.validitySeconds;
+    const expiresAt = issuedAt + configuration.validitySeconds;
 
     // OP path: a subject that is not an eligible administrator is refused before a status list
     // slot is spent (the check below stays: eligibility may change while the credential is made).
@@ -814,6 +817,7 @@ export async function credentialRoute(c: Context<{ Bindings: Env }>): Promise<Re
         ...new Set([...configuration.selectivelyDisclosableClaims, ...vcPiiClaimNames]),
       ],
       holderBinding,
+      issuedAt,
       expiresAt,
       status,
     };
@@ -826,7 +830,7 @@ export async function credentialRoute(c: Context<{ Bindings: Env }>): Promise<Re
           vciError(c, 400, 'invalid_proof', 'Holder key binding is required for mso_mdoc')
         );
       }
-      const nowDate = new Date();
+      const nowDate = new Date(issuedAt * 1000);
       const expiryDate = new Date(expiresAt * 1000);
       const formatDateOnly = (d: Date): string => d.toISOString().slice(0, 10);
       const birthDateRaw =

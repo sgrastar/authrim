@@ -77,6 +77,10 @@ export interface Env extends SamlDrWriterEnv {
   VC_ISSUING_CA_PRIVATE_KEY_PEM?: string;
   VC_ISSUING_CA_CERTIFICATE?: string;
   VC_X5C_ISSUING_CA_SHA256?: string;
+  /** Optional dedicated 2-tier ISO/IEC 18013-5 IACA root for mdoc DS and CWT status list leaves. */
+  VC_MDOC_IACA_PRIVATE_KEY_PEM?: string;
+  VC_MDOC_IACA_CERTIFICATE?: string;
+  VC_MDOC_IACA_SHA256?: string;
   /** Leaf certificate lifetime in days (8 to 825), default 400. */
   VC_X5C_LEAF_LIFETIME_DAYS?: string;
   /** Optional comma-separated issuer hosts (or `*.domain`) that may receive a certificate. */

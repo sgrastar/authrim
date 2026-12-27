@@ -954,7 +954,7 @@ async function verifyMdocPresentation(
     if (verifiedCredentialAnchorFingerprints.size === 0 || !verifiedCredentialLeafIssuerName) {
       return false;
     }
-    const res = await evaluateMdocChain(chainDer);
+    const res = await evaluateX5cCertChain(chainDer, anchors, now, { requireMdlEku: false });
     if (
       !res.trusted ||
       !res.trustChainVerified ||

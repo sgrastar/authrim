@@ -46,6 +46,10 @@ export interface IssuerCaEnv {
   VC_ISSUING_CA_CERTIFICATE?: string;
   /** Comma-separated SHA-256 fingerprints of the issuing CA certificates Authrim trusts. */
   VC_X5C_ISSUING_CA_SHA256?: string;
+  /** Optional dedicated 2-tier ISO/IEC 18013-5 IACA root for mdoc DS and CWT status list leaves. */
+  VC_MDOC_IACA_PRIVATE_KEY_PEM?: string;
+  VC_MDOC_IACA_CERTIFICATE?: string;
+  VC_MDOC_IACA_SHA256?: string;
   /** Leaf lifetime in days, default 400. */
   VC_X5C_LEAF_LIFETIME_DAYS?: string;
   /**
@@ -69,12 +73,16 @@ export interface VcCertificateKeyManager {
     mdocCaSha256?: string | null;
     mdocChainNotAfter?: number | null;
     mdocLeafHasCrlDistributionPoints?: boolean;
+    mdocStatusIssuerHost?: string | null;
+    mdocStatusCaSha256?: string | null;
+    mdocStatusChainNotAfter?: number | null;
+    mdocStatusLeafHasCrlDistributionPoints?: boolean;
   }>;
   setVcIssuerKeyCertificateChainRpc(input: {
     kid: string;
     chain: string[];
     issuerHost: string;
-    purpose?: 'sd_jwt' | 'mdoc';
+    purpose?: 'sd_jwt' | 'mdoc' | 'mdoc_status';
   }): Promise<unknown>;
 }
 
@@ -118,35 +126,55 @@ function issuerHost(issuer: string): string | null {
 
 type CaLoad = { ca: LoadedCa } | { error: string } | null;
 
-/** The last CA read, valid only for the very same settings (compared in full, not by size). */
-let loaded: {
-  pem: string;
-  certificate: string;
-  trusted: string;
-  at: number;
-  result: CaLoad;
-} | null = null;
+/** Cached CAs keyed by slot (`default` or `mdoc_iaca`). */
+const loadedBySlot = new Map<
+  'default' | 'mdoc_iaca',
+  {
+    pem: string;
+    certificate: string;
+    trusted: string;
+    at: number;
+    result: CaLoad;
+  }
+>();
 const CA_CACHE_MS = 5 * 60_000;
 const CA_ERROR_CACHE_MS = 60_000;
 
 /** Reads and checks the configured issuing CA. null: not configured. */
-async function loadIssuingCa(env: IssuerCaEnv, now: number): Promise<CaLoad> {
-  const pem = env.VC_ISSUING_CA_PRIVATE_KEY_PEM?.trim();
-  const certificate = env.VC_ISSUING_CA_CERTIFICATE?.trim();
-  const trusted = env.VC_X5C_ISSUING_CA_SHA256?.trim();
+async function loadIssuingCa(
+  env: IssuerCaEnv,
+  now: number,
+  preferMdocIaca = false
+): Promise<CaLoad> {
+  const useMdocIaca =
+    preferMdocIaca &&
+    Boolean(
+      env.VC_MDOC_IACA_PRIVATE_KEY_PEM?.trim() &&
+      env.VC_MDOC_IACA_CERTIFICATE?.trim() &&
+      env.VC_MDOC_IACA_SHA256?.trim()
+    );
+  const slot: 'default' | 'mdoc_iaca' = useMdocIaca ? 'mdoc_iaca' : 'default';
+  const pem = (
+    useMdocIaca ? env.VC_MDOC_IACA_PRIVATE_KEY_PEM : env.VC_ISSUING_CA_PRIVATE_KEY_PEM
+  )?.trim();
+  const certificate = (
+    useMdocIaca ? env.VC_MDOC_IACA_CERTIFICATE : env.VC_ISSUING_CA_CERTIFICATE
+  )?.trim();
+  const trusted = (useMdocIaca ? env.VC_MDOC_IACA_SHA256 : env.VC_X5C_ISSUING_CA_SHA256)?.trim();
   if (!pem || !certificate || !trusted) return null;
 
+  const cached = loadedBySlot.get(slot);
   if (
-    loaded &&
-    loaded.pem === pem &&
-    loaded.certificate === certificate &&
-    loaded.trusted === trusted &&
-    now - loaded.at < ('error' in (loaded.result ?? {}) ? CA_ERROR_CACHE_MS : CA_CACHE_MS)
+    cached &&
+    cached.pem === pem &&
+    cached.certificate === certificate &&
+    cached.trusted === trusted &&
+    now - cached.at < ('error' in (cached.result ?? {}) ? CA_ERROR_CACHE_MS : CA_CACHE_MS)
   ) {
-    return loaded.result;
+    return cached.result;
   }
   const result = await checkIssuingCa(pem, certificate, trusted, now);
-  loaded = { pem, certificate, trusted, at: now, result };
+  loadedBySlot.set(slot, { pem, certificate, trusted, at: now, result });
   return result;
 }
 
@@ -217,7 +245,7 @@ const failedUntil = new Map<string, number>();
 
 /** Test hook: forget everything this module remembered. */
 export function resetIssuerCaState(): void {
-  loaded = null;
+  loadedBySlot.clear();
   failedUntil.clear();
 }
 
@@ -260,9 +288,9 @@ export async function ensureVcSigningCertificate(
   cacheKey: string,
   now: number = Date.now(),
   requiredUntil?: number,
-  purpose: 'sd_jwt' | 'mdoc' = 'sd_jwt'
+  purpose: 'sd_jwt' | 'mdoc' | 'mdoc_status' = 'sd_jwt'
 ): Promise<EnsureCertificateResult> {
-  const isMdoc = purpose === 'mdoc';
+  const isMdocFamily = purpose === 'mdoc' || purpose === 'mdoc_status';
   let backoffKey = `${cacheKey}|${purpose}|`;
   const fail = (reason: string): EnsureCertificateResult => {
     rememberFailure(backoffKey, now);
@@ -270,7 +298,7 @@ export async function ensureVcSigningCertificate(
     return 'failed';
   };
   try {
-    const loadedCa = await loadIssuingCa(env, now);
+    const loadedCa = await loadIssuingCa(env, now, isMdocFamily);
     if (loadedCa === null) return 'disabled';
     const host = issuerHost(issuerUrl);
     backoffKey = `${cacheKey}|${purpose}|${host ?? ''}`;
@@ -298,12 +326,30 @@ export async function ensureVcSigningCertificate(
     // The longest chain a new leaf could give: never past the issuing CA.
     const bestNotAfter = Math.min(now + lifetimeMs, ca.certificate.notAfter.getTime() - DAY_MS);
 
-    const have = isMdoc ? (state.mdocChainNotAfter ?? null) : state.chainNotAfter;
-    const storedCaSha256 = isMdoc ? (state.mdocCaSha256 ?? null) : state.caSha256;
-    const storedIssuerHost = isMdoc ? (state.mdocIssuerHost ?? null) : state.issuerHost;
-    const hasCrlDp = isMdoc
-      ? state.mdocLeafHasCrlDistributionPoints
-      : state.leafHasCrlDistributionPoints;
+    const have =
+      purpose === 'mdoc_status'
+        ? (state.mdocStatusChainNotAfter ?? null)
+        : purpose === 'mdoc'
+          ? (state.mdocChainNotAfter ?? null)
+          : state.chainNotAfter;
+    const storedCaSha256 =
+      purpose === 'mdoc_status'
+        ? (state.mdocStatusCaSha256 ?? null)
+        : purpose === 'mdoc'
+          ? (state.mdocCaSha256 ?? null)
+          : state.caSha256;
+    const storedIssuerHost =
+      purpose === 'mdoc_status'
+        ? (state.mdocStatusIssuerHost ?? null)
+        : purpose === 'mdoc'
+          ? (state.mdocIssuerHost ?? null)
+          : state.issuerHost;
+    const hasCrlDp =
+      purpose === 'mdoc_status'
+        ? state.mdocStatusLeafHasCrlDistributionPoints
+        : purpose === 'mdoc'
+          ? state.mdocLeafHasCrlDistributionPoints
+          : state.leafHasCrlDistributionPoints;
     const live = have !== null && have > now && storedCaSha256 === ca.sha256;
     // A key's certificate is for the first host it signed for. Another host (a second name of the
     // same tenant) must not replace it on every alternate request; that host is signed without
@@ -328,7 +374,7 @@ export async function ensureVcSigningCertificate(
 
     const leaf = await buildCertificate(
       {
-        subject: { commonName: host },
+        subject: isMdocFamily ? { commonName: host, countryName: 'JP' } : { commonName: host },
         issuerNameDer: ca.certificate.subjectName,
         subjectPublicKey: state.publicJWK,
         issuerPublicKey: ca.publicJwk,
@@ -337,7 +383,16 @@ export async function ensureVcSigningCertificate(
         dnsNames: [host],
         isCA: false,
         crlDistributionPointUri: `https://${host}/vci/crl`,
-        ...(isMdoc ? { extendedKeyUsageOids: { oids: ['1.0.18013.5.1.2'], critical: true } } : {}),
+        ...(isMdocFamily
+          ? {
+              issuerAltNameUri: `https://${host}`,
+              basicConstraintsCritical: false,
+              extendedKeyUsageOids: {
+                oids: ['1.0.18013.5.1.2'],
+                critical: purpose === 'mdoc',
+              },
+            }
+          : {}),
       },
       async (tbs) =>
         new Uint8Array(
@@ -345,7 +400,7 @@ export async function ensureVcSigningCertificate(
         )
     );
     // A leaf the CA certificate cannot verify must never be registered.
-    const parsedLeaf = isMdoc
+    const parsedLeaf = isMdocFamily
       ? parseCertificate(leaf, { profile: 'mdoc' })
       : parseCertificate(leaf);
     if (!(await verifyCertificateSignature(parsedLeaf, ca.certificate.publicPoint))) {
@@ -356,7 +411,7 @@ export async function ensureVcSigningCertificate(
       kid: state.kid,
       chain: [bytesToBase64(leaf), ca.certificateBase64],
       issuerHost: host,
-      ...(isMdoc ? { purpose: 'mdoc' as const } : {}),
+      ...(isMdocFamily ? { purpose } : {}),
     });
     failedUntil.delete(backoffKey);
     log.info('Issued the issuer certificate of the VC signing key', {
@@ -378,7 +433,7 @@ export async function buildIssuerCrlDer(
   env: IssuerCaEnv,
   now: number = Date.now()
 ): Promise<Uint8Array | null> {
-  const loadedCa = await loadIssuingCa(env, now);
+  const loadedCa = await loadIssuingCa(env, now, true);
   if (!loadedCa || 'error' in loadedCa) return null;
   const { ca } = loadedCa;
   // Deterministic 1-hour publication window (clamped to CA notBefore) and strictly monotonic CRL number (RFC 5280 §5.2.3).
