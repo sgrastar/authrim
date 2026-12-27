@@ -341,17 +341,9 @@
 			icon: 'i-ph-user-gear'
 		},
 		adminAccessControl: {
-			parent: {
-				href: '/admin/admin-access-control',
-				icon: 'i-ph-shield-star',
-				label: $LL.admin_nav_admin_access_control()
-			},
-			children: [
-				{ href: '/admin/admin-rbac', label: $LL.admin_nav_rbac_roles() },
-				{ href: '/admin/admin-abac', label: $LL.admin_nav_abac_attributes() },
-				{ href: '/admin/admin-rebac', label: $LL.admin_nav_rebac() },
-				{ href: '/admin/admin-policies', label: $LL.admin_nav_policies() }
-			]
+			path: '/admin/admin-rbac',
+			label: $LL.admin_nav_rbac_roles(),
+			icon: 'i-ph-shield-star'
 		},
 		adminOthers: [
 			{
@@ -449,16 +441,7 @@
 			label: $LL.admin_admin_rbac_perm_category_admin_roles(),
 			icon: 'i-ph-identification-badge'
 		},
-		{
-			path: navPlatform.adminAccessControl.parent.href,
-			label: navPlatform.adminAccessControl.parent.label,
-			icon: navPlatform.adminAccessControl.parent.icon
-		},
-		...navPlatform.adminAccessControl.children.map((c) => ({
-			path: c.href,
-			label: c.label,
-			icon: 'i-ph-arrow-right'
-		})),
+		navPlatform.adminAccessControl,
 		...navPlatform.adminOthers
 	]);
 
@@ -863,9 +846,11 @@
 					label={navPlatform.adminUsers.label}
 					active={isActive(navPlatform.adminUsers.path)}
 				/>
-				<NavItemGroup
-					parent={navPlatform.adminAccessControl.parent}
-					children={navPlatform.adminAccessControl.children}
+				<NavItem
+					href={navPlatform.adminAccessControl.path}
+					icon={navPlatform.adminAccessControl.icon}
+					label={navPlatform.adminAccessControl.label}
+					active={isActive(navPlatform.adminAccessControl.path)}
 				/>
 				{#each navPlatform.adminOthers as item (item.path)}
 					<NavItem

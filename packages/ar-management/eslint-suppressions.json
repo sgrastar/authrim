@@ -263,11 +263,6 @@
       "count": 1
     }
   },
-  "src/__tests__/admin-abac-security.test.ts": {
-    "@typescript-eslint/no-unnecessary-type-assertion": {
-      "count": 2
-    }
-  },
   "src/__tests__/admin-access-control-stats.test.ts": {
     "@typescript-eslint/no-unsafe-assignment": {
       "count": 1
@@ -716,11 +711,6 @@
   "src/__tests__/admin-read-routes.test.ts": {
     "@typescript-eslint/no-unnecessary-type-assertion": {
       "count": 3
-    }
-  },
-  "src/__tests__/admin-rebac-security.test.ts": {
-    "@typescript-eslint/no-unnecessary-type-assertion": {
-      "count": 1
     }
   },
   "src/__tests__/admin-rebac.test.ts": {
@@ -3757,22 +3747,6 @@
       "count": 5
     }
   },
-  "src/routes/admin-management/admin-abac.ts": {
-    "@typescript-eslint/no-unused-vars": {
-      "count": 8
-    }
-  },
-  "src/routes/admin-management/admin-access-control.ts": {
-    "@typescript-eslint/no-unsafe-argument": {
-      "count": 1
-    },
-    "@typescript-eslint/no-unused-vars": {
-      "count": 1
-    },
-    "no-console": {
-      "count": 1
-    }
-  },
   "src/routes/admin-management/admin-approvals.ts": {
     "@typescript-eslint/no-explicit-any": {
       "count": 3
@@ -3781,31 +3755,6 @@
       "count": 1
     },
     "@typescript-eslint/no-unused-vars": {
-      "count": 1
-    }
-  },
-  "src/routes/admin-management/admin-policies.ts": {
-    "@typescript-eslint/no-unsafe-argument": {
-      "count": 2
-    },
-    "@typescript-eslint/no-unsafe-assignment": {
-      "count": 3
-    },
-    "@typescript-eslint/no-unsafe-member-access": {
-      "count": 6
-    },
-    "@typescript-eslint/no-unused-vars": {
-      "count": 8
-    },
-    "no-console": {
-      "count": 1
-    }
-  },
-  "src/routes/admin-management/admin-rebac.ts": {
-    "@typescript-eslint/no-unused-vars": {
-      "count": 9
-    },
-    "no-console": {
       "count": 1
     }
   },

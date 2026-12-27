@@ -46,16 +46,6 @@ export const PHASE8_SQLITE_FOREIGN_KEY_RULES = [
     to: 'admin.admin_users',
   },
   {
-    from: 'admin.admin_user_attributes.assignments',
-    columns: ['admin_attribute_id'],
-    to: 'admin.admin_user_attributes.definitions',
-  },
-  {
-    from: 'admin.admin_user_attributes.assignments',
-    columns: ['admin_user_id'],
-    to: 'admin.admin_users',
-  },
-  {
     from: 'admin.agent_baseline_assignments.admin',
     columns: ['grant_id'],
     to: 'admin.admin_agent_grants',

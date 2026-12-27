@@ -245,26 +245,6 @@ export {
   AdminAuditLogRepository,
   type AdminAuditLogFilterOptions,
   AdminIpAllowlistRepository,
-  // Admin ABAC (Attribute-Based Access Control)
-  AdminAttributeRepository,
-  type AdminAttribute,
-  type AdminAttributeCreateInput,
-  AdminAttributeValueRepository,
-  type AdminAttributeValue,
-  type AdminAttributeValueCreateInput,
-  // Admin ReBAC (Relationship-Based Access Control)
-  AdminRelationshipRepository,
-  type AdminRelationship,
-  type AdminRelationshipCreateInput,
-  AdminRebacDefinitionRepository,
-  type AdminRebacDefinition,
-  type AdminRebacDefinitionCreateInput,
-  type AdminRebacDefinitionUpdateInput,
-  // Admin Policies (Combined RBAC/ABAC/ReBAC)
-  AdminPolicyRepository,
-  type AdminPolicy,
-  type AdminPolicyCreateInput,
-  type AdminPolicyConditions,
   // Admin Machine Access
   AdminMachineAccessRepository,
   type AdminMachineActorRef,

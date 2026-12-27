@@ -329,7 +329,6 @@ export function planTenantDiscard(input: {
     for (const key of foreignKeys(schema))
       if (
         key.parentTable === table &&
-        !(input.family === 'admin' && table === 'admin_user_attributes') &&
         key.columns.every(
           (column) =>
             schema.columns.find((candidate) => candidate.name === column)?.notNull === false
@@ -420,10 +419,7 @@ export function planTenantDiscard(input: {
         : { sql: '1', params: [] };
       // A cascade deletes the child too, so whatever reaches out from the child counts as well.
       const deeper =
-        edge.onDelete === 'CASCADE' &&
-        !(input.family === 'admin' && table === 'admin_user_attributes' && edge.child === table)
-          ? foreignReach(edge.child, child, depth + 1)
-          : null;
+        edge.onDelete === 'CASCADE' ? foreignReach(edge.child, child, depth + 1) : null;
       const condition =
         deeper && deeper.sql !== '0' ? `(${foreign.sql}) OR (${deeper.sql})` : foreign.sql;
       parts.push({

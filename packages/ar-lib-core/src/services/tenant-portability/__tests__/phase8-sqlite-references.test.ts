@@ -25,7 +25,7 @@ function planned(): PlannedInstalledSqliteDataset[] {
       (entry) => entry.family === registration.family && entry.table === registration.table
     );
     const partitionColumn = partitionRule?.column ?? 'resource_type';
-    const seedTimestampTables = ['admin_policies', 'admin_roles', 'admin_user_attributes'];
+    const seedTimestampTables = ['admin_roles'];
     const baseColumns = seedTimestampTables.includes(registration.table)
       ? ['id', 'tenant_id', 'created_at', 'updated_at']
       : ['id', 'tenant_id'];
@@ -95,11 +95,7 @@ describe('Phase 8 SQL references', () => {
     expect(
       policies.find(({ dataset }) => dataset.id === 'admin.admin_users')?.restoreDisposition
     ).toBe('reference_only');
-    for (const datasetId of [
-      'admin.admin_policies',
-      'admin.admin_roles',
-      'admin.admin_user_attributes.definitions',
-    ]) {
+    for (const datasetId of ['admin.admin_roles']) {
       const policy = policies.find(({ dataset }) => dataset.id === datasetId);
       expect(policy?.verificationIgnoredColumns, datasetId).toEqual(['created_at', 'updated_at']);
       expect(policy?.restoreTransform?.id, datasetId).toBe(
@@ -184,7 +180,7 @@ describe('Phase 8 SQL references', () => {
       resolveAdminReference: vi.fn(async (_context, source) => `target-${source}`),
       resolvePluginReference: vi.fn(async (_context, _source, plugin) => `target-${plugin}`),
       restoreHold: restoreHold(),
-    }).find(({ dataset }) => dataset.id === 'admin.admin_policies')!;
+    }).find(({ dataset }) => dataset.id === 'admin.admin_roles')!;
     const manifest: TenantBundleManifest = {
       formatVersion: 1,
       bundleId: 'a'.repeat(32),

@@ -105,7 +105,6 @@
 				</h3>
 				<p class="info-banner__text">
 					{$LL.admin_access_control_banner()}
-					<a href="/admin/admin-access-control">{$LL.admin_access_control_admin_hub()}</a>.
 				</p>
 			</div>
 		</div>

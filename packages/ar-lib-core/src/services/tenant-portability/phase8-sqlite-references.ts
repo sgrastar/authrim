@@ -60,11 +60,7 @@ export const PHASE8_SENSITIVE_SQLITE_DATASETS = [
 ] as const;
 
 const sensitiveIds = new Set<string>(PHASE8_SENSITIVE_SQLITE_DATASETS);
-const installedAdminSeedTimestampDatasets = new Set([
-  'admin.admin_policies',
-  'admin.admin_roles',
-  'admin.admin_user_attributes.definitions',
-]);
+const installedAdminSeedTimestampDatasets = new Set(['admin.admin_roles']);
 
 /**
  * Tenant rows installed by the fresh-install baseline. A restore target pins its complete seed
@@ -73,9 +69,7 @@ const installedAdminSeedTimestampDatasets = new Set([
  */
 export const PHASE8_INSTALLED_TENANT_SEED_DATASETS = [
   'admin.admin_coordination_state.tenant_state',
-  'admin.admin_policies',
   'admin.admin_roles',
-  'admin.admin_user_attributes.definitions',
   'admin.schema_catalog_versions',
   'admin.schema_catalogs',
   'admin.settings_documents.settings',
@@ -153,7 +147,6 @@ export const PHASE8_ADMIN_REFERENCE_RESTORE_RULES: Readonly<Record<string, Admin
   'admin.admin_group_members': { columns: ['admin_user_id'] },
   'admin.admin_invitations': { columns: ['admin_user_id'] },
   'admin.admin_role_assignments': { columns: ['admin_user_id'] },
-  'admin.admin_user_attributes.assignments': { columns: ['admin_user_id'] },
   'admin.agent_baseline_assignments.admin': { columns: ['user_id'] },
   'admin.identity_mapping_reviews.admin': { columns: ['assigned_to'] },
   'admin.approval_requests': {

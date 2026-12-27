@@ -457,6 +457,7 @@ describe('optional admin database family', () => {
       '006_log_iceberg_outbox_neighbours_index.sql',
       '007_admin_coordination_identifier_write_ban.sql',
       '008_admin_coordination_tenant_runtime_bootstrap.sql',
+      '009_drop_admin_abac_rebac_policies.sql',
     ]);
     expect(schema.digest).toMatch(/^[a-f0-9]{64}$/u);
     expect(schema.sql).toContain('CREATE TABLE admin_users');
@@ -735,7 +736,7 @@ describe('optional admin database family', () => {
         .filter((sql) => !sql.includes('FROM admin_role_assignments'));
 
     it('emits the exact statements of each profile', () => {
-      expect(ADMIN_RUNTIME_TABLES).toHaveLength(74);
+      expect(ADMIN_RUNTIME_TABLES).toHaveLength(71);
       expect(ADMIN_RUNTIME_TABLES).toContain('admin_credentials');
       expect(ADMIN_RUNTIME_TABLES).not.toContain('admin_passkeys');
       expect(ADMIN_RUNTIME_TABLES).not.toContain('admin_notice_dismissals');

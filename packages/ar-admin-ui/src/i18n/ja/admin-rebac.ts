@@ -3,7 +3,6 @@ const adminRebac = {
 	admin_rebac_info_title: 'End User ReBAC',
 	admin_rebac_info_prefix: 'このページでは ',
 	admin_rebac_info_middle: ' の関係を管理します。',
-	admin_rebac_info_suffix: ' の関係管理は ',
 	admin_rebac_title: 'Relationship-Based Access Control',
 	admin_rebac_description:
 		'Zanzibar-style access controlを使ってrelation definitionsとrelationship tuplesを管理します。',

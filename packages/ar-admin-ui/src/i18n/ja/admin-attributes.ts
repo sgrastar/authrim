@@ -3,7 +3,6 @@ const adminAttributes = {
 	admin_attributes_info_title: 'End User ABAC',
 	admin_attributes_info_prefix: 'このページでは ',
 	admin_attributes_info_middle: ' の属性を管理します。',
-	admin_attributes_info_suffix: ' の属性管理は ',
 	admin_attributes_title: 'Attribute-Based Access Control',
 	admin_attributes_description:
 		'サブスクリプション階層、所在地、検証済み資格情報などのユーザー属性に基づいてアクセスを制御します。',

@@ -35,9 +35,6 @@ import { enConsoleAgents } from './console-agents/en';
 import { enDatabaseConnections } from './database-connections/en';
 import { enPlatformScale } from './platform-scale/en';
 import { enPlatformScaleOps } from './platform-scale-ops/en';
-import { enAdminPolicies } from './admin-policies/en';
-import { enAdminRelationships } from './admin-relationships/en';
-import { enAdminAttributes } from './admin-attributes/en';
 import { enEmailSettings } from './email-settings/en';
 import { enTenants } from './tenants/en';
 import { enPlatformAdmins } from './platform-admins/en';
@@ -112,9 +109,6 @@ export const en = {
 	...enDatabaseConnections,
 	...enPlatformScale,
 	...enPlatformScaleOps,
-	...enAdminPolicies,
-	...enAdminRelationships,
-	...enAdminAttributes,
 	...enEmailSettings,
 	...enTenants,
 	...enPlatformAdmins,
@@ -302,9 +296,6 @@ export const en = {
 	'nav.pa.users': 'Admin users',
 	'nav.pa.roles': 'Admin roles',
 	'nav.pa.signIn': 'Admin sign-in',
-	'nav.pa.attributes': 'Admin attributes',
-	'nav.pa.relationships': 'Admin relationships',
-	'nav.pa.policies': 'Admin policies',
 	'nav.pa.machine': 'Machine access',
 	'nav.pa.agents': 'Console agents',
 	'nav.pi.releases': 'Control plane',

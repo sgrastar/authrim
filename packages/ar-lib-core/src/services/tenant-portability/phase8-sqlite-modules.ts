@@ -103,8 +103,6 @@ const PHASE8_PARTITIONED_REGISTRATIONS: readonly InstalledSqliteDatasetRegistrat
   partitionedRegistration('admin', 'admin_event_outbox', 'admin', 'admin', [
     'agent.token_revocation',
   ]),
-  partitionedRegistration('admin', 'admin_user_attributes', 'definitions', 'admin', ['definition']),
-  partitionedRegistration('admin', 'admin_user_attributes', 'assignments', 'admin', ['assignment']),
   partitionedRegistration('admin', 'agent_baseline_assignments', 'admin', 'admin', [
     'agent_consent',
   ]),

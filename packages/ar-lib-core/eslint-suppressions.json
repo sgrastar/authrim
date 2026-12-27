@@ -467,11 +467,6 @@
       "count": 1
     }
   },
-  "src/repositories/admin/admin-attribute.ts": {
-    "@typescript-eslint/no-unsafe-assignment": {
-      "count": 2
-    }
-  },
   "src/repositories/admin/admin-audit-log.ts": {
     "@typescript-eslint/no-unsafe-assignment": {
       "count": 6
@@ -497,16 +492,6 @@
     }
   },
   "src/repositories/admin/admin-passkey.ts": {
-    "@typescript-eslint/no-unsafe-assignment": {
-      "count": 2
-    }
-  },
-  "src/repositories/admin/admin-policy.ts": {
-    "@typescript-eslint/no-unsafe-assignment": {
-      "count": 4
-    }
-  },
-  "src/repositories/admin/admin-relationship.ts": {
     "@typescript-eslint/no-unsafe-assignment": {
       "count": 2
     }

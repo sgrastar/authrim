@@ -345,9 +345,6 @@
 				<p class="info-banner__text">
 					{$LL.admin_attributes_info_prefix()}
 					<strong>End Users</strong>{$LL.admin_attributes_info_middle()}
-					<strong>Admin Operator</strong>
-					{$LL.admin_attributes_info_suffix()}
-					<a href="/admin/admin-abac">Admin ABAC</a>.
 				</p>
 			</div>
 		</div>

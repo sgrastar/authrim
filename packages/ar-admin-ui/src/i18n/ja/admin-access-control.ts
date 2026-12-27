@@ -2,8 +2,7 @@ const adminAccessControl = {
 	admin_access_control_head_title: 'アクセス制御ハブ - 管理ダッシュボード - Authrim',
 	admin_access_control_banner_title: 'End Userアクセス制御',
 	admin_access_control_banner:
-		'このページではEnd User（アプリケーションのユーザー）向けのアクセス制御を管理します。Admin Operator向けのアクセス制御は ',
-	admin_access_control_admin_hub: 'Admin Access Control Hub',
+		'このページではEnd User（アプリケーションのユーザー）向けのアクセス制御を管理します。',
 	admin_access_control_title: 'アクセス制御ハブ',
 	admin_access_control_description:
 		'RBAC、ABAC、ReBAC、Policyベースのアクセス制御を統合管理します。',

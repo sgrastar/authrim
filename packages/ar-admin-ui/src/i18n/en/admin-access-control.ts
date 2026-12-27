@@ -2,8 +2,7 @@ const adminAccessControl = {
 	admin_access_control_head_title: 'Access Control Hub - Admin Dashboard - Authrim',
 	admin_access_control_banner_title: 'End User Access Control',
 	admin_access_control_banner:
-		"This page manages access control for End Users (your application's users). For Admin Operator access control, visit ",
-	admin_access_control_admin_hub: 'Admin Access Control Hub',
+		"This page manages access control for End Users (your application's users).",
 	admin_access_control_title: 'Access Control Hub',
 	admin_access_control_description:
 		'Unified management for RBAC, ABAC, ReBAC, and Policy-based access control.',

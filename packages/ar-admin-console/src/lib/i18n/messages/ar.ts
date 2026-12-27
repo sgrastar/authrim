@@ -35,9 +35,6 @@ import { arConsoleAgents } from './console-agents/ar';
 import { arDatabaseConnections } from './database-connections/ar';
 import { arPlatformScale } from './platform-scale/ar';
 import { arPlatformScaleOps } from './platform-scale-ops/ar';
-import { arAdminPolicies } from './admin-policies/ar';
-import { arAdminRelationships } from './admin-relationships/ar';
-import { arAdminAttributes } from './admin-attributes/ar';
 import { arEmailSettings } from './email-settings/ar';
 import { arTenants } from './tenants/ar';
 import { arPlatformAdmins } from './platform-admins/ar';
@@ -112,9 +109,6 @@ export const ar = {
 	...arDatabaseConnections,
 	...arPlatformScale,
 	...arPlatformScaleOps,
-	...arAdminPolicies,
-	...arAdminRelationships,
-	...arAdminAttributes,
 	...arEmailSettings,
 	...arTenants,
 	...arPlatformAdmins,
@@ -302,9 +296,6 @@ export const ar = {
 	'nav.pa.users': 'مستخدمو الإدارة',
 	'nav.pa.roles': 'أدوار الإدارة',
 	'nav.pa.signIn': 'تسجيل دخول المسؤولين',
-	'nav.pa.attributes': 'سمات الإدارة',
-	'nav.pa.relationships': 'علاقات الإدارة',
-	'nav.pa.policies': 'سياسات الإدارة',
 	'nav.pa.machine': 'وصول الأنظمة',
 	'nav.pa.agents': 'وكلاء وحدة التحكم',
 	'nav.pi.releases': 'مستوى التحكم',

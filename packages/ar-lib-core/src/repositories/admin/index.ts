@@ -154,39 +154,6 @@ export {
   type TenantDiscoverySelectionPolicy,
 } from './tenant-discovery-index';
 
-// Admin ABAC (Attribute-Based Access Control)
-export {
-  AdminAttributeRepository,
-  type AdminAttribute,
-  type AdminAttributeCreateInput,
-} from './admin-attribute';
-export {
-  AdminAttributeValueRepository,
-  type AdminAttributeValue,
-  type AdminAttributeValueCreateInput,
-} from './admin-attribute-value';
-
-// Admin ReBAC (Relationship-Based Access Control)
-export {
-  AdminRelationshipRepository,
-  type AdminRelationship,
-  type AdminRelationshipCreateInput,
-} from './admin-relationship';
-export {
-  AdminRebacDefinitionRepository,
-  type AdminRebacDefinition,
-  type AdminRebacDefinitionCreateInput,
-  type AdminRebacDefinitionUpdateInput,
-} from './admin-rebac-definition';
-
-// Admin Policies (Combined RBAC/ABAC/ReBAC)
-export {
-  AdminPolicyRepository,
-  type AdminPolicy,
-  type AdminPolicyCreateInput,
-  type AdminPolicyConditions,
-} from './admin-policy';
-
 // Approval / Elevation Governance
 export {
   ApprovalRequestRepository,

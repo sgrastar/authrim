@@ -19,8 +19,8 @@ const selection = {
 
 describe('Phase 8 SQLite modules', () => {
   it('pins the reviewed selectable SQL inventory without duplicates', () => {
-    expect(PHASE8_SQLITE_DATASET_REGISTRATIONS).toHaveLength(82);
-    expect(PHASE8_CUMULATIVE_SQLITE_DATASET_REGISTRATIONS).toHaveLength(134);
+    expect(PHASE8_SQLITE_DATASET_REGISTRATIONS).toHaveLength(79);
+    expect(PHASE8_CUMULATIVE_SQLITE_DATASET_REGISTRATIONS).toHaveLength(130);
     expect(
       new Set(PHASE8_CUMULATIVE_SQLITE_DATASET_REGISTRATIONS.map(({ dataset }) => dataset.id)).size
     ).toBe(PHASE8_CUMULATIVE_SQLITE_DATASET_REGISTRATIONS.length);
@@ -31,8 +31,8 @@ describe('Phase 8 SQLite modules', () => {
       .update(JSON.stringify(PHASE8_SQLITE_DATASET_REGISTRATIONS))
       .digest('hex');
     expect([cumulativeDigest, phase8Digest]).toEqual([
-      '58c800ab34575914c2af63fcf439aba7f973e82108111b17db90b61c10441496',
-      '0d49c4ec71ba28c584ded0bd482d9617260faf2364181af60ea7816df17d72ce',
+      '5eebefdb099bd4964736b01bd523d93314a80d8001846d7f344b809f8afc8812',
+      '881b836ab27587920138fc56b005923a00bc6f401bc43b063e67536dda5b42a7',
     ]);
   });
 
@@ -47,12 +47,6 @@ describe('Phase 8 SQLite modules', () => {
     );
     const partitionedPhase8Ids = TENANT_DATASET_ROW_PARTITIONS.flatMap(
       ({ family, table, values }) => {
-        if (family === 'admin' && table === 'admin_user_attributes') {
-          return [
-            'admin.admin_user_attributes.definitions',
-            'admin.admin_user_attributes.assignments',
-          ];
-        }
         return [...new Set(values.map(({ kind }) => kind))]
           .filter((kind) => PHASE8_SQLITE_KINDS.includes(kind as never))
           .map((kind) => `${family}.${table}.${kind}`);
