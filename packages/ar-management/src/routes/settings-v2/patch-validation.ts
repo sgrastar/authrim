@@ -7,6 +7,11 @@ import {
   aalMapProblem,
   adminStepUpOverridesProblem,
   ADMIN_STEP_UP_OVERRIDES_KEY,
+  adminStepUpL3AppliesToRolesProblem,
+  ADMIN_STEP_UP_L3_APPLIES_TO_ROLES_KEY,
+  ADMIN_STEP_UP_L3_APPROVER_RANK_KEY,
+  ADMIN_STEP_UP_L3_APPROVER_SCOPE_KEY,
+  ADMIN_STEP_UP_L3_INCLUDE_TOP_RANK_KEY,
   ADMIN_SECOND_FACTOR_ALLOWED_KINDS_KEY,
   adminSecondFactorAllowedKindsProblem,
   adminSignInMethodsProblem,
@@ -292,8 +297,9 @@ export function validateExternalIdpPatch(body: SettingsPatchRequest): string | n
 /**
  * Security settings whose value must be one runtime can use: the message signing algorithm lists
  * (one or more known algorithms; the authorization response list may also be empty), the DPoP nonce choices by resource (resource URI to true or
- * false), and the admin step-up levels (known operations, raised only). Returns the problem, or
- * null.
+ * false), the admin step-up levels (known operations, raised only) and the two-person approval
+ * (L3) choices. Its numbers are left to the settings manager's range check. Returns the problem,
+ * or null.
  */
 export function validateSecurityPatch(body: SettingsPatchRequest): string | null {
   for (const [key, allowed] of [
@@ -328,6 +334,25 @@ export function validateSecurityPatch(body: SettingsPatchRequest): string | null
   if (stepUpOverrides !== undefined) {
     const problem = adminStepUpOverridesProblem(stepUpOverrides);
     if (problem) return problem;
+  }
+  const l3Roles = body.set?.[ADMIN_STEP_UP_L3_APPLIES_TO_ROLES_KEY];
+  if (l3Roles !== undefined) {
+    const problem = adminStepUpL3AppliesToRolesProblem(l3Roles);
+    if (problem) return problem;
+  }
+  const l3TopRank = body.set?.[ADMIN_STEP_UP_L3_INCLUDE_TOP_RANK_KEY];
+  if (l3TopRank !== undefined && typeof l3TopRank !== 'boolean') {
+    return `${ADMIN_STEP_UP_L3_INCLUDE_TOP_RANK_KEY} must be true or false`;
+  }
+  for (const key of [
+    ADMIN_STEP_UP_L3_APPROVER_RANK_KEY,
+    ADMIN_STEP_UP_L3_APPROVER_SCOPE_KEY,
+  ] as const) {
+    const value = body.set?.[key];
+    const allowed: readonly string[] = ALL_CATEGORY_META.security.settings[key].enum ?? [];
+    if (value !== undefined && (typeof value !== 'string' || !allowed.includes(value))) {
+      return `${key} must be one of: ${allowed.join(', ')}`;
+    }
   }
   const allowedKinds = body.set?.[ADMIN_SECOND_FACTOR_ALLOWED_KINDS_KEY];
   if (allowedKinds !== undefined) {

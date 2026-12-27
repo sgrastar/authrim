@@ -132,7 +132,7 @@ export const enSettings: Record<keyof typeof jaSettings, string> = {
 		'How long after signing in with a passkey an administrator is asked to sign in again.',
 	'set.k.security.admin_step_up_overrides': 'Raised checks by operation',
 	'set.k.security.admin_step_up_overrides.desc':
-		'Operation names with the check they ask for (L1: a passkey; L2: a passkey and a second factor), for example {"client.secret.rotate": "L2"}. A level cannot go below the built-in one.',
+		'Operations that ask for a stronger check than built in, and which check. A level cannot go below the built-in one. Two-person approval is strong identity verification plus another admin’s approval.',
 	'set.k.security.admin_second_factor_allowed_kinds': 'Second factors that can be used',
 	'set.k.security.admin_second_factor_allowed_kinds.desc':
 		'The kinds of second factor an admin can use to confirm sensitive operations (L2). Security keys and Keyring are always allowed. Allowing authenticator apps lets admins without a key meet L2, but lowers security: a person can be tricked into typing the code. Widening this needs an extra confirmation.',
@@ -603,5 +603,37 @@ export const enSettings: Record<keyof typeof jaSettings, string> = {
 	'set.k.profiles.session.tenant_create_allowed':
 		'Tenants may create session profiles of their own',
 	'set.k.profiles.session.default_locked':
-		"Lock the Default session rules (tenants' values do not apply)"
+		"Lock the Default session rules (tenants' values do not apply)",
+	'set.section.stepUpApproval': 'Two-person approval',
+	'set.section.stepUpApproval.desc':
+		'When no other admin has a role that may approve an operation, it falls back to strong identity verification. While two-person approval is in use, operations that reduce who can approve, such as suspending an admin or taking a role away, and loosening the identity verification settings need it too.',
+	'set.section.stepUpApproval.show': 'Show the settings',
+	'set.k.security.admin_step_up_l3_applies_to_roles': 'Roles that need two-person approval',
+	'set.k.security.admin_step_up_l3_include_top_rank': 'Include top-rank admins',
+	'set.k.security.admin_step_up_l3_include_top_rank.desc':
+		'Top-rank admins then need the approval of another admin of that rank.',
+	'set.k.security.admin_step_up_l3_approver_rank': 'Who may approve, by rank',
+	'set.k.security.admin_step_up_l3_approver_rank.higher_only': 'A higher role only',
+	'set.k.security.admin_step_up_l3_approver_rank.peers_allowed': 'Peers too',
+	'set.k.security.admin_step_up_l3_approver_rank.desc':
+		'Top-rank admins can be approved by another top-rank admin even with “A higher role only”.',
+	'set.k.security.admin_step_up_l3_approver_scope': 'Where approvers come from',
+	'set.k.security.admin_step_up_l3_approver_scope.tenant': 'The whole tenant',
+	'set.k.security.admin_step_up_l3_approver_scope.operator_groups': 'The operator’s admin groups',
+	'set.k.security.admin_step_up_l3_approver_scope.desc': 'Top-rank admins can approve either way.',
+	'set.k.security.admin_step_up_l3_request_ttl_seconds': 'Request lifetime (seconds)',
+	'set.k.security.admin_step_up_l3_approval_use_window_seconds':
+		'Time to use an approval (seconds)',
+	'set.k.security.admin_step_up_l3_max_open_requests': 'Open requests per admin',
+	'set.roles.all': 'All roles',
+	'set.roles.chosen': 'Chosen roles',
+	'set.roles.pick': 'Roles',
+	'set.roles.none': 'With no role chosen, it applies to nobody.',
+	'set.roles.unread': 'The list of roles could not be loaded.',
+	'set.level.L1': 'Identity verification',
+	'set.level.L2': 'Strong identity verification',
+	'set.level.L3': 'Two-person approval',
+	'set.level.for': 'Check for {name}',
+	'set.level.remove': 'Stop raising {name}',
+	'set.level.add': 'Add an operation'
 };

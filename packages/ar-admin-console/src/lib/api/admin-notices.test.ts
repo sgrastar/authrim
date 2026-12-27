@@ -29,6 +29,21 @@ describe('notice to header notification', () => {
 		expect(noticeText(announcement, ctx)).toBe('Maintenance on Saturday');
 	});
 
+	it('names the operation and the form of a two-person approval notice', () => {
+		const params = {
+			operator: 'sam@example.com',
+			approver: 'mina@example.com',
+			operation: 'client.trust.activate',
+			form: 'peer'
+		};
+		const text = noticeText({ ...dlq, message_key: 'step_up_approval_completed', params }, ctx);
+		expect(text).toContain(t('stepUp.op.client.trust.activate'));
+		expect(text).toContain(t('apv.stepUp.form.peer'));
+		for (const key of ['requested', 'completed', 'denied', 'fallback']) {
+			expect(hasMessage(`notice.msg.step_up_approval_${key}`), key).toBe(true);
+		}
+	});
+
 	it('keeps id and severity and formats the time', () => {
 		const shell = noticeToShell(recovery, ctx);
 		expect(shell).toMatchObject({ id: 'ntc_recovery', severity: 'high' });

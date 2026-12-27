@@ -1,9 +1,8 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
-	import { APPROVAL_STATUSES, type ApprovalStatus } from '#lib/api/support-ops.js';
 	import type { ApprovalRequest, ApprovalsClient } from '#lib/api/approvals.js';
 	import { t } from '#lib/i18n/i18n.svelte.js';
-	import { APPROVAL_TONE, approvalStatus } from '#lib/pages/support/support-model.js';
+	import { APPROVAL_TONE } from '#lib/pages/support/support-model.js';
 	import Card from '#lib/ui/patterns/Card.svelte';
 	import CellText from '#lib/ui/patterns/CellText.svelte';
 	import DataTable from '#lib/ui/patterns/DataTable.svelte';
@@ -22,9 +21,12 @@
 		actionName,
 		isWaiting,
 		newestFirst,
+		QUEUE_STATUSES,
+		queueStatus,
 		surfaceName,
 		waitingFirst,
-		type ApprovalsAccess
+		type ApprovalsAccess,
+		type QueueStatus
 	} from './approvals-model';
 	import { createClock } from './clock.svelte';
 	import ListNotices from './ListNotices.svelte';
@@ -68,7 +70,7 @@
 		list.requests.filter(
 			(request) =>
 				(!kind || request.surface === kind) &&
-				(!status || approvalStatus(request, clock.now) === status)
+				(!status || queueStatus(request, clock.now) === status)
 		)
 	);
 	const waiting = $derived(
@@ -91,7 +93,8 @@
 	]);
 	const nameOf = (request: ApprovalRequest) =>
 		`${surfaceName(request.surface)} · ${actionName(request.action)}`;
-	const statusName = (value: ApprovalStatus) => t(`sop.approval.${value}`);
+	const statusName = (value: QueueStatus) =>
+		value === 'used' ? t('apv.stepUp.used') : t(`sop.approval.${value}`);
 </script>
 
 {#snippet table(title: string, rows: ApprovalRequest[], emptyTitle: string)}
@@ -117,9 +120,11 @@
 			{:else if column.key === 'requested'}
 				<DateTime value={row.requestedAt} />
 			{:else}
-				{@const current = approvalStatus(row, clock.now)}
+				{@const current = queueStatus(row, clock.now)}
 				{#if current}
-					<Badge tone={APPROVAL_TONE[current]}>{statusName(current)}</Badge>
+					<Badge tone={current === 'used' ? 'neutral' : APPROVAL_TONE[current]}
+						>{statusName(current)}</Badge
+					>
 				{:else}
 					<code>{row.status}</code>
 				{/if}
@@ -174,7 +179,7 @@
 				size="sm"
 				options={[
 					{ value: '', label: t('apv.filter.state.all') },
-					...APPROVAL_STATUSES.map((value) => ({ value, label: statusName(value) }))
+					...QUEUE_STATUSES.map((value) => ({ value, label: statusName(value) }))
 				]}
 				bind:value={status}
 				onchange={() => (page = 1)}

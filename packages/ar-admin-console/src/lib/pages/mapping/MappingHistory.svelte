@@ -105,10 +105,14 @@
 		const confirmed = { tenantId, entryId: plan.entry.id, version: plan.expected_version };
 		restoring = true;
 		try {
-			await withStepUp((receipt) => {
-				if (tenantId !== confirmed.tenantId) throw new StepUpCancelledError();
-				return client.restore(confirmed.tenantId, confirmed.entryId, confirmed.version, receipt);
-			});
+			await withStepUp(
+				(receipt) => {
+					if (tenantId !== confirmed.tenantId) throw new StepUpCancelledError();
+					return client.restore(confirmed.tenantId, confirmed.entryId, confirmed.version, receipt);
+				},
+				undefined,
+				{ tenantId: confirmed.tenantId }
+			);
 			onchanged?.();
 			plan = null;
 			toast.success(t('mc.hist.restored'));

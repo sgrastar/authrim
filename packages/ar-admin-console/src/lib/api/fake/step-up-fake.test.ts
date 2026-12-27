@@ -87,3 +87,45 @@ describe('the fake notice delivery with step-up', () => {
 		expect(changed.webhook_url_hint).toBe('…wOne');
 	});
 });
+
+describe('createFakeStepUp at L3', () => {
+	const levels = { 'client.trust.activate': 'L3' } as const;
+	const ui = (wait: 'approved' | 'left' = 'approved') => ({
+		ask: vi.fn(async () => ({ note: '' })),
+		wait: vi.fn(async (info: { read: () => Promise<unknown> }) => {
+			await info.read();
+			return wait;
+		}),
+		tell: vi.fn(async () => {})
+	});
+
+	it('files a request, and runs the operation once it is approved', async () => {
+		const approvalUi = ui();
+		const stepUp = createFakeStepUp({ levels, approvalUi });
+		await expect(stepUp.run('client.trust.activate', async () => 'done')).resolves.toBe('done');
+		expect(approvalUi.ask).toHaveBeenCalledOnce();
+		await expect(stepUp.approvals.fetch('apr_stepup')).resolves.toMatchObject({ status: 'used' });
+	});
+
+	it('finds the waiting request again when the operation is run again', async () => {
+		const approvalUi = ui('left');
+		const stepUp = createFakeStepUp({ levels, approvalUi, approval: { outcome: 'pending' } });
+		const perform = vi.fn(async () => 'done');
+		await expect(stepUp.run('client.trust.activate', perform)).rejects.toBeInstanceOf(
+			StepUpCancelledError
+		);
+		await expect(stepUp.run('client.trust.activate', perform)).rejects.toBeInstanceOf(
+			StepUpCancelledError
+		);
+		expect(approvalUi.ask).toHaveBeenCalledOnce();
+		expect(approvalUi.wait).toHaveBeenCalledTimes(2);
+		expect(perform).not.toHaveBeenCalled();
+	});
+
+	it('is L2 when nobody can approve', async () => {
+		const approvalUi = ui();
+		const stepUp = createFakeStepUp({ levels, approvalUi, approval: { noApprover: true } });
+		await expect(stepUp.run('client.trust.activate', async () => 'done')).resolves.toBe('done');
+		expect(approvalUi.ask).not.toHaveBeenCalled();
+	});
+});

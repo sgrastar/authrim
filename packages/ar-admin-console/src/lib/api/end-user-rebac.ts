@@ -265,17 +265,20 @@ export function httpEndUserRebac(tenantId: string): EndUserRebacClient {
 	const base = `${API_BASE_URL}/api/admin/rebac`;
 	const get = (url: string, signal?: AbortSignal) => adminFetch(url, { signal, tenantId });
 	const write = (url: string, method: string, body?: unknown) =>
-		withStepUp(async (receipt) =>
-			readJson(
-				await adminFetch(url, {
-					method,
-					tenantId,
-					headers: stepUpHeaders(receipt),
-					...(body === undefined
-						? {}
-						: { includeJsonContentType: true, body: JSON.stringify(body) })
-				})
-			)
+		withStepUp(
+			async (receipt) =>
+				readJson(
+					await adminFetch(url, {
+						method,
+						tenantId,
+						headers: stepUpHeaders(receipt),
+						...(body === undefined
+							? {}
+							: { includeJsonContentType: true, body: JSON.stringify(body) })
+					})
+				),
+			undefined,
+			{ tenantId }
 		);
 	const definitionUrl = (id: string) => `${base}/relation-definitions/${encodeURIComponent(id)}`;
 	return {

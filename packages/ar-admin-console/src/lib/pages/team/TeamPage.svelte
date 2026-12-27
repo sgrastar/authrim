@@ -115,6 +115,7 @@
 						client={settings}
 						{tenantId}
 						access={who}
+						roles={(signal) => team.listRoles(signal)}
 						framed={false}
 						onstate={(state) => ({ dirty, saving } = state)}
 					/>

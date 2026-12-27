@@ -3622,7 +3622,8 @@ describe('Settings API v2', () => {
         for (const value of [
           [],
           { 'users.list': 'L2' },
-          { 'sessions.revoke_all': 'L3' },
+          { 'sessions.revoke_all': 'L4' },
+          { 'admin_step_up.approval.decide': 'L3' },
           { 'tenant.delete': 'L1' },
         ]) {
           const res = await patchAt(app, mockEnv, url, {
@@ -6689,6 +6690,49 @@ describe('Settings API v2', () => {
         'sessions.revoke_all': 'L2',
       });
     });
+
+    it.each([
+      {
+        url: TENANT_SECURITY,
+        key: 'settings:tenant:tenant_123:security',
+        policy: {
+          'security.admin_step_up_overrides': { 'client.trust.activate': 'L3' },
+          'security.admin_step_up_l3_include_top_rank': true,
+        },
+        lagging: { 'security.admin_step_up_overrides': { 'client.trust.activate': 'L3' } },
+        change: { clear: ['security.admin_step_up_overrides'] },
+      },
+      {
+        url: PLATFORM_SECURITY,
+        key: 'settings:platform:security',
+        policy: { 'security.admin_second_factor_allowed_kinds': ['hardware', 'totp'] },
+        lagging: {},
+        change: { set: { 'security.admin_step_up_enforced': false } },
+      },
+    ])(
+      '$url: saves no relaxation while the runtime copy lags or is unreadable',
+      async ({ url, key, policy, lagging, change }) => {
+        const f = createTestApp({ kv: createMockKV() });
+        expect((await patch(f, url, { set: policy })).status).toBe(200);
+        mockRequireAdminStepUp.mockClear();
+        const settings = f.mockEnv.SETTINGS as KVNamespace;
+        const current = (await settings.get(key)) as string;
+        const before = await read(f, url);
+
+        for (const copy of [JSON.stringify(lagging), 'not json']) {
+          await settings.put(key, copy);
+          const res = await patch(f, url, change);
+          expect(res.status).toBe(503);
+          expect(await res.json()).toMatchObject({ error: 'step_up_unavailable' });
+        }
+        expect(mockRequireAdminStepUp).not.toHaveBeenCalled();
+        expect((await read(f, url)).version).toBe(before.version);
+
+        await settings.put(key, current);
+        expect((await patch(f, url, change)).status).toBe(200);
+        expect(mockRequireAdminStepUp).toHaveBeenCalledTimes(1);
+      }
+    );
 
     it('turning the platform enforcement switch off is gated, turning it on is not', async () => {
       const f = createTestApp({ kv: createMockKV() });

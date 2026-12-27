@@ -181,5 +181,11 @@ export const arNotices: Record<keyof typeof jaNotices, string> = {
 	'nt.dlv.status.sent': 'تم الإرسال',
 	'nt.dlv.status.failed': 'لم يتم الإرسال بعد (ستتم إعادة المحاولة)',
 	'nt.dlv.status.dead_letter': 'تعذر الإرسال (انتهت عمليات إعادة المحاولة)',
-	'nt.dlv.status.skipped': 'لم يتم الإرسال (حسب الإعدادات)'
+	'nt.dlv.status.skipped': 'لم يتم الإرسال (حسب الإعدادات)',
+	'notice.msg.step_up_approval_requested': 'يطلب {operator} موافقتك على: {operation}',
+	'notice.msg.step_up_approval_completed':
+		'وافق {approver} على عملية {operator}: {operation} ({form})',
+	'notice.msg.step_up_approval_denied': 'رفض {approver} طلبك: {operation}',
+	'notice.msg.step_up_approval_fallback':
+		'لا يوجد من يستطيع الموافقة، لذلك يمكن لـ{operator} تنفيذ «{operation}» دون موافقة شخصين'
 };

@@ -146,6 +146,11 @@ describe('tenant profile switching needs step-up', () => {
         from_jurisdiction: 'none',
         to_jurisdiction: 'eu',
       },
+      approvalSummary: {
+        residency_profile_id: 'res-eu',
+        from_jurisdiction: 'none',
+        to_jurisdiction: 'eu',
+      },
     });
   });
 
@@ -212,6 +217,14 @@ describe('tenant profile switching needs step-up', () => {
         archive_failure_mode: null,
         sink_failure_mode: null,
         backpressure: null,
+      },
+      // The parameters in words; the digests, which tell an approver nothing, are left out.
+      approvalSummary: {
+        audit_profile_id: 'aud-30',
+        retention: 'eventLogRetentionDays: 30; piiLogRetentionDays: 30',
+        archive_failure_mode: '-',
+        sink_failure_mode: '-',
+        backpressure: '-',
       },
     });
   });

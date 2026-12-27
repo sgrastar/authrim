@@ -303,6 +303,42 @@ describe('AWS Admin API M2 (admin) second-factor recovery read', () => {
   });
 });
 
+describe('AWS Admin API and approval requests', () => {
+  beforeEach(() => vi.mocked(worker.fetch).mockReset().mockResolvedValue(new Response('{}')));
+
+  // The handlers behind these three refuse every surface but two-person approval by the served
+  // list's presence (admin-approvals.ts), so none may reach the app without it.
+  it.each(['approve', 'deny', 'cancel'])('says the API is served in part to %s', async (action) => {
+    const path = `/api/admin/approvals/apr-1/${action === 'cancel' ? '' : 'steps/s-1/'}${action}`;
+    for (const profile of [
+      'm2_admin',
+      'm3_directory',
+      'm4_clients',
+      'm5_users',
+      'm6_tenants',
+    ] as const) {
+      await fetchAwsAdminApi(request('POST', path), env, execution, profile, {
+        accountDirectoryEnv: { ACCOUNT_STORES: {} } as unknown as Env,
+      });
+      const [, given] = vi.mocked(worker.fetch).mock.lastCall as [Request, Env];
+      expect(given.ADMIN_API_SURFACE).toBeDefined();
+    }
+    expect(worker.fetch).toHaveBeenCalledTimes(5);
+  });
+
+  it.each([
+    '/api/admin/approvals',
+    '/api/admin/approvals/preview',
+    '/api/admin/approvals/apr-1/steps/s-1/remind',
+    '/api/admin/approvals/apr-1/steps/s-1/resend',
+    '/api/admin/approvals/apr-1/steps/s-1/artifacts',
+    '/api/admin/approvals/apr-1/grants/g-1/revoke',
+    '/api/admin/approvals/apr-1/grants/g-1/subject-token',
+  ])('serves no other approvals write: %s', (path) => {
+    expect(isAwsAdminApiRoute('POST', path, 'm6_tenants')).toBe(false);
+  });
+});
+
 describe('AWS Admin API M3 (directory) surface', () => {
   const DIRECTORY: ReadonlyArray<[string, string]> = [
     ['PATCH', '/api/admin/tenants/tenant-1'],

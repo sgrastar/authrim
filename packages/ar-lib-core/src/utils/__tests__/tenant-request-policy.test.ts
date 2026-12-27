@@ -35,6 +35,9 @@ describe('tenant request path classification', () => {
     '/api/admin/me/reauth/passkey/options',
     '/api/admin/me/reauth/passkey/verify',
     '/api/admin/me/step-up/receipts',
+    '/api/admin/me/step-up/approvals',
+    '/api/admin/me/step-up/approvals/apr_request',
+    '/api/admin/me/step-up/approvals/apr_request/cancel',
     '/api/admin/me/reauth/second-factor/options',
     '/api/admin/me/reauth/second-factor/verify',
     '/api/admin/me/second-factors',
@@ -72,6 +75,8 @@ describe('tenant request path classification', () => {
     '/api/admin/me/passkeys/credential-id/unknown',
     '/api/admin/me/reauth/passkey/unknown',
     '/api/admin/me/step-up/receipts/asp_receipt',
+    '/api/admin/me/step-up/approvals/apr_request/cancel/more',
+    '/api/admin/me/step-up/approvals/apr_request/approve',
     // Step-up requirements depend on the selected tenant's settings.
     '/api/admin/me/step-up/requirements',
     '/api/admin/me/reauth/second-factor/unknown',

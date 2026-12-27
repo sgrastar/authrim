@@ -3,6 +3,7 @@
 	import { expect, userEvent, waitFor, within } from 'storybook/test';
 	import { adminAccess } from '#lib/access/admin-access.svelte.js';
 	import { persona } from '#lib/access/personas.js';
+	import { fakeAdminTeam } from '#lib/api/fake/admin-team-fake.js';
 	import { createFakeSettings, type FakeSettingsOptions } from '#lib/api/fake/settings-fake.js';
 	import { t } from '#lib/i18n/i18n.svelte.js';
 	import { settingText } from '#lib/settings/setting-text.js';
@@ -17,13 +18,14 @@
 			docs: {
 				description: {
 					component:
-						"Settings → Administrators: how admins sign in to the console. The tenant’s part (how long an admin stays signed in after a passkey, and the operations that ask for a stronger check than built in, as a JSON object) and, for platform admins only, a second section saved for the whole deployment (`level: 'platform'` in `TEAM`, `settings/placement.ts`): whether admin step-up is enforced and whether Keyring may be presented through the Digital Credentials API. In the console, saving a change the API guards with step-up (relaxing the step-up policy, turning enforcement off) asks for the passkey and second factor first.\n\nUse the **Admin** toolbar to see it as each kind of admin: a platform admin sees both sections, a tenant admin only the tenant’s, a viewer reads, support does not see it."
+						"Settings → Administrators: how admins sign in to the console. The tenant’s part (how long an admin stays signed in after a passkey, the operations that ask for a stronger check than built in, and, once one of them needs two-person approval, who approves it) and, for platform admins only, a second section saved for the whole deployment (`level: 'platform'` in `TEAM`, `settings/placement.ts`): whether admin step-up is enforced and whether Keyring may be presented through the Digital Credentials API. In the console, saving a change the API guards with step-up (relaxing the step-up policy, turning enforcement off) asks for the passkey and second factor first.\n\nUse the **Admin** toolbar to see it as each kind of admin: a platform admin sees both sections, a tenant admin only the tenant’s, a viewer reads, support does not see it."
 				}
 			}
 		}
 	});
 
 	const TENANT = 'acme';
+	const roles = (signal?: AbortSignal) => fakeAdminTeam().listRoles(signal);
 	const label = (key: string) => t(settingText(key).label);
 
 	function settings(options: FakeSettingsOptions = {}) {
@@ -87,24 +89,22 @@
 	{/snippet}
 </Story>
 
+<!-- Raising an operation to two-person approval shows who approves it. -->
 <Story
-	name="Not JSON"
+	name="Raise an operation to two-person approval"
 	play={async ({ canvasElement }) => {
 		const canvas = within(canvasElement);
-		const body = within(canvasElement.ownerDocument.body);
-		const field = await canvas.findByRole('textbox', {
-			name: new RegExp(label('security.admin_step_up_overrides'))
-		});
-		// The admin's own spacing stays as typed.
-		await userEvent.clear(field);
-		await userEvent.type(field, '{{ }');
-		await waitFor(() => expect(field).toHaveValue('{ }'));
-		await userEvent.clear(field);
-		await userEvent.type(field, '[[1]');
-		await canvas.findByText(t('settings.json.object'));
-		// Save stops on the field instead of sending.
-		await userEvent.click(await body.findByRole('button', { name: t('common.save') }));
-		await waitFor(() => expect(field).toHaveFocus());
+		await canvas.findByRole('button', { name: t('set.section.stepUpApproval.show') });
+		const name = t('stepUp.op.client.trust.activate');
+		await userEvent.selectOptions(
+			canvas.getByLabelText(t('set.level.add'), { exact: false }),
+			'client.trust.activate'
+		);
+		await userEvent.selectOptions(
+			canvas.getByLabelText(t('set.level.for', { name }), { exact: false }),
+			'L3'
+		);
+		await canvas.findAllByText(label('security.admin_step_up_l3_approver_rank'));
 	}}
 >
 	{#snippet template()}
@@ -113,6 +113,56 @@
 			client={settings({ access: () => admin, latency: 0 })}
 			tenantId={TENANT}
 			access={admin}
+			{roles}
+		/>
+	{/snippet}
+</Story>
+
+<Story
+	name="Two-person approval in use"
+	play={async ({ canvasElement }) => {
+		const canvas = within(canvasElement);
+		await canvas.findAllByText(label('security.admin_step_up_l3_applies_to_roles'));
+		expect(canvas.queryByRole('button', { name: t('set.section.stepUpApproval.show') })).toBeNull();
+	}}
+>
+	{#snippet template()}
+		{@const admin = persona('tenant').access}
+		<TeamSettings
+			client={settings({
+				access: () => admin,
+				stored: {
+					[`tenant:${TENANT}`]: {
+						'security.admin_step_up_overrides': { 'client.trust.activate': 'L3' },
+						'security.admin_step_up_l3_applies_to_roles': ['ar_tenant_admin']
+					}
+				}
+			})}
+			tenantId={TENANT}
+			access={admin}
+			{roles}
+		/>
+	{/snippet}
+</Story>
+
+<!-- Before any operation needs it, the settings are there when asked for. -->
+<Story
+	name="Show two-person approval settings"
+	play={async ({ canvasElement }) => {
+		const canvas = within(canvasElement);
+		await userEvent.click(
+			await canvas.findByRole('button', { name: t('set.section.stepUpApproval.show') })
+		);
+		await canvas.findAllByText(label('security.admin_step_up_l3_include_top_rank'));
+	}}
+>
+	{#snippet template()}
+		{@const admin = persona('tenant').access}
+		<TeamSettings
+			client={settings({ access: () => admin, latency: 0 })}
+			tenantId={TENANT}
+			access={admin}
+			{roles}
 		/>
 	{/snippet}
 </Story>

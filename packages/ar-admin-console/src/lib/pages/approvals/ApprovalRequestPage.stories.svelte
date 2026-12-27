@@ -7,15 +7,31 @@
 		approvalStepRow,
 		FAKE_ADMIN,
 		fakeApprovals,
+		stepUpRow,
 		supportRow
 	} from '#lib/api/fake/approvals-fake.js';
 	import { createFakeSettings } from '#lib/api/fake/settings-fake.js';
+	import { createFakeStepUp } from '#lib/api/fake/step-up-fake.js';
+	import { t } from '#lib/i18n/i18n.svelte.js';
+	import StepUpDialog from '#lib/shell/StepUpDialog.svelte';
 	import Toaster from '#lib/ui/toast/Toaster.svelte';
 	import { toast } from '#lib/ui/toast/toast.svelte.js';
 	import ApprovalRequestPage from './ApprovalRequestPage.svelte';
 
 	const all = { read: true, decide: true, cancel: true, revoke: true, admins: true, agents: true };
 	const onsend = fn();
+	/** One L3 request, as `over` and `stepUp` change it. */
+	const l3 = (
+		over: Record<string, unknown> = {},
+		stepUp: Record<string, unknown> = {},
+		options: Parameters<typeof fakeApprovals>[0] = {}
+	) => fakeApprovals({ rows: [stepUpRow(1, over, stepUp)], ...options });
+	const closed = (status: string, step: Record<string, unknown>) =>
+		l3({
+			status,
+			decided_at: Date.UTC(2026, 11, 20, 9),
+			approvals: [approvalStepRow({ status, decided_at: Date.UTC(2026, 11, 20, 9), ...step })]
+		});
 
 	const { Story } = defineMeta({
 		component: ApprovalRequestPage,
@@ -222,3 +238,126 @@
 <Story name="Loading" {template} args={{ client: fakeApprovals({ hang: ['get'] }) }} />
 <Story name="Not found" {template} args={{ requestId: 'apr_none' }} />
 <Story name="Load failed" {template} args={{ client: fakeApprovals({ failOn: { get: 500 } }) }} />
+
+<!-- Two-person approval: the approver's own step-up is asked before the approval is sent. -->
+<Story
+	name="Two-person approval"
+	args={{
+		client: l3(
+			{},
+			{},
+			{
+				onsend,
+				stepUp: createFakeStepUp({ levels: { 'admin_step_up.approval.decide': 'L2' } })
+			}
+		)
+	}}
+	play={async ({ canvas, userEvent }) => {
+		await expect(await canvas.findByText('Customer portal')).toBeVisible();
+		await userEvent.click(canvas.getByRole('button', { name: t('apv.approve') }));
+		const dialog = within(await screen.findByRole('dialog'));
+		await userEvent.click(dialog.getByRole('button', { name: t('apv.approve') }));
+		await userEvent.click(await screen.findByRole('button', { name: t('stepUp.confirm') }));
+		await waitFor(() => expect(onsend).toHaveBeenCalledWith('approved', 'apr_1', ''));
+		await expect(await canvas.findByText(t('apv.stepUp.outcome'))).toBeVisible();
+	}}
+>
+	{#snippet template(args: Parameters<typeof ApprovalRequestPage>[1])}
+		<ApprovalRequestPage {...args} />
+		<StepUpDialog />
+		<Toaster />
+	{/snippet}
+</Story>
+
+<Story
+	name="L3: rank too low"
+	{template}
+	args={{ client: l3({}, { can_approve: false, refusal_reason: 'rank' }) }}
+	play={async ({ canvas }) => {
+		await expect(await canvas.findByText(t('apv.stepUp.reason.rank'))).toBeVisible();
+		await expect(canvas.queryByRole('button', { name: t('apv.approve') })).toBeNull();
+		await expect(canvas.queryByRole('button', { name: t('apv.reject') })).toBeNull();
+	}}
+/>
+<Story
+	name="L3: outside the group"
+	{template}
+	args={{ client: l3({}, { can_approve: false, refusal_reason: 'scope' }) }}
+/>
+<Story
+	name="L3: no permission"
+	{template}
+	args={{ client: l3({}, { can_approve: false, refusal_reason: 'permission' }) }}
+/>
+<Story
+	name="L3: no second factor"
+	{template}
+	args={{ client: l3({}, { can_approve: false, refusal_reason: 'second_factor' }) }}
+/>
+<Story
+	name="L3: approved"
+	{template}
+	args={{ client: closed('approved', { subject_id: 'adm_2', relation_type: 'peer' }) }}
+	play={async ({ canvas }) => {
+		await expect(await canvas.findByText(t('apv.stepUp.useBefore'))).toBeVisible();
+		await expect(canvas.getByRole('button', { name: t('apv.cancel.approved') })).toBeVisible();
+	}}
+/>
+<!-- The time to use the approval is over, though the request's own deadline is not. -->
+<Story
+	name="L3: approval no longer usable"
+	{template}
+	args={{
+		client: l3(
+			{
+				status: 'approved',
+				decided_at: Date.UTC(2026, 11, 20, 9),
+				approvals: [approvalStepRow({ status: 'approved', subject_id: 'adm_2' })]
+			},
+			{ status: 'expired', use_before: Date.UTC(2026, 11, 20, 9, 15) }
+		)
+	}}
+	play={async ({ canvas }) => {
+		await expect(await canvas.findByText(t('apv.stepUp.outcome'))).toBeVisible();
+		await expect(canvas.getAllByText(t('sop.approval.expired')).length).toBeGreaterThan(0);
+		await expect(canvas.queryByRole('button', { name: t('apv.cancel.approved') })).toBeNull();
+	}}
+/>
+<Story
+	name="L3: used"
+	{template}
+	args={{
+		client: closed('approved', {
+			subject_id: 'adm_2',
+			relation_type: 'escalation',
+			used_at: Date.UTC(2026, 11, 20, 10)
+		})
+	}}
+/>
+<Story
+	name="L3: rejected"
+	{template}
+	args={{ client: closed('denied', { subject_id: 'adm_2', relation_type: 'escalation' }) }}
+	play={async ({ canvas }) => {
+		await expect(await canvas.findByText(t('apv.stepUp.outcome'))).toBeVisible();
+		await expect(canvas.queryByText(t('apv.stepUp.formLabel'))).toBeNull();
+	}}
+/>
+<!-- Who asked is told why there is nothing to approve. -->
+<Story
+	name="L3: own request"
+	{template}
+	args={{
+		client: l3(
+			{ requester_subject_id: FAKE_ADMIN },
+			{ can_approve: false, form_if_approved: null, refusal_reason: 'self' }
+		)
+	}}
+	play={async ({ canvas }) => {
+		await expect(await canvas.findByText(t('apv.stepUp.reason.self'))).toBeVisible();
+		await expect(canvas.queryByRole('button', { name: t('apv.approve') })).toBeNull();
+		await expect(canvas.queryByRole('button', { name: t('apv.reject') })).toBeNull();
+	}}
+/>
+<Story name="L3: expired" {template} args={{ client: l3({ expires_at: 1 }) }} />
+<Story name="L3: cancelled" {template} args={{ client: closed('cancelled', {}) }} />

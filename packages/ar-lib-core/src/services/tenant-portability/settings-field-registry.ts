@@ -153,6 +153,7 @@ const REVIEWED_FIELDS: readonly [string, TenantSettingValueType, TenantSettingHa
       'value',
       `
     security.admin_step_up_enforced
+    security.admin_step_up_l3_include_top_rank
     security.admin_keyring_dc_api
     security.fapi_enabled
     security.fapi_strict_dpop
@@ -1102,6 +1103,8 @@ const REVIEWED_FIELDS: readonly [string, TenantSettingValueType, TenantSettingHa
       'enum',
       'value',
       `
+    security.admin_step_up_l3_approver_rank
+    security.admin_step_up_l3_approver_scope
     security.dpop_required
     security.fapi_client_assertion_audience
     security.default_authorization_signing_alg
@@ -1130,6 +1133,7 @@ const REVIEWED_FIELDS: readonly [string, TenantSettingValueType, TenantSettingHa
       'structured',
       `
     security.admin_step_up_overrides
+    security.admin_step_up_l3_applies_to_roles
     security.admin_second_factor_allowed_kinds
     security.admin_sign_in_methods
   `,
@@ -1143,6 +1147,9 @@ const REVIEWED_FIELDS: readonly [string, TenantSettingValueType, TenantSettingHa
     security.request_object_max_lifetime_seconds
     security.request_object_clock_skew_seconds
     security.admin_last_resort_reenroll_window_seconds
+    security.admin_step_up_l3_request_ttl_seconds
+    security.admin_step_up_l3_approval_use_window_seconds
+    security.admin_step_up_l3_max_open_requests
   `,
     ],
     [

@@ -388,7 +388,7 @@ export const ADMIN_ROUTE_ACCESS_RULES: AdminRouteAccessRule[] = [
   authenticated('/api/admin/me/reauth/*', 'current admin session re-authentication'),
   authenticated(
     '/api/admin/me/step-up/*',
-    'current admin session step-up requirements and receipts'
+    'current admin session step-up requirements, receipts and approval requests'
   ),
   authenticated('/api/admin/me/second-factors', 'current admin step-up second factors'),
   authenticated('/api/admin/me/second-factors/*', 'current admin step-up second factors'),

@@ -5,20 +5,25 @@ import {
 	APPROVALS_NOW as NOW,
 	approvalRow,
 	approvalStepRow,
+	stepUpRow,
 	supportRow
 } from '#lib/api/fake/approvals-fake.js';
 import { t } from '#lib/i18n/i18n.svelte.js';
 import {
+	actionName,
+	effectText,
 	agentElevationId,
 	approvalChoice,
 	approvalsAccess,
 	canCancel,
+	shownStatus,
 	canEndGrant,
 	EXPIRY_TOLERANCE_MS,
 	isOpen,
 	decisionBasis,
 	grantStatus,
 	isWaiting,
+	queueStatus,
 	refusalText,
 	rejectionStep,
 	requestHref,
@@ -204,5 +209,104 @@ describe('approvals model', () => {
 		expect(refusalText(conflict('approval_request_expired'))).toBe(t('apv.error.expired'));
 		expect(refusalText(conflict('something_else'))).toContain('Said by the API');
 		expect(refusalText(new ApiError(500, 'server_error', 'Internal'))).toBe(t('apv.error.unknown'));
+	});
+});
+
+describe('an L3 (two-person approval) request', () => {
+	const request = (stepUp: Record<string, unknown> = {}) =>
+		approvalFromRow(stepUpRow(1, {}, stepUp));
+	const now = Date.UTC(2026, 11, 20);
+
+	it('is decided only by another admin the API says may', () => {
+		expect(approvalChoice(request(), 'adm_1', now, true)).toHaveProperty('step');
+		expect(rejectionStep(request(), 'adm_1', now)).not.toBeNull();
+		for (const reason of ['self', 'rank', 'scope', 'permission', 'second_factor']) {
+			const refused = request({ can_approve: false, refusal_reason: reason });
+			expect(refused.stepUp?.refusalReason).toBe(reason);
+			expect(approvalChoice(refused, 'adm_1', now, true)).toEqual({ blocked: 'notEligible' });
+			expect(rejectionStep(refused, 'adm_1', now)).toBeNull();
+		}
+		// The operator, whom the row names as requester.
+		expect(approvalChoice(request(), 'adm_3', now, true)).toEqual({ blocked: 'own' });
+		expect(rejectionStep(request(), 'adm_3', now)).toBeNull();
+	});
+
+	it('shows no kind of approval for a rejection, and ends nothing once used', () => {
+		const decided = (status: string, over: Record<string, unknown>) =>
+			approvalFromRow(
+				stepUpRow(1, {
+					status,
+					approvals: [approvalStepRow({ status, relation_type: 'peer', ...over })]
+				})
+			);
+		expect(decided('denied', {}).steps[0]).not.toHaveProperty('form');
+		expect(decided('approved', {}).steps[0]?.form).toBe('peer');
+		expect(canCancel(decided('approved', {}), now)).toBe(true);
+		expect(canCancel(decided('approved', { used_at: now }), now)).toBe(false);
+	});
+
+	it('reads where the approval stands and until when it can be used', () => {
+		expect(request({ status: 'approved', use_before: now }).stepUp).toMatchObject({
+			status: 'approved',
+			useBefore: now
+		});
+		const unknown = request({ status: 'later', use_before: 'soon' }).stepUp;
+		expect(unknown?.status).toBeUndefined();
+		expect(unknown?.useBefore).toBeNull();
+	});
+
+	it('goes by the approval’s use window, not the request’s deadline', () => {
+		// The row's own deadline is far off throughout.
+		const standing = (status: string, useBefore: number | null = null) =>
+			approvalFromRow(stepUpRow(1, { status: 'approved' }, { status, use_before: useBefore }));
+		const usable = standing('approved', now + 1);
+		expect(shownStatus(usable, now)).toBe('approved');
+		expect(canCancel(usable, now)).toBe(true);
+		for (const status of ['expired', 'used', 'cancelled', 'denied']) {
+			expect(canCancel(standing(status), now)).toBe(false);
+		}
+		expect(shownStatus(standing('expired'), now)).toBe('expired');
+		expect(shownStatus(standing('used'), now)).toBe('approved');
+		// Run out since it was read.
+		expect(shownStatus(usable, now + 1)).toBe('expired');
+		expect(canCancel(usable, now + 1 + EXPIRY_TOLERANCE_MS)).toBe(false);
+		expect(canCancel(request(), now)).toBe(true);
+	});
+
+	it('stands in the queue as the list says, a used approval as used', () => {
+		const listed = (standing: unknown, over: Record<string, unknown> = {}) =>
+			approvalFromRow({ ...stepUpRow(1, { status: 'approved', ...over }), step_up: standing });
+		const usable = listed({ status: 'approved', use_before: now + 1 });
+		expect(usable.stepUp).toBeUndefined();
+		expect(queueStatus(usable, now)).toBe('approved');
+		expect(queueStatus(usable, now + 1)).toBe('expired');
+		expect(queueStatus(listed({ status: 'expired', use_before: now }), now)).toBe('expired');
+		expect(queueStatus(listed({ status: 'used', use_before: now }), now)).toBe('used');
+		// Left out by the API: the request's own state, and its use where the step has it.
+		expect(queueStatus(listed(undefined), now)).toBe('approved');
+		const used = { approvals: [approvalStepRow({ status: 'approved', used_at: now })] };
+		expect(queueStatus(listed(undefined, used), now)).toBe('used');
+		expect(queueStatus(approvalFromRow(approvalRow(1, { status: 'denied' })), now)).toBe('denied');
+	});
+
+	it('keeps the request’s own state for other surfaces', () => {
+		const other = approvalFromRow(approvalRow(1, { status: 'approved' }));
+		expect(shownStatus(other, now)).toBe('approved');
+		expect(canCancel(other, now)).toBe(true);
+	});
+
+	it('gives no temporary access and says what approving does', () => {
+		expect(usesGrant(request())).toBe(false);
+		expect(unseenPart(request())).toBeNull();
+		expect(effectText(request())).toBe(t('apv.effect.admin_step_up'));
+		expect(actionName('client.trust.activate')).toBe(t('stepUp.op.client.trust.activate'));
+	});
+
+	it('explains why the API refused the decision', () => {
+		const error = new ApiError(403, 'step_up_approver_not_eligible', 'x', {
+			error: 'step_up_approver_not_eligible',
+			reason: 'scope'
+		});
+		expect(refusalText(error)).toBe(t('apv.stepUp.reason.scope'));
 	});
 });

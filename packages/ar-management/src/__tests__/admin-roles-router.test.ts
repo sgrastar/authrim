@@ -1138,6 +1138,7 @@ describe('adminRolesRouter', () => {
       is_system: false,
       role_type: 'custom',
       hierarchy_level: 5,
+      permissions: ['admin:users:read'],
     });
     repoMocks.updateRole.mockResolvedValue({ id: 'role_custom', display_name: 'Updated' });
     const { app, env } = createTestApp();
@@ -1673,7 +1674,24 @@ describe('adminRolesRouter', () => {
           scope_id: 'tenant_123',
           expires_at: 2000,
         },
+        alsoCovers: ['admin.role_assignment.shorten'],
+        onlyAffectsAdminId: 'admin_2',
+        approvalSummary: expect.any(Function) as unknown,
       });
+      // Text or a later end takes nothing away.
+      repoMocks.getAssignment.mockResolvedValue({
+        id: 'assignment_1',
+        admin_user_id: 'admin_2',
+        admin_role_id: 'role_ar_support',
+        scope_type: 'tenant',
+        scope_id: 'tenant_123',
+        expires_at: 2000,
+      });
+      expect((await patch({ expires_at: 3000 })).status).toBe(200);
+      expect(stepUp.gate).toHaveBeenLastCalledWith(
+        expect.anything(),
+        expect.objectContaining({ operation: 'admin.role.grant', alsoCovers: undefined })
+      );
     });
 
     it('removes an assignment only with step-up', async () => {
@@ -1691,6 +1709,8 @@ describe('adminRolesRouter', () => {
         targetTenantId: 'tenant_123',
         targetIds: ['admin_2', 'role_ar_support', 'assignment_1'],
         params: { role: 'role_ar_support', scope_type: 'tenant', scope_id: 'tenant_123' },
+        onlyAffectsAdminId: 'admin_2',
+        approvalSummary: expect.any(Function) as unknown,
       });
     });
 
@@ -1766,6 +1786,10 @@ describe('adminRolesRouter', () => {
           inherits_from: null,
           hierarchy_level: 5,
         },
+        approvalSummary: expect.objectContaining({
+          role_id: 'role_custom',
+          permissions: 'admin:users:read, admin:users:write',
+        }) as unknown,
       });
     });
 
@@ -1829,6 +1853,11 @@ describe('adminRolesRouter', () => {
           inherits_from: null,
           hierarchy_level: 20,
         },
+        alsoCovers: ['admin.role.update'],
+        approvalSummary: expect.objectContaining({
+          role_id: 'role_custom',
+          hierarchy_level: 20,
+        }) as unknown,
       });
     });
 
@@ -1845,10 +1874,18 @@ describe('adminRolesRouter', () => {
       expect(lowered).not.toEqual(kept);
     });
 
-    it('lowering or keeping hierarchy_level stays ungated', async () => {
-      expect((await patch({ hierarchy_level: 1 })).status).toBe(200);
+    it('lowering hierarchy_level is a role update, keeping it is ungated', async () => {
       expect((await patch({ hierarchy_level: 5 })).status).toBe(200);
       expect(stepUp.gate).not.toHaveBeenCalled();
+      expect((await patch({ hierarchy_level: 1 })).status).toBe(200);
+      expect(stepUp.gate).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({
+          operation: 'admin.role.update',
+          alsoCovers: undefined,
+          params: expect.objectContaining({ hierarchy_level: 1 }) as unknown,
+        })
+      );
     });
 
     it('a role changed by another request since it was read is a conflict, not overwritten', async () => {
@@ -1858,11 +1895,21 @@ describe('adminRolesRouter', () => {
       expect(response.status).toBe(409);
     });
 
-    it('removing permissions only, or editing text, stays ungated', async () => {
-      expect((await patch({ permissions: [] })).status).toBe(200);
+    it('removing permissions is a role update, editing text is ungated', async () => {
       expect((await patch({ permissions: ['admin:users:read'] })).status).toBe(200);
       expect((await patch({ display_name: 'Renamed' })).status).toBe(200);
       expect(stepUp.gate).not.toHaveBeenCalled();
+      expect((await patch({ permissions: [] })).status).toBe(200);
+      expect(stepUp.gate).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({
+          operation: 'admin.role.update',
+          params: expect.objectContaining({
+            permissions: [],
+            removes_permissions: ['admin:users:read'],
+          }) as unknown,
+        })
+      );
     });
 
     it('does not call the gate when validation fails', async () => {

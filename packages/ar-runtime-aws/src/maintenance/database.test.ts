@@ -686,6 +686,8 @@ describe('optional admin database family', () => {
       'GRANT UPDATE ("ip_range", "ip_version", "description", "enabled", "updated_at") ON TABLE "admin_ip_allowlist" TO "test_admin_runtime"',
       'GRANT INSERT ON TABLE "admin_notices" TO "test_admin_runtime"',
       'GRANT UPDATE ("resolved_at", "resolved_by") ON TABLE "admin_notices" TO "test_admin_runtime"',
+      'GRANT INSERT ON TABLE "approval_requests" TO "test_admin_runtime"',
+      'GRANT UPDATE ("approvals_json", "status", "decided_at", "updated_at") ON TABLE "approval_requests" TO "test_admin_runtime"',
       'GRANT INSERT ON TABLE "admin_notice_deliveries" TO "test_admin_runtime"',
       'GRANT UPDATE ("status", "updated_at", "last_error", "next_attempt_at") ON TABLE "internal_notification_events" TO "test_admin_runtime"',
       'GRANT UPDATE ("status", "updated_at") ON TABLE "admin_coordination_state" TO "test_admin_runtime"',

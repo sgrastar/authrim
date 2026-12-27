@@ -6,6 +6,7 @@ vi.mock('@simplewebauthn/browser', () => ({
 }));
 
 import { ApiError } from './api-error';
+import { tenantScope } from '#lib/auth/tenant-scope.svelte.js';
 import {
 	STEP_UP_RECEIPT_HEADER,
 	StepUpCancelledError,
@@ -646,6 +647,42 @@ describe('fetchStepUpRequirements', () => {
 			});
 		} finally {
 			vi.unstubAllGlobals();
+			vi.restoreAllMocks();
+		}
+	});
+});
+
+describe('withStepUp for an operation of a named tenant', () => {
+	it('reads the requirements in that tenant, not the selected one', async () => {
+		vi.spyOn(tenantScope, 'tenantId', 'get').mockReturnValue('selected');
+		const sent: Array<{ path: string; tenant: string | null }> = [];
+		vi.stubGlobal(
+			'fetch',
+			vi.fn(async (input: string, init?: RequestInit) => {
+				const { pathname } = new URL(input, 'http://localhost');
+				sent.push({ path: pathname, tenant: new Headers(init?.headers).get('X-Tenant-Id') });
+				return Response.json(
+					pathname.endsWith('/requirements')
+						? {
+								second_factor_registered: true,
+								operations: {},
+								evidence: { passkey_fresh_until: null, second_factor_fresh_until: null }
+							}
+						: {}
+				);
+			})
+		);
+		try {
+			await withStepUp(vi.fn().mockResolvedValue('done'), undefined, {
+				operation: 'webhook.destination.update',
+				tenantId: 'acted-on'
+			});
+			expect(sent.filter(({ path }) => path.endsWith('/requirements'))).toEqual([
+				{ path: '/api/admin/me/step-up/requirements', tenant: 'acted-on' }
+			]);
+		} finally {
+			vi.unstubAllGlobals();
+			vi.restoreAllMocks();
 		}
 	});
 });

@@ -121,11 +121,32 @@ export interface NoticeTextContext {
 	hasMessage: (key: string) => boolean;
 }
 
+/**
+ * The two-person approval notices carry the operation and the form as the API's words; they are
+ * read as their names where the console has them.
+ */
+function readableParams(
+	key: string,
+	params: AdminNotice['params'],
+	ctx: NoticeTextContext
+): AdminNotice['params'] {
+	if (!key.startsWith('step_up_approval_')) return params;
+	const named = (prefix: string, value: string | number) =>
+		ctx.hasMessage(`${prefix}.${value}`) ? ctx.t(`${prefix}.${value}` as MessageKey) : value;
+	return {
+		...params,
+		...('operation' in params ? { operation: named('stepUp.op', params.operation) } : {}),
+		...('form' in params ? { form: named('apv.stepUp.form', params.form) } : {})
+	};
+}
+
 /** The localized message of a system notice, otherwise the title it was published with. */
 export function noticeText(notice: AdminNotice, ctx: NoticeTextContext): string {
 	if (notice.message_key) {
 		const key = `notice.msg.${notice.message_key}`;
-		if (ctx.hasMessage(key)) return ctx.t(key as MessageKey, notice.params);
+		if (ctx.hasMessage(key)) {
+			return ctx.t(key as MessageKey, readableParams(notice.message_key, notice.params, ctx));
+		}
 	}
 	return notice.title;
 }

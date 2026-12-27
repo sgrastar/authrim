@@ -268,6 +268,7 @@ export async function adminClientTrustPolicyUpsertHandler(c: Context<{ Bindings:
         targetIds: [targetId],
         level: 'L2',
         resourceVersion: String(client.updated_at),
+        clientName: client.client_name,
         params: {
           action: 'client.trust_policy.upsert',
           enabled: true,

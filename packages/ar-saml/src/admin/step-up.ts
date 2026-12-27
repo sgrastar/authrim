@@ -9,7 +9,7 @@
  */
 
 import type { Context } from 'hono';
-import { requireAdminStepUp } from '@authrim/ar-lib-core';
+import { createAdminStepUpGateHooks, requireAdminStepUp } from '@authrim/ar-lib-core';
 import type { AdminAuthContext, AdminStepUpLevel, Env } from '@authrim/ar-lib-core';
 
 type StepUpContext = Context<{ Bindings: Env; Variables: { adminAuth?: AdminAuthContext } }>;
@@ -41,6 +41,9 @@ export function requireSAMLTrustStepUp(
     c as StepUpContext,
     input.level === 'L1'
       ? { operation: 'federation.trust.disable', ...target }
-      : { operation: 'federation.trust.activate', ...target }
+      : { operation: 'federation.trust.activate', ...target },
+    Date.now(),
+    // The same two-person approval (L3) hooks as the management routes' gate.
+    createAdminStepUpGateHooks()
   );
 }

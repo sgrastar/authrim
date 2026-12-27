@@ -3,11 +3,20 @@
  *
  * - `admin_step_up.policy.relax`: `security.admin_step_up_overrides` lowers or drops the level of
  *   an operation, or `security.admin_step_up_enforced` goes from on (or unset) to off.
+ * - `admin_step_up.policy.relax` also covers the two-person approval (L3) policy: a role leaves
+ *   `security.admin_step_up_l3_applies_to_roles` (or `*` becomes a list), the highest rank is no
+ *   longer included (`..._include_top_rank`), or who may approve (`..._approver_rank`,
+ *   `..._approver_scope`) changes in either direction, or a request or its approval lasts longer or
+ *   more requests may wait (`..._request_ttl_seconds`, `..._approval_use_window_seconds`,
+ *   `..._max_open_requests` increased). Compared with the default where unset.
  * - `admin_step_up.policy.relax` also covers `security.admin_second_factor_allowed_kinds` allowing
  *   a kind of second factor it did not (a weaker one, such as an authenticator app). Needs L2 like
  *   any relaxation, except where the administrator making the change has no second factor that
- *   counts under the policy in effect (so could not give L2 for it, as in a tenant that has none yet): then a fresh passkey is enough, the change is
- *   written to the audit log, and the tenant's other administrators are told by email. Not at the
+ *   counts under the policy in effect (so could not give L2 for it, as in a tenant that has none
+ *   yet): then a fresh passkey is enough, the change is written to the audit log, and the tenant's
+ *   other administrators are told by email. Not where the tenant uses L3 (for any operation, see
+ *   below) and has another administrator to approve it (even one who still needs an allowed second
+ *   factor): then the normal gate applies. Not at the
  *   platform scope, where the list is the default for every tenant: that always needs L2.
  * - `audit.retention.shorten`: `audit.check_api_retention_days` or `admin-notices.retention_days`
  *   becomes shorter (or is switched off).
@@ -25,6 +34,11 @@
  * - `audit.retention.shorten` also covers `tenant.audit_profile_id` switching to an audit profile
  *   that keeps logs for less time (see `auditRetentionWeakened`).
  *
+ * While the tenant uses L3 for any operation, `admin_step_up.policy.relax` needs another admin's
+ * approval too (`ADMIN_STEP_UP_APPROVER_PROTECTING`), under the settings in effect before the
+ * change: the gate reads the stored ones, and the change is saved only after it. So removing the
+ * last L3 needs L3 itself.
+ *
  * Judged on the document the save would leave (a dry run of the same patch), against what is in
  * effect now, so a PATCH that only raises a level or lengthens a retention is not gated. The
  * receipt is spent here, once, after every validation and just before the write.
@@ -36,12 +50,30 @@ import {
   readEnvironmentProfileDefaults,
   ADMIN_NOTICES_DEFAULTS,
   ADMIN_STEP_UP_ENFORCED_KEY,
+  ADMIN_STEP_UP_L3_APPLIES_TO_ROLES_KEY,
+  ADMIN_STEP_UP_L3_APPROVER_RANK_KEY,
+  ADMIN_STEP_UP_L3_APPROVER_SCOPE_KEY,
+  ADMIN_STEP_UP_L3_INCLUDE_TOP_RANK_KEY,
+  ADMIN_STEP_UP_L3_MAX_OPEN_REQUESTS_KEY,
+  ADMIN_STEP_UP_L3_REQUEST_TTL_KEY,
+  ADMIN_STEP_UP_L3_USE_WINDOW_KEY,
+  ADMIN_STEP_UP_OPERATIONS,
+  ALL_CATEGORY_META,
+  SECURITY_SETTINGS_META,
+  adminStepUpDisplayList,
+  adminStepUpL3AppliesToRolesProblem,
+  resolveAdminStepUpLevel,
+  ADMIN_STEP_UP_LEVEL_RANK,
   ADMIN_STEP_UP_OVERRIDES_KEY,
   ADMIN_SECOND_FACTOR_ALLOWED_KINDS_KEY,
   AdminSecondFactorRepository,
   evaluateAdminStepUpEvidence,
   isAdminSecondFactorKindAllowed,
+  markIdempotentResponseRetryable,
   isAdminStepUpHumanSession,
+  readAdminStepUpPolicy,
+  resolveAdminStepUpL3Policy,
+  resolveAdminStepUpLevelForActor,
   requireDedicatedAdminDatabaseAdapter,
   resolveAdminSecondFactorAllowedKinds,
   widensAdminSecondFactorKinds,
@@ -52,6 +84,9 @@ import {
   DISABLED_MARKER,
   settingsParentScopes,
   type AdminAuthContext,
+  type AdminStepUpGateContext,
+  type AdminStepUpOperation,
+  type AdminStepUpPolicy,
   type AuditProfile,
   type ResidencyProfile,
   type CategoryName,
@@ -74,7 +109,7 @@ import {
   verifySwitchAfterCommit,
   type ProfileSwitchGuard,
 } from '../../profile-switch-verify';
-import type { getSettingsManager } from './settings-support';
+import { getSettingsManager } from './settings-support';
 
 export const RETENTION_SETTING_KEYS = [
   'audit.check_api_retention_days',
@@ -88,14 +123,26 @@ export const TENANT_PROFILE_KEYS = [
   'tenant.residency_profile_id',
   'tenant.audit_profile_id',
 ] as const;
+/** The L3 numbers, where more is weaker, with the names they take in the step-up parameters. */
+const L3_NUMBER_KEYS = [
+  ADMIN_STEP_UP_L3_REQUEST_TTL_KEY,
+  ADMIN_STEP_UP_L3_USE_WINDOW_KEY,
+  ADMIN_STEP_UP_L3_MAX_OPEN_REQUESTS_KEY,
+] as const;
 const POLICY_KEYS = [
   ADMIN_STEP_UP_OVERRIDES_KEY,
   ADMIN_STEP_UP_ENFORCED_KEY,
   ADMIN_SECOND_FACTOR_ALLOWED_KINDS_KEY,
+  ADMIN_STEP_UP_L3_APPLIES_TO_ROLES_KEY,
+  ADMIN_STEP_UP_L3_INCLUDE_TOP_RANK_KEY,
+  ADMIN_STEP_UP_L3_APPROVER_RANK_KEY,
+  ADMIN_STEP_UP_L3_APPROVER_SCOPE_KEY,
+  ...L3_NUMBER_KEYS,
 ] as const;
 const HANDOFF_KEYS = [ADMIN_INVITATION_CODE_HANDOFF_KEY] as const;
 const MACHINE_EXCLUSION_KEYS = [MACHINE_ACCESS_ALL_SCOPE_EXCLUDED_TENANTS_KEY] as const;
-const LEVEL_RANK: Record<string, number> = { L1: 1, L2: 2 };
+/** The shared rank table, read with a stored value that may be no level at all. */
+const LEVEL_RANK: Readonly<Record<string, number | undefined>> = ADMIN_STEP_UP_LEVEL_RANK;
 
 type Doc = Record<string, unknown>;
 
@@ -114,6 +161,118 @@ function levels(value: unknown): Record<string, number> {
     }
   }
   return result;
+}
+
+const sameValue = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.stringify(b);
+
+/** Whether a stored override map can be read in full: nothing, or operations to L1..L3. */
+function readableOverrides(value: unknown): boolean {
+  if (value === undefined) return true;
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  return Object.values(value).every((level) => level === 'L1' || level === 'L2' || level === 'L3');
+}
+
+/**
+ * Whether an override change lets any operation through on less: an entry lowered or removed, a
+ * changed value that cannot be read, or a lower level in effect (an explicit entry can replace a
+ * level an operation took from another's).
+ */
+function overridesRelaxed(before: unknown, after: unknown): boolean {
+  if (sameValue(before, after)) return false;
+  if (!readableOverrides(before) || !readableOverrides(after)) return true;
+  const ranksAfter = levels(after);
+  if (Object.entries(levels(before)).some(([op, rank]) => (ranksAfter[op] ?? 0) < rank)) {
+    return true;
+  }
+  return (Object.keys(ADMIN_STEP_UP_OPERATIONS) as AdminStepUpOperation[]).some(
+    (op) =>
+      ADMIN_STEP_UP_LEVEL_RANK[resolveAdminStepUpLevel(op, after)] <
+      ADMIN_STEP_UP_LEVEL_RANK[resolveAdminStepUpLevel(op, before)]
+  );
+}
+
+/**
+ * The operations whose level in effect goes down, each as `L3→L2`: first those whose own level
+ * does, then those that were L3 only because the tenant used L3 (they protect its approvers).
+ */
+function loweredOperations(before: unknown, after: unknown): Record<string, string> {
+  const own: Record<string, string> = {};
+  const implied: Record<string, string> = {};
+  for (const op of Object.keys(ADMIN_STEP_UP_OPERATIONS) as AdminStepUpOperation[]) {
+    const lowers = (options?: { affectsOnlyOperator: boolean }) =>
+      ADMIN_STEP_UP_LEVEL_RANK[resolveAdminStepUpLevel(op, after, options)] <
+      ADMIN_STEP_UP_LEVEL_RANK[resolveAdminStepUpLevel(op, before, options)];
+    if (!lowers()) continue;
+    const change = `${resolveAdminStepUpLevel(op, before)}→${resolveAdminStepUpLevel(op, after)}`;
+    (lowers({ affectsOnlyOperator: true }) ? own : implied)[op] = change;
+  }
+  return { ...own, ...implied };
+}
+
+/** Whether a change of the roles L3 applies to stops it applying to anyone. */
+function l3RolesRelaxed(before: unknown, after: unknown): boolean {
+  if (sameValue(before, after)) return false;
+  if (adminStepUpL3AppliesToRolesProblem(before) || adminStepUpL3AppliesToRolesProblem(after)) {
+    return true;
+  }
+  const was = before as string[];
+  const now = new Set(after as string[]);
+  // Every role stays covered under `*`, whatever else the list names.
+  return !now.has('*') && was.some((role) => !now.has(role));
+}
+
+/** Whether an L3 number goes up, or changes from or to one the setting does not take. */
+function l3NumberRelaxed(
+  key: (typeof L3_NUMBER_KEYS)[number],
+  before: unknown,
+  after: unknown
+): boolean {
+  if (sameValue(before, after)) return false;
+  const { min, max } = SECURITY_SETTINGS_META[key];
+  const readable = (value: unknown): value is number =>
+    typeof value === 'number' &&
+    Number.isInteger(value) &&
+    value >= (min ?? 1) &&
+    value <= (max ?? Number.MAX_SAFE_INTEGER);
+  return !readable(before) || !readable(after) || after > before;
+}
+
+/**
+ * The two-person approval (L3) settings that are weaker after the change, by the name they take
+ * in the step-up parameters. An unset value is the default in effect; a value that is not one the
+ * setting takes cannot be compared, so changing from or to it counts.
+ */
+function l3PolicyRelaxations(before: Doc, after: Doc, inherited: Doc): Record<string, unknown> {
+  const values = (key: keyof (typeof ALL_CATEGORY_META)['security']['settings']) => {
+    const fallback: unknown = ALL_CATEGORY_META.security.settings[key].default;
+    const read = (doc: Doc): unknown => {
+      const value = effective(doc, inherited, key);
+      return value === undefined ? fallback : value;
+    };
+    return { was: read(before), now: read(after) };
+  };
+  const relaxed: Record<string, unknown> = {};
+
+  const roles = values(ADMIN_STEP_UP_L3_APPLIES_TO_ROLES_KEY);
+  if (l3RolesRelaxed(roles.was, roles.now)) {
+    relaxed.admin_step_up_l3_applies_to_roles = roles.now;
+  }
+  // Only turning it on (false to true) is free.
+  const topRank = values(ADMIN_STEP_UP_L3_INCLUDE_TOP_RANK_KEY);
+  if (!sameValue(topRank.was, topRank.now) && !(topRank.was === false && topRank.now === true)) {
+    relaxed.admin_step_up_l3_include_top_rank = topRank.now;
+  }
+  // Who may approve: neither direction is only tighter, so any change counts.
+  const rank = values(ADMIN_STEP_UP_L3_APPROVER_RANK_KEY);
+  if (!sameValue(rank.was, rank.now)) relaxed.admin_step_up_l3_approver_rank = rank.now;
+  const scope = values(ADMIN_STEP_UP_L3_APPROVER_SCOPE_KEY);
+  if (!sameValue(scope.was, scope.now)) relaxed.admin_step_up_l3_approver_scope = scope.now;
+  // A longer life for a request or an approval, or more of them at once.
+  for (const key of L3_NUMBER_KEYS) {
+    const { was, now } = values(key);
+    if (l3NumberRelaxed(key, was, now)) relaxed[key.slice('security.'.length)] = now;
+  }
+  return relaxed;
 }
 
 export type StepUpSettingsDecision =
@@ -158,11 +317,16 @@ export function decideStepUpSettings(input: {
   const params: Record<string, unknown> = { scope: input.scopeType };
   let relax = false;
 
-  const overridesBefore = levels(effective(before, inherited, ADMIN_STEP_UP_OVERRIDES_KEY));
   const overridesAfterRaw = effective(after, inherited, ADMIN_STEP_UP_OVERRIDES_KEY);
-  const overridesAfter = levels(overridesAfterRaw);
-  if (Object.entries(overridesBefore).some(([op, rank]) => (overridesAfter[op] ?? 0) < rank)) {
+  if (
+    overridesRelaxed(effective(before, inherited, ADMIN_STEP_UP_OVERRIDES_KEY), overridesAfterRaw)
+  ) {
     relax = true;
+    const lowered = loweredOperations(
+      effective(before, inherited, ADMIN_STEP_UP_OVERRIDES_KEY),
+      overridesAfterRaw
+    );
+    if (Object.keys(lowered).length > 0) params.admin_step_up_overrides_lowered = lowered;
     params.admin_step_up_overrides = overridesAfterRaw ?? null;
   }
 
@@ -171,6 +335,12 @@ export function decideStepUpSettings(input: {
   if (enforcedBefore !== false && enforcedAfter === false) {
     relax = true;
     params.admin_step_up_enforced = false;
+  }
+
+  const l3Relaxed = l3PolicyRelaxations(before, after, inherited);
+  if (Object.keys(l3Relaxed).length > 0) {
+    relax = true;
+    Object.assign(params, l3Relaxed);
   }
 
   // Allowing a kind of second factor the tenant did not allow weakens L2 as well.
@@ -306,9 +476,11 @@ export async function runStepUpSettingsAfterSave(pending: StepUpSettingsPending)
 
 /**
  * The way through for widening the allowed second-factor kinds when the administrator making the
- * change could not give L2 for it (no second factor that counts under the policy in effect): a fresh passkey is enough. Returns undefined when the normal L2 gate applies (the
- * admin has a second factor that counts under the policy in effect now, or is not a signed-in
- * human), the refusal when the passkey is not fresh, or null once the change may go ahead.
+ * change could not give L2 for it (no second factor that counts under the policy in effect): a
+ * fresh passkey is enough. Returns undefined when the normal gate applies (the admin has a second
+ * factor that counts under the policy in effect now, is not a signed-in human, or needs another
+ * admin's approval for the change), the refusal when the passkey is not fresh or whether an
+ * approval is needed cannot be told, or null once the change may go ahead.
  */
 async function widenKindsWithoutSecondFactor(input: {
   c: Context<{ Bindings: Env; Variables: { adminAuth?: AdminAuthContext } }, string>;
@@ -326,6 +498,28 @@ async function widenKindsWithoutSecondFactor(input: {
   const allowed = resolveAdminSecondFactorAllowedKinds(input.allowedBefore);
   if (factors.some((factor) => isAdminSecondFactorKindAllowed(factor.kind, allowed))) {
     return undefined;
+  }
+  // A tenant that wants a second admin for relaxing the policy gets one here too. This admin cannot
+  // give the L2 that L3 includes, so the normal gate leaves the change to another admin.
+  try {
+    const { l3 } = await resolveAdminStepUpLevelForActor(c.env, {
+      operations: ['admin_step_up.policy.relax'],
+      policy: await readAdminStepUpPolicy(c.env, input.targetTenantId),
+      auth,
+      targetTenantId: input.targetTenantId,
+      now: Date.now(),
+    });
+    if (l3 === 'required') return undefined;
+  } catch {
+    c.header('Cache-Control', 'no-store');
+    markIdempotentResponseRetryable(c);
+    return c.json(
+      {
+        error: 'step_up_unavailable',
+        error_description: 'Whether another admin must approve could not be determined',
+      },
+      503
+    );
   }
   if (evaluateAdminStepUpEvidence(auth, 'L1', Date.now()).missing.length > 0) {
     return refuseAdminFreshAuth(c);
@@ -487,6 +681,109 @@ async function decideProfileSwitch(input: {
   return result;
 }
 
+/** More entries than the settings can produce today; past it the last one says how many are left out. */
+const SUMMARY_MAX_ENTRIES = 16;
+
+function summaryText(value: unknown): string {
+  return typeof value === 'string' ? value : (JSON.stringify(value) ?? '');
+}
+
+function summaryValue(value: unknown): string | number | boolean {
+  if (typeof value === 'number' || typeof value === 'boolean') return value;
+  let items: string[];
+  let separator = ', ';
+  if (value === null || value === undefined || value === '') items = [];
+  else if (Array.isArray(value)) items = value.map(summaryText);
+  else if (typeof value === 'object') {
+    items = Object.entries(value).map(([key, entry]) => `${key}: ${summaryText(entry)}`);
+    separator = '; ';
+  } else items = [summaryText(value)];
+  return items.length > 0 ? adminStepUpDisplayList(items, separator) : '-';
+}
+
+/**
+ * What an approver is shown of a settings change: the step-up parameters themselves, flattened,
+ * so nothing that is not in the operation hash. Names lose their setting prefix (`overrides`,
+ * `approver_rank`, `code_handoff_enabled`); digests, which tell a person nothing, are left out.
+ */
+export function stepUpSettingsSummary(
+  params: Record<string, unknown>
+): Record<string, string | number | boolean> {
+  const entries = Object.entries(params)
+    .filter(([key]) => !key.endsWith('_sha256'))
+    .map(
+      ([key, value]) =>
+        [
+          key.slice(key.lastIndexOf('.') + 1).replace(/^admin_(?:step_up_(?:l3_)?)?/u, ''),
+          summaryValue(value),
+        ] as const
+    );
+  if (entries.length <= SUMMARY_MAX_ENTRIES) return Object.fromEntries(entries);
+  const shown = entries.slice(0, SUMMARY_MAX_ENTRIES - 1);
+  return { ...Object.fromEntries(shown), not_shown: entries.length - shown.length };
+}
+
+/**
+ * Everything the gate decides by under a policy, resolved as the gate resolves it, so two policies
+ * that only differ in how they are written compare equal. An operation's own level is enough: the
+ * L3 that protects the approvers follows from those of all the operations.
+ */
+function stepUpPolicyFacts(policy: AdminStepUpPolicy): string {
+  const l3 = resolveAdminStepUpL3Policy(policy.l3);
+  return JSON.stringify({
+    enforced: policy.enforced !== false,
+    allowedKinds: [...resolveAdminSecondFactorAllowedKinds(policy.allowedKinds)].sort(),
+    levels: (Object.keys(ADMIN_STEP_UP_OPERATIONS) as AdminStepUpOperation[]).map((operation) =>
+      resolveAdminStepUpLevel(operation, policy.overrides, { affectsOnlyOperator: true })
+    ),
+    l3: {
+      ...l3,
+      appliesToRoles: l3.appliesToRoles === 'all' ? 'all' : [...l3.appliesToRoles].sort(),
+    },
+  });
+}
+
+/**
+ * Before `admin_step_up.policy.relax` is gated: the gate (and whoever approves) reads the runtime
+ * copy of the tenant's settings, which can lag behind the saved documents, so a protection just
+ * added could be taken away on less than it asks for. Null when both say the same, else the 503
+ * refusing the change, as when either cannot be read.
+ */
+export async function refuseUnsettledStepUpPolicy(
+  c: AdminStepUpGateContext,
+  tenantId: string,
+  /** Reads the saved documents; without it, one that changes nothing. */
+  manager?: Pick<ReturnType<typeof getSettingsManager>, 'getAll'>
+): Promise<Response | null> {
+  try {
+    const source =
+      manager ?? getSettingsManager(c.env, undefined, true, true, undefined, { readOnly: true });
+    const scope: SettingScope = { type: 'tenant', id: tenantId };
+    const { values } = await source.getAll('security', scope, {
+      parents: settingsParentScopes('security', scope),
+    });
+    const saved: AdminStepUpPolicy = {
+      overrides: values[ADMIN_STEP_UP_OVERRIDES_KEY],
+      enforced: values[ADMIN_STEP_UP_ENFORCED_KEY],
+      allowedKinds: values[ADMIN_SECOND_FACTOR_ALLOWED_KINDS_KEY],
+      l3: values,
+    };
+    const read = await readAdminStepUpPolicy(c.env, tenantId);
+    if (stepUpPolicyFacts(saved) === stepUpPolicyFacts(read)) return null;
+  } catch {
+    // Not known to be the same: refused below.
+  }
+  c.header('Cache-Control', 'no-store');
+  markIdempotentResponseRetryable(c);
+  return c.json(
+    {
+      error: 'step_up_unavailable',
+      error_description: 'The step-up policy is still being updated; retry the request',
+    },
+    503
+  );
+}
+
 /**
  * Null when the PATCH may be saved, else the response refusing it (step-up needed). The policy
  * keys (`security`) and the retention keys (`check-api-audit`, `admin-notices`) live in different
@@ -591,6 +888,11 @@ export async function gateStepUpSettingsPatch(input: {
       400
     );
   }
+  // At the platform scope too: its document is part of what the caller's own tenant is gated by.
+  if (outcome.operation === 'admin_step_up.policy.relax') {
+    const unsettled = await refuseUnsettledStepUpPolicy(c, input.targetTenantId, manager);
+    if (unsettled) return unsettled;
+  }
   // Widening the allowed second-factor kinds where nobody could give L2 for it: a fresh passkey,
   // recorded and announced after the save (a request that also relaxes something else keeps L2).
   if (needed.length === 1 && outcome.widensKindsOnly) {
@@ -615,6 +917,7 @@ export async function gateStepUpSettingsPatch(input: {
     operation: outcome.operation,
     targetTenantId: input.targetTenantId,
     params: { category, ...params },
+    approvalSummary: stepUpSettingsSummary(params),
     // A switch that changes delivery and shortens retention at once (see decideProfileSwitch). A
     // request needing two different operations (jurisdiction and audit) is still refused above
     // with step_up_separate_operations: one receipt per operation keeps those requests simple.

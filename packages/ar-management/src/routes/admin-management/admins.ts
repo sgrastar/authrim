@@ -47,6 +47,7 @@ import {
   revokeAdminCredential,
   type RevocationResult,
 } from './admin-wallet-credential-store';
+import { adminSummary, roleSummary } from './approval-summary';
 import { ensureCrossTenantPlacement } from './cross-tenant-placement';
 import {
   callerOutranks,
@@ -591,13 +592,21 @@ adminUsersRouter.patch('/:id', async (c) => {
       }
     }
 
+    // Any account not suspended yet: one that is locked could sign in (and approve) again later.
+    const suspends = body.status === 'suspended' && existing.status !== 'suspended';
     // The receipt is spent here, after every check that can still refuse the request.
-    if (newEmail !== undefined) {
+    if (newEmail !== undefined || suspends) {
       const stepUpRefused = await requireAdminStepUp(c as never, {
-        operation: 'admin.email.update',
+        operation: newEmail !== undefined ? 'admin.email.update' : 'admin.account.suspend',
         targetTenantId: tenantId,
         targetIds: [id],
-        params: { email: newEmail },
+        params: newEmail !== undefined ? { email: newEmail } : undefined,
+        alsoCovers: newEmail !== undefined && suspends ? ['admin.account.suspend'] : undefined,
+        onlyAffectsAdminId: id,
+        approvalSummary: {
+          ...adminSummary(existing),
+          ...(newEmail !== undefined ? { new_email: newEmail, suspends_account: suspends } : {}),
+        },
       });
       if (stepUpRefused) return stepUpRefused;
     }
@@ -719,6 +728,14 @@ adminUsersRouter.delete('/:id', async (c) => {
       return tenantAdminRefusal;
     }
 
+    const stepUpRefused = await requireAdminStepUp(c as never, {
+      operation: 'admin.account.delete',
+      targetTenantId: tenantId,
+      targetIds: [id],
+      approvalSummary: adminSummary(existing),
+    });
+    if (stepUpRefused) return stepUpRefused;
+
     // Soft delete (deactivate)
     const deleteRefusal = await runAuditedAdminMutation(
       c,
@@ -804,6 +821,14 @@ adminUsersRouter.post('/:id/suspend', async (c) => {
     if (tenantAdminRefusal) {
       return tenantAdminRefusal;
     }
+
+    const stepUpRefused = await requireAdminStepUp(c as never, {
+      operation: 'admin.account.suspend',
+      targetTenantId: tenantId,
+      targetIds: [id],
+      approvalSummary: adminSummary(existing),
+    });
+    if (stepUpRefused) return stepUpRefused;
 
     const suspendRefusal = await runAuditedAdminMutation(
       c,
@@ -1260,6 +1285,12 @@ adminUsersRouter.delete('/:id/role-assignments/:assignmentId', async (c) => {
         scope_type: assignment.scope_type,
         scope_id: assignment.scope_id ?? null,
       },
+      onlyAffectsAdminId: id,
+      approvalSummary: {
+        ...adminSummary(user),
+        ...roleSummary(role),
+        role_scope: assignment.scope_type,
+      },
     });
     if (stepUpRefused) return stepUpRefused;
 
@@ -1416,6 +1447,8 @@ adminUsersRouter.delete('/:id/roles/:roleId', async (c) => {
       targetTenantId: tenantId,
       targetIds: [id, roleId],
       params: { role: roleId },
+      onlyAffectsAdminId: id,
+      approvalSummary: { ...adminSummary(user), ...roleSummary(role) },
     });
     if (stepUpRefused) return stepUpRefused;
 

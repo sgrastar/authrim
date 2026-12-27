@@ -1,14 +1,25 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
-	import { setStepUpPrompt, type StepUpPromptRequest } from '#lib/api/admin-step-up.js';
+	import {
+		setStepUpApprovalUi,
+		setStepUpPrompt,
+		type StepUpPromptRequest
+	} from '#lib/api/admin-step-up.js';
 	import { t } from '#lib/i18n/i18n.svelte.js';
 	import ConfirmDialog from '#lib/ui/patterns/ConfirmDialog.svelte';
-	import { stepUpAsker, stepUpPromptBody } from './step-up-prompt';
+	import StepUpApprovalDialog from './StepUpApprovalDialog.svelte';
+	import {
+		stepUpApprovalAsker,
+		stepUpAsker,
+		stepUpPromptBody,
+		type StepUpApprovalView
+	} from './step-up-prompt';
 
 	/**
-	 * Asks the admin before a step-up: "This operation is L2. It takes one passkey verification and
-	 * one second-factor verification (security key, Keyring or authenticator app). Continue?". Mounted once by the console; every operation run
-	 * through `withStepUp` asks here. `request` opens it without the registry (Storybook).
+	 * Asks the admin before a step-up: "This operation needs strong identity verification. It takes
+	 * one passkey verification and … Continue?". Mounted once by the console; every operation run
+	 * through `withStepUp` asks here, and its L3 (two-person approval) states are shown here too.
+	 * `request` opens it without the registry (Storybook).
 	 */
 	interface Props {
 		request?: StepUpPromptRequest | null;
@@ -21,10 +32,17 @@
 	const request = $derived(asked ?? shown);
 	const asker = stepUpAsker((next) => (asked = next));
 
+	let approvalView = $state.raw<StepUpApprovalView | null>(null);
+	const approval = stepUpApprovalAsker((next) => (approvalView = next));
+
 	onMount(() => {
 		const unregister = setStepUpPrompt(asker.ask);
+		const unregisterApproval = setStepUpApprovalUi(approval.ui);
 		return () => {
 			unregister();
+			unregisterApproval();
+			// The waiting request stays; only its reading stops.
+			approval.close();
 			// Leaving the console with the dialog open declines it, so nothing waits on it.
 			asker.close();
 		};
@@ -56,4 +74,11 @@
 	)}
 	onconfirm={confirm}
 	oncancel={() => settle(false)}
+/>
+
+<StepUpApprovalDialog
+	view={approvalView}
+	onsubmit={approval.submit}
+	ondismiss={approval.dismiss}
+	onwithdraw={() => void approval.withdraw()}
 />

@@ -92,16 +92,20 @@ export const httpSettings: SettingsClient = {
 	},
 	async patch(target, category, request) {
 		// Some settings (retention, step-up policy) are protected by L1/L2 step-up.
-		return withStepUp(async (receipt) => {
-			const response = await adminFetch(`${API_BASE_URL}${settingsPath(target, category)}`, {
-				method: 'PATCH',
-				body: JSON.stringify(request),
-				headers: stepUpHeaders(receipt),
-				includeJsonContentType: true,
-				tenantId: tenantOf(target)
-			});
-			if (!response.ok) throw await errorFromResponse(response);
-			return (await response.json()) as SettingsPatchResult;
-		});
+		return withStepUp(
+			async (receipt) => {
+				const response = await adminFetch(`${API_BASE_URL}${settingsPath(target, category)}`, {
+					method: 'PATCH',
+					body: JSON.stringify(request),
+					headers: stepUpHeaders(receipt),
+					includeJsonContentType: true,
+					tenantId: tenantOf(target)
+				});
+				if (!response.ok) throw await errorFromResponse(response);
+				return (await response.json()) as SettingsPatchResult;
+			},
+			undefined,
+			{ tenantId: tenantOf(target) }
+		);
 	}
 };

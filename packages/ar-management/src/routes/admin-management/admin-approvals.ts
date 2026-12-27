@@ -76,10 +76,18 @@ import { resolveApprovalStepGuide } from '../../approval-step-guide';
 import {
   ApprovalWorkflowPolicyError,
   applyApprovalDecisionForRequest,
+  approvalSurfaceReservedError,
+  isAdminStepUpApprovalRequest,
   syncElevationGrantsForRequest,
 } from '../../approval-workflow';
 import { getRequestAwareIssuerUrl } from '../../request-issuer';
 import { writeAdminAuditLog } from '../../admin-shared';
+import {
+  cancelAdminStepUpApproval,
+  decideAdminStepUpApproval,
+  describeAdminStepUpApproval,
+  describeAdminStepUpApprovalStandings,
+} from './step-up-approvals';
 
 type AdminContext = Context<{ Bindings: Env; Variables: { adminAuth?: AdminAuthContext } }>;
 type ApprovalNotificationKind = 'remind' | 'resend';
@@ -322,6 +330,28 @@ function mergeTransportDetailMetadata(
   };
 }
 
+/** The answer of every general route that would move an admin step-up request (L3) on. */
+function refuseReservedSurface(c: Pick<AdminContext, 'json'>): Response {
+  const { code, message } = approvalSurfaceReservedError();
+  return c.json({ error: code, error_description: message }, 409);
+}
+
+/**
+ * An ingress that serves a subset of the Admin API (AWS) lets the decision and cancellation routes
+ * through for two-person approval only. Any other request takes a path that is not audited in one
+ * transaction there and whose grants it cannot write, so it is refused before anything is changed.
+ */
+function refuseSurfaceNotServed(c: AdminContext): Response | null {
+  if (c.env.ADMIN_API_SURFACE === undefined) return null;
+  return c.json(
+    {
+      error: 'approval_surface_unavailable',
+      error_description: 'This deployment does not decide or cancel requests of this kind.',
+    },
+    409
+  );
+}
+
 function canManagePendingRequest(request: ApprovalRequest): boolean {
   return request.status === 'pending' || request.status === 'partially_approved';
 }
@@ -417,6 +447,7 @@ async function notifyPendingApproval(
     if (!request) {
       return createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND);
     }
+    if (isAdminStepUpApprovalRequest(request)) return refuseReservedSurface(c);
     if (!canManagePendingRequest(request)) {
       return c.json(
         {
@@ -529,12 +560,14 @@ adminApprovalsRouter.get('/', async (c) => {
     const tenantId = getTenantIdFromContext(c);
     const status = c.req.query('status') as ApprovalRequestStatus | undefined;
     const investigationId = c.req.query('investigation_id');
+    const requestSurface = c.req.query('request_surface');
     const limit = Math.max(1, Math.min(parseInt(c.req.query('limit') || '50', 10), 200));
 
     const requests = await requestRepo.listApprovalRequests({
       tenantId,
       status,
       investigationId: investigationId || undefined,
+      requestSurface: requestSurface || undefined,
       limit,
     });
 
@@ -546,8 +579,19 @@ adminApprovalsRouter.get('/', async (c) => {
       }))
     );
 
+    const standings = await describeAdminStepUpApprovalStandings(
+      c as AdminContext,
+      adapter,
+      requests.filter(isAdminStepUpApprovalRequest).map((request) => request.public_request_id),
+      tenantId
+    );
+
     return c.json({
-      items: items.map((item) => formatApprovalResponse(item.request, item.approvals, item.grants)),
+      items: items.map((item) => {
+        const response = formatApprovalResponse(item.request, item.approvals, item.grants);
+        const standing = standings.get(item.request.public_request_id);
+        return standing ? { ...response, step_up: standing } : response;
+      }),
       total: items.length,
     });
   } catch {
@@ -562,6 +606,7 @@ adminApprovalsRouter.post('/preview', async (c) => {
 
   try {
     const body = ApprovalRequestCreateSchema.parse(await c.req.json());
+    if (isAdminStepUpApprovalRequest(body)) return refuseReservedSurface(c);
     const tenantId = getTenantIdFromContext(c);
     const adminAuth = (c as AdminContext).get('adminAuth');
     const requester = resolveApprovalRequester(adminAuth, {
@@ -624,6 +669,7 @@ adminApprovalsRouter.post('/', async (c) => {
 
   try {
     const body = ApprovalRequestCreateSchema.parse(await c.req.json());
+    if (isAdminStepUpApprovalRequest(body)) return refuseReservedSurface(c);
     const adapter = getAdminAdapter(c);
     const requestRepo = new ApprovalRequestRepository(adapter);
     const approvalRepo = new ApprovalRequestApprovalRepository(adapter);
@@ -861,7 +907,20 @@ adminApprovalsRouter.get('/:requestId', async (c) => {
 
     const approvals = await approvalRepo.listApprovalsForRequest(request.id);
     const grants = await grantRepo.listElevationGrantsForRequest(request.id);
-    return c.json(formatApprovalResponse(request, approvals, grants));
+    const response = formatApprovalResponse(request, approvals, grants);
+    return c.json(
+      isAdminStepUpApprovalRequest(request)
+        ? {
+            ...response,
+            step_up: await describeAdminStepUpApproval(
+              c as AdminContext,
+              adapter,
+              request.public_request_id,
+              request.tenant_id
+            ),
+          }
+        : response
+    );
   } catch {
     return createErrorResponse(c, AR_ERROR_CODES.INTERNAL_ERROR);
   }
@@ -884,6 +943,8 @@ adminApprovalsRouter.post('/:requestId/grants/:grantId/subject-token', async (c)
     if (!request) {
       return createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND);
     }
+
+    if (isAdminStepUpApprovalRequest(request)) return refuseReservedSurface(c);
 
     const grants = await grantRepo.listElevationGrantsForRequest(request.id);
     const grant = grants.find((item) => item.public_grant_id === c.req.param('grantId'));
@@ -1133,6 +1194,7 @@ adminApprovalsRouter.post('/:requestId/steps/:approvalId/artifacts', async (c) =
     if (!request) {
       return createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND);
     }
+    if (isAdminStepUpApprovalRequest(request)) return refuseReservedSurface(c);
     if (!canManagePendingRequest(request)) {
       return c.json(
         {
@@ -1408,6 +1470,9 @@ adminApprovalsRouter.get('/:requestId/steps/:approvalId/guide', async (c) => {
       return createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND);
     }
 
+    // The guide names ways to complete a step (a link, a code) that this surface refuses.
+    if (isAdminStepUpApprovalRequest(request)) return refuseReservedSurface(c);
+
     const approval = await approvalRepo.getApprovalById(c.req.param('approvalId'));
     if (!approval || approval.approval_request_id !== request.id) {
       return createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND);
@@ -1433,7 +1498,7 @@ async function updateApprovalDecision(
   }
 
   try {
-    const body = ApprovalDecisionBodySchema.parse(await c.req.json());
+    const rawBody: unknown = await c.req.json();
     const adapter = getAdminAdapter(c);
     const requestRepo = new ApprovalRequestRepository(adapter);
     const approvalRepo = new ApprovalRequestApprovalRepository(adapter);
@@ -1442,9 +1507,30 @@ async function updateApprovalDecision(
       c.req.param('requestId')!,
       getTenantIdFromContext(c)
     );
+    // Two-person approval of an admin operation has its own rules, whatever the body looks like.
+    if (request && isAdminStepUpApprovalRequest(request)) {
+      const refused = await decideAdminStepUpApproval(c, {
+        publicRequestId: request.public_request_id,
+        tenantId: request.tenant_id,
+        approvalId: c.req.param('approvalId')!,
+        decision: nextStatus === 'approved' ? 'approved' : 'denied',
+        body: rawBody,
+      });
+      if (refused) return refused;
+      return c.json(
+        formatApprovalResponse(
+          (await requestRepo.getApprovalRequestById(request.id)) ?? request,
+          await approvalRepo.listApprovalsForRequest(request.id)
+        )
+      );
+    }
+
+    const body = ApprovalDecisionBodySchema.parse(rawBody);
     if (!request) {
       return createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND);
     }
+    const notServed = refuseSurfaceNotServed(c);
+    if (notServed) return notServed;
 
     const approval = await approvalRepo.getApprovalById(c.req.param('approvalId')!);
     if (!approval || approval.approval_request_id !== request.id) {
@@ -1532,6 +1618,25 @@ adminApprovalsRouter.post('/:requestId/cancel', async (c) => {
     if (!request) {
       return createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND);
     }
+
+    if (isAdminStepUpApprovalRequest(request)) {
+      const refused = await cancelAdminStepUpApproval(c as AdminContext, {
+        publicRequestId: request.public_request_id,
+        tenantId: request.tenant_id,
+        reasonCode: body.reason_code ?? null,
+        reasonNote: body.reason_note ?? null,
+      });
+      if (refused) return refused;
+      return c.json(
+        formatApprovalResponse(
+          (await requestRepo.getApprovalRequestById(request.id)) ?? request,
+          await approvalRepo.listApprovalsForRequest(request.id)
+        )
+      );
+    }
+
+    const notServed = refuseSurfaceNotServed(c as AdminContext);
+    if (notServed) return notServed;
 
     // One write, made only while the request has not ended: a denied or expired request keeps
     // its outcome, and a decision landing at the same moment is not overwritten.

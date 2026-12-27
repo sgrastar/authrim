@@ -131,7 +131,7 @@ export const arSettings: Record<keyof typeof jaSettings, string> = {
 		'المدة بعد تسجيل الدخول بمفتاح مرور قبل أن يُطلب من المسؤول تسجيل الدخول مجددًا.',
 	'set.k.security.admin_step_up_overrides': 'تحققات مرفوعة لكل عملية',
 	'set.k.security.admin_step_up_overrides.desc':
-		'أسماء العمليات مع التحقق المطلوب (L1: مفتاح مرور؛ L2: مفتاح مرور وعامل ثانٍ)، مثل {"client.secret.rotate": "L2"}. لا يمكن خفض المستوى عن المستوى المضمّن.',
+		'العمليات التي تطلب تحققًا أقوى من المضمّن، ونوع التحقق. لا يمكن خفض المستوى عن المضمّن. موافقة الشخصين هي تحقق قوي من الهوية مع موافقة مسؤول آخر.',
 	'set.k.security.admin_second_factor_allowed_kinds': 'العوامل الثانية المسموح بها',
 	'set.k.security.admin_second_factor_allowed_kinds.desc':
 		'أنواع العامل الثاني التي يمكن للمسؤولين استخدامها لتأكيد العمليات الحساسة (L2). مفاتيح الأمان وKeyring مسموح بها دائمًا. السماح بتطبيقات المصادقة يتيح للمسؤولين بلا مفتاح استيفاء L2 لكنه يخفض الأمان، إذ يمكن خداع شخص ليُدخل الرمز. توسيع هذا الإعداد يتطلب تأكيدًا إضافيًا.',
@@ -595,5 +595,38 @@ export const arSettings: Record<keyof typeof jaSettings, string> = {
 	'set.k.profiles.method.default_locked': 'قفل طرق Default (لا تُطبَّق قيم المستأجرين)',
 	'set.k.profiles.session.tenant_change_allowed': 'يمكن للمستأجرين تغيير ملفات جلسات المنصة',
 	'set.k.profiles.session.tenant_create_allowed': 'يمكن للمستأجرين إنشاء ملفات جلسات خاصة بهم',
-	'set.k.profiles.session.default_locked': 'قفل قواعد جلسات Default (لا تُطبَّق قيم المستأجرين)'
+	'set.k.profiles.session.default_locked': 'قفل قواعد جلسات Default (لا تُطبَّق قيم المستأجرين)',
+	'set.section.stepUpApproval': 'موافقة شخصين',
+	'set.section.stepUpApproval.desc':
+		'إذا لم يكن لأي مسؤول آخر دور يسمح بالموافقة على عملية، فيكفي التحقق القوي من الهوية. وما دامت موافقة شخصين مستخدمة، فإن العمليات التي تقلّل عدد الموافِقين، مثل إيقاف مسؤول أو سحب دور، وكذلك تخفيف إعدادات التحقق من الهوية، تتطلبها أيضًا.',
+	'set.section.stepUpApproval.show': 'عرض الإعدادات',
+	'set.k.security.admin_step_up_l3_applies_to_roles': 'الأدوار التي تتطلب موافقة شخصين',
+	'set.k.security.admin_step_up_l3_include_top_rank': 'تضمين أعلى رتبة',
+	'set.k.security.admin_step_up_l3_include_top_rank.desc':
+		'عندئذ يحتاج مسؤولو أعلى رتبة إلى موافقة مسؤول آخر من الرتبة نفسها.',
+	'set.k.security.admin_step_up_l3_approver_rank': 'من يوافق حسب الرتبة',
+	'set.k.security.admin_step_up_l3_approver_rank.higher_only': 'دور أعلى فقط',
+	'set.k.security.admin_step_up_l3_approver_rank.peers_allowed': 'النظراء أيضًا',
+	'set.k.security.admin_step_up_l3_approver_rank.desc':
+		'يمكن لمسؤولي أعلى رتبة الموافقة لبعضهم حتى مع «دور أعلى فقط».',
+	'set.k.security.admin_step_up_l3_approver_scope': 'من أين يأتي الموافِقون',
+	'set.k.security.admin_step_up_l3_approver_scope.tenant': 'المستأجر كله',
+	'set.k.security.admin_step_up_l3_approver_scope.operator_groups':
+		'مجموعات المسؤولين لصاحب العملية',
+	'set.k.security.admin_step_up_l3_approver_scope.desc':
+		'يستطيع مسؤولو أعلى رتبة الموافقة في الحالتين.',
+	'set.k.security.admin_step_up_l3_request_ttl_seconds': 'مدة صلاحية الطلب (بالثواني)',
+	'set.k.security.admin_step_up_l3_approval_use_window_seconds': 'مهلة استخدام الموافقة (بالثواني)',
+	'set.k.security.admin_step_up_l3_max_open_requests': 'الطلبات المفتوحة لكل مسؤول',
+	'set.roles.all': 'كل الأدوار',
+	'set.roles.chosen': 'أدوار مختارة',
+	'set.roles.pick': 'الأدوار',
+	'set.roles.none': 'إن لم تختر دورًا فلن ينطبق على أحد.',
+	'set.roles.unread': 'تعذّر تحميل قائمة الأدوار.',
+	'set.level.L1': 'التحقق من الهوية',
+	'set.level.L2': 'تحقق قوي من الهوية',
+	'set.level.L3': 'موافقة شخصين',
+	'set.level.for': 'التحقق المطلوب لـ{name}',
+	'set.level.remove': 'إلغاء رفع {name}',
+	'set.level.add': 'إضافة عملية'
 };

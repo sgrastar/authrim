@@ -906,6 +906,19 @@ tenantBackupsRouter.post('/:operationId/key-challenges/:challengeId/accept', asy
   }
 });
 
+/** What an export includes, for the admin asked to approve it. */
+function describeSelection(selection: ReturnType<typeof parseTenantBackupSelection>): string {
+  const { logs } = selection;
+  const parts = [
+    ...(['settings', 'users', 'admin', 'artifacts'] as const).filter((part) => selection[part]),
+    ...(['audit', 'other', 'sensitive'] as const)
+      .filter((kind) => logs[kind])
+      .map((kind) => `logs.${kind}`),
+  ];
+  const withLogs = logs.audit || logs.other || logs.sensitive;
+  return `${parts.join(', ')}${withLogs ? ` (logs: ${logs.period === 'all' ? 'all' : `${logs.period} days`})` : ''}`;
+}
+
 tenantBackupsRouter.post('/exports', async (c) => {
   const auth = tenantAuth(c.get('adminAuth'));
   if (!hasAdminPermission(auth.permissions ?? [], ADMIN_PERMISSIONS.BACKUPS_EXPORT))
@@ -943,6 +956,14 @@ tenantBackupsRouter.post('/exports', async (c) => {
   }
   const actorId = auth.actorId ?? auth.userId;
   const id = await stableOperationId('export', auth.tenantId, actorId, input.idempotencyKey);
+  const refused = await requireAdminStepUp(c as never, {
+    operation: 'tenant.backup.export',
+    targetTenantId: auth.tenantId,
+    targetIds: [id],
+    params: { selection },
+    approvalSummary: { backup_id: id, selection: describeSelection(selection) },
+  });
+  if (refused) return refused;
   const audit = await writeAdminAuditLog(c, {
     action: 'tenant_backup.export_requested',
     resourceType: 'tenant_backup',

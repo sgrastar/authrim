@@ -82,10 +82,13 @@ export {
 } from './admin-notice-delivery';
 export {
   AdminNoticeRepository,
+  adminNoticeInsertStatement,
+  adminNoticeResolveStatement,
   ADMIN_NOTICE_LIST_LIMIT,
   ADMIN_NOTICE_SCOPES,
   ADMIN_NOTICE_SEVERITIES,
   type AdminNotice,
+  type AdminNoticeGuard,
   type AdminNoticeInput,
   type AdminNoticeResolveResult,
   type AdminNoticeScope,
@@ -160,6 +163,14 @@ export {
   ApprovalRequestApprovalRepository,
   ElevationGrantRepository,
   isSameApprovalSubject,
+  cancelSingleStepRequestStatement,
+  decideSingleStepRequestStatement,
+  markStepUsedStatement,
+  type ApprovalRequestCancellation,
+  type CancelSingleStepRequestInput,
+  type DecideSingleStepRequestInput,
+  type MarkStepUsedInput,
+  type StepUpRequestRow,
 } from './admin-approval-request';
 
 // Admin infrastructure resources

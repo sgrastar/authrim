@@ -10,7 +10,7 @@
  * list. One open notice per deduplication key: raising it again while open changes nothing.
  */
 
-import type { DatabaseAdapter } from '../../db/adapter';
+import type { DatabaseAdapter, PreparedStatement } from '../../db/adapter';
 import { generateId, getCurrentTimestamp } from '../base';
 
 export const ADMIN_NOTICE_SCOPES = ['platform', 'tenant', 'client', 'admin_user'] as const;
@@ -131,6 +131,60 @@ function insertParams(id: string, input: AdminNoticeInput, now: number): unknown
     now,
     input.expires_at ?? null,
   ];
+}
+
+/** A condition on other rows, checked in the same statement as a notice write. */
+export interface AdminNoticeGuard {
+  /** A boolean SQL expression, e.g. `EXISTS (SELECT 1 …)`. */
+  sql: string;
+  params: unknown[];
+}
+
+/**
+ * The statement that raises a notice, not run: for a caller that writes it together with other
+ * rows. An open notice of the same deduplication key is kept as it is. With `guard` it is raised
+ * only where the guard holds when the statement runs.
+ */
+export function adminNoticeInsertStatement(
+  input: AdminNoticeInput,
+  now: number,
+  guard?: AdminNoticeGuard
+): PreparedStatement {
+  // The times are cast: PostgreSQL reads a bare parameter in a SELECT list as text.
+  const values = INSERT_COLUMNS.split(',')
+    .map((column) =>
+      column === 'created_at' || column === 'expires_at' ? 'CAST(? AS BIGINT)' : '?'
+    )
+    .join(', ');
+  const params = insertParams(generateId(), input, now);
+  return guard
+    ? {
+        sql: `INSERT INTO admin_notices (${INSERT_COLUMNS})
+              SELECT ${values} WHERE ${guard.sql}
+              ON CONFLICT DO NOTHING`,
+        params: [...params, ...guard.params],
+      }
+    : {
+        sql: `INSERT INTO admin_notices (${INSERT_COLUMNS}) VALUES (${values})
+              ON CONFLICT DO NOTHING`,
+        params,
+      };
+}
+
+/**
+ * The statement that resolves every open notice of one source, not run. With `guard`, only where
+ * the guard holds when the statement runs.
+ */
+export function adminNoticeResolveStatement(
+  sourceRef: string,
+  now: number,
+  guard?: AdminNoticeGuard
+): PreparedStatement {
+  return {
+    sql: `UPDATE admin_notices SET resolved_at = ?, resolved_by = 'system'
+           WHERE source_ref = ? AND resolved_at IS NULL${guard ? ` AND ${guard.sql}` : ''}`,
+    params: [now, sourceRef, ...(guard?.params ?? [])],
+  };
 }
 
 export class AdminNoticeRepository {

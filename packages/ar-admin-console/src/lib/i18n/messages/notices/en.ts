@@ -184,5 +184,11 @@ export const enNotices: Record<keyof typeof jaNotices, string> = {
 	'nt.dlv.status.sent': 'Sent',
 	'nt.dlv.status.failed': 'Not sent yet (will retry)',
 	'nt.dlv.status.dead_letter': 'Could not be sent (retries ended)',
-	'nt.dlv.status.skipped': 'Not sent (by settings)'
+	'nt.dlv.status.skipped': 'Not sent (by settings)',
+	'notice.msg.step_up_approval_requested': '{operator} asks you to approve: {operation}',
+	'notice.msg.step_up_approval_completed':
+		'{approver} approved {operator}’s operation: {operation} ({form})',
+	'notice.msg.step_up_approval_denied': '{approver} rejected your request: {operation}',
+	'notice.msg.step_up_approval_fallback':
+		'Nobody can approve it, so {operator} can carry out “{operation}” without two-person approval'
 };

@@ -5,7 +5,8 @@
  * grant metadata in DB_ADMIN.
  */
 
-import type { DatabaseAdapter } from '../../db/adapter';
+import type { DatabaseAdapter, PreparedStatement } from '../../db/adapter';
+import { sqlPlaceholders } from '../../db/bound-parameters';
 import { requireTenantId } from '../tenant';
 import { BaseRepository, type BaseEntity, generateId, getCurrentTimestamp } from '../base';
 import type {
@@ -25,6 +26,7 @@ import {
   generatePublicApprovalRequestId,
   generatePublicElevationGrantId,
 } from '../../services/approval-governance';
+import { dbInteger } from '../../utils/db-row-values';
 
 interface ApprovalRequestEntity extends BaseEntity {
   public_request_id: string;
@@ -79,6 +81,8 @@ interface ApprovalRequestApprovalEntity extends BaseEntity {
   expires_at: number;
   /** On a step a cancellation ended: who cancelled the request and why. Not part of the API. */
   cancelled_by?: ApprovalRequestCancellation;
+  /** When an admin step-up approval was spent; other surfaces never set it. */
+  used_at?: number | null;
 }
 
 /** Who cancelled a request and why, kept in the write that cancels it. */
@@ -123,6 +127,36 @@ function parseReference(
     system,
     id: value,
     ...(url ? { url } : {}),
+  };
+}
+
+/** A new approval step as `approvals_json` holds it. */
+function approvalStepEntity(
+  input: ApprovalRequestApprovalCreateInput,
+  now: number
+): ApprovalRequestApprovalEntity {
+  return {
+    id: generateId(),
+    approval_request_id: input.approval_request_id,
+    step_key: input.step_key,
+    side: input.side,
+    subject_type: input.subject_type,
+    subject_id: input.subject_id ?? null,
+    relation_type: input.relation_type ?? null,
+    relation_source: input.relation_source ?? null,
+    status: input.status ?? 'pending',
+    method: input.method ?? null,
+    transport_channel: input.transport_channel ?? null,
+    reason_code: input.reason_code ?? null,
+    reason_note: input.reason_note ?? null,
+    last_notification_action: input.last_notification_action ?? null,
+    last_notified_at: input.last_notified_at ?? null,
+    notification_count: input.notification_count ?? 0,
+    requested_at: input.requested_at ?? now,
+    decided_at: input.decided_at ?? null,
+    expires_at: input.expires_at,
+    created_at: now,
+    updated_at: now,
   };
 }
 
@@ -175,6 +209,191 @@ const CANCELLABLE_REQUEST_STATUSES: readonly string[] = [
   'approved',
 ];
 
+/**
+ * An admin step-up request as stored: `approvals_json` and `scope_json` are the raw text, which
+ * the compare-and-set writes below need and `readAdminStepUpApproval` reads.
+ */
+export interface StepUpRequestRow {
+  id: string;
+  public_request_id: string;
+  tenant_id: string;
+  requester_subject_type: string;
+  requester_subject_id: string;
+  target_subject_type: string;
+  target_subject_id: string;
+  request_surface: string;
+  requested_action: string;
+  status: string;
+  scope_json: string;
+  reason_note: string | null;
+  reference_system: string | null;
+  reference_value: string | null;
+  policy_preset: string;
+  requested_at: number;
+  expires_at: number;
+  decided_at: number | null;
+  approvals_json: string;
+}
+
+export interface DecideSingleStepRequestInput {
+  id: string;
+  /** The `approvals_json` the decision was made on. */
+  expectedApprovalsJson: string;
+  nextApprovalsJson: string;
+  status: 'approved' | 'denied';
+  now: number;
+}
+
+export interface MarkStepUsedInput {
+  id: string;
+  /** The `approvals_json` the use was judged on. */
+  expectedApprovalsJson: string;
+  nextApprovalsJson: string;
+  /** Only an approval given after this moment may still be used (now minus the use window). */
+  decidedAfter: number;
+  now: number;
+}
+
+export interface CancelSingleStepRequestInput {
+  id: string;
+  /** The `approvals_json` and status the cancellation was judged on. */
+  expectedApprovalsJson: string;
+  expectedStatus: 'pending' | 'approved';
+  nextApprovalsJson: string;
+  now: number;
+}
+
+/** The columns of a new request, in the order `prepareApprovalRequest` binds them. */
+const APPROVAL_REQUEST_INSERT_COLUMNS = [
+  'id',
+  'public_request_id',
+  'tenant_id',
+  'investigation_id',
+  'requester_subject_type',
+  'requester_subject_id',
+  'target_subject_type',
+  'target_subject_id',
+  'request_surface',
+  'requested_action',
+  'redaction_level',
+  'status',
+  'scope_canonical',
+  'scope_json',
+  'reason_code',
+  'reason_note',
+  'reference_system',
+  'reference_value',
+  'reference_url',
+  'ticket_reference_system',
+  'ticket_reference_value',
+  'ticket_reference_url',
+  'reuse_scope',
+  'policy_preset',
+  'partial_access_allowed',
+  'requested_at',
+  'expires_at',
+  'decided_at',
+  'detail_object_catalog_id',
+  'approvals_json',
+  'created_at',
+  'updated_at',
+] as const;
+
+const APPROVAL_REQUEST_INTEGER_COLUMNS: ReadonlySet<string> = new Set([
+  'partial_access_allowed',
+  'requested_at',
+  'expires_at',
+  'decided_at',
+  'created_at',
+  'updated_at',
+]);
+
+/** An operator's step-up requests in a tenant that wait for a decision (operator, tenant, now). */
+const OPEN_STEP_UP_REQUESTS_SQL = `FROM approval_requests
+        WHERE requester_subject_type = 'admin_user' AND requester_subject_id = ?
+          AND tenant_id = ? AND request_surface = 'admin_step_up'
+          AND status = 'pending' AND expires_at > ?`;
+
+const STEP_UP_REQUEST_COLUMNS = `id, public_request_id, tenant_id, requester_subject_type,
+       requester_subject_id, target_subject_type, target_subject_id, request_surface,
+       requested_action, status, scope_json, reason_note, reference_system, reference_value,
+       policy_preset, requested_at, expires_at, decided_at, approvals_json`;
+
+function toStepUpRequestRow(row: StepUpRequestRow): StepUpRequestRow {
+  return {
+    ...row,
+    requested_at: dbInteger(row.requested_at),
+    expires_at: dbInteger(row.expires_at),
+    decided_at: dbInteger(row.decided_at),
+  };
+}
+
+/**
+ * Decides a pending single-step request: one write, made only if the step is as it was read, the
+ * request is still pending and has not expired. Of two deciders at once, one changes a row.
+ */
+export function decideSingleStepRequestStatement(
+  input: DecideSingleStepRequestInput
+): PreparedStatement {
+  return {
+    sql: `UPDATE approval_requests
+             SET approvals_json = ?, status = ?, decided_at = ?, updated_at = ?
+           WHERE id = ? AND approvals_json = ? AND status = 'pending' AND expires_at > ?`,
+    params: [
+      input.nextApprovalsJson,
+      input.status,
+      input.now,
+      input.now,
+      input.id,
+      input.expectedApprovalsJson,
+      input.now,
+    ],
+  };
+}
+
+/**
+ * Spends an approved single-step request: one write, made only if the step is as it was read, the
+ * request is still approved and the approval is within its use window. The request's own deadline
+ * is for deciding it: one approved just before it still has the whole window.
+ */
+export function markStepUsedStatement(input: MarkStepUsedInput): PreparedStatement {
+  return {
+    sql: `UPDATE approval_requests
+             SET approvals_json = ?, updated_at = ?
+           WHERE id = ? AND approvals_json = ? AND status = 'approved' AND decided_at > ?`,
+    params: [
+      input.nextApprovalsJson,
+      input.now,
+      input.id,
+      input.expectedApprovalsJson,
+      input.decidedAfter,
+    ],
+  };
+}
+
+/**
+ * Cancels a pending or approved single-step request: one write, made only if the step and the
+ * status are as they were read. Unlike `cancelApprovalRequest` it does not read again and retry,
+ * so a request decided or used in between keeps that outcome.
+ */
+export function cancelSingleStepRequestStatement(
+  input: CancelSingleStepRequestInput
+): PreparedStatement {
+  return {
+    sql: `UPDATE approval_requests
+             SET approvals_json = ?, status = 'cancelled', decided_at = ?, updated_at = ?
+           WHERE id = ? AND approvals_json = ? AND status = ?`,
+    params: [
+      input.nextApprovalsJson,
+      input.now,
+      input.now,
+      input.id,
+      input.expectedApprovalsJson,
+      input.expectedStatus,
+    ],
+  };
+}
+
 export class ApprovalRequestRepository extends BaseRepository<ApprovalRequestEntity> {
   constructor(adapter: DatabaseAdapter) {
     super(adapter, {
@@ -204,6 +423,20 @@ export class ApprovalRequestRepository extends BaseRepository<ApprovalRequestEnt
   }
 
   async createApprovalRequest(input: ApprovalRequestCreateInput): Promise<ApprovalRequest> {
+    const { request, statement } = this.prepareApprovalRequest(input);
+    await this.adapter.execute(statement.sql, statement.params);
+    return request;
+  }
+
+  /**
+   * The request as `createApprovalRequest` stores it and the statement that inserts it, not run:
+   * for a caller that writes it together with other rows. With `steps` the request carries its
+   * approval steps from the start, so it never exists without them.
+   */
+  prepareApprovalRequest(
+    input: ApprovalRequestCreateInput,
+    steps: ReadonlyArray<Omit<ApprovalRequestApprovalCreateInput, 'approval_request_id'>> = []
+  ): { request: ApprovalRequest; statement: PreparedStatement } {
     const id = generateId();
     const now = getCurrentTimestamp();
     const requestedAt = input.requested_at ?? now;
@@ -238,26 +471,17 @@ export class ApprovalRequestRepository extends BaseRepository<ApprovalRequestEnt
       expires_at: input.expires_at,
       decided_at: input.decided_at ?? null,
       detail_object_catalog_id: input.detail_object_catalog_id ?? null,
-      approvals_json: '[]',
+      approvals_json: JSON.stringify(
+        steps.map((step) => approvalStepEntity({ ...step, approval_request_id: id }, now))
+      ),
       created_at: now,
       updated_at: now,
     };
 
-    await this.adapter.execute(
-      `INSERT INTO approval_requests (
-        id, public_request_id, tenant_id, investigation_id,
-        requester_subject_type, requester_subject_id,
-        target_subject_type, target_subject_id,
-        request_surface, requested_action, redaction_level, status,
-        scope_canonical, scope_json,
-        reason_code, reason_note,
-        reference_system, reference_value, reference_url,
-        ticket_reference_system, ticket_reference_value, ticket_reference_url,
-        reuse_scope, policy_preset, partial_access_allowed,
-        requested_at, expires_at, decided_at, detail_object_catalog_id,
-        approvals_json, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
+    const statement: PreparedStatement = {
+      sql: `INSERT INTO approval_requests (${APPROVAL_REQUEST_INSERT_COLUMNS.join(', ')})
+            VALUES (${sqlPlaceholders(APPROVAL_REQUEST_INSERT_COLUMNS.length)})`,
+      params: [
         entity.id,
         entity.public_request_id,
         entity.tenant_id,
@@ -290,10 +514,49 @@ export class ApprovalRequestRepository extends BaseRepository<ApprovalRequestEnt
         entity.approvals_json ?? '[]',
         entity.created_at,
         entity.updated_at,
-      ]
-    );
+      ],
+    };
 
-    return this.entityToApprovalRequest(entity);
+    return { request: this.entityToApprovalRequest(entity), statement };
+  }
+
+  /**
+   * `prepareApprovalRequest` for a step-up request, inserted only while the operator has fewer
+   * than `maxOpen` open requests in the tenant and none for the same operation (the request's
+   * reference value). Nothing is inserted otherwise: `rowsAffected` is 0.
+   *
+   * One statement, so where writes run one at a time (D1, SQLite) both hold strictly. On
+   * PostgreSQL (READ COMMITTED) two concurrent transactions could each miss the other's row; they
+   * hold there only when the caller's transactions take turns, as `runAuditedAdminMutation`'s do
+   * by the administration row lock they take first.
+   */
+  prepareStepUpApprovalRequest(
+    input: ApprovalRequestCreateInput,
+    steps: ReadonlyArray<Omit<ApprovalRequestApprovalCreateInput, 'approval_request_id'>>,
+    limits: { maxOpen: number; now: number }
+  ): { request: ApprovalRequest; statement: PreparedStatement } {
+    const { request, statement } = this.prepareApprovalRequest(input, steps);
+    // The integers are cast: PostgreSQL reads a bare parameter in a SELECT list as text.
+    const values = APPROVAL_REQUEST_INSERT_COLUMNS.map((column) =>
+      APPROVAL_REQUEST_INTEGER_COLUMNS.has(column) ? 'CAST(? AS BIGINT)' : '?'
+    ).join(', ');
+    const open = [request.requester_subject_id, request.tenant_id, limits.now];
+    return {
+      request,
+      statement: {
+        sql: `INSERT INTO approval_requests (${APPROVAL_REQUEST_INSERT_COLUMNS.join(', ')})
+              SELECT ${values}
+               WHERE (SELECT COUNT(*) ${OPEN_STEP_UP_REQUESTS_SQL}) < ?
+                 AND NOT EXISTS (SELECT 1 ${OPEN_STEP_UP_REQUESTS_SQL} AND reference_value = ?)`,
+        params: [
+          ...(statement.params ?? []),
+          ...open,
+          limits.maxOpen,
+          ...open,
+          request.reference?.id ?? null,
+        ],
+      },
+    };
   }
 
   async getApprovalRequestById(id: string): Promise<ApprovalRequest | null> {
@@ -428,6 +691,112 @@ export class ApprovalRequestRepository extends BaseRepository<ApprovalRequestEnt
     return null;
   }
 
+  /** An operator's step-up requests for one exact operation in a tenant, newest first. */
+  async findStepUpRequests(input: {
+    operatorId: string;
+    tenantId: string;
+    operationHash: string;
+    limit: number;
+  }): Promise<StepUpRequestRow[]> {
+    const rows = await this.adapter.query<StepUpRequestRow>(
+      `SELECT ${STEP_UP_REQUEST_COLUMNS}
+         FROM approval_requests
+        WHERE requester_subject_type = 'admin_user' AND requester_subject_id = ?
+          AND tenant_id = ? AND request_surface = 'admin_step_up' AND reference_value = ?
+        ORDER BY requested_at DESC, id DESC
+        LIMIT ?`,
+      [
+        input.operatorId,
+        requireTenantId(input.tenantId, 'Step-up request lookup'),
+        input.operationHash,
+        Math.max(1, Math.min(input.limit, 100)),
+      ]
+    );
+    return rows.map(toStepUpRequestRow);
+  }
+
+  /** One step-up request of a tenant by its public ID, with what a compare-and-set needs. */
+  async getStepUpRequestByPublicId(
+    publicRequestId: string,
+    tenantId: string
+  ): Promise<StepUpRequestRow | null> {
+    const row = await this.adapter.queryOne<StepUpRequestRow>(
+      `SELECT ${STEP_UP_REQUEST_COLUMNS}
+         FROM approval_requests
+        WHERE public_request_id = ? AND tenant_id = ? AND request_surface = 'admin_step_up'`,
+      [publicRequestId, requireTenantId(tenantId, 'Step-up request lookup')]
+    );
+    return row ? toStepUpRequestRow(row) : null;
+  }
+
+  /** Several of a tenant's step-up requests by their public IDs; unknown ones are left out. */
+  async getStepUpRequestsByPublicIds(
+    publicRequestIds: readonly string[],
+    tenantId: string
+  ): Promise<StepUpRequestRow[]> {
+    const tenant = requireTenantId(tenantId, 'Step-up request lookup');
+    const rows: StepUpRequestRow[] = [];
+    // D1 takes at most 100 bound values in a statement.
+    for (let start = 0; start < publicRequestIds.length; start += 90) {
+      const ids = publicRequestIds.slice(start, start + 90);
+      const found = await this.adapter.query<StepUpRequestRow>(
+        `SELECT ${STEP_UP_REQUEST_COLUMNS}
+           FROM approval_requests
+          WHERE tenant_id = ? AND request_surface = 'admin_step_up'
+            AND public_request_id IN (${ids.map(() => '?').join(', ')})`,
+        [tenant, ...ids]
+      );
+      rows.push(...found.map(toStepUpRequestRow));
+    }
+    return rows;
+  }
+
+  /**
+   * An operator's own step-up request by its public ID, in whichever tenant it acts on (an
+   * operation can target another tenant than the one the operator is signed in to).
+   */
+  async getOwnStepUpRequest(
+    publicRequestId: string,
+    operatorId: string
+  ): Promise<StepUpRequestRow | null> {
+    const row = await this.adapter.queryOne<StepUpRequestRow>(
+      `SELECT ${STEP_UP_REQUEST_COLUMNS}
+         FROM approval_requests
+        WHERE public_request_id = ? AND request_surface = 'admin_step_up'
+          AND requester_subject_type = 'admin_user' AND requester_subject_id = ?`,
+      [publicRequestId, operatorId]
+    );
+    return row ? toStepUpRequestRow(row) : null;
+  }
+
+  /** How many step-up requests of an operator still wait for a decision in a tenant. */
+  async countOpenStepUpRequests(input: {
+    operatorId: string;
+    tenantId: string;
+    now: number;
+  }): Promise<number> {
+    const row = await this.adapter.queryOne<{ total: number | string }>(
+      `SELECT COUNT(*) AS total
+         ${OPEN_STEP_UP_REQUESTS_SQL}`,
+      [input.operatorId, requireTenantId(input.tenantId, 'Step-up request count'), input.now]
+    );
+    return Number(row?.total ?? 0);
+  }
+
+  /** Runs `decideSingleStepRequestStatement`; false when another write came first or it expired. */
+  async decideSingleStepRequest(input: DecideSingleStepRequestInput): Promise<boolean> {
+    const statement = decideSingleStepRequestStatement(input);
+    const result = await this.adapter.execute(statement.sql, statement.params);
+    return result.rowsAffected === 1;
+  }
+
+  /** Runs `markStepUsedStatement`; false when it was used already or is no longer usable. */
+  async markStepUsed(input: MarkStepUsedInput): Promise<boolean> {
+    const statement = markStepUsedStatement(input);
+    const result = await this.adapter.execute(statement.sql, statement.params);
+    return result.rowsAffected === 1;
+  }
+
   /** Who cancelled the request, as its cancellation wrote it; `null` if that was not kept. */
   async getApprovalRequestCancellation(id: string): Promise<ApprovalRequestCancellation | null> {
     const row = await this.adapter.queryOne<{ approvals_json?: string | null }>(
@@ -469,6 +838,7 @@ export class ApprovalRequestRepository extends BaseRepository<ApprovalRequestEnt
     tenantId?: string;
     status?: ApprovalRequestStatus;
     investigationId?: string;
+    requestSurface?: string;
     limit?: number;
   }): Promise<ApprovalRequest[]> {
     const where: string[] = [];
@@ -486,6 +856,10 @@ export class ApprovalRequestRepository extends BaseRepository<ApprovalRequestEnt
       where.push('investigation_id = ?');
       params.push(filters.investigationId);
     }
+    if (filters?.requestSurface) {
+      where.push('request_surface = ?');
+      params.push(filters.requestSurface);
+    }
 
     const sql = `
       SELECT * FROM approval_requests
@@ -499,6 +873,7 @@ export class ApprovalRequestRepository extends BaseRepository<ApprovalRequestEnt
   }
 
   private entityToApprovalRequest(entity: ApprovalRequestEntity): ApprovalRequest {
+    // PostgreSQL drivers return BIGINT as text.
     return {
       id: entity.id,
       public_request_id: entity.public_request_id,
@@ -529,13 +904,13 @@ export class ApprovalRequestRepository extends BaseRepository<ApprovalRequestEnt
       ),
       reuse_scope: entity.reuse_scope as ApprovalRequest['reuse_scope'],
       policy_preset: entity.policy_preset,
-      partial_access_allowed: entity.partial_access_allowed === 1,
-      requested_at: entity.requested_at,
-      expires_at: entity.expires_at,
-      decided_at: entity.decided_at,
+      partial_access_allowed: Number(entity.partial_access_allowed) === 1,
+      requested_at: dbInteger(entity.requested_at),
+      expires_at: dbInteger(entity.expires_at),
+      decided_at: dbInteger(entity.decided_at),
       detail_object_catalog_id: entity.detail_object_catalog_id,
-      created_at: entity.created_at,
-      updated_at: entity.updated_at,
+      created_at: dbInteger(entity.created_at),
+      updated_at: dbInteger(entity.updated_at),
     };
   }
 }
@@ -564,32 +939,8 @@ export class ApprovalRequestApprovalRepository extends BaseRepository<ApprovalRe
   async createApproval(
     input: ApprovalRequestApprovalCreateInput
   ): Promise<ApprovalRequestApproval> {
-    const id = generateId();
     const now = getCurrentTimestamp();
-    const requestedAt = input.requested_at ?? now;
-    const entity: ApprovalRequestApprovalEntity = {
-      id,
-      approval_request_id: input.approval_request_id,
-      step_key: input.step_key,
-      side: input.side,
-      subject_type: input.subject_type,
-      subject_id: input.subject_id ?? null,
-      relation_type: input.relation_type ?? null,
-      relation_source: input.relation_source ?? null,
-      status: input.status ?? 'pending',
-      method: input.method ?? null,
-      transport_channel: input.transport_channel ?? null,
-      reason_code: input.reason_code ?? null,
-      reason_note: input.reason_note ?? null,
-      last_notification_action: input.last_notification_action ?? null,
-      last_notified_at: input.last_notified_at ?? null,
-      notification_count: input.notification_count ?? 0,
-      requested_at: requestedAt,
-      decided_at: input.decided_at ?? null,
-      expires_at: input.expires_at,
-      created_at: now,
-      updated_at: now,
-    };
+    const entity = approvalStepEntity(input, now);
 
     for (let attempt = 0; attempt < 5; attempt += 1) {
       const requestRow = await this.adapter.queryOne<{
@@ -838,6 +1189,7 @@ export class ApprovalRequestApprovalRepository extends BaseRepository<ApprovalRe
       requested_at: entity.requested_at,
       decided_at: entity.decided_at,
       expires_at: entity.expires_at,
+      ...(entity.used_at === undefined ? {} : { used_at: entity.used_at }),
       created_at: entity.created_at,
       updated_at: entity.updated_at,
     };

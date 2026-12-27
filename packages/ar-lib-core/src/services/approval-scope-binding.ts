@@ -21,10 +21,11 @@ import {
  * - a scope that names no resource is refused, because an empty `resource_ids` matches anything.
  */
 
-/** Resource classes only the server files requests for (Support Ops, agent MCP elevation). */
+/** Resource classes only the server files requests for (Support Ops, agent MCP elevation, admin step-up). */
 export const INTERNAL_APPROVAL_RESOURCE_CLASSES: ReadonlySet<string> = new Set([
   'support_operation_cohort',
   'agent_elevation',
+  'admin_step_up_operation',
 ]);
 
 const TARGET_BOUND_RESOURCE_CLASSES: ReadonlySet<string> = new Set(['customer_profile']);

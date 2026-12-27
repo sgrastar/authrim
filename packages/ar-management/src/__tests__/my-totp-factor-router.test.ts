@@ -93,6 +93,7 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
 
 import {
   TOTP_COMPATIBLE_PROFILE,
+  adminSessionAuditDigest,
   generateTotpCode,
   getTotpTimeStep,
   sealAdminTotpSecret,
@@ -534,9 +535,11 @@ describe('authenticator app second factor', () => {
         expect.anything(),
         expect.objectContaining({
           action: 'admin.second_factor.verified',
+          resourceId: await adminSessionAuditDigest('sess-1'),
           metadata: { second_factor_id: 'sf-t', kind: 'totp' },
         })
       );
+      expect(JSON.stringify(mocks.writeAdminAuditLog.mock.calls[0]?.[1])).not.toContain('sess-1');
     });
 
     it('refuses a code whose step was already used, even when it is still valid', async () => {

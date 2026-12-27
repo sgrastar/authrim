@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { APPROVALS_READ, forgetServerTime, httpApprovals, serverNow } from './approvals';
 import { approvalChoice, canCancel, rejectionStep } from '#lib/pages/approvals/approvals-model.js';
 import { ConflictError } from './api-error';
-import { approvalRow, supportRow } from './fake/approvals-fake';
+import { approvalRow, stepUpRow, supportRow } from './fake/approvals-fake';
 
 const fetchMock = vi.fn<(url: string, init?: RequestInit) => Promise<Response>>();
 const json = (body: unknown, status = 200) =>
@@ -45,6 +45,24 @@ describe('httpApprovals', () => {
 		const full = Array.from({ length: APPROVALS_READ }, (_, n) => approvalRow(n));
 		fetchMock.mockResolvedValueOnce(json({ items: full, total: full.length }));
 		expect((await httpApprovals.list('acme')).cut).toBe(true);
+	});
+
+	it('reads where a listed two-person approval stands, and nothing it does not know', async () => {
+		const items = [
+			{ status: 'used', use_before: 5 },
+			{ status: 'expired', use_before: null },
+			{ status: 'later', use_before: 5 },
+			undefined
+		].map((step_up, n) => ({ ...stepUpRow(n), step_up }));
+		fetchMock.mockResolvedValueOnce(json({ items, total: items.length }));
+		const { requests } = await httpApprovals.list('acme');
+		expect(requests.map((request) => request.stepUpStanding)).toEqual([
+			{ status: 'used', useBefore: 5 },
+			{ status: 'expired', useBefore: null },
+			undefined,
+			undefined
+		]);
+		for (const request of requests) expect(request.stepUp).toBeUndefined();
 	});
 
 	describe('the time by which something has run out', () => {

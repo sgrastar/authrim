@@ -1420,6 +1420,12 @@ describe('adminUsersRouter', () => {
           scope_type: 'tenant',
           scope_id: 'tenant_123',
         },
+        onlyAffectsAdminId: 'admin_target',
+        approvalSummary: expect.objectContaining({
+          role: 'ar_support',
+          role_id: 'role_ar_support',
+          role_scope: 'tenant',
+        }) as unknown,
       });
     });
 
@@ -1439,6 +1445,11 @@ describe('adminUsersRouter', () => {
         targetTenantId: 'tenant_123',
         targetIds: ['admin_target', 'role_ar_support'],
         params: { role: 'role_ar_support' },
+        onlyAffectsAdminId: 'admin_target',
+        approvalSummary: expect.objectContaining({
+          role: 'ar_support',
+          role_id: 'role_ar_support',
+        }) as unknown,
       });
     });
 
@@ -1508,6 +1519,13 @@ describe('adminUsersRouter', () => {
         targetTenantId: 'tenant_123',
         targetIds: ['admin_target'],
         params: { email: 'new@example.com' },
+        onlyAffectsAdminId: 'admin_target',
+        approvalSummary: {
+          admin_email: 'old@example.com',
+          admin_id: 'admin_target',
+          new_email: 'new@example.com',
+          suspends_account: false,
+        },
       });
       expect(repoMocks.updateAdminUser).toHaveBeenCalledWith(
         'admin_target',

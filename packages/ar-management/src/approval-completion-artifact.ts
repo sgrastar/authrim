@@ -6,6 +6,7 @@ import type {
   Env,
 } from '@authrim/ar-lib-core';
 import {
+  ADMIN_STEP_UP_APPROVAL_SURFACE,
   generatePublicApprovalCompletionArtifactId,
   getChallengeStoreByChallengeId,
   type Challenge,
@@ -114,6 +115,10 @@ export async function issueApprovalCompletionArtifact(
     expiresAt?: number | null;
   }
 ): Promise<ApprovalCompletionArtifact> {
+  // Whoever asks (a route, a notification, a resend): an admin step-up request has no artifact.
+  if (input.request.request_surface.trim() === ADMIN_STEP_UP_APPROVAL_SURFACE) {
+    throw new Error('approval_surface_reserved');
+  }
   const artifactId = generatePublicApprovalCompletionArtifactId();
   const tenantId = input.request.tenant_id;
   const challengeStore = await getChallengeStoreByChallengeId(c.env, artifactId, tenantId);

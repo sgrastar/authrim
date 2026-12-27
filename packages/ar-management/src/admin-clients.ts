@@ -5,6 +5,7 @@ import {
 } from './client-configuration';
 import {
   classifyClientTrustTransition,
+  clientApprovalSummary,
   clientTrustSettings,
   clientTrustDigest,
   clientTrustPolicy,
@@ -1766,6 +1767,7 @@ export async function adminClientCreateHandler(c: Context<{ Bindings: Env }>) {
     const refused = await requireClientTrustStepUp(c, {
       tenantId,
       level: createInput.enabled ? 'L2' : 'L0',
+      clientName: createInput.client_name,
       params: {
         action: 'client.create',
         enabled: createInput.enabled,
@@ -3324,6 +3326,7 @@ async function executeAdminClientUpdate(
       targetIds: [clientId],
       level,
       resourceVersion: String(existingClient.updated_at),
+      clientName: existingClient.client_name,
       params: {
         action: internal.via === 'restore' ? 'client.restore' : 'client.update',
         enabled: effectiveClient.enabled,
@@ -3958,6 +3961,10 @@ export async function adminClientRegenerateSecretHandler(c: Context<{ Bindings: 
       c as unknown as Parameters<typeof requireAdminStepUp>[0],
       {
         operation: 'client.secret.rotate',
+        approvalSummary: clientApprovalSummary({
+          clientIds: [clientId],
+          clientName: client.client_name,
+        }),
         ...(client.enabled ? { alsoCovers: ['client.trust.activate' as const] } : {}),
         resourceVersion: client.updated_at,
         targetTenantId: tenantId,

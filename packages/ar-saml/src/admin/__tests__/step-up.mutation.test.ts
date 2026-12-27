@@ -64,10 +64,19 @@ describe('requireSAMLTrustStepUp', () => {
   it('holds an L1 request to the disable operation', async () => {
     await requireSAMLTrustStepUp(context, { tenantId: 'tenant-a', level: 'L1' });
 
-    expect(mocks.requireAdminStepUp).toHaveBeenCalledWith(context, {
-      operation: 'federation.trust.disable',
-      targetTenantId: 'tenant-a',
-    });
+    expect(mocks.requireAdminStepUp).toHaveBeenCalledWith(
+      context,
+      {
+        operation: 'federation.trust.disable',
+        targetTenantId: 'tenant-a',
+      },
+      expect.any(Number),
+      {
+        findApproval: expect.any(Function) as unknown,
+        onApprovalUsed: expect.any(Function) as unknown,
+        onApprovalFallback: expect.any(Function) as unknown,
+      }
+    );
   });
 
   it.each(['L2', undefined] as const)(
@@ -75,10 +84,19 @@ describe('requireSAMLTrustStepUp', () => {
     async (level) => {
       await requireSAMLTrustStepUp(context, { tenantId: 'tenant-a', level });
 
-      expect(mocks.requireAdminStepUp).toHaveBeenCalledWith(context, {
-        operation: 'federation.trust.activate',
-        targetTenantId: 'tenant-a',
-      });
+      expect(mocks.requireAdminStepUp).toHaveBeenCalledWith(
+        context,
+        {
+          operation: 'federation.trust.activate',
+          targetTenantId: 'tenant-a',
+        },
+        expect.any(Number),
+        {
+          findApproval: expect.any(Function) as unknown,
+          onApprovalUsed: expect.any(Function) as unknown,
+          onApprovalFallback: expect.any(Function) as unknown,
+        }
+      );
     }
   );
 

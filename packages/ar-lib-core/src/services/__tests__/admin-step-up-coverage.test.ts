@@ -64,6 +64,15 @@ describe('admin step-up catalog coverage', () => {
       expect(ADMIN_STEP_UP_ALWAYS_ENFORCED.has(operation)).toBe(true);
   });
 
+  it('never switches off or exempts the approval of another admin’s operation', () => {
+    expect(ADMIN_STEP_UP_OPERATIONS['admin_step_up.approval.decide']).toBe('L2');
+    expect(ADMIN_STEP_UP_ALWAYS_ENFORCED.has('admin_step_up.approval.decide')).toBe(true);
+  });
+
+  it('has no operation at L3 unless a tenant raises it', () => {
+    expect(Object.values<string>(ADMIN_STEP_UP_OPERATIONS)).not.toContain('L3');
+  });
+
   const text = SOURCES.flatMap(sources)
     .map((path) => readFileSync(path, 'utf8'))
     .join('\n');
@@ -71,10 +80,13 @@ describe('admin step-up catalog coverage', () => {
   it.each(Object.keys(ADMIN_STEP_UP_OPERATIONS).filter((op) => !NO_ROUTE_YET.has(op)))(
     'has a route that asks for %s',
     (operation) => {
-      // Asked for directly, or through logging-control's `requireLoggingStepUp(c, '<op>', ...)`.
+      // Asked for directly (perhaps as one of two), through logging-control's `requireLoggingStepUp(c, '<op>', ...)`, or
+      // together with another operation of the same request.
       const asked =
         text.includes(`operation: '${operation}'`) ||
-        new RegExp(`requireLoggingStepUp\\(\\s*c,\\s*'${escapeRegExp(operation)}'`).test(text);
+        new RegExp(`operation: [^\\n'|]*\\? [^\\n]*'${escapeRegExp(operation)}'`).test(text) ||
+        new RegExp(`requireLoggingStepUp\\(\\s*c,\\s*'${escapeRegExp(operation)}'`).test(text) ||
+        new RegExp(`alsoCovers: [^\\n]*\\['${escapeRegExp(operation)}'\\]`).test(text);
       expect(asked).toBe(true);
     }
   );

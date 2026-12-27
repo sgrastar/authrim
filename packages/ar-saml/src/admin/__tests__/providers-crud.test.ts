@@ -4080,7 +4080,9 @@ describe('SAML trust changes need a step-up', () => {
       expect.objectContaining({
         operation: 'federation.trust.activate',
         targetIds: ['cloned-provider'],
-      })
+      }),
+      expect.any(Number),
+      expect.anything()
     );
     expect(adapter.execute).not.toHaveBeenCalled();
     expect((await handleUpdateProvider(request())).status).toBe(200);
@@ -4184,7 +4186,9 @@ describe('SAML trust changes need a step-up', () => {
     expect(await disabled.json()).toMatchObject({ required_level: 'L1' });
     expect(mocks.stepUp).toHaveBeenCalledWith(
       expect.anything(),
-      expect.objectContaining({ operation: 'federation.trust.disable' })
+      expect.objectContaining({ operation: 'federation.trust.disable' }),
+      expect.any(Number),
+      expect.anything()
     );
     expect(adapter.execute).not.toHaveBeenCalled();
   });
@@ -4232,7 +4236,9 @@ describe('SAML trust changes need a step-up', () => {
       expect(response.status).toBe(403);
       expect(mocks.stepUp).toHaveBeenCalledWith(
         expect.anything(),
-        expect.objectContaining({ operation: 'federation.trust.activate' })
+        expect.objectContaining({ operation: 'federation.trust.activate' }),
+        expect.any(Number),
+        expect.anything()
       );
       expect(adapter.execute).not.toHaveBeenCalled();
     }
@@ -4252,7 +4258,9 @@ describe('SAML trust changes need a step-up', () => {
     expect(deleted.status).toBe(403);
     expect(mocks.stepUp).toHaveBeenLastCalledWith(
       expect.anything(),
-      expect.objectContaining({ operation: 'federation.trust.activate' })
+      expect.objectContaining({ operation: 'federation.trust.activate' }),
+      expect.any(Number),
+      expect.anything()
     );
     mocks.stepUp.mockResolvedValueOnce(refusal());
     const moved = await handleUpdateProvider(
@@ -4264,7 +4272,9 @@ describe('SAML trust changes need a step-up', () => {
     expect(moved.status).toBe(403);
     expect(mocks.stepUp).toHaveBeenLastCalledWith(
       expect.anything(),
-      expect.objectContaining({ operation: 'federation.trust.activate' })
+      expect.objectContaining({ operation: 'federation.trust.activate' }),
+      expect.any(Number),
+      expect.anything()
     );
     expect(adapter.execute).not.toHaveBeenCalled();
   });
@@ -4307,7 +4317,9 @@ describe('SAML trust changes need a step-up', () => {
       expect(response.status).toBe(403);
       expect(mocks.stepUp).toHaveBeenCalledWith(
         expect.anything(),
-        expect.objectContaining({ operation: 'federation.trust.activate' })
+        expect.objectContaining({ operation: 'federation.trust.activate' }),
+        expect.any(Number),
+        expect.anything()
       );
       expect(adapter.execute).not.toHaveBeenCalled();
       // An accepted L2 retry may move the entity and records approval for the new settings.
@@ -4571,7 +4583,9 @@ describe('SAML trust changes need a step-up', () => {
         expect.anything(),
         expect.objectContaining({
           operation: 'federation.trust.disable',
-        })
+        }),
+        expect.any(Number),
+        expect.anything()
       );
     });
 

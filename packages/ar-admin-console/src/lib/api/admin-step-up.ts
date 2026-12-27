@@ -6,6 +6,10 @@
  *   `second_factor`). Each missing factor is verified in this session, the step-up is exchanged
  *   for a single-use receipt, and the operation is repeated once with the receipt in the
  *   `authrim-step-up-receipt` header.
+ * - L3 (two-person approval) is L2 and one other admin's approval of this exact operation. After
+ *   the checks the approval is asked for (`admin-step-up-approval.ts`); the receipt is issued once
+ *   it is given. Coming back later needs nothing kept here: the same request, sent again, is
+ *   refused with the request that is waiting or approved.
  *
  * Operations that never need step-up are unaffected: their errors pass through as they are.
  */
@@ -21,9 +25,31 @@ import {
 	withCeremonyTimeout
 } from '#lib/api/admin-reauth.js';
 import { adminFetch, API_BASE_URL } from '#lib/api/admin-request.js';
+import {
+	activeStepUpApprovalUi,
+	httpApprovalCalls,
+	isApprovalNotNeeded,
+	seekStepUpApproval,
+	stepUpApprovalStateFrom,
+	type StepUpApprovalCalls,
+	type StepUpApprovalState,
+	type StepUpApprovalUi
+} from '#lib/api/admin-step-up-approval.js';
 import { ApiError } from '#lib/api/api-error.js';
 import { httpKeyringFactor } from '#lib/api/keyring-factor.js';
 import { secondFactorPrompt } from '#lib/keyring/second-factor-prompt.svelte.js';
+
+export {
+	cancelStepUpApproval,
+	fetchStepUpApproval,
+	requestStepUpApproval,
+	setStepUpApprovalUi,
+	type StepUpApproval,
+	type StepUpApprovalForm,
+	type StepUpApprovalState,
+	type StepUpApprovalStatus,
+	type StepUpApprovalUi
+} from '#lib/api/admin-step-up-approval.js';
 
 /** The request header that carries a receipt. */
 export const STEP_UP_RECEIPT_HEADER = 'authrim-step-up-receipt';
@@ -35,6 +61,8 @@ export interface StepUpRequired {
 	missing: StepUpFactor[];
 	/** The level the refusal names (`required_level`), when it names one. */
 	level?: StepUpPromptLevel;
+	/** Where the second admin's approval stands (L3 only). */
+	approval?: StepUpApprovalState;
 }
 
 /** What a refusal asks for, when it is a step-up refusal. */
@@ -50,15 +78,20 @@ export function stepUpRequired(error: unknown): StepUpRequired | null {
 			)
 		: [];
 	const level = error.body.required_level;
+	if (level === 'L3') {
+		return { stepUpId, missing, level, approval: stepUpApprovalStateFrom(error.body.approval) };
+	}
 	return level === 'L1' || level === 'L2' ? { stepUpId, missing, level } : { stepUpId, missing };
 }
 
-export type StepUpPromptLevel = 'L1' | 'L2';
+export type StepUpPromptLevel = 'L1' | 'L2' | 'L3';
 
 /** What the admin is asked before a step-up: the operation's level and the checks it takes. */
 export interface StepUpPromptRequest {
 	level: StepUpPromptLevel;
 	factors: StepUpFactor[];
+	/** L3 only: the second admin has approved, and only the operator's own checks are left. */
+	approved?: boolean;
 	/** A prerequisite failed: show registration guidance instead of starting verification. */
 	blocked?: 'second_factor_missing' | 'second_factor_unavailable';
 }
@@ -91,7 +124,7 @@ export class StepUpCancelledError extends Error {
 }
 
 /** The kinds of second factor the admin has active; empty when they cannot be read. */
-async function activeSecondFactorKinds(): Promise<{
+async function activeSecondFactorKinds(tenantId?: string): Promise<{
 	kinds: Set<string>;
 	dcApi: boolean;
 	totpAllowed: boolean;
@@ -111,11 +144,11 @@ async function activeSecondFactorKinds(): Promise<{
 				factor.revoked_at == null && typeof factor.kind === 'string' ? [factor.kind] : []
 			)
 		);
-		// The tenant the operation acts on (the selected one) decides whether an authenticator app
+		// The tenant the operation acts on decides whether an authenticator app
 		// counts; the session tenant's answer is only the fallback when that cannot be read.
 		// Only asked when the admin has an authenticator app, the one kind this decides.
 		const selected = kinds.has('totp')
-			? await fetchStepUpRequirements()
+			? await requirementsFor(tenantId)
 					.then((requirements) => requirements.allowed_second_factor_kinds)
 					.catch(() => undefined)
 			: undefined;
@@ -133,10 +166,10 @@ async function activeSecondFactorKinds(): Promise<{
  * Verify a second factor and record it on the session. With Keyring or an authenticator app
  * registered the admin chooses among what they have (Keyring, a security key, an authenticator
  * app); with only a security key that is asked for directly. An authenticator app counts only
- * where the tenant allows it.
+ * where the tenant the operation acts on (`tenantId`, or the selected one) allows it.
  */
-export async function verifySecondFactor(): Promise<void> {
-	const { kinds, dcApi, totpAllowed } = await activeSecondFactorKinds();
+export async function verifySecondFactor(tenantId?: string): Promise<void> {
+	const { kinds, dcApi, totpAllowed } = await activeSecondFactorKinds(tenantId);
 	const hasKeyring = kinds.has('keyring_holder_key');
 	const hasTotp = totpAllowed && kinds.has('totp');
 	if (hasKeyring || hasTotp) {
@@ -170,31 +203,57 @@ export async function verifySecurityKey(): Promise<void> {
 	await postJson('/api/admin/me/reauth/second-factor/verify', { challenge_id, credential });
 }
 
+/** Exchange a step-up for its single-use receipt, and the level it was issued for. */
+export async function issueStepUpReceiptWithLevel(
+	stepUpId: string
+): Promise<{ receipt: string; level: StepUpPromptLevel | null }> {
+	const { step_up_receipt, level } = await postJson<{
+		step_up_receipt: string;
+		expires_at: number;
+		level?: unknown;
+	}>('/api/admin/me/step-up/receipts', { step_up_id: stepUpId });
+	return {
+		receipt: step_up_receipt,
+		level: level === 'L1' || level === 'L2' || level === 'L3' ? level : null
+	};
+}
+
 /** Exchange a step-up for its single-use receipt. */
 export async function issueStepUpReceipt(stepUpId: string): Promise<string> {
-	const { step_up_receipt } = await postJson<{ step_up_receipt: string; expires_at: number }>(
-		'/api/admin/me/step-up/receipts',
-		{ step_up_id: stepUpId }
-	);
-	return step_up_receipt;
+	return (await issueStepUpReceiptWithLevel(stepUpId)).receipt;
 }
 
 export interface StepUpSteps {
 	reauthenticate: () => Promise<unknown>;
-	verifySecondFactor: () => Promise<unknown>;
+	/** `tenantId` is `StepUpOptions.tenantId`, passed only when the caller gives one. */
+	verifySecondFactor: (tenantId?: string) => Promise<unknown>;
 	issueReceipt: (stepUpId: string) => Promise<string>;
 	/** Loads the tenant's requirements, for asking before the operation is sent. */
-	requirements?: () => Promise<StepUpRequirements>;
+	requirements?: (tenantId?: string) => Promise<StepUpRequirements>;
 	/** Asks the admin before the checks; omitted, the registered dialog (if any) asks. */
 	prompt?: StepUpPrompt | null;
+	/** The dialog of the L3 states; omitted, the registered one (if any). */
+	approvalUi?: StepUpApprovalUi | null;
+	/** The approval calls; omitted, the Admin API's. */
+	approvals?: StepUpApprovalCalls;
 }
 
 const BROWSER_STEPS: StepUpSteps = {
 	reauthenticate: reauthenticateWithPasskey,
 	verifySecondFactor,
 	issueReceipt: issueStepUpReceipt,
-	requirements: () => fetchStepUpRequirements()
+	requirements: requirementsFor
 };
+
+/**
+ * The requirements of the tenant an operation acts on. A tenant whose own routes cannot be read
+ * (its runtime is unavailable) can still be acted on from outside, e.g. deleted: the selected
+ * tenant's answer is the hint then, and the operation's refusal still decides.
+ */
+function requirementsFor(tenantId?: string): Promise<StepUpRequirements> {
+	if (!tenantId) return fetchStepUpRequirements();
+	return fetchStepUpRequirements(tenantId).catch(() => fetchStepUpRequirements());
+}
 
 export interface StepUpOptions {
 	/**
@@ -202,6 +261,16 @@ export interface StepUpOptions {
 	 * asked and the checks are made before the operation is sent; the refusal still decides.
 	 */
 	operation?: string;
+	/**
+	 * False when running the operation again would not send the same request (a new idempotency key
+	 * the API binds the approval to): the admin is then told to keep waiting here.
+	 */
+	resumable?: boolean;
+	/**
+	 * The tenant the operation acts on, when the caller names one: what it takes, the second
+	 * factors that count and the approval (L3) are that tenant's. Default: the selected tenant.
+	 */
+	tenantId?: string;
 }
 
 /**
@@ -219,11 +288,13 @@ export async function withStepUp<T>(
 	options: StepUpOptions = {}
 ): Promise<T> {
 	const prompt = steps.prompt === undefined ? activePrompt : steps.prompt;
+	const tenant: [] | [string] = options.tenantId ? [options.tenantId] : [];
 	const ask = async (request: StepUpPromptRequest, knownRequirements?: StepUpRequirements) => {
-		if (request.level === 'L2' && steps.requirements) {
-			// The selected tenant's API checks active registration and its allowed factor kinds.
+		if ((request.level === 'L2' || request.level === 'L3') && steps.requirements) {
+			// The API of the operation's tenant checks active registration and its allowed factor kinds.
 			// Check before asking for even the first passkey, so an impossible L2 stops here.
-			const requirements = knownRequirements ?? (await steps.requirements().catch(() => null));
+			const requirements =
+				knownRequirements ?? (await steps.requirements(...tenant).catch(() => null));
 			const registered = requirements?.second_factor_registered;
 			if (registered !== true) {
 				const blocked =
@@ -239,17 +310,21 @@ export async function withStepUp<T>(
 	};
 	const check = async (factors: StepUpFactor[]) => {
 		if (factors.includes('passkey')) await steps.reauthenticate();
-		if (factors.includes('second_factor')) await steps.verifySecondFactor();
+		if (factors.includes('second_factor')) await steps.verifySecondFactor(...tenant);
 	};
 	/** Ask for what a refusal is missing (nothing when the checks made beforehand still hold). */
 	const meet = async (required: StepUpRequired) => {
-		await ask({ level: required.level ?? 'L2', factors: required.missing });
+		await ask({
+			level: required.level ?? 'L2',
+			factors: required.missing,
+			...(required.approval?.status === 'approved' ? { approved: true } : {})
+		});
 		await check(required.missing);
 	};
 
 	if (options.operation && steps.requirements) {
 		// Only a hint: when it cannot be loaded or read, the refusal decides as before.
-		const loaded = await steps.requirements().catch(() => null);
+		const loaded = await steps.requirements(...tenant).catch(() => null);
 		const requirements =
 			loaded &&
 			typeof loaded.operations === 'object' &&
@@ -258,9 +333,11 @@ export async function withStepUp<T>(
 				? loaded
 				: null;
 		const level = requirements?.operations[options.operation]?.level;
-		if (requirements && (level === 'L1' || level === 'L2')) {
+		if (requirements && (level === 'L1' || level === 'L2' || level === 'L3')) {
 			const factors = stepUpFactorsNeeded(requirements, options.operation);
-			await ask({ level, factors }, requirements);
+			// Whether this admin needs a second one (L3) is the refusal's to say: beforehand only
+			// their own checks are asked for, as for L2.
+			await ask({ level: level === 'L3' ? 'L2' : level, factors }, requirements);
 			await check(factors);
 		}
 	}
@@ -304,31 +381,85 @@ export async function withStepUp<T>(
 	// for what the refusal names.
 	const first = await attempt();
 	if (first.done) return first.value;
-	const required = first.required;
+	let required = first.required;
 	await meet(required);
+
+	/** Send the operation once more for a new step-up, and make the checks it asks for. */
+	const renew = async (): Promise<{ value: T } | null> => {
+		const renewed = await attempt();
+		if (renewed.done) return { value: renewed.value };
+		required = renewed.required;
+		await meet(required);
+		return null;
+	};
+	const approvalUi = steps.approvalUi === undefined ? activeStepUpApprovalUi() : steps.approvalUi;
+	const memo = { note: '' };
+	let restarts = 0;
+	/** The API changed its mind about the approval: start over, but not without end. */
+	const restart = async (error?: unknown) => {
+		if (restarts++ >= MAX_APPROVAL_RESTARTS) throw error ?? new StepUpCancelledError();
+		return renew();
+	};
+
 	// The admin may take a while to answer and verify: by then another check may have gone stale,
 	// or the step-up itself may have expired (it lives a few minutes). Either is met once or twice
 	// more; past that the refusal is passed on.
-	let stepUpId = required.stepUpId;
-	for (let retries = 0; ; retries++) {
+	let retries = 0;
+	for (;;) {
+		if (required.approval && required.approval.status !== 'approved') {
+			if (!approvalUi) throw new StepUpCancelledError();
+			const found = await seekStepUpApproval({
+				stepUpId: required.stepUpId,
+				approval: required.approval,
+				operation: options.operation,
+				keepOpen: options.resumable === false,
+				ui: approvalUi,
+				calls: steps.approvals ?? httpApprovalCalls(options.tenantId),
+				memo,
+				recheck: async (error) => {
+					const missing = evidenceMissing(error);
+					if (!missing) return false;
+					await meet({ stepUpId: required.stepUpId, missing, level: required.level });
+					return true;
+				}
+			});
+			if (found === 'abort') throw new StepUpCancelledError();
+			if (found === 'renew') {
+				const done = await restart();
+				if (done) return done.value;
+				continue;
+			}
+			// Approved, maybe long after the checks: what went stale is asked for again below.
+			required = { ...required, approval: { ...required.approval, status: 'approved' } };
+			retries = 0;
+		}
 		let receipt: string;
 		try {
-			receipt = await steps.issueReceipt(stepUpId);
+			receipt = await steps.issueReceipt(required.stepUpId);
 		} catch (error) {
-			if (retries >= MAX_RECEIPT_RETRIES) throw error;
+			const code = error instanceof ApiError ? error.code : '';
+			if (code === 'step_up_approval_stale') {
+				await approvalUi?.tell('stale');
+				throw new StepUpCancelledError();
+			}
+			if (code === 'step_up_approval_required' || isApprovalNotNeeded(error)) {
+				if (isApprovalNotNeeded(error)) await approvalUi?.tell('not_needed');
+				const done = await restart(error);
+				if (done) return done.value;
+				continue;
+			}
+			if (retries++ >= MAX_RECEIPT_RETRIES) throw error;
 			const missing = evidenceMissing(error);
 			if (missing) {
 				// The step-up still stands: verify what went stale and ask for its receipt again.
-				await meet({ stepUpId, missing, level: required.level });
+				await meet({ ...required, missing });
 				continue;
 			}
 			if (!isUnknownStepUp(error)) throw error;
 			// The step-up is gone: the operation is sent once more for a new one (meeting a fresh
 			// sign-in it may ask for first, as the first try does).
-			const renewed = await attempt();
-			if (renewed.done) return renewed.value;
-			await meet(renewed.required);
-			stepUpId = renewed.required.stepUpId;
+			const done = await renew();
+			if (done) return done.value;
 			continue;
 		}
 		return operation(receipt);
@@ -336,6 +467,7 @@ export async function withStepUp<T>(
 }
 
 const MAX_RECEIPT_RETRIES = 2;
+const MAX_APPROVAL_RESTARTS = 2;
 
 /** Whether a receipt was refused because its step-up is gone (expired, or not found). */
 function isUnknownStepUp(error: unknown): boolean {
@@ -358,13 +490,13 @@ export function stepUpHeaders(receipt?: string): Record<string, string> {
 	return receipt ? { [STEP_UP_RECEIPT_HEADER]: receipt } : {};
 }
 
-export type StepUpLevel = 'L0' | 'L1' | 'L2';
+export type StepUpLevel = 'L0' | 'L1' | 'L2' | 'L3';
 
 export interface StepUpOperationRequirement {
 	/** The level asked of a signed-in admin in the selected tenant. */
 	level: StepUpLevel;
-	/** The catalog floor, which a tenant may raise but not lower. */
-	catalog_level: 'L1' | 'L2';
+	/** The catalog floor (never L3), which a tenant may raise but not lower. */
+	catalog_level: 'L0' | 'L1' | 'L2';
 	always_enforced: boolean;
 }
 
@@ -387,12 +519,14 @@ export interface StepUpRequirements {
 }
 
 /**
- * Which operations need L1 or L2 in the selected tenant, and how fresh the session's factors are.
+ * Which operations need L1, L2 or L3 in a tenant (`tenantId`, or the selected one), and how fresh
+ * the session's factors are.
  * A hint for telling the admin beforehand: the operation's own refusal still decides.
  */
-export async function fetchStepUpRequirements(): Promise<StepUpRequirements> {
+export async function fetchStepUpRequirements(tenantId?: string): Promise<StepUpRequirements> {
 	const response = await adminFetch(`${API_BASE_URL}/api/admin/me/step-up/requirements`, {
-		method: 'GET'
+		method: 'GET',
+		tenantId
 	});
 	const payload = (await response.json().catch(() => ({}))) as Record<string, unknown>;
 	if (!response.ok) {
@@ -420,7 +554,10 @@ export function stepUpFactorsNeeded(
 	const fresh = (until: number | null) => until !== null && until > now;
 	const needed: StepUpFactor[] = [];
 	if (!fresh(requirements.evidence.passkey_fresh_until)) needed.push('passkey');
-	if (level === 'L2' && !fresh(requirements.evidence.second_factor_fresh_until)) {
+	if (
+		(level === 'L2' || level === 'L3') &&
+		!fresh(requirements.evidence.second_factor_fresh_until)
+	) {
 		needed.push('second_factor');
 	}
 	return needed;

@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { Hono } from 'hono';
-import type { Env } from '@authrim/ar-lib-core';
+import { adminSessionAuditDigest, type Env } from '@authrim/ar-lib-core';
 
 const NOW = Date.now();
 const JKT = 'J'.repeat(43);
@@ -272,9 +272,11 @@ describe('GET /step-up/:id', () => {
       expect.anything(),
       expect.objectContaining({
         action: 'admin.second_factor.verified',
+        resourceId: await adminSessionAuditDigest('sess-1'),
         metadata: { second_factor_id: 'kf-1', kind: 'keyring_holder_key' },
       })
     );
+    expect(JSON.stringify(mocks.writeAdminAuditLog.mock.calls[0]?.[1])).not.toContain('sess-1');
   });
 
   it('records nothing when the credential was revoked after the wallet answered', async () => {

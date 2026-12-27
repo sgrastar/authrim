@@ -7,18 +7,27 @@ vi.mock('../admin-step-up-gate', () => ({
 }));
 
 import { Hono } from 'hono';
+import type { Env } from '@authrim/ar-lib-core';
 import { gateStepUpSettingsPatch } from '../routes/settings-v2/step-up-settings';
+
+const RAISED = { 'security.admin_step_up_overrides': { 'sessions.revoke_all': 'L2' } };
+/** The runtime copy of the same settings, which the gate reads. */
+const env = {
+  SETTINGS: {
+    get: async (key: string) => (key.includes('tenant-a') ? JSON.stringify(RAISED) : null),
+  },
+} as unknown as Env;
 
 /** A settings manager whose dry run lowers one step-up level. */
 function lowering() {
   return {
     patch: vi.fn(async () => ({
       candidate: {
-        before: { 'security.admin_step_up_overrides': { 'sessions.revoke_all': 'L2' } },
+        before: RAISED,
         after: { 'security.admin_step_up_overrides': {} },
       },
     })),
-    getAll: vi.fn(async () => ({ inherited: { values: {} } })),
+    getAll: vi.fn(async () => ({ values: RAISED, inherited: { values: {} } })),
   };
 }
 
@@ -37,7 +46,7 @@ async function run(refuse: boolean) {
     });
     return refused ?? c.json({ saved: true });
   });
-  const response = await app.request('/x', { method: 'POST' });
+  const response = await app.request('/x', { method: 'POST' }, env);
   return { status: response.status, body: await response.json<Record<string, unknown>>() };
 }
 

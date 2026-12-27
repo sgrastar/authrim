@@ -33,6 +33,13 @@ vi.mock('../admin-step-up-gate', () => ({
   refuseAdminFreshAuth: vi.fn(),
 }));
 
+/** The saved `security` settings; the gate reads the copy in `SETTINGS`. */
+const { savedSecurity } = vi.hoisted(() => ({ savedSecurity: vi.fn() }));
+vi.mock('../routes/settings-v2/settings-support', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../routes/settings-v2/settings-support')>()),
+  getSettingsManager: vi.fn(() => ({ getAll: savedSecurity })),
+}));
+
 import { createSettingsHistoryManager, publishEvent, SETTINGS_EVENTS } from '@authrim/ar-lib-core';
 import { calculateChanges } from '@authrim/ar-lib-core/services/settings-history';
 import {
@@ -126,6 +133,8 @@ function createMockContext(options: {
     env,
     json: (body: unknown, status = 200) => new Response(JSON.stringify(body), { status }),
     get: (key: string) => store.get(key),
+    set: (key: string, value: unknown) => void store.set(key, value),
+    header: vi.fn(),
     _kv: kv,
   };
 }
@@ -142,6 +151,7 @@ describe('Settings History Handlers', () => {
     vi.clearAllMocks();
     mockRequireAdminStepUp.mockReset();
     mockRequireAdminStepUp.mockResolvedValue(null);
+    savedSecurity.mockResolvedValue({ values: {} });
     vi.mocked(createSettingsHistoryManager).mockReturnValue(mockHistoryManager as never);
   });
 
@@ -313,6 +323,7 @@ describe('Settings History Handlers', () => {
           operation,
           targetTenantId: 'tenant_123',
           params: { kind: 'settings.rollback', category, target_version: 2 },
+          approvalSummary: { category, target_version: 2 },
         });
       }
     );
@@ -344,6 +355,38 @@ describe('Settings History Handlers', () => {
       expect(mockRequireAdminStepUp).toHaveBeenCalledTimes(1);
       expect(mockHistoryManager.getVersion).toHaveBeenCalledWith('security', 2);
       expect(mockHistoryManager.rollback).toHaveBeenCalledTimes(1);
+    });
+
+    const TOP = 'security.admin_step_up_l3_include_top_rank';
+    const L3 = { 'security.admin_step_up_overrides': { 'client.trust.activate': 'L3' } };
+    it.each<[string, () => void, string]>([
+      [
+        'differs from the saved policy',
+        () => savedSecurity.mockResolvedValue({ values: { ...L3, [TOP]: true } }),
+        JSON.stringify({ ...L3, [TOP]: false }),
+      ],
+      ['cannot be read', () => undefined, 'not json'],
+      [
+        'has a saved policy that cannot be read',
+        () => savedSecurity.mockRejectedValue(new Error('down')),
+        '{}',
+      ],
+    ])('restores nothing while the copy the gate reads %s', async (_name, arrange, copy) => {
+      arrange();
+      const c = createMockContext({
+        params: { category: 'security' },
+        body: { targetVersion: 2 },
+        envOverrides: {
+          SETTINGS: createMockKV({ 'settings:tenant:tenant_123:security': copy }),
+        },
+      });
+      const response = await rollbackSettings(c as never);
+      expect(response.status).toBe(503);
+      expect(await response.json()).toMatchObject({ error: 'step_up_unavailable' });
+      // The same Idempotency-Key may be used again (markIdempotentResponseRetryable).
+      expect(c.get('idempotencyResponseRetryable')).toBe(true);
+      expect(mockRequireAdminStepUp).not.toHaveBeenCalled();
+      expect(mockHistoryManager.rollback).not.toHaveBeenCalled();
     });
 
     it('a rollback of another category, or with an invalid body, does not reach the gate', async () => {

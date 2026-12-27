@@ -16,7 +16,7 @@
  */
 import type { TenantBackupKeyHandoffContext } from '@authrim/ar-lib-core/services/tenant-portability/operation-key-handoff';
 import { API_BASE_URL, adminFetch, buildAdminHeaders, createIdempotencyKey } from './admin-request';
-import { stepUpHeaders, withStepUp } from './admin-step-up';
+import { stepUpHeaders, withStepUp, type StepUpOptions } from './admin-step-up';
 import { ApiError, errorFromResponse } from './api-error';
 
 export type BackupLogPeriod = 7 | 30 | 90 | 'all';
@@ -142,10 +142,23 @@ async function send<T>(
 }
 
 /** A write; the same request (and idempotency key) is repeated after a step-up. */
-function post<T>(url: string, tenantId: string, body?: unknown): Promise<T> {
+function post<T>(
+	url: string,
+	tenantId: string,
+	body?: unknown,
+	options?: StepUpOptions
+): Promise<T> {
 	const idempotencyKey = createIdempotencyKey();
-	return withStepUp((receipt) =>
-		send<T>(url, tenantId, { 'Idempotency-Key': idempotencyKey, ...stepUpHeaders(receipt) }, body)
+	return withStepUp(
+		(receipt) =>
+			send<T>(
+				url,
+				tenantId,
+				{ 'Idempotency-Key': idempotencyKey, ...stepUpHeaders(receipt) },
+				body
+			),
+		undefined,
+		{ ...options, tenantId }
 	);
 }
 
@@ -196,10 +209,13 @@ export const httpPlatformBackup: PlatformBackupClient = {
 	},
 
 	async startExport(tenantId, selection, passphrase) {
-		const operation = await post<{ id: string; revision: number }>(`${BASE}/exports`, tenantId, {
-			idempotencyKey: createIdempotencyKey(),
-			selection
-		});
+		const operation = await post<{ id: string; revision: number }>(
+			`${BASE}/exports`,
+			tenantId,
+			{ idempotencyKey: createIdempotencyKey(), selection },
+			// An approval is bound to this key, which the next start does not have.
+			{ resumable: false }
+		);
 		try {
 			const challenge = await post<KeyChallenge>(`${one(operation.id)}/key-challenges`, tenantId);
 			const { challengeId } = challenge.context;
@@ -237,27 +253,35 @@ export const httpPlatformBackup: PlatformBackupClient = {
 
 	async stopExport(tenantId, operationId) {
 		const idempotencyKey = createIdempotencyKey();
-		await withStepUp(async (receipt) => {
-			// Read inside each attempt: a step-up can take minutes.
-			const current = await read<BackupOperationDetail>(one(operationId), tenantId);
-			if (current.id !== operationId || !isStoppableExport(current)) throw stopRefused();
-			await send(`${one(operationId)}/cancel`, tenantId, {
-				'Idempotency-Key': idempotencyKey,
-				...stepUpHeaders(receipt)
-			});
-		});
+		await withStepUp(
+			async (receipt) => {
+				// Read inside each attempt: a step-up can take minutes.
+				const current = await read<BackupOperationDetail>(one(operationId), tenantId);
+				if (current.id !== operationId || !isStoppableExport(current)) throw stopRefused();
+				await send(`${one(operationId)}/cancel`, tenantId, {
+					'Idempotency-Key': idempotencyKey,
+					...stepUpHeaders(receipt)
+				});
+			},
+			undefined,
+			{ tenantId }
+		);
 	},
 
 	async download(tenantId, operationId) {
 		// Not `adminFetch`: it refuses answers over 2 MB, and a backup may be gigabytes.
-		const response = await withStepUp(async (receipt) => {
-			const answer = await fetch(`${one(operationId)}/download`, {
-				credentials: 'include',
-				headers: buildAdminHeaders(stepUpHeaders(receipt), { tenantId })
-			});
-			if (!answer.ok) throw await errorFromResponse(answer);
-			return answer;
-		});
+		const response = await withStepUp(
+			async (receipt) => {
+				const answer = await fetch(`${one(operationId)}/download`, {
+					credentials: 'include',
+					headers: buildAdminHeaders(stepUpHeaders(receipt), { tenantId })
+				});
+				if (!answer.ok) throw await errorFromResponse(answer);
+				return answer;
+			},
+			undefined,
+			{ tenantId }
+		);
 		return save(response, `authrim-${operationId}.authrim`);
 	}
 };

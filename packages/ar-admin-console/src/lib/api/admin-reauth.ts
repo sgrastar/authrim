@@ -28,11 +28,12 @@ export interface ReauthResult {
 }
 
 /** POST JSON to the Admin API; a refusal becomes an ApiError with the body's code. */
-export async function postJson<T>(path: string, body: unknown): Promise<T> {
+export async function postJson<T>(path: string, body: unknown, tenantId?: string): Promise<T> {
 	const response = await adminFetch(`${API_BASE_URL}${path}`, {
 		method: 'POST',
 		includeJsonContentType: true,
-		body: JSON.stringify(body)
+		body: JSON.stringify(body),
+		tenantId
 	});
 	const payload = (await response.json().catch(() => ({}))) as Record<string, unknown>;
 	if (!response.ok) {

@@ -1,8 +1,9 @@
 /** Rules of the approval pages, kept out of the components so they can be tested. */
 import { hasPermission, type AdminAccess } from '#lib/access/access.js';
-import { StepUpCancelledError } from '#lib/api/admin-step-up.js';
+import { StepUpCancelledError, type StepUpApprovalStatus } from '#lib/api/admin-step-up.js';
 import { ApiError, ReleasePausedError } from '#lib/api/api-error.js';
 import type { ApprovalGrant, ApprovalRequest, ApprovalStep } from '#lib/api/approvals.js';
+import { APPROVAL_STATUSES, type ApprovalStatus } from '#lib/api/support-ops.js';
 import { hasMessage, t, type MessageKey } from '#lib/i18n/i18n.svelte.js';
 import { approvalStatus } from '#lib/pages/support/support-model.js';
 
@@ -69,6 +70,22 @@ const isAdmin = (type: string) => type === 'admin_user' || type === 'service_pri
 export const isOwnRequest = (request: ApprovalRequest, adminId: string) =>
 	isAdmin(request.requesterType) && request.requesterId === adminId;
 
+/** An L3 (two-person approval) request: one admin's operation waiting for another's yes. */
+export const isStepUpRequest = (request: Pick<ApprovalRequest, 'surface'>): boolean =>
+	request.surface === 'admin_step_up';
+
+/**
+ * Who asked neither approves nor rejects an L3 request here (they withdraw it where they asked),
+ * and another admin only where the API says they may.
+ */
+const stepUpDecidable = (request: ApprovalRequest, adminId: string): boolean =>
+	!isStepUpRequest(request) ||
+	(!isOwnRequest(request, adminId) && request.stepUp?.canApprove === true);
+
+/** When the operator used an L3 approval, or null. */
+export const stepUpUsedAt = (request: ApprovalRequest): number | null =>
+	request.steps.find((step) => step.usedAt)?.usedAt ?? null;
+
 const stepOpen = (step: ApprovalStep, now: number) =>
 	step.status === 'pending' && step.expiresAt > now - EXPIRY_TOLERANCE_MS;
 
@@ -80,7 +97,7 @@ function mayApprove(step: ApprovalStep, adminId: string): boolean {
 
 export type ApprovalChoice =
 	| { step: ApprovalStep }
-	| { blocked: 'closed' | 'own' | 'notApprover' | 'alreadyApproved' };
+	| { blocked: 'closed' | 'own' | 'notApprover' | 'notEligible' | 'alreadyApproved' };
 
 /**
  * The step this admin can approve, or why there is none, as the API decides it.
@@ -96,6 +113,7 @@ export function approvalChoice(
 	if (!isOpen(request, now) || open.length === 0) return { blocked: 'closed' };
 	const exempt = selfApproval && request.surface === 'support_ops';
 	if (isOwnRequest(request, adminId) && !exempt) return { blocked: 'own' };
+	if (!stepUpDecidable(request, adminId)) return { blocked: 'notEligible' };
 	// Each step is another person's approval: who approved one approves no other.
 	const approvedOne = request.steps.some(
 		(step) => step.status === 'approved' && isAdmin(step.subjectType) && step.subjectId === adminId
@@ -114,7 +132,7 @@ export function rejectionStep(
 	adminId: string,
 	now: number
 ): ApprovalStep | null {
-	if (!isOpen(request, now)) return null;
+	if (!isOpen(request, now) || !stepUpDecidable(request, adminId)) return null;
 	const open = request.steps.filter((step) => stepOpen(step, now));
 	return (
 		open.find((step) => mayApprove(step, adminId)) ??
@@ -124,10 +142,55 @@ export function rejectionStep(
 	);
 }
 
+/**
+ * Where an L3 approval stands: as the server says it (by the tenant's use window, not the
+ * request's deadline), and expired once the time it gave has passed. Null for any other request,
+ * and where the server does not say.
+ */
+export function stepUpStatus(request: ApprovalRequest, now: number): StepUpApprovalStatus | null {
+	const detail = isStepUpRequest(request) ? (request.stepUp ?? request.stepUpStanding) : undefined;
+	if (!detail?.status) return null;
+	const until =
+		detail.status === 'pending'
+			? request.expiresAt
+			: detail.status === 'approved'
+				? (detail.useBefore ?? null)
+				: null;
+	return until !== null && until <= now ? 'expired' : detail.status;
+}
+
+/** The state shown; a used approval reads as approved, with its use said beside it. */
+export function shownStatus(request: ApprovalRequest, now: number): ApprovalStatus | null {
+	const status = stepUpStatus(request, now);
+	if (!status) return approvalStatus(request, now);
+	return status === 'used' ? 'approved' : status;
+}
+
+/** The states the queue shows and filters by; `used` is an L3 approval that is over. */
+export const QUEUE_STATUSES = [...APPROVAL_STATUSES, 'used'] as const;
+export type QueueStatus = (typeof QUEUE_STATUSES)[number];
+
+/** The state in the queue: a used L3 approval is told apart from one that can still be used. */
+export function queueStatus(request: ApprovalRequest, now: number): QueueStatus | null {
+	const status = stepUpStatus(request, now) ?? approvalStatus(request, now);
+	// Where the API does not say where it stands, its use is still on the step.
+	return status === 'approved' && isStepUpRequest(request) && stepUpUsedAt(request) !== null
+		? 'used'
+		: status;
+}
+
 /** While it waits, or while what it approved can still be used. */
-export const canCancel = (request: ApprovalRequest, now: number): boolean =>
-	isOpen(request, now) ||
-	(request.status === 'approved' && request.expiresAt > now - EXPIRY_TOLERANCE_MS);
+export function canCancel(request: ApprovalRequest, now: number): boolean {
+	const stepUp = stepUpStatus(request, now - EXPIRY_TOLERANCE_MS);
+	if (stepUp) return stepUp === 'pending' || stepUp === 'approved';
+	return (
+		isOpen(request, now) ||
+		(request.status === 'approved' &&
+			request.expiresAt > now - EXPIRY_TOLERANCE_MS &&
+			// A used L3 approval is over.
+			stepUpUsedAt(request) === null)
+	);
+}
 
 /**
  * Everything a decision rests on. When this differs from what the admin was shown, the decision
@@ -202,6 +265,8 @@ export function unseenPart(request: ApprovalRequest): MessageKey | null {
 			: 'apv.unseen.support_ops.accounts';
 	}
 	if (request.surface === 'agent_mcp') return 'apv.unseen.agent_mcp';
+	// What an L3 operation does is given as its own facts (`StepUpFacts`).
+	if (isStepUpRequest(request) && request.stepUp) return null;
 	return Object.keys(request.attributes).some((key) => key.endsWith('_hash'))
 		? 'apv.unseen.hash'
 		: null;
@@ -209,7 +274,7 @@ export function unseenPart(request: ApprovalRequest): MessageKey | null {
 
 /** Support operations and agents go by the request, not by its grant: ending the grant stops nothing. */
 export const usesGrant = (request: ApprovalRequest): boolean =>
-	request.surface !== 'support_ops' && request.surface !== 'agent_mcp';
+	request.surface !== 'support_ops' && request.surface !== 'agent_mcp' && !isStepUpRequest(request);
 
 export type GrantStatus = 'active' | 'expired' | 'revoked';
 export function grantStatus(grant: ApprovalGrant, now: number): GrantStatus {
@@ -233,7 +298,11 @@ export const redactionName = (level: string) => named('apv.redaction', level);
 export const riskName = (risk: string) => named('apv.risk', risk);
 export function actionName(action: string): string {
 	const support = action.replace(/^support_action\./, '');
-	return support === action ? named('apv.action', action) : named('sop.action', support);
+	if (support !== action) return named('sop.action', support);
+	// An L3 request's action is an operation of the step-up catalog.
+	return hasMessage(`stepUp.op.${action}`)
+		? named('stepUp.op', action)
+		: named('apv.action', action);
 }
 
 export function effectText(request: ApprovalRequest): string {
@@ -241,6 +310,7 @@ export function effectText(request: ApprovalRequest): string {
 		const detail = known(`${request.action.replace(/^support_action\./, 'sop.action.')}.desc`);
 		return [detail ? t(detail) : '', t('apv.effect.support_ops')].filter(Boolean).join(' ');
 	}
+	if (isStepUpRequest(request)) return t('apv.effect.admin_step_up');
 	return t(request.surface === 'agent_mcp' ? 'apv.effect.agent_mcp' : 'apv.effect.access');
 }
 
@@ -256,6 +326,8 @@ const REFUSALS: Readonly<Record<string, MessageKey>> = {
 	self_approval_not_allowed: 'apv.blocked.own',
 	approver_mismatch: 'apv.blocked.notApprover',
 	approver_already_approved: 'apv.blocked.alreadyApproved',
+	step_up_human_required: 'apv.error.humanRequired',
+	step_up_unavailable: 'apv.error.stepUpUnavailable',
 	approval_request_not_cancellable: 'apv.error.decided',
 	inactive_elevation_grant: 'apv.error.grantEnded',
 	AGENT_MCP_DISABLED: 'apv.agent.off',
@@ -265,6 +337,12 @@ const REFUSALS: Readonly<Record<string, MessageKey>> = {
 	AGENT_ELEVATION_DECISION_CONFLICT: 'apv.error.decided'
 };
 
+/** Why this admin may not decide an L3 request. */
+export function stepUpRefusalText(reason: unknown): string {
+	const key = known(`apv.stepUp.reason.${String(reason)}`);
+	return t(key ?? 'apv.stepUp.reason.other');
+}
+
 /** Why nothing happened: in the console's words where it knows the reason, else in the API's. */
 export function refusalText(error: unknown): string {
 	if (error instanceof StepUpCancelledError || (error as Error | null)?.name === 'NotAllowedError')
@@ -273,6 +351,7 @@ export function refusalText(error: unknown): string {
 	if (error instanceof ApiError) {
 		// A 409 is a ConflictError, which keeps the API's own code in the body only.
 		const code = typeof error.body.error === 'string' ? error.body.error : error.code;
+		if (code === 'step_up_approver_not_eligible') return stepUpRefusalText(error.body.reason);
 		if (Object.hasOwn(REFUSALS, code)) return t(REFUSALS[code]);
 		if (error.status === 404) return t('apv.error.notFound');
 		if (error.status >= 400 && error.status < 500 && error.message)

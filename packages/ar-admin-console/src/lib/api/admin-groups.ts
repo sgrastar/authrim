@@ -151,17 +151,20 @@ export function httpAdminGroups(tenantId: string): AdminGroupsClient {
 	const get = (url: string, signal?: AbortSignal) => adminFetch(url, { signal, tenantId });
 	/** A write, meeting a step-up refusal once with the same request. */
 	const write = (url: string, method: string, body?: unknown) =>
-		withStepUp(async (receipt) =>
-			readJson(
-				await adminFetch(url, {
-					method,
-					tenantId,
-					headers: stepUpHeaders(receipt),
-					...(body === undefined
-						? {}
-						: { includeJsonContentType: true, body: JSON.stringify(body) })
-				})
-			)
+		withStepUp(
+			async (receipt) =>
+				readJson(
+					await adminFetch(url, {
+						method,
+						tenantId,
+						headers: stepUpHeaders(receipt),
+						...(body === undefined
+							? {}
+							: { includeJsonContentType: true, body: JSON.stringify(body) })
+					})
+				),
+			undefined,
+			{ tenantId }
 		);
 
 	return {

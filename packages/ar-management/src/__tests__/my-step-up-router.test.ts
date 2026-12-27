@@ -43,7 +43,11 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
   };
 });
 
-import { ADMIN_STEP_UP_OPERATIONS, AdminStepUpError } from '@authrim/ar-lib-core';
+import {
+  ADMIN_STEP_UP_OPERATIONS,
+  AdminStepUpError,
+  adminSessionAuditDigest,
+} from '@authrim/ar-lib-core';
 import { myStepUpRouter } from '../routes/admin-management/my-step-up';
 
 const AUTH = { userId: 'admin-1', authMethod: 'session', sessionId: 'sess-1' };
@@ -74,6 +78,7 @@ describe('myStepUpRouter', () => {
     mocks.issueAdminStepUpReceipt.mockResolvedValue({
       receipt: 'asp_receipt',
       expiresAt: 1234,
+      level: 'L2',
       binding: {
         sessionId: 'sess-1',
         operation: 'tenant.delete',
@@ -89,7 +94,7 @@ describe('myStepUpRouter', () => {
     expect(result).toEqual({
       status: 200,
       cache: 'no-store',
-      body: { step_up_receipt: 'asp_receipt', expires_at: 1234 },
+      body: { step_up_receipt: 'asp_receipt', expires_at: 1234, level: 'L2' },
     });
     const [, input] = mocks.issueAdminStepUpReceipt.mock.calls[0] as [
       unknown,
@@ -122,7 +127,8 @@ describe('myStepUpRouter', () => {
     const [, audit] = mocks.writeAdminAuditLog.mock.calls[0] as [unknown, Record<string, unknown>];
     expect(audit).toMatchObject({
       action: 'admin.step_up.receipt_issued',
-      resourceId: 'sess-1',
+      // The session ID is the cookie's value: the record has its digest.
+      resourceId: await adminSessionAuditDigest('sess-1'),
       metadata: { operation: 'tenant.delete', level: 'L2', target_tenant_id: 'tenant-a' },
     });
   });
@@ -149,6 +155,23 @@ describe('myStepUpRouter', () => {
 
     expect(status).toBe(400);
     expect(body).toMatchObject({ error: 'invalid_step_up' });
+  });
+
+  it.each([
+    ['step_up_approval_required', 409],
+    ['step_up_approval_stale', 409],
+    ['step_up_approval_not_required', 409],
+    ['step_up_unavailable', 503],
+  ] as const)('answers %s with %i', async (code, expected) => {
+    mocks.issueAdminStepUpReceipt.mockRejectedValue(new AdminStepUpError(code, 'x'));
+
+    const { status, body } = await post({ step_up_id: 'asr_requirement' });
+
+    expect(status).toBe(expected);
+    expect(body.error).toBe(code);
+    if (code === 'step_up_approval_required')
+      expect(body.approval).toMatchObject({ status: 'none' });
+    expect(mocks.writeAdminAuditLog).not.toHaveBeenCalled();
   });
 
   it.each([[{}], [{ step_up_id: '' }], [{ step_up_id: 7 }], ['not json'], ['null'], ['7']])(

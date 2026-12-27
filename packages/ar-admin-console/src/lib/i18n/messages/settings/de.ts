@@ -139,7 +139,7 @@ export const deSettings: Record<keyof typeof jaSettings, string> = {
 		'Wie lange nach der Anmeldung mit einem Passkey ein Administrator erneut zur Anmeldung aufgefordert wird.',
 	'set.k.security.admin_step_up_overrides': 'Erhöhte Prüfungen je Vorgang',
 	'set.k.security.admin_step_up_overrides.desc':
-		'Vorgangsnamen mit der verlangten Prüfung (L1: ein Passkey; L2: ein Passkey und ein zweiter Faktor), zum Beispiel {"client.secret.rotate": "L2"}. Eine Stufe kann nicht unter die eingebaute fallen.',
+		'Vorgänge, die eine stärkere Prüfung als eingebaut verlangen, und welche. Eine Stufe kann nicht unter die eingebaute fallen. Die Zwei-Personen-Freigabe ist die starke Identitätsprüfung plus die Freigabe durch eine andere Person.',
 	'set.k.security.admin_second_factor_allowed_kinds': 'Verwendbare zweite Faktoren',
 	'set.k.security.admin_second_factor_allowed_kinds.desc':
 		'Welche zweiten Faktoren Admins zur Bestätigung sensibler Vorgänge (L2) verwenden können. Sicherheitsschlüssel und Keyring sind immer erlaubt. Erlauben Sie Authenticator-Apps, können auch Admins ohne Schlüssel L2 erfüllen; die Sicherheit sinkt jedoch, weil man dazu gebracht werden kann, den Code einzugeben. Eine Erweiterung erfordert eine zusätzliche Bestätigung.',
@@ -625,5 +625,39 @@ export const deSettings: Record<keyof typeof jaSettings, string> = {
 	'set.k.profiles.session.tenant_create_allowed':
 		'Mandanten dürfen eigene Sitzungsprofile erstellen',
 	'set.k.profiles.session.default_locked':
-		'Default-Sitzungsregeln sperren (Werte der Mandanten gelten nicht)'
+		'Default-Sitzungsregeln sperren (Werte der Mandanten gelten nicht)',
+	'set.section.stepUpApproval': 'Zwei-Personen-Freigabe',
+	'set.section.stepUpApproval.desc':
+		'Hat kein anderer Administrator eine Rolle, die einen Vorgang freigeben darf, genügt die starke Identitätsprüfung. Solange die Zwei-Personen-Freigabe genutzt wird, brauchen auch Vorgänge, die Freigebende verringern, etwa das Sperren eines Administrators oder der Entzug einer Rolle, sowie das Lockern der Einstellungen zur Identitätsprüfung diese Freigabe.',
+	'set.section.stepUpApproval.show': 'Einstellungen anzeigen',
+	'set.k.security.admin_step_up_l3_applies_to_roles': 'Rollen mit Zwei-Personen-Freigabe',
+	'set.k.security.admin_step_up_l3_include_top_rank': 'Höchsten Rang einbeziehen',
+	'set.k.security.admin_step_up_l3_include_top_rank.desc':
+		'Administratoren des höchsten Rangs brauchen dann die Freigabe einer anderen Person dieses Rangs.',
+	'set.k.security.admin_step_up_l3_approver_rank': 'Freigeben darf, nach Rang',
+	'set.k.security.admin_step_up_l3_approver_rank.higher_only': 'Nur eine höhere Rolle',
+	'set.k.security.admin_step_up_l3_approver_rank.peers_allowed': 'Auch Gleichrangige',
+	'set.k.security.admin_step_up_l3_approver_rank.desc':
+		'Der höchste Rang kann sich auch bei „Nur eine höhere Rolle“ gegenseitig freigeben.',
+	'set.k.security.admin_step_up_l3_approver_scope': 'Woher die Freigabe kommt',
+	'set.k.security.admin_step_up_l3_approver_scope.tenant': 'Gesamter Mandant',
+	'set.k.security.admin_step_up_l3_approver_scope.operator_groups':
+		'Administratorgruppen der anfragenden Person',
+	'set.k.security.admin_step_up_l3_approver_scope.desc':
+		'Der höchste Rang darf in beiden Fällen freigeben.',
+	'set.k.security.admin_step_up_l3_request_ttl_seconds': 'Gültigkeit einer Anfrage (Sekunden)',
+	'set.k.security.admin_step_up_l3_approval_use_window_seconds':
+		'Zeit zum Nutzen einer Freigabe (Sekunden)',
+	'set.k.security.admin_step_up_l3_max_open_requests': 'Offene Anfragen je Administrator',
+	'set.roles.all': 'Alle Rollen',
+	'set.roles.chosen': 'Ausgewählte Rollen',
+	'set.roles.pick': 'Rollen',
+	'set.roles.none': 'Ohne ausgewählte Rolle gilt es für niemanden.',
+	'set.roles.unread': 'Die Rollenliste konnte nicht geladen werden.',
+	'set.level.L1': 'Identitätsprüfung',
+	'set.level.L2': 'Starke Identitätsprüfung',
+	'set.level.L3': 'Zwei-Personen-Freigabe',
+	'set.level.for': 'Prüfung für {name}',
+	'set.level.remove': 'Anhebung von {name} entfernen',
+	'set.level.add': 'Vorgang hinzufügen'
 };

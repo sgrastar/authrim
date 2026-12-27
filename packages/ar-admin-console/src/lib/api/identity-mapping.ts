@@ -747,20 +747,24 @@ export async function restoreIdentityMappingLevel(
 	const body = JSON.stringify({ expected_version: expectedVersion });
 	const key = crypto.randomUUID();
 	const selectedTenant = tenantScope.tenantId;
-	await withStepUp(async (receipt) => {
-		if (tenantScope.tenantId !== selectedTenant) throw new StepUpCancelledError();
-		const response = await adminFetch(
-			`${API_BASE_URL}/api/admin/identity-mapping/history/${encodeURIComponent(entryId)}/restore`,
-			{
-				tenantId,
-				method: 'POST',
-				includeJsonContentType: true,
-				body,
-				headers: { 'X-Tenant-Id': tenantId, 'Idempotency-Key': key, ...stepUpHeaders(receipt) }
-			}
-		);
-		if (!response.ok) throw await errorFromResponse(response);
-	});
+	await withStepUp(
+		async (receipt) => {
+			if (tenantScope.tenantId !== selectedTenant) throw new StepUpCancelledError();
+			const response = await adminFetch(
+				`${API_BASE_URL}/api/admin/identity-mapping/history/${encodeURIComponent(entryId)}/restore`,
+				{
+					tenantId,
+					method: 'POST',
+					includeJsonContentType: true,
+					body,
+					headers: { 'X-Tenant-Id': tenantId, 'Idempotency-Key': key, ...stepUpHeaders(receipt) }
+				}
+			);
+			if (!response.ok) throw await errorFromResponse(response);
+		},
+		undefined,
+		{ tenantId }
+	);
 }
 
 export function httpIdentityMapping(): IdentityMappingClient {

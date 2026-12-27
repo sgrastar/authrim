@@ -35,6 +35,7 @@ import {
   getLogger,
   requireDedicatedAdminDatabaseAdapter,
   resolveAdminWebAuthnBrowserOrigin,
+  adminSessionAuditDigest,
 } from '@authrim/ar-lib-core';
 import {
   generateAuthenticationOptions,
@@ -347,7 +348,7 @@ myReauthRouter.post('/passkey/verify', async (c) => {
         audit: {
           action: 'admin.reauthenticated',
           resourceType: 'admin_session',
-          resourceId: auth.sessionId,
+          resourceId: await adminSessionAuditDigest(auth.sessionId),
           result: 'success' as const,
           metadata: { method: 'passkey', passkey_id: passkey.id },
         },
@@ -590,7 +591,7 @@ myReauthRouter.post('/second-factor/verify', async (c) => {
         audit: {
           action: 'admin.second_factor.verified',
           resourceType: 'admin_session',
-          resourceId: auth.sessionId,
+          resourceId: await adminSessionAuditDigest(auth.sessionId),
           result: 'success' as const,
           metadata: { second_factor_id: factor.id, kind: factor.kind },
         },

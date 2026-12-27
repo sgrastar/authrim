@@ -32,6 +32,7 @@ import {
 import type { AdminAuditRowInput } from '../../admin-shared';
 import { runAuditedAdminMutation } from '../../admin-audited-mutation';
 import { requireAdminStepUp } from '../../admin-step-up-gate';
+import { expirySummary, readAdminSummary, readGroupSummary, roleSummary } from './approval-summary';
 import { callerOutranks, isScopeAllowedForRole, mayRemoveAssignment } from './admin-role-authority';
 import {
   ensureTenantKeepsAdmin,
@@ -327,6 +328,11 @@ adminGroupsRouter.delete('/:id', async (c) => {
       targetTenantId: tenantId,
       targetIds: [groupId],
       params: { admin_group: groupId, change: 'delete' },
+      approvalSummary: {
+        admin_group: group.display_name,
+        admin_group_id: groupId,
+        deletes_group: true,
+      },
     });
     if (stepUpRefused) return stepUpRefused;
 
@@ -490,6 +496,11 @@ adminGroupsRouter.delete('/:id/members/:adminUserId', async (c) => {
       targetTenantId: tenantId,
       targetIds: [adminUserId, groupId],
       params: { admin_group: groupId },
+      onlyAffectsAdminId: adminUserId,
+      approvalSummary: async () => ({
+        ...(await readAdminSummary(adapter, tenantId, adminUserId)),
+        ...(await readGroupSummary(adapter, tenantId, groupId)),
+      }),
     });
     if (stepUpRefused) return stepUpRefused;
 
@@ -693,6 +704,11 @@ adminGroupsRouter.patch('/:id/role-grants/:grantId', async (c) => {
       targetTenantId: tenantId,
       targetIds: [groupId, grant.admin_role_id],
       params: { admin_group: groupId, grant: grant.id, expires_at: expiresAt },
+      approvalSummary: async () => ({
+        ...(await readGroupSummary(adapter, tenantId, groupId)),
+        ...roleSummary({ id: grant.admin_role_id, name: grant.role_name }),
+        role_expires_at: expirySummary(expiresAt),
+      }),
     });
     if (stepUpRefused) return stepUpRefused;
 
@@ -771,6 +787,10 @@ adminGroupsRouter.delete('/:id/role-grants/:grantId', async (c) => {
       targetTenantId: tenantId,
       targetIds: [groupId, grant.admin_role_id],
       params: { admin_group: groupId, grant: grant.id },
+      approvalSummary: async () => ({
+        ...(await readGroupSummary(adapter, tenantId, groupId)),
+        ...roleSummary({ id: grant.admin_role_id, name: grant.role_name }),
+      }),
     });
     if (stepUpRefused) return stepUpRefused;
 

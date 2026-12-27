@@ -133,7 +133,7 @@ export const jaSettings = {
 		'管理者がパスキーでログインしてから、もう一度ログインを求めるまでの時間です。',
 	'set.k.security.admin_step_up_overrides': '操作ごとの追加確認の引き上げ',
 	'set.k.security.admin_step_up_overrides.desc':
-		'操作名と求める確認（L1: パスキー、L2: パスキーと 2 要素目）の組です。例: {"client.secret.rotate": "L2"}。組み込みのレベルより下げることはできません。',
+		'組み込みのレベルより強い確認を求める操作と、その確認方法です。組み込みのレベルより下げることはできません。2 人承認は、強い本人確認に加えて別の管理者の承認が必要です。',
 	'set.k.security.admin_second_factor_allowed_kinds': '2 つ目の要素として使える種類',
 	'set.k.security.admin_second_factor_allowed_kinds.desc':
 		'管理者が重要な操作（L2）の確認に使える 2 つ目の要素の種類です。セキュリティキーと Keyring は常に使えます。認証アプリを許すと、キーを持たない管理者も L2 を満たせますが、コードを入力させられてしまうおそれがあるため、安全性は下がります。許可を広げる変更には、追加の確認が要ります。',
@@ -599,5 +599,37 @@ export const jaSettings = {
 		'テナントがプラットフォームのセッションプロフィールを変更できる',
 	'set.k.profiles.session.tenant_create_allowed': 'テナントが独自のセッションプロフィールを作れる',
 	'set.k.profiles.session.default_locked':
-		'セッションの Default をロックする（テナントの値を使わない）'
+		'セッションの Default をロックする（テナントの値を使わない）',
+	'set.section.stepUpApproval': '2 人承認',
+	'set.section.stepUpApproval.desc':
+		'承認できるロールの管理者がほかにいない操作は、強い本人確認だけで実行できます。2 人承認を使っている間は、管理者の停止やロールの取り消しなど、承認者を減らす操作と、本人確認の設定を緩める操作にも 2 人承認が必要です。',
+	'set.section.stepUpApproval.show': '設定を表示',
+	'set.k.security.admin_step_up_l3_applies_to_roles': '2 人承認が必要なロール',
+	'set.k.security.admin_step_up_l3_include_top_rank': '最上位の管理者にも適用する',
+	'set.k.security.admin_step_up_l3_include_top_rank.desc':
+		'適用すると、最上位の管理者は同じ順位の別の管理者の承認が必要です。',
+	'set.k.security.admin_step_up_l3_approver_rank': '承認できる順位',
+	'set.k.security.admin_step_up_l3_approver_rank.higher_only': '上位のロールのみ',
+	'set.k.security.admin_step_up_l3_approver_rank.peers_allowed': '同格も可',
+	'set.k.security.admin_step_up_l3_approver_rank.desc':
+		'最上位の管理者は、「上位のロールのみ」でも別の最上位の管理者が承認できます。',
+	'set.k.security.admin_step_up_l3_approver_scope': '承認できる範囲',
+	'set.k.security.admin_step_up_l3_approver_scope.tenant': 'テナント全体',
+	'set.k.security.admin_step_up_l3_approver_scope.operator_groups': '操作する管理者と同じグループ',
+	'set.k.security.admin_step_up_l3_approver_scope.desc':
+		'最上位の管理者は、どちらの場合も承認できます。',
+	'set.k.security.admin_step_up_l3_request_ttl_seconds': '申請の有効期間（秒）',
+	'set.k.security.admin_step_up_l3_approval_use_window_seconds': '承認を使える時間（秒）',
+	'set.k.security.admin_step_up_l3_max_open_requests': '1 人が同時に出せる申請の数',
+	'set.roles.all': 'すべてのロール',
+	'set.roles.chosen': '選んだロール',
+	'set.roles.pick': 'ロール',
+	'set.roles.none': 'ロールを選ばないと、誰にも適用されません。',
+	'set.roles.unread': 'ロールの一覧を読み込めませんでした。',
+	'set.level.L1': '本人確認',
+	'set.level.L2': '強い本人確認',
+	'set.level.L3': '2 人承認',
+	'set.level.for': '{name}の確認方法',
+	'set.level.remove': '{name}の引き上げを外す',
+	'set.level.add': '操作を追加'
 } as const;

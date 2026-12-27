@@ -46,6 +46,11 @@ export function formatSetting(key: string, meta: SettingMeta, value: unknown): s
 			.map((kind) => (kind === 'totp' ? t('set.kind.totp') : t('set.kind.hardware')))
 			.join(', ');
 	}
+	// The roles two-person approval applies to: `*` is every role.
+	if (key === 'security.admin_step_up_l3_applies_to_roles' && Array.isArray(value)) {
+		if (value.includes('*')) return t('set.roles.all');
+		return value.length === 0 ? t('set.roles.none') : value.join(', ');
+	}
 	// So do the ways an admin can sign in.
 	if (key === 'security.admin_sign_in_methods' && Array.isArray(value)) {
 		return value

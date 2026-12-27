@@ -14,6 +14,7 @@ import type {
   Env,
 } from '@authrim/ar-lib-core';
 import {
+  ADMIN_STEP_UP_APPROVAL_SURFACE,
   ApprovalRequestApprovalRepository,
   findApprovalRequestBindingViolation,
   getTenantSettingsDocument,
@@ -33,6 +34,20 @@ export class ApprovalWorkflowPolicyError extends Error {
     this.name = 'ApprovalWorkflowPolicyError';
   }
 }
+
+/** Whether a request is an admin step-up's (L3), which only step-up-approvals.ts may move on. */
+export function isAdminStepUpApprovalRequest(
+  request: Pick<ApprovalRequest, 'request_surface'>
+): boolean {
+  return request.request_surface.trim() === ADMIN_STEP_UP_APPROVAL_SURFACE;
+}
+
+/** The refusal of every general approval path for an admin step-up request. */
+export const approvalSurfaceReservedError = () =>
+  new ApprovalWorkflowPolicyError(
+    'approval_surface_reserved',
+    'This request is decided only by an eligible admin in their own session, with a step-up.'
+  );
 
 function isBooleanTrue(value: unknown): boolean {
   return value === true || value === 'true' || value === 1 || value === '1';
@@ -56,6 +71,11 @@ async function assertApprovalDecisionPolicy(
     actorSubjectId: string | null;
   }
 ): Promise<void> {
+  // First, and for any new status: an artifact, an emailed code or a portal page proves nothing
+  // about an admin step-up's second person. Its own decision does not come through here.
+  if (isAdminStepUpApprovalRequest(input.request)) {
+    throw approvalSurfaceReservedError();
+  }
   if (input.nextStatus !== 'approved' && input.nextStatus !== 'denied') {
     return;
   }
@@ -252,6 +272,8 @@ export async function syncElevationGrantsForRequest(
   request: ApprovalRequest,
   approvals: ReadonlyArray<Pick<ApprovalRequestApproval, 'side' | 'subject_type'>>
 ): Promise<ElevationGrant[]> {
+  // An approved step-up request opens one operation through its receipt, never an access grant.
+  if (isAdminStepUpApprovalRequest(request)) return [];
   const existingGrants = await grantRepo.listElevationGrantsForRequest(request.id);
   const activeGrants = existingGrants.filter(
     (grant: ElevationGrant) =>

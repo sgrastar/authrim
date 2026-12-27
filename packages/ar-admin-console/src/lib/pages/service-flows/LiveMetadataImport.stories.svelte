@@ -493,7 +493,7 @@
 		await userEvent.click(enable);
 		const dialog = await page.findByRole('dialog', { name: t('stepUp.title') });
 		await waitFor(() => expect(dialog).toBeVisible());
-		await expect(dialog).toHaveTextContent('L2');
+		await expect(dialog).toHaveTextContent(t('stepUp.level.L2'));
 		await expect(http.current().enabled).toBe(false);
 		await userEvent.click(within(dialog).getByRole('button', { name: t('common.cancel') }));
 		await waitFor(() => expect(dialog).not.toBeVisible());

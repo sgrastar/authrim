@@ -909,6 +909,15 @@ export const ADMIN_RUNTIME_PERMISSION_MANIFEST = {
       updatableColumns: ['resolved_at', 'resolved_by'],
     },
     {
+      // Two-person approval of an admin operation (step-up L3): ApprovalRequestRepository
+      // .prepareStepUpApprovalRequest (INSERT), decideSingleStepRequestStatement,
+      // cancelSingleStepRequestStatement and markStepUsedStatement. Never a DELETE, and nothing on
+      // `elevation_grants`: such an approval gives no grant.
+      table: 'approval_requests',
+      tablePrivileges: ['INSERT'],
+      updatableColumns: ['approvals_json', 'status', 'decided_at', 'updated_at'],
+    },
+    {
       // AdminNoticeRepository.dismiss: the caller's own dismissal row, ON CONFLICT DO NOTHING.
       table: 'admin_notice_deliveries',
       tablePrivileges: ['INSERT'],

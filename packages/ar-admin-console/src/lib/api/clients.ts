@@ -175,17 +175,22 @@ function clientDetail(value: unknown): ClientDetail {
 function writeClient(path: string, method: 'POST' | 'PUT', body: string, idempotencyKey?: string) {
 	const tenantId = tenantScope.tenantId;
 	const operationKey = idempotencyKey ?? crypto.randomUUID();
-	return withStepUp(async (receipt) => {
-		if (tenantScope.tenantId !== tenantId) throw new StepUpCancelledError();
-		const response = await adminFetch(`${API_BASE_URL}/api/admin/clients${path}`, {
-			method,
-			headers: { ...stepUpHeaders(receipt), 'Idempotency-Key': operationKey },
-			includeJsonContentType: true,
-			body
-		});
-		if (!response.ok) throw await errorFromResponse(response);
-		return response;
-	});
+	return withStepUp(
+		async (receipt) => {
+			if (tenantScope.tenantId !== tenantId) throw new StepUpCancelledError();
+			const response = await adminFetch(`${API_BASE_URL}/api/admin/clients${path}`, {
+				method,
+				headers: { ...stepUpHeaders(receipt), 'Idempotency-Key': operationKey },
+				includeJsonContentType: true,
+				body
+			});
+			if (!response.ok) throw await errorFromResponse(response);
+			return response;
+		},
+		undefined,
+		// Creating binds an approval to this call's key; an update is bound to the row's version.
+		{ resumable: method !== 'POST' }
+	);
 }
 
 export const httpClients: ClientsClient &

@@ -1322,7 +1322,9 @@ components:
         security.admin_step_up_enforced off, and tenant overrides can raise the catalog level.
         step_up_required: verify what `missing` lists,
         exchange `step_up_id` at POST /api/admin/me/step-up/receipts and repeat the same request
-        once with the receipt in the authrim-step-up-receipt header. step_up_human_required: a
+        once with the receipt in the authrim-step-up-receipt header. With required_level L3 (a tenant
+        override) another admin must also approve the operation: `approval` says where that stands,
+        and POST /api/admin/me/step-up/approvals asks for it. step_up_human_required: a
         machine token without the exact admin:step_up_exempt permission for the operation, or an agent.
       content:
         application/json:
@@ -1344,6 +1346,21 @@ components:
                 type: array
                 items:
                   type: string
+              approval:
+                type: object
+                description: Only with required_level L3.
+                required: [status, request_id, expires_at, form]
+                properties:
+                  status:
+                    type: string
+                    enum: [none, pending, approved]
+                  request_id:
+                    type: [string, 'null']
+                  expires_at:
+                    type: [integer, 'null']
+                  form:
+                    type: [string, 'null']
+                    enum: [escalation, peer, null]
     Json:
       description: Successful JSON response.
       content:
