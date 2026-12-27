@@ -165,11 +165,7 @@ function derTime(date: Date): Buffer {
 }
 
 function ext(oid: string, critical: boolean, value: Buffer): Buffer {
-  return seq(
-    derOid(oid),
-    ...(critical ? [tlv(0x01, Buffer.from([0xff]))] : []),
-    octets(value)
-  );
+  return seq(derOid(oid), ...(critical ? [tlv(0x01, Buffer.from([0xff]))] : []), octets(value));
 }
 
 /** Extracts the raw uncompressed EC point (0x04 || X || Y) from a SubjectPublicKeyInfo DER. */
@@ -358,9 +354,7 @@ if (command === 'init-root-hsm') {
     });
     writeSecretFile(interPemPath, derToPem('CERTIFICATE', interCertDer));
     openssl(['verify', '-CAfile', rootPemPath, interPemPath]);
-    out(
-      `${purpose.toUpperCase()}_INTERMEDIATE_SHA256=${sha256Hex(interCertDer)}`
-    );
+    out(`${purpose.toUpperCase()}_INTERMEDIATE_SHA256=${sha256Hex(interCertDer)}`);
   }
 } else if (command === 'pins') {
   const dir = resolve(need('dir'));
@@ -437,7 +431,15 @@ if (command === 'init-root-hsm') {
     // Verify full 3-tier chain (Root P-384 -> Intermediate P-384 -> Leaf P-256)
     openssl(['verify', '-CAfile', rootPemPath, '-untrusted', interPemPath, leafPemPath]);
 
-    const pkcs8Der = openssl(['pkcs8', '-topk8', '-nocrypt', '-in', leafKeyPath, '-outform', 'DER']);
+    const pkcs8Der = openssl([
+      'pkcs8',
+      '-topk8',
+      '-nocrypt',
+      '-in',
+      leafKeyPath,
+      '-outform',
+      'DER',
+    ]);
     const leafDer = pemToDer(leafPemPath);
     const interDer = pemToDer(interPemPath);
     const secretJson = JSON.stringify({
