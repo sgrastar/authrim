@@ -684,6 +684,11 @@ export interface ParseCertificateOptions {
    *   critical Extended Key Usage 2.5.29.37 and full Authority Key Identifier sequences).
    */
   profile?: 'authrim' | 'mdoc';
+  /**
+   * Allow larger NIST curves (`P-384` / `P-521` with `SHA-384` / `SHA-512`) while keeping the
+   * `'authrim'` extension rules (e.g. P-384/P-521 Wallet Provider CA chains signing a P-256 leaf).
+   */
+  allowLargerEcCurves?: boolean;
 }
 
 function equalBytes(a: Bytes, b: Bytes): boolean {
@@ -727,6 +732,7 @@ const SUPPORTED_EXTENSIONS = new Set([
  */
 export function parseCertificate(der: Bytes, options?: ParseCertificateOptions): ParsedCertificate {
   const isMdocProfile = options?.profile === 'mdoc';
+  const allowLargerCurves = isMdocProfile || options?.allowLargerEcCurves === true;
   const cert = expectTag(readTlv(der, 0), 0x30);
   if (cert.end !== der.length) throw new Error('invalid_certificate');
   const top = readChildren(der, cert);
@@ -734,7 +740,7 @@ export function parseCertificate(der: Bytes, options?: ParseCertificateOptions):
   const [tbsTlv, algTlv, sigTlv] = top;
   expectTag(tbsTlv, 0x30);
   const outerAlgBytes = der.slice(algTlv.start, algTlv.end);
-  const signatureHash = matchSignatureHash(outerAlgBytes, isMdocProfile);
+  const signatureHash = matchSignatureHash(outerAlgBytes, allowLargerCurves);
   if (!signatureHash) {
     throw new Error('unsupported_signature_algorithm');
   }
@@ -784,7 +790,7 @@ export function parseCertificate(der: Bytes, options?: ParseCertificateOptions):
 
   const spki = readChildren(der, spkiTlv);
   if (spki.length !== 2) throw new Error('invalid_certificate');
-  const curveMatch = matchEcKeyCurve(der.slice(spki[0].start, spki[0].end), isMdocProfile);
+  const curveMatch = matchEcKeyCurve(der.slice(spki[0].start, spki[0].end), allowLargerCurves);
   if (!curveMatch) {
     throw new Error('unsupported_public_key');
   }

@@ -168,7 +168,7 @@ export async function loadWalletAttestationAnchors(
     if ((await sha256Hex(der)) !== anchor.sha256.toLowerCase()) {
       throw new Error('attestation_anchor_hash_mismatch');
     }
-    const parsed = parseCertificate(der);
+    const parsed = parseCertificate(der, { allowLargerEcCurves: true });
     if (!parsed.isCA || !parsed.keyCertSign || parsed.hasExtendedKeyUsage) {
       throw new Error('attestation_anchor_not_a_ca');
     }
@@ -202,7 +202,7 @@ export async function validateAttestationChain(
   let certs: ParsedCertificate[];
   try {
     ders = x5c.map((entry) => base64ToBytes(entry));
-    certs = ders.map((der) => parseCertificate(der));
+    certs = ders.map((der) => parseCertificate(der, { allowLargerEcCurves: true }));
   } catch {
     return invalid;
   }
@@ -211,7 +211,7 @@ export async function validateAttestationChain(
     if (nowMs < cert.notBefore.getTime() || nowMs > cert.notAfter.getTime()) return invalid;
   }
   const leaf = certs[0];
-  if (leaf.isCA || !leaf.digitalSignature) return invalid;
+  if (leaf.isCA || !leaf.digitalSignature || leaf.publicKeyCurve !== 'P-256') return invalid;
   // An extended key usage anywhere in the chain limits what the certificates may be used for;
   // the profile read here has no use for it, so such a chain is not a wallet signing chain.
   if (certs.some((cert) => cert.hasExtendedKeyUsage)) return invalid;
