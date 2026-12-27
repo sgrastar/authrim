@@ -43,8 +43,9 @@ export async function getChallengeShards(c: Context<{ Bindings: Env }>) {
  * PUT /api/admin/settings/challenge-shards
  * Dynamically change challenge shard count (saved to KV)
  *
- * Note: Changing shard count affects routing of new challenges.
- * Existing challenges will continue to work as they use embedded routing info.
+ * Note: a challenge's shard is worked out from the current count each time it is read, so
+ * challenges written before a change may not be found afterwards (sign-ins and consent in
+ * progress then start again).
  *
  * Request body:
  * - shards: number (1-256)
@@ -73,6 +74,6 @@ export async function updateChallengeShards(c: Context<{ Bindings: Env }>) {
   return c.json({
     success: true,
     shards,
-    note: 'Challenge shard count updated. Changes affect new challenges only.',
+    note: 'Challenge shard count updated. Challenges already in progress may not be found and have to be started again.',
   });
 }

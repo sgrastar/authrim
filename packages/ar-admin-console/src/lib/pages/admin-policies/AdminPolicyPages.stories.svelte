@@ -18,7 +18,7 @@
 			docs: {
 				description: {
 					component:
-						'Platform → Administrators → Admin policies (`/admin/platform/admins/policies`, `/api/admin/admin-policies`): the tenant’s rules that allow or deny administrator actions on a resource pattern. The list shows name, effect, resource pattern, actions, priority and whether the policy is on, with a filter for the ones that are on. A policy’s page saves its fields with the save bar, switches it on or off at once, and deletes it after a confirmation; conditions are free JSON. A built-in policy is read-only. Reading needs `admin:admin_roles:read`, changing `…:write`, deleting `…:delete`. The Admin API does not yet apply these policies to its own access checks, and the pages say so.'
+						'Admin policies (`/api/admin/admin-policies`). Not in the navigation and without a route for now: nothing reads these when it decides what an administrator may do. The tenant’s rules that allow or deny administrator actions on a resource pattern. The list shows name, effect, resource pattern, actions, priority and whether the policy is on, with a filter for the ones that are on. A policy’s page saves its fields with the save bar, switches it on or off at once, and deletes it after a confirmation; conditions are free JSON. A built-in policy is read-only. Reading needs `admin:admin_roles:read`, changing `…:write`, deleting `…:delete`. The Admin API does not yet apply these policies to its own access checks, and the pages say so.'
 				}
 			}
 		}

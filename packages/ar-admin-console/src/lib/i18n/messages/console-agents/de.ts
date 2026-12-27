@@ -140,18 +140,6 @@ export const deConsoleAgents = {
 	'cag.set.publicClientStandardRateLimitPerMinute': 'Änderungen durch öffentliche Clients',
 	'cag.set.publicClientStandardRateLimitPerMinute.info':
 		'Wie oft ein Agent, dessen Client weder Geheimnis noch eigenen Schlüssel hat, denselben ändernden Vorgang ausführen darf. 1 bis 60, höchstens so oft wie die Ausführungen eines Vorgangs oben.',
-	'cag.set.elevation': 'Bestätigung riskanter Vorgänge',
-	'cag.set.elevation.unused':
-		'Diese beiden Einstellungen werden gespeichert, aber noch nicht angewendet: Eine Änderung wirkt sich nicht darauf aus, wie Vorgänge bestätigt werden.',
-	'cag.set.elevationMode': 'Art der Bestätigung',
-	'cag.set.elevationMode.info':
-		'Wer einen riskanten Vorgang bestätigt, bevor der Agent ihn ausführt.',
-	'cag.set.mode.self_reauth': 'Der Administrator, für den er handelt, meldet sich erneut an',
-	'cag.set.mode.approval': 'Eine Genehmigungsanfrage',
-	'cag.set.mode.both': 'Eine der beiden Arten',
-	'cag.set.elevationTtlSeconds': 'Gültigkeit einer Bestätigung',
-	'cag.set.elevationTtlSeconds.info':
-		'Wie lange ein bestätigter Vorgang noch ausgeführt werden kann. 60 bis 300 Sekunden.',
 	'cag.set.range': 'Geben Sie eine Zahl von {min} bis {max} ein.',
 	'cag.set.overRequests': 'Der Wert darf nicht über der Zahl der Anfragen liegen.',
 	'cag.set.overActions': 'Der Wert darf nicht über den Ausführungen eines Vorgangs liegen.',

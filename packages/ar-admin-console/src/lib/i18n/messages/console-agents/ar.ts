@@ -138,17 +138,6 @@ export const arConsoleAgents = {
 	'cag.set.publicClientStandardRateLimitPerMinute': 'تغييرات العملاء العامين',
 	'cag.set.publicClientStandardRateLimitPerMinute.info':
 		'عدد المرات التي يمكن فيها لوكيل لا يملك عميله سرًا أو مفتاحًا خاصًا تنفيذ عملية التغيير نفسها. من 1 إلى 60، وبما لا يتجاوز مرات تنفيذ العملية الواحدة أعلاه.',
-	'cag.set.elevation': 'تأكيد العمليات عالية الخطورة',
-	'cag.set.elevation.unused':
-		'يُحفظ هذان الإعدادان لكنهما لا يُطبَّقان بعد: تغييرهما لا يغيّر طريقة تأكيد العمليات.',
-	'cag.set.elevationMode': 'طريقة التأكيد',
-	'cag.set.elevationMode.info': 'من يؤكد العملية عالية الخطورة قبل أن ينفذها الوكيل.',
-	'cag.set.mode.self_reauth': 'يعيد المسؤول الذي يعمل نيابةً عنه تسجيل الدخول',
-	'cag.set.mode.approval': 'طلب موافقة',
-	'cag.set.mode.both': 'أيٌّ من الطريقتين',
-	'cag.set.elevationTtlSeconds': 'مدة صلاحية التأكيد',
-	'cag.set.elevationTtlSeconds.info':
-		'المدة التي يمكن خلالها تنفيذ العملية بعد تأكيدها. من 60 إلى 300 ثانية.',
 	'cag.set.range': 'أدخل رقمًا من {min} إلى {max}.',
 	'cag.set.overRequests': 'لا يمكن أن يتجاوز هذا عدد الطلبات.',
 	'cag.set.overActions': 'لا يمكن أن يتجاوز هذا مرات تنفيذ العملية الواحدة.',

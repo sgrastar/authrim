@@ -491,24 +491,6 @@ export const PLATFORM_AREAS: readonly NavArea[] = [
 				label: 'nav.pa.signIn'
 			},
 			{
-				id: 'attributes',
-				label: 'nav.pa.attributes',
-				// The page also asks for `admin:admin_roles:read`, as the API's two checks do.
-				requires: { permission: 'admin:admin_users:read' }
-			},
-			{
-				id: 'relationships',
-				label: 'nav.pa.relationships',
-				requires: { permission: 'admin:admin_roles:read' }
-			},
-			{
-				id: 'policies',
-				label: 'nav.pa.policies',
-				requires: { permission: 'admin:admin_roles:read' },
-				// …/policies/<id> and …/policies/new: a policy's page.
-				details: true
-			},
-			{
 				id: 'machine',
 				label: 'nav.pa.machine',
 				details: true

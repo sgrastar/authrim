@@ -139,17 +139,6 @@ export const enConsoleAgents = {
 	'cag.set.publicClientStandardRateLimitPerMinute': 'Changes by public clients',
 	'cag.set.publicClientStandardRateLimitPerMinute.info':
 		'How often an agent whose client has no secret or key of its own may run the same changing operation. From 1 to 60, and not more than the runs of one operation above.',
-	'cag.set.elevation': 'Confirming high-risk operations',
-	'cag.set.elevation.unused':
-		'These two settings are saved but not applied yet: changing them does not change how operations are confirmed.',
-	'cag.set.elevationMode': 'Confirmation method',
-	'cag.set.elevationMode.info': 'Who confirms a high-risk operation before the agent runs it.',
-	'cag.set.mode.self_reauth': 'The administrator it acts for signs in again',
-	'cag.set.mode.approval': 'An approval request',
-	'cag.set.mode.both': 'Either of the two',
-	'cag.set.elevationTtlSeconds': 'Time to use a confirmation',
-	'cag.set.elevationTtlSeconds.info':
-		'How long a confirmed operation can still be run. From 60 to 300 seconds.',
 	'cag.set.range': 'Enter a number from {min} to {max}.',
 	'cag.set.overRequests': 'This cannot be more than the number of requests.',
 	'cag.set.overActions': 'This cannot be more than the runs of one operation.',

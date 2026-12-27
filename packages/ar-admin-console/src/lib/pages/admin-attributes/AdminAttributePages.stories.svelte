@@ -14,7 +14,7 @@
 			docs: {
 				description: {
 					component:
-						'Platform → Administrators → Admin attributes: the definitions of the attributes administrators can carry. System attributes are read only.'
+						'Admin attributes. Not in the navigation and without a route for now: nothing reads these when it decides what an administrator may do. The definitions of the attributes administrators can carry. System attributes are read only.'
 				}
 			}
 		}

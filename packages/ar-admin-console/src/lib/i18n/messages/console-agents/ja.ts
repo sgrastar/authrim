@@ -138,18 +138,6 @@ export const jaConsoleAgents = {
 	'cag.set.publicClientStandardRateLimitPerMinute': 'パブリッククライアントによる変更回数',
 	'cag.set.publicClientStandardRateLimitPerMinute.info':
 		'固有のシークレットや鍵を持たないクライアントのエージェントが、変更を伴う同じ操作を実行できる回数です。1〜60 で、上の「1 つの操作の実行回数」以下にします。',
-	'cag.set.elevation': 'リスクの高い操作の確認',
-	'cag.set.elevation.unused':
-		'この 2 つの設定は保存できますが、まだ動作には反映されません。変更しても、操作の確認方法は変わりません。',
-	'cag.set.elevationMode': '確認の方法',
-	'cag.set.elevationMode.info':
-		'エージェントがリスクの高い操作を実行する前に、だれが確認するかを選びます。',
-	'cag.set.mode.self_reauth': '委任した管理者が再認証する',
-	'cag.set.mode.approval': '承認リクエストで承認する',
-	'cag.set.mode.both': 'どちらの方法でもよい',
-	'cag.set.elevationTtlSeconds': '確認の有効時間',
-	'cag.set.elevationTtlSeconds.info':
-		'確認が済んだ操作を実行できる時間です。60〜300 秒で指定します。',
 	'cag.set.range': '{min}〜{max} の数値を入力してください。',
 	'cag.set.overRequests': 'リクエスト数以下にしてください。',
 	'cag.set.overActions': '「1 つの操作の実行回数」以下にしてください。',

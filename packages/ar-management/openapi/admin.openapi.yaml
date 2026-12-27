@@ -25411,11 +25411,12 @@ paths:
       operationId: putApiAdminSettingsChallengeShards
       summary: Update challenge shard settings
       description: >-
-        Stores a new integer challenge shard count between 1 and 256 in AUTHRIM_CONFIG. Existing
-        challenges keep their embedded routing.
+        Stores a new integer challenge shard count between 1 and 256 in AUTHRIM_CONFIG. A challenge's
+        shard is worked out from the current count each time it is read, so sign-ins and consent
+        already in progress may not be found after a change and have to be started again.
       responses:
         '200':
-          $ref: '#/components/responses/AdminSettingsShardUpdate'
+          $ref: '#/components/responses/AdminSettingsChallengeShardUpdate'
         '400':
           $ref: '#/components/responses/Error'
         '401':
@@ -26460,7 +26461,9 @@ paths:
         - Settings - General
       operationId: putApiAdminSettingsSessionShards
       summary: Update session shard settings
-      description: Stores a new session shard count in AUTHRIM_CONFIG. Changes affect new sessions only.
+      description: >-
+        Stores a new session shard count in AUTHRIM_CONFIG. The value is stored only: nothing reads it
+        to place sessions, the region shard settings decide where they go.
       responses:
         '200':
           $ref: '#/components/responses/AdminSettingsSessionShardsUpdate'
@@ -51764,6 +51767,16 @@ components:
             success: true
             shards: 8
             note: Cache will refresh within 10 seconds. Changes affect new sessions only.
+    AdminSettingsChallengeShardUpdate:
+      description: Challenge shard count updated.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/AdminSettingsShardUpdateResponse'
+          example:
+            success: true
+            shards: 8
+            note: Challenge shard count updated. Challenges already in progress may not be found and have to be started again.
     AdminSettingsDomainHashKeys:
       description: Domain hash key configuration with secrets masked.
       content:
@@ -52601,7 +52614,7 @@ components:
             env_value: null
             default_value: 8
     AdminSettingsSessionShardsUpdate:
-      description: Session shard count updated.
+      description: Session shard count stored.
       content:
         application/json:
           schema:
@@ -52609,7 +52622,7 @@ components:
           example:
             success: true
             shards: 16
-            note: Session shard count updated. Changes affect new sessions only.
+            note: Session shard count stored. Nothing reads it to place sessions yet; the region shard settings decide where they go.
     AdminSigningKeysStatus:
       description: Signing key status from the tenant key manager.
       content:
