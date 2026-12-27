@@ -881,7 +881,11 @@ async function readRequirement(
   stepUpId: string,
   auth: AdminAuthContext,
   now: number
-): Promise<{ store: StepUpChallengeStore; homeTenantId: string; binding: AdminStepUpBinding }> {
+): Promise<{
+  challenges: StepUpChallengeStore;
+  homeTenantId: string;
+  binding: AdminStepUpBinding;
+}> {
   const homeTenantId = auth.sessionTenantId;
   if (
     !ID_PATTERN.test(stepUpId) ||
@@ -907,7 +911,7 @@ async function readRequirement(
   ) {
     throw new AdminStepUpError('invalid_step_up', 'Step-up request was not found');
   }
-  return { store: requirementStore, homeTenantId, binding: plainBindingOf(stored.metadata) };
+  return { challenges: requirementStore, homeTenantId, binding: plainBindingOf(stored.metadata) };
 }
 
 /**
@@ -944,7 +948,7 @@ export async function issueAdminStepUpReceipt(
   const now = input.now ?? Date.now();
   const auth = input.auth;
   const {
-    store: requirementStore,
+    challenges: requirementStore,
     homeTenantId,
     binding,
   } = await readRequirement(env, input.stepUpId, auth, now);
