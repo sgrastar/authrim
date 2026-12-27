@@ -94,9 +94,34 @@ export async function addResourceServerMapping(
  * Adds a mapping of the tenant that makes an identifier with an imported salt the tenant does not
  * have: an app may choose it (its set ID is answered), and no sign-in can be served with it.
  */
-export async function addSaltedMapping(
+export function addSaltedMapping(
   admin: DatabaseAdapter,
-  { id, tenantId }: Omit<ResourceServerMapping, 'clientId'>
+  mapping: Omit<ResourceServerMapping, 'clientId'>
+): Promise<string> {
+  return addMappingWithStep(admin, mapping, {
+    operation: 'persistent_identifier',
+    parameters_json:
+      '{"input":"account","format":"plain","algorithm":"authrim_sha256","salt":"imported"}',
+    inputs: [],
+  });
+}
+
+/** Adds a mapping of the tenant that releases a hash of the email address: its set ID. */
+export function addHashedMapping(
+  admin: DatabaseAdapter,
+  mapping: Omit<ResourceServerMapping, 'clientId'>
+): Promise<string> {
+  return addMappingWithStep(admin, mapping, {
+    operation: 'hash',
+    parameters_json: '{"encoding":"hex"}',
+  });
+}
+
+/** Adds a mapping of the tenant and its profile, with `step` in place of the mapping's one step. */
+async function addMappingWithStep(
+  admin: DatabaseAdapter,
+  { id, tenantId }: Omit<ResourceServerMapping, 'clientId'>,
+  step: object
 ): Promise<string> {
   const seeds = await loadMappingSeeds();
   const source = seeds.openAdminDatabase();
@@ -107,12 +132,7 @@ export async function addSaltedMapping(
     .prepare('SELECT authoring_graph_json AS graph FROM field_mapping_versions WHERE id = ?')
     .get(`ver-${id}`) as { graph: string };
   const graph = JSON.parse(stored.graph) as { rules: Array<{ steps: object[] }> };
-  Object.assign(graph.rules[0]?.steps[0] ?? {}, {
-    operation: 'persistent_identifier',
-    parameters_json:
-      '{"input":"account","format":"plain","algorithm":"authrim_sha256","salt":"imported"}',
-    inputs: [],
-  });
+  Object.assign(graph.rules[0]?.steps[0] ?? {}, step);
   source
     .prepare('UPDATE field_mapping_versions SET authoring_graph_json = ? WHERE id = ?')
     .run(JSON.stringify(graph), `ver-${id}`);

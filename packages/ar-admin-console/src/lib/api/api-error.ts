@@ -144,6 +144,29 @@ export async function errorFromResponse(response: Response): Promise<ApiError> {
 	return new ApiError(response.status, code, message, body);
 }
 
+/** The 409 codes that say an earlier try with the same Idempotency-Key is not settled. */
+const UNSETTLED_CODES: readonly unknown[] = ['result_unknown', 'outcome_unknown'];
+/** The answers that come from the operation itself, not from what stands in front of it. */
+const OPERATION_STATUSES: readonly number[] = [400, 409, 412, 428];
+
+/**
+ * True when the failure says for certain that the change was not made. The Idempotency-Key it was
+ * sent with is then used up: the API may answer it with the same refusal again, whatever has
+ * changed since, so the next try needs a key of its own. False while the change may have been made
+ * (no answer, 5xx, a try that is still running or whose result was not kept): the key must be kept,
+ * or the change could be made twice. `afterUnknown` says that an earlier try with the key ended
+ * without a known result: then only an answer of the operation itself settles it, not a refusal on
+ * the way there (signed out, not allowed, too many requests, changes paused).
+ */
+export function isDefiniteRefusal(error: unknown, afterUnknown = false): boolean {
+	if (!(error instanceof ApiError)) return false;
+	if (error instanceof ReleasePausedError) return error.httpStatus === 409 && !afterUnknown;
+	// A ConflictError has a code of its own: the API's is in the body.
+	if ([error.code, error.body.error].some((code) => UNSETTLED_CODES.includes(code))) return false;
+	if (afterUnknown) return OPERATION_STATUSES.includes(error.status);
+	return error.status >= 400 && error.status < 500 && error.status !== 408 && error.status !== 425;
+}
+
 /**
  * True when an outer ingress allowlist (AWS Admin API profile) answered `404 { error: 'not_found' }`
  * before the route handler ran. Handler-generated 404s for missing resources include `message` or

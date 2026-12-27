@@ -53,6 +53,7 @@ export const enMappingConsole: Record<keyof typeof jaMappingConsole, string> = {
 
 	'mc.loading': 'Loading',
 	'mc.loadFailed': 'This could not be loaded. Please try again.',
+	'mc.unavailable': 'Mapping settings are not available in this environment yet',
 	'mc.retry': 'Load again',
 	'mc.cancel': 'Cancel',
 	'mc.actionFailed': 'This could not be done. Please try again.',

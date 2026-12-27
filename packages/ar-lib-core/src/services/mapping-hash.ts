@@ -3,7 +3,7 @@ import {
   executePreparedRuntimeMapping,
 } from '@authrim/ar-lib-field-mapping/runtime';
 import type { MappingStepPreparer } from '@authrim/ar-lib-field-mapping/runtime';
-import type { KeyRuntimePorts } from '../types/key-runtime-ports';
+import type { KeyRuntimePorts, MappingHashKeyProvisioner } from '../types/key-runtime-ports';
 import type {
   MappingEvaluationValue,
   MappingInput,
@@ -13,7 +13,8 @@ import type {
 /**
  * Minimum existing KeyManager RPC surface; callers cannot supply a secret in step settings. Where
  * tenant secrets are read through `KEY_RUNTIME_PORTS`, the key is read from the tenant's key state
- * instead (and never made there: the tenant's setup or an import brings it).
+ * instead (and never made there: the tenant's setup or an import brings it, or, for an authoring
+ * mutation, `MAPPING_HASH_KEY_PROVISIONER`).
  */
 export interface MappingHashEnvironment {
   KEY_MANAGER?: {
@@ -21,6 +22,8 @@ export interface MappingHashEnvironment {
     get(id: DurableObjectId): object;
   };
   KEY_RUNTIME_PORTS?: Pick<KeyRuntimePorts, 'getSecret'>;
+  /** Asked for the key only where there is no `KEY_MANAGER`. */
+  MAPPING_HASH_KEY_PROVISIONER?: MappingHashKeyProvisioner;
 }
 
 function isKeyReader(stub: object): stub is { getExistingSecretRpc(ref: string): unknown } {
@@ -44,6 +47,14 @@ export async function provisionMappingHashKey(
   rules: readonly { transforms?: readonly { operation: string }[] }[]
 ): Promise<void> {
   if (!rules.some((rule) => rule.transforms?.some((step) => step.operation === 'hash'))) return;
+  if (!env.KEY_MANAGER && env.MAPPING_HASH_KEY_PROVISIONER && tenantId) {
+    try {
+      await env.MAPPING_HASH_KEY_PROVISIONER.ensureMappingHashKey({ tenantId });
+    } catch {
+      throw new Error('mapping_hash_key_unavailable');
+    }
+    return;
+  }
   if (!env.KEY_MANAGER || !tenantId) throw new Error('mapping_hash_key_unavailable');
   const stub = env.KEY_MANAGER.get(env.KEY_MANAGER.idFromName(`${tenantId}-v3`));
   if (!isKeyProvisioner(stub)) throw new Error('mapping_hash_key_unavailable');

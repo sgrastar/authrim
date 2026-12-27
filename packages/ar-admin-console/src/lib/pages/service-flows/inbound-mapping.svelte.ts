@@ -5,7 +5,9 @@ import type {
 	InboundMappingDraft,
 	InboundMappingPreview
 } from '#lib/api/inbound-mapping.js';
-import { ApiError } from '#lib/api/api-error.js';
+import { ApiError, isDefiniteRefusal, isUnexposedRouteError } from '#lib/api/api-error.js';
+import { signInRefusalKey } from '#lib/api/sign-in-refusal.js';
+import type { MessageKey } from '#lib/i18n/i18n.svelte.js';
 import {
 	compileMappingSet,
 	decompileMappingSet,
@@ -43,9 +45,9 @@ export function inboundCodecContext(document: InboundMappingDocument): MappingCo
 	};
 }
 export class InboundMappingState {
-	phase = $state<'loading' | 'ready' | 'failed' | 'saving' | 'saved' | 'conflict' | 'previewing'>(
-		'loading'
-	);
+	phase = $state<
+		'loading' | 'ready' | 'unavailable' | 'failed' | 'saving' | 'saved' | 'conflict' | 'previewing'
+	>('loading');
 	document = $state<InboundMappingDocument | null>(null);
 	form = new Draft<{ mappings: Mapping[]; sources: FieldCatalogEntry[] }>({
 		mappings: [],
@@ -54,8 +56,11 @@ export class InboundMappingState {
 	readonlyReason = $state(false);
 	preview = $state<InboundMappingPreview | null>(null);
 	error = $state(false);
+	/** Why the save was refused, where that is known (nobody could sign in after it). */
+	refusal = $state<MessageKey | null>(null);
 	private generation = 0;
-	private attempt: { body: InboundMappingDraft; key: string } | null = null;
+	/** The save being made: kept, with its key, until it is known what became of it. */
+	private attempt: { body: InboundMappingDraft; key: string; unknown?: boolean } | null = null;
 	constructor(
 		readonly client: InboundMappingClient,
 		readonly kind: 'op' | 'idp',
@@ -90,8 +95,9 @@ export class InboundMappingState {
 		try {
 			const document = await this.client.get(this.kind, this.id);
 			if (turn === this.generation) this.show(document);
-		} catch {
-			if (turn === this.generation) this.phase = 'failed';
+		} catch (error) {
+			if (turn === this.generation)
+				this.phase = isUnexposedRouteError(error) ? 'unavailable' : 'failed';
 		}
 	}
 	dispose() {
@@ -137,6 +143,7 @@ export class InboundMappingState {
 	async save() {
 		if (this.pending || this.readonlyReason) return null;
 		this.error = false;
+		this.refusal = null;
 		try {
 			const body = this.payload();
 			if (!this.attempt || JSON.stringify(body) !== JSON.stringify(this.attempt.body))
@@ -152,7 +159,10 @@ export class InboundMappingState {
 			this.phase = 'saved';
 			return document;
 		} catch (error) {
+			if (isDefiniteRefusal(error, this.attempt?.unknown)) this.attempt = null;
+			else if (this.attempt) this.attempt.unknown = true;
 			this.phase = error instanceof ApiError && error.status === 409 ? 'conflict' : 'ready';
+			this.refusal = signInRefusalKey(error);
 			this.error = true;
 			return null;
 		}
@@ -160,6 +170,7 @@ export class InboundMappingState {
 	async evaluate(sample: string) {
 		if (this.pending) return;
 		this.error = false;
+		this.refusal = null;
 		this.preview = null;
 		try {
 			const body = this.payload();

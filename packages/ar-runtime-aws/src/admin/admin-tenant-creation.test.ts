@@ -39,6 +39,8 @@ const EXPECTED_TENANTS_KEYS = [
   'TENANT_RUNTIME_REGISTRY',
   'TENANT_RUNTIME_REGISTRY_VERIFYING_PUBLIC_JWK',
   'TENANT_RUNTIME_PROVISIONER',
+  'KEY_RUNTIME_PORTS',
+  'MAPPING_HASH_KEY_PROVISIONER',
 ] as const;
 
 function fakeDb(name: string) {
@@ -169,6 +171,9 @@ describe('m6_tenants composition and single-store Control provisioning', () => {
       })
     );
     expect(usersEnv).not.toHaveProperty('BASE_DOMAIN');
+    // No data keys there, so the tenants' key state cannot be opened.
+    expect(usersEnv).not.toHaveProperty('KEY_RUNTIME_PORTS');
+    expect(usersEnv).not.toHaveProperty('MAPPING_HASH_KEY_PROVISIONER');
   });
 
   it('signs runtime registry snapshots with Ed25519 JWS verifiable against the exposed public JWK', async () => {

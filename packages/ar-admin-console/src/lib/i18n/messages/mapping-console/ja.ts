@@ -56,6 +56,7 @@ export const jaMappingConsole = {
 
 	'mc.loading': '読み込み中',
 	'mc.loadFailed': '読み込めませんでした。もう一度お試しください。',
+	'mc.unavailable': 'マッピングの設定は、この環境ではまだ使えません',
 	'mc.retry': 'もう一度読み込む',
 	'mc.cancel': 'キャンセル',
 	'mc.actionFailed': '操作できませんでした。もう一度お試しください。',

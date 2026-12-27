@@ -9,6 +9,7 @@
 	import Card from '#lib/ui/patterns/Card.svelte';
 	import Disclosure from '#lib/ui/patterns/Disclosure.svelte';
 	import ConfirmDialog from '#lib/ui/patterns/ConfirmDialog.svelte';
+	import EmptyState from '#lib/ui/patterns/EmptyState.svelte';
 	import Callout from '#lib/ui/patterns/Callout.svelte';
 	import BusyScope from '#lib/ui/busy/BusyScope.svelte';
 	import Button from '#lib/ui/primitives/Button.svelte';
@@ -57,7 +58,7 @@
 		dirty = shared.dirty;
 		pending = shared.pending;
 		bindingStatus =
-			shared.phase === 'failed'
+			shared.phase === 'failed' || shared.phase === 'unavailable'
 				? 'failed'
 				: shared.document
 					? shared.document.configured
@@ -107,6 +108,7 @@
 
 <Card title={t('sf.maps.in.title')} description={t('sf.maps.in.description')}>
 	{#if shared.phase === 'loading'}<LoadingState label={t('common.loading')} />
+	{:else if shared.phase === 'unavailable'}<EmptyState icon="map" title={t('mc.unavailable')} />
 	{:else if shared.phase === 'failed'}<Callout tone="warning"
 			>{t('mc.loadFailed')}
 			<Button onclick={() => shared.load()}>{t('common.retry')}</Button></Callout
@@ -118,7 +120,7 @@
 		{#if shared.readonlyReason}<Callout tone="warning">{t('cm.readonly')}</Callout>
 			<pre>{JSON.stringify(shared.document.content.rules, null, 2)}</pre>{/if}
 		{#if shared.error}<Callout tone="warning" live
-				>{t(shared.phase === 'conflict' ? 'cm.conflict' : 'mc.actionFailed')}
+				>{t(shared.phase === 'conflict' ? 'cm.conflict' : (shared.refusal ?? 'mc.actionFailed'))}
 				{#if shared.phase === 'conflict'}<Button onclick={() => (reload = true)}
 						>{t('cm.reload')}</Button
 					>{/if}</Callout

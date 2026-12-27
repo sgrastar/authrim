@@ -123,6 +123,16 @@
 		await within(canvasElement).findByText(/Set activation did not complete/);
 	}}
 />
+<!-- Nobody could sign in after the save, so it was refused: the page says why. -->
+<Story
+	name="Refused: would stop the sign-in"
+	args={{ scenario: 'refused' }}
+	play={async ({ canvas, canvasElement }) => {
+		await edit(canvasElement);
+		await canvas.findByText(new RegExp(t('signInStop.mapping').slice(0, 40)));
+		await expect(canvas.queryByText(/Set activation did not complete/)).toBeNull();
+	}}
+/>
 <Story
 	name="Unknown outcome"
 	args={{ scenario: 'unknown' }}

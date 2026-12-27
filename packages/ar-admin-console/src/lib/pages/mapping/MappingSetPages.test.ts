@@ -155,6 +155,39 @@ describe('mapping pages', () => {
 		expect(keys).toHaveLength(2);
 		expect(keys[0]).toBe(keys[1]);
 	});
+	it('says why a delete that would stop the sign-in was refused, and asks again under a new key', async () => {
+		const fixture = connectionMappingFixture('unbound');
+		const ondeleted = vi.fn();
+		const keys: string[] = [];
+		const view = render(MappingSetPage, {
+			client: {
+				...fixture.resources.client,
+				deleteSet: async (tenant, setId, options) => {
+					keys.push(options.idempotencyKey);
+					if (keys.length > 1) return fixture.resources.client.deleteSet(tenant, setId, options);
+					throw new ApiError(400, 'invalid_request', 'aws_admin_change_would_stop_sign_in', {
+						error: 'invalid_request',
+						error_description: 'aws_admin_change_would_stop_sign_in',
+						reason: 'aws_tenant_identity_mapping_dependency_unavailable'
+					});
+				}
+			},
+			tenantId: 'demo',
+			id: 'set-portal',
+			canWrite: true,
+			listHref: '/admin/access/mapping-sets',
+			oncreated: vi.fn(),
+			ondeleted
+		});
+		await fireEvent.click(await view.findByRole('button', { name: t('ms.delete') }));
+		const dialog = await view.findByRole('dialog');
+		await fireEvent.click(within(dialog).getByRole('button', { name: t('ms.delete') }));
+		await waitFor(() => expect(dialog).toHaveTextContent(t('signInStop.mapping')));
+		expect(ondeleted).not.toHaveBeenCalled();
+		await fireEvent.click(within(dialog).getByRole('button', { name: t('ms.delete') }));
+		await waitFor(() => expect(ondeleted).toHaveBeenCalledTimes(1));
+		expect(new Set(keys).size).toBe(2);
+	});
 	it('reads the set again when the API cannot say what the delete did, and treats a missing set as deleted', async () => {
 		const fixture = connectionMappingFixture('unbound');
 		const ondeleted = vi.fn();

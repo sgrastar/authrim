@@ -2,6 +2,7 @@
 	import { defineMeta } from '@storybook/sveltekit';
 	import { expect, fn, userEvent, waitFor, within } from 'storybook/test';
 	import { connectionMappingFixture } from '#lib/pages/service-flows/connection-mapping.fixture.js';
+	import { ApiError } from '#lib/api/api-error.js';
 	import { t } from '#lib/i18n/i18n.svelte.js';
 	import MappingSetPage from './MappingSetPage.svelte';
 	import { toast } from '#lib/ui/toast/toast.svelte.js';
@@ -23,6 +24,11 @@
 		tags: ['autodocs']
 	});
 	const oncreated = fn();
+	/** As an environment that does not serve the mapping routes answers. */
+	const unservedClient = () => ({
+		...connectionMappingFixture().resources.client,
+		setContent: () => Promise.reject(new ApiError(404, 'not_found', '', { error: 'not_found' }))
+	});
 	function validationFailure() {
 		const fixture = connectionMappingFixture('shared', 'saml');
 		const preview = fixture.resources.client.previewSave;
@@ -74,6 +80,25 @@
 			listHref="/admin/access/mapping-sets"
 			{oncreated}
 		/><Toaster />{/snippet}
+</Story>
+<!-- Nobody could sign in after the save, so it was refused: the page says why. -->
+<Story
+	name="Refused: would stop the sign-in"
+	play={async ({ canvas, userEvent }) => {
+		const name = await canvas.findByRole('textbox', { name: new RegExp(`^${t('ms.col.name')}`) });
+		await userEvent.type(name, ' 2');
+		await userEvent.click(canvas.getByRole('button', { name: t('common.save') }));
+		await canvas.findByText(new RegExp(t('signInStop.mapping').slice(0, 40)));
+	}}
+>
+	{#snippet template()}<MappingSetPage
+			client={connectionMappingFixture('refused').resources.client}
+			tenantId="demo"
+			id="set-portal"
+			canWrite
+			listHref="/admin/access/mapping-sets"
+			{oncreated}
+		/>{/snippet}
 </Story>
 <Story
 	name="Discard using save bar"
@@ -169,6 +194,24 @@
 			tenantId="demo"
 			id="set-portal"
 			canWrite={false}
+			listHref="/admin/access/mapping-sets"
+			{oncreated}
+		/>{/snippet}
+</Story>
+<!-- The environment does not serve the mapping routes, so there is nothing to try again. -->
+<Story
+	name="Not available in this environment"
+	play={async ({ canvas }) => {
+		await canvas.findByText(t('mc.unavailable'));
+		await expect(canvas.queryByRole('button', { name: t('common.retry') })).toBeNull();
+		await expect(canvas.queryByRole('button', { name: t('common.save') })).toBeNull();
+	}}
+>
+	{#snippet template()}<MappingSetPage
+			client={unservedClient()}
+			tenantId="demo"
+			id="set-portal"
+			canWrite
 			listHref="/admin/access/mapping-sets"
 			{oncreated}
 		/>{/snippet}

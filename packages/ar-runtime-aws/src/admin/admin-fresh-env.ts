@@ -40,6 +40,11 @@
  *   account store names (`PLATFORM_TDB_DEFAULT` / `PLATFORM_TDB_PII_DEFAULT`, admin-account-stores.ts),
  *   with no Lookup rows: a fresh environment has no accounts, so directory lists are empty and
  *   every single-account route answers "not found".
+ * - `KEY_RUNTIME_PORTS` and `MAPPING_HASH_KEY_PROVISIONER`: under `m6_tenants` only, which has the
+ *   deployment's data keys. The tenants' sealed key state, read over the admin Core connection with
+ *   no cache, as the tenant runtime reads it, so an attribute mapping an administrator tries out
+ *   hashes with the same key; and what makes the mapping hash key of a
+ *   tenant that has none (keys/mapping-hash-key.ts). The sign-in guards read the same ports.
  * - `ENABLE_LOGIN_RUNTIME_FLOW`: `false`.
  * - `SAML_RUNTIME_PORTS`, `STATE_STORE`, `KV`, `FLOW_RUNTIME_HMAC_SECRET`, the SAML and replication
  *   bindings: absent. No admin route of the `m0`/`m0_setup` profiles reads them.
@@ -134,6 +139,9 @@ import {
 } from './admin-env';
 import { createAwsExternalIdpAdmin } from './admin-external-idp';
 import { createAwsExternalIdpHttpPort } from '../egress/external-idp-http';
+import { createAwsKeyRuntimePorts } from '../keys/key-runtime-ports';
+import { createKeyStateStore } from '../keys/key-state-store';
+import { createAwsMappingHashKeyProvisioner } from '../keys/mapping-hash-key';
 import type { EgressRelayInvoker } from '../egress/relay-contract';
 import { PLATFORM_SUPER_ADMIN_ROLE_ID, PLATFORM_TENANT_ID } from './admin-setup-state';
 import type { AwsAdminChallengeKeyStore } from './admin-webauthn-challenge-store';
@@ -720,6 +728,24 @@ export function createAwsFreshAdminEnv(input: CreateAwsFreshAdminEnvInput): Env 
           }),
         }
       : {};
+  const tenantKeys = input.tenantProvisioning
+    ? createAwsKeyRuntimePorts({
+        store: createKeyStateStore(input.databases.core),
+        dataKeys: input.tenantProvisioning.dataKeys,
+        cacheTtlMs: 0,
+      })
+    : undefined;
+  const keysEnv =
+    tenantKeys && input.tenantProvisioning
+      ? {
+          KEY_RUNTIME_PORTS: tenantKeys,
+          MAPPING_HASH_KEY_PROVISIONER: createAwsMappingHashKeyProvisioner({
+            core: input.databases.core,
+            dataKeys: input.tenantProvisioning.dataKeys,
+            keys: tenantKeys,
+          }),
+        }
+      : {};
   // Providers are managed under the profile that has the data keys their secrets are sealed with.
   const externalIdpEnv =
     input.externalIdpRelay && input.tenantProvisioning
@@ -748,7 +774,7 @@ export function createAwsFreshAdminEnv(input: CreateAwsFreshAdminEnvInput): Env 
       : {}
   );
   return composeAwsAdminEnv(
-    { ...base, ...login, ...issuer, ...tenantsEnv, ...externalIdpEnv, ...emailEnv },
+    { ...base, ...login, ...issuer, ...tenantsEnv, ...keysEnv, ...externalIdpEnv, ...emailEnv },
     {
       tenantId: PLATFORM_TENANT_ID,
       config: input.config,
@@ -768,7 +794,7 @@ export function createAwsFreshAdminEnv(input: CreateAwsFreshAdminEnvInput): Env 
                 profile: input.config.profile,
                 egressRelay: input.externalIdpRelay !== undefined,
               }),
-              ...(input.tenantProvisioning ? { dataKeys: input.tenantProvisioning.dataKeys } : {}),
+              ...(tenantKeys ? { keys: tenantKeys } : {}),
             }),
           }
         : {}),

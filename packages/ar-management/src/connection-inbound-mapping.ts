@@ -1,11 +1,54 @@
-/** Connection-owned incoming mapping DTO. Does not call the outgoing Mapping Set facade. */
+/**
+ * Connection-owned incoming mapping DTO. Does not call the outgoing Mapping Set facade.
+ *
+ * A save writes two databases: the mapping is stored and put in use in the Admin database, then
+ * the provider's row in the Core database is bound to it. In that order, so a provider is never
+ * bound to a mapping that is not in use. Where changes commit with their audit record (the AWS
+ * runtime), each of the two commits has its own:
+ *
+ * 1. Admin: the activation, the record that this mapping was saved and put in use for the
+ *    connection, the fence of the sign-ins (identity-mapping-audited-commit.ts), and a hold on the
+ *    mapping. When it fails, what was built is removed; no provider was touched.
+ * 2. Admin: the intent of the change of the provider (admin-directory-audited-mutation.ts). When it
+ *    cannot be recorded, the provider is not touched and the mapping is removed.
+ * 3. Core: the provider's row with the marker of that intent, or neither. When the row has changed
+ *    since it was read, the mapping is removed. When it is not known whether it committed, the
+ *    mapping stays, since the provider may be bound to it.
+ * 4. Admin: the outcome. When it is not written, the next audited change of the tenant's Core rows
+ *    writes it from the marker.
+ *
+ * Until 3 nothing names the mapping, so a delete of it, or a save that switches it off or puts
+ * another version in use, would find no reason not to. The hold (MappingBindingHold) is that reason:
+ * each of them checks it in its own batch and answers a conflict. It is let go of once it is known
+ * whether the provider was bound: with the revision of the mapping moved when it was, so that a
+ * change that looked for connections before then fails; with the mapping itself when it was not.
+ * Everything here but the audit records is the same on every deployment.
+ *
+ * What a request that ends leaves:
+ *
+ * - before 1: rows no sign-in reads, and no hold;
+ * - between 1 and 3: the mapping in use with no provider bound to it, which nothing reads; its
+ *   record names the connection. The hold runs out by itself, and the mapping can then be deleted;
+ * - after 3, before the hold is let go of: the provider bound to a mapping in use, as saved. The
+ *   mapping cannot be changed until the hold runs out, and after that not while the provider names
+ *   it. The same holds where it is not known whether 3 committed.
+ *
+ * The hold runs out later than 3 can still commit: 3 is not begun with less than
+ * ADMIN_DIRECTORY_INTENT_SETTLE_AFTER_MS of it left, and no Core transaction runs that long. What
+ * is removed after a failure is only what this request made: a mapping that was saved again since
+ * is left alone. The mapping the provider was bound to before is left as it was.
+ */
 import {
   getTenantIdFromContext,
   requireDedicatedAdminDatabaseAdapter,
   resolveAuthCorePersistenceAdapterFromEnv,
   readRequestTextWithLimit,
   bumpAuthenticationMethodsCacheRevision,
+  AuditLogDeliveryError,
+  createLogger,
+  isResponseMarkedRetryable,
   type DatabaseAdapter,
+  type PreparedStatement,
 } from '@authrim/ar-lib-core';
 import {
   assertInboundMappingGraph,
@@ -38,10 +81,13 @@ import {
   notFound,
   isRecord,
   hashStableJson,
+  createId,
   createRepository,
   controlPlaneErrorResponse,
   type AdminContext,
+  CREATED_SET_REVISION,
   IdentityMappingControlPlaneError,
+  type IdentityMappingControlPlaneRepository,
   type FieldMappingVersionRuleInput,
 } from './identity-mapping-control-plane';
 import {
@@ -51,6 +97,12 @@ import {
 import { createReplayIdempotency } from './admin-replay-idempotency';
 import { requireExternalProviderStepUp } from './external-providers';
 import { recordAdminOperationAudit } from './admin-operation-audit';
+import { runAuditedCoreBatch } from './admin-audited-core-batch';
+import {
+  ADMIN_DIRECTORY_INTENT_SETTLE_AFTER_MS,
+  adminDirectoryAuditCoCommitEnabled,
+} from './admin-directory-audited-mutation';
+import { mappingChangeCommit } from './identity-mapping-audited-commit';
 
 declare module 'hono' {
   interface ContextVariableMap {
@@ -376,9 +428,7 @@ export async function getConnectionInboundMapping(c: AdminContext) {
   }
 }
 
-/** Atomic compare-and-swap of this setting only; unrelated provider configuration is preserved. */
-export async function bindConnectionInboundMapping(input: {
-  core: DatabaseAdapter;
+interface InboundMappingBinding {
   tenantId: string;
   id: string;
   kind: 'op' | 'idp';
@@ -387,7 +437,10 @@ export async function bindConnectionInboundMapping(input: {
   updatedAt: number;
   setId: string;
   versionId: string;
-}) {
+}
+
+/** Atomic compare-and-swap of this setting only; unrelated provider configuration is preserved. */
+function bindingStatement(input: InboundMappingBinding): PreparedStatement {
   const now = Math.max(Date.now(), input.updatedAt + 1);
   const property = input.kind === 'op' ? 'inboundIdentityMapping' : 'identityMapping';
   const existing = input.settings[property];
@@ -398,24 +451,108 @@ export async function bindConnectionInboundMapping(input: {
     ...(input.kind === 'idp' ? { inboundContract: 'connection-v1' } : {}),
   };
   const next = JSON.stringify({ ...input.settings, [property]: binding });
-  const result =
-    input.kind === 'op'
-      ? await input.core.execute(
-          `UPDATE external_identity_providers SET provider_quirks = ?, updated_at = ?
+  return input.kind === 'op'
+    ? {
+        sql: `UPDATE external_identity_providers SET provider_quirks = ?, updated_at = ?
         WHERE tenant_id = ? AND id = ? AND protocol = 'oidc' AND provider_type = 'oidc' AND updated_at = ? AND COALESCE(provider_quirks, '{}') = ?`,
-          [next, now, input.tenantId, input.id, input.updatedAt, input.previousSettings ?? '{}']
-        )
-      : await input.core.execute(
-          `UPDATE external_identity_providers SET config_json = ?, updated_at = ?
+        params: [
+          next,
+          now,
+          input.tenantId,
+          input.id,
+          input.updatedAt,
+          input.previousSettings ?? '{}',
+        ],
+      }
+    : {
+        sql: `UPDATE external_identity_providers SET config_json = ?, updated_at = ?
         WHERE tenant_id = ? AND id = ? AND provider_type = 'saml_idp' AND updated_at = ? AND config_json = ?`,
-          [next, now, input.tenantId, input.id, input.updatedAt, input.previousSettings]
-        );
-  if (result.rowsAffected !== 1)
-    throw conflict('Connection changed while incoming mapping was saved');
+        params: [next, now, input.tenantId, input.id, input.updatedAt, input.previousSettings],
+      };
+}
+
+const bindingConflict = () => conflict('Connection changed while incoming mapping was saved');
+
+export async function bindConnectionInboundMapping(
+  input: InboundMappingBinding & { core: DatabaseAdapter }
+) {
+  const { sql, params } = bindingStatement(input);
+  const result = await input.core.execute(sql, params);
+  if (result.rowsAffected !== 1) throw bindingConflict();
+}
+
+/** How long a mapping is held for its provider: as long as the Core write may take, and a margin. */
+const BINDING_HOLD_MS = ADMIN_DIRECTORY_INTENT_SETTLE_AFTER_MS + 60_000;
+
+/** The hold runs out by itself, so one that cannot be let go of fails nothing. */
+async function releaseHold(
+  repository: IdentityMappingControlPlaneRepository,
+  tenantId: string,
+  setId: string,
+  holderId: string
+): Promise<void> {
+  try {
+    await repository.releaseBindingHold(tenantId, setId, holderId);
+  } catch {
+    createLogger()
+      .module('INBOUND_MAPPING')
+      .warn('The hold on an incoming mapping could not be released');
+  }
+}
+
+/**
+ * Takes back the mapping of a save that bound no provider, if it is still as that save left it.
+ * Whether it is gone.
+ */
+async function removeUnboundMapping(
+  c: AdminContext,
+  setId: string,
+  versionId: string | null,
+  holderId: string
+): Promise<boolean> {
+  const repository = createRepository(c);
+  const tenantId = getTenantIdFromContext(c);
+  const commit = mappingChangeCommit(c, tenantId, {
+    action: 'identity_mapping.set.deleted',
+    resourceType: 'field_mapping_set',
+    resourceId: setId,
+    metadata: { set_id: setId, owner: 'tenant', reason: 'connection_not_changed' },
+  });
+  let activated = false;
+  try {
+    const state = await repository.findFieldMappingSetState(tenantId, setId);
+    if (!state) return true;
+    activated =
+      versionId !== null &&
+      state.active_version_id === versionId &&
+      Number(state.revision ?? 0) === CREATED_SET_REVISION + 1;
+    if (!activated) {
+      // It was never put in use, so there is no record of a save to answer; or it has been saved
+      // by someone else since, and then it is left.
+      return await repository.discardUncommittedFieldMappingSet(tenantId, setId, versionId);
+    }
+    await repository.deleteFieldMappingSetEndingActivation(tenantId, setId, {
+      expectedRevision: CREATED_SET_REVISION + 1,
+      expectedActiveVersionId: versionId,
+      bindingHolderId: holderId,
+      commit,
+    });
+    return true;
+  } catch (error) {
+    if (activated) await releaseHold(repository, tenantId, setId, holderId);
+    if (!commit) throw error;
+    // Nothing is bound to it: the answer is why the save failed.
+    createLogger()
+      .module('INBOUND_MAPPING')
+      .error('The leftovers of a failed incoming mapping save could not be removed');
+    return false;
+  }
 }
 
 export async function putConnectionInboundMapping(c: AdminContext) {
   let createdSet: string | undefined;
+  let createdVersion: string | null = null;
+  const holderId = crypto.randomUUID();
   let bound = false;
   let bindingAttempted = false;
   try {
@@ -443,17 +580,20 @@ export async function putConnectionInboundMapping(c: AdminContext) {
       ownerScopeType: 'tenant',
     });
     createdSet = set.id;
-    const version = await value.repository.createFieldMappingVersion(input.tenantId, set.id, {
-      versionLabel: 'v1',
-      rules: value.content.rules,
-    });
-    await value.repository.publishFieldMappingVersion(input.tenantId, set.id, version.id);
+    createdVersion = createId('field_mapping_version');
+    const version = await value.repository.createFieldMappingVersion(
+      input.tenantId,
+      set.id,
+      { versionLabel: 'v1', rules: value.content.rules },
+      { versionId: createdVersion, unconfirmed: true }
+    );
     const snapshot = await value.repository.compileFieldMappingVersion(
       input.tenantId,
       set.id,
       version.id,
       { catalogVersionId: catalog.activeVersion.id }
     );
+    const holdExpiresAt = Date.now() + BINDING_HOLD_MS;
     await value.repository.activateFieldMappingVersion(
       input.tenantId,
       set.id,
@@ -469,11 +609,33 @@ export async function putConnectionInboundMapping(c: AdminContext) {
             : { partnerEntityId: input.settings.entityId }),
         },
       },
-      { expectedActiveVersionId: null }
+      {
+        expectedActiveVersionId: null,
+        expectedRevision: CREATED_SET_REVISION,
+        bindingHold: { holderId, expiresAt: holdExpiresAt },
+        commit: mappingChangeCommit(c, input.tenantId, {
+          action: 'identity_mapping.set.saved',
+          resourceType: 'field_mapping_set',
+          resourceId: set.id,
+          metadata: {
+            set_id: set.id,
+            owner: 'tenant',
+            version_id: version.id,
+            enabled: true,
+            created: true,
+            result: 'saved',
+            rule_count: value.content.rules.length,
+            connection_kind: input.kind,
+            connection_id: input.id,
+          },
+        }),
+      }
     );
+    // Begun later, it could still be committed when the hold has run out.
+    if (Date.now() + ADMIN_DIRECTORY_INTENT_SETTLE_AFTER_MS > holdExpiresAt)
+      throw conflict('The incoming mapping took too long to save; nothing was changed');
     bindingAttempted = true;
-    await bindConnectionInboundMapping({
-      core: input.core,
+    const binding = {
       tenantId: input.tenantId,
       id: input.id,
       kind: input.kind,
@@ -482,36 +644,50 @@ export async function putConnectionInboundMapping(c: AdminContext) {
       updatedAt: input.row.updated_at,
       setId: set.id,
       versionId: version.id,
-    });
+    };
+    const metadata = { kind: input.kind, set_id: set.id, version_id: version.id };
+    const audited = adminDirectoryAuditCoCommitEnabled(c.env);
+    if (audited) {
+      const { applied } = await runAuditedCoreBatch(c, {
+        action: 'identity_mapping.inbound.saved',
+        resourceId: input.id,
+        core: input.core,
+        statements: [{ ...bindingStatement(binding), expectedRowsAffected: 1 }],
+        metadata,
+      });
+      if (!applied) throw bindingConflict();
+    } else {
+      await bindConnectionInboundMapping({ ...binding, core: input.core });
+    }
     bound = true;
+    await releaseHold(value.repository, input.tenantId, set.id, holderId);
+    // Only the answers a router or an edge cache keeps of the sign-in methods are read by this
+    // revision. A deployment without either (the AWS runtime) keeps none, and stores no revision.
     await bumpAuthenticationMethodsCacheRevision(c.env, input.tenantId);
-    await recordAdminOperationAudit(c, {
-      action: 'identity_mapping.inbound.saved',
-      resourceType: 'connection',
-      resourceId: input.id,
-      metadata: {
-        kind: input.kind,
-        set_id: set.id,
-        version_id: version.id,
-      },
-    });
+    if (!audited)
+      await recordAdminOperationAudit(c, {
+        action: 'identity_mapping.inbound.saved',
+        resourceType: 'connection',
+        resourceId: input.id,
+        metadata,
+      });
     return c.json(await document(c, await connection(c)));
   } catch (error) {
+    // Asked before the clean-up, which is a change that is judged as well.
+    const refusedForNow = isResponseMarkedRetryable(c);
     if (
       createdSet &&
       !bound &&
       (!bindingAttempted ||
+        // The intent of the binding could not be recorded, so it was not attempted.
+        error instanceof AuditLogDeliveryError ||
         (error instanceof IdentityMappingControlPlaneError && error.status === 409))
     ) {
       // An uncertain database outcome retains the graph: the provider may already reference it.
-      const repository = createRepository(c);
-      const tenantId = getTenantIdFromContext(c);
-      const state = await repository.findFieldMappingSetState(tenantId, createdSet);
-      if (state)
-        await repository.deleteFieldMappingSetEndingActivation(tenantId, createdSet, {
-          expectedCurrentVersionId: state.current_version_id,
-          expectedActiveVersionId: state.active_version_id,
-        });
+      const removed = await removeUnboundMapping(c, createdSet, createdVersion, holderId);
+      // Nothing of the save is left: a repeat with the same key is judged again instead of being
+      // given this answer.
+      if (removed && refusedForNow) c.set(STARTED, false);
     }
     return controlPlaneErrorResponse(c, error);
   }

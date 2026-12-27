@@ -50,6 +50,7 @@ export const arMappingConsole: Record<keyof typeof jaMappingConsole, string> = {
 
 	'mc.loading': 'جارٍ التحميل',
 	'mc.loadFailed': 'تعذّر التحميل. يُرجى المحاولة مرة أخرى.',
+	'mc.unavailable': 'إعدادات التعيين غير متاحة في هذه البيئة بعد',
 	'mc.retry': 'إعادة التحميل',
 	'mc.cancel': 'إلغاء',
 	'mc.actionFailed': 'تعذّر التنفيذ. يُرجى المحاولة مرة أخرى.',

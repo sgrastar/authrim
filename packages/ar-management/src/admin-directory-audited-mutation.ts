@@ -99,6 +99,11 @@ export const ADMIN_DIRECTORY_ACTIONS = {
     code: 'external-provider-delete',
     resourceType: 'external_provider',
   },
+  // The mapping of what comes in from a connection, set on its provider's row.
+  'identity_mapping.inbound.saved': {
+    code: 'identity-mapping-inbound-saved',
+    resourceType: 'connection',
+  },
   // Service flows, their assignments and screens: what a sign-in runs through.
   flow_create: { code: 'flow-create', resourceType: 'flow' },
   flow_update: { code: 'flow-update', resourceType: 'flow' },

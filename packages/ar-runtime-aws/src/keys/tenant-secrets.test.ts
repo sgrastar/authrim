@@ -2,6 +2,7 @@
 // database and an in-memory KMS: made once, made as the KeyManager makes them, never replaced,
 // read back through the serving ports, audited without values, and nothing committed on a race.
 import { beforeEach, describe, expect, it } from 'vitest';
+import { MAPPING_HASH_SECRET_REF } from '@authrim/ar-lib-core/services/mapping-hash-ref';
 import { openKeyManagerState } from '@authrim/ar-lib-core/services/tenant-portability/key-manager-state-envelope';
 import {
   freshTenantDatabases,
@@ -12,6 +13,7 @@ import { SigningKeyMaintenanceError } from '../maintenance/signing-keys';
 import { createAwsKeyRuntimePorts } from './key-runtime-ports';
 import { ensureExternalIdpTokenKey, readExternalIdpTokenKey } from './external-idp-token-key';
 import { createKeyStateStore, KeyStateConflictError } from './key-state-store';
+import { createAwsMappingHashKeyProvisioner } from './mapping-hash-key';
 import { tenantSetupSecretRefs } from './tenant-secret-refs';
 import { initializeTenantSecrets, tenantSignInSecretRefs } from './tenant-secrets';
 
@@ -150,6 +152,35 @@ describe('initializeTenantSecrets', () => {
     expect(key).toMatch(/^[0-9a-f]{64}$/u);
     expect(await ensureExternalIdpTokenKey(input)).toBe(key);
     expect(await readExternalIdpTokenKey(ports(), TENANT)).toBe(key);
+    expect(auditRows()).toHaveLength(1);
+  });
+
+  it('makes the mapping hash key where a tenant has none, and never replaces it', async () => {
+    const keys = createAwsKeyRuntimePorts({
+      store: createKeyStateStore(databases.coreEndUser),
+      dataKeys: databases.kms.port,
+      cacheTtlMs: 0,
+    });
+    const provisioner = createAwsMappingHashKeyProvisioner({
+      core: databases.coreEndUser,
+      dataKeys: databases.kms.port,
+      keys,
+    });
+    const read = () => keys.getSecret({ tenantId: TENANT, secretRef: MAPPING_HASH_SECRET_REF });
+    // No key state to add it to: the signing keys come first.
+    await expect(provisioner.ensureMappingHashKey({ tenantId: TENANT })).rejects.toThrow(
+      'aws_signing_keys_not_initialized'
+    );
+    await databases.sealKeys({ signingKeysOnly: true });
+    expect(await read()).toBeNull();
+    await provisioner.ensureMappingHashKey({ tenantId: TENANT });
+    const made = await read();
+    expect(made?.active.value).toMatch(/^[A-Za-z0-9_-]{43}$/u);
+    await provisioner.ensureMappingHashKey({ tenantId: TENANT });
+    expect(await read()).toEqual(made);
+    expect(auditRows()).toHaveLength(1);
+    // The platform's mappings have no key state of their own and need none.
+    await provisioner.ensureMappingHashKey({ tenantId: 'platform' });
     expect(auditRows()).toHaveLength(1);
   });
 
