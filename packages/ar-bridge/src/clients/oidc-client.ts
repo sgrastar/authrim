@@ -17,6 +17,7 @@ import type {
   UserInfo,
   UpstreamProvider,
 } from '../types';
+import type { ProviderHttp } from '../services/provider-http';
 import { generateCodeChallenge } from '../utils/pkce';
 import {
   createLogger,
@@ -65,6 +66,8 @@ export interface OIDCRPClientConfig {
   keyId?: string;
   /** JWS algorithm registered for signed UserInfo responses. */
   userinfoSignedResponseAlg?: string;
+  /** How requests reach the provider (absent: `fetch`). */
+  http?: ProviderHttp;
 }
 
 /**
@@ -141,12 +144,14 @@ export class OIDCRPClient {
    * @param redirectUri - Callback URI for this flow
    * @param clientSecret - Decrypted client secret
    * @param privateKeyJwk - Optional decrypted private key JWK for request object signing
+   * @param http - How requests reach the provider (see providerHttp)
    */
   static fromProvider(
     provider: UpstreamProvider,
     redirectUri: string,
     clientSecret: string,
-    privateKeyJwk?: jose.JWK
+    privateKeyJwk?: jose.JWK,
+    http?: ProviderHttp
   ): OIDCRPClient {
     const dynamicRegistration = provider.providerQuirks?.dynamicClientRegistration;
     const userinfoSignedResponseAlg =
@@ -182,6 +187,7 @@ export class OIDCRPClient {
       privateKeyJwk,
       keyId: privateKeyJwk?.kid,
       userinfoSignedResponseAlg,
+      ...(http ? { http } : {}),
       trustedAudiences: Array.isArray(provider.providerQuirks?.trustedAudiences)
         ? provider.providerQuirks.trustedAudiences.filter(
             (audience): audience is string => typeof audience === 'string' && audience.length > 0
@@ -204,6 +210,7 @@ export class OIDCRPClient {
       `${this.config.issuer.replace(/\/$/u, '')}/.well-known/openid-configuration`;
     assertSafeProviderFetchUrl(discoveryUrl, 'issuer');
     const response = await safeFetch(discoveryUrl, {
+      ...this.config.http,
       timeoutMs: 10000,
       maxResponseSize: 64 * 1024,
     });
@@ -266,6 +273,7 @@ export class OIDCRPClient {
     if (initialAccessToken) headers.Authorization = `Bearer ${initialAccessToken}`;
 
     const response = await safeFetch(metadata.registration_endpoint, {
+      ...this.config.http,
       method: 'POST',
       headers,
       body: JSON.stringify(metadataRequest),
@@ -578,6 +586,7 @@ export class OIDCRPClient {
 
     assertSafeProviderFetchUrl(tokenEndpoint, 'token_endpoint');
     const response = await safeFetch(tokenEndpoint, {
+      ...this.config.http,
       method: 'POST',
       headers,
       body: body.toString(),
@@ -625,6 +634,7 @@ export class OIDCRPClient {
     const jwksUri = await this.getJwksUri();
     assertSafeProviderFetchUrl(jwksUri, 'jwks_uri');
     const jwks = await safeFetchJson<jose.JSONWebKeySet>(jwksUri, {
+      ...this.config.http,
       timeoutMs: 5000,
       maxResponseSize: 256 * 1024,
     });
@@ -1115,7 +1125,8 @@ export class OIDCRPClient {
   }
 
   /**
-   * Fetch user info with endpoint metadata (for diagnostics)
+   * Fetch user info with endpoint metadata (for diagnostics). For a plain OAuth 2.0 provider `sub`
+   * may be missing or of another type until its attribute mapping is applied.
    */
   async fetchUserInfoWithMeta(
     accessToken: string
@@ -1128,6 +1139,7 @@ export class OIDCRPClient {
 
     assertSafeProviderFetchUrl(userinfoEndpoint, 'userinfo_endpoint');
     const response = await safeFetch(userinfoEndpoint, {
+      ...this.config.http,
       headers: {
         Authorization: `Bearer ${accessToken}`,
       },
@@ -1168,13 +1180,20 @@ export class OIDCRPClient {
       userInfo = JSON.parse(responseText) as Record<string, unknown>;
     }
 
-    // Validate sub claim is present (OIDC Core Section 5.3.2 - REQUIRED)
-    if (!userInfo.sub || typeof userInfo.sub !== 'string' || userInfo.sub.trim() === '') {
+    // Validate sub claim is present (OIDC Core Section 5.3.2 - REQUIRED). A plain OAuth 2.0 API
+    // names the account its own way (GitHub's numeric `id`, X's `data.id`): its answer goes on as
+    // it is, and the callback requires the subject the provider's attribute mapping gives. A
+    // signed answer is OpenID Connect's own and keeps its rule.
+    const subjectMappedLater = this.config.discoveryDocumentType === 'oauth2' && !signedResponse;
+    if (
+      !subjectMappedLater &&
+      (!userInfo.sub || typeof userInfo.sub !== 'string' || userInfo.sub.trim() === '')
+    ) {
       throw new Error('Userinfo response missing required sub claim');
     }
 
     const normalized: UserInfo = {
-      sub: userInfo.sub,
+      sub: userInfo.sub as string,
       email: userInfo.email as string | undefined,
       email_verified: userInfo.email_verified as boolean | undefined,
       name: userInfo.name as string | undefined,
@@ -1202,6 +1221,7 @@ export class OIDCRPClient {
 
     assertSafeProviderFetchUrl(tokenEndpoint, 'token_endpoint');
     const response = await safeFetch(tokenEndpoint, {
+      ...this.config.http,
       method: 'POST',
       headers: {
         'Content-Type': 'application/x-www-form-urlencoded',

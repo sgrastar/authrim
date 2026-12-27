@@ -78,7 +78,9 @@ function mayApprove(step: ApprovalStep, adminId: string): boolean {
 		: step.side === 'admin_operator';
 }
 
-export type ApprovalChoice = { step: ApprovalStep } | { blocked: 'closed' | 'own' | 'notApprover' };
+export type ApprovalChoice =
+	| { step: ApprovalStep }
+	| { blocked: 'closed' | 'own' | 'notApprover' | 'alreadyApproved' };
 
 /**
  * The step this admin can approve, or why there is none, as the API decides it.
@@ -94,7 +96,15 @@ export function approvalChoice(
 	if (!isOpen(request, now) || open.length === 0) return { blocked: 'closed' };
 	const exempt = selfApproval && request.surface === 'support_ops';
 	if (isOwnRequest(request, adminId) && !exempt) return { blocked: 'own' };
-	const step = open.find((candidate) => mayApprove(candidate, adminId));
+	// Each step is another person's approval: who approved one approves no other.
+	const approvedOne = request.steps.some(
+		(step) => step.status === 'approved' && isAdmin(step.subjectType) && step.subjectId === adminId
+	);
+	if (approvedOne) return { blocked: 'alreadyApproved' };
+	// The step that names this admin comes first: nobody else can take it.
+	const step =
+		open.find((candidate) => candidate.subjectId && mayApprove(candidate, adminId)) ??
+		open.find((candidate) => mayApprove(candidate, adminId));
 	return step ? { step } : { blocked: 'notApprover' };
 }
 
@@ -138,12 +148,59 @@ export const decisionBasis = (request: ApprovalRequest): string =>
 		request.steps.map((step) => [step.id, step.status, step.subjectId, step.expiresAt])
 	]);
 
+const isRow = (value: unknown): value is Record<string, unknown> =>
+	typeof value === 'object' && value !== null && !Array.isArray(value);
+
+/** A time is given in epoch ms; shown as a date so it can be read. */
+function conditionValue(field: string, value: unknown): string {
+	if (Array.isArray(value)) return value.map((entry) => conditionValue(field, entry)).join(', ');
+	if (typeof value === 'number' && field.endsWith('_at') && Number.isFinite(value)) {
+		const date = new Date(value);
+		// A time the date cannot say exactly (a fraction of a ms, out of range) stays a number.
+		return date.getTime() === value ? date.toISOString() : String(value);
+	}
+	return typeof value === 'string' ? value : JSON.stringify(value);
+}
+
+/** One condition in the API's words; a group inside a group as the API wrote it. */
+function conditionLine(condition: unknown): string {
+	if (
+		!isRow(condition) ||
+		typeof condition.field !== 'string' ||
+		typeof condition.op !== 'string'
+	) {
+		return JSON.stringify(condition);
+	}
+	const { field, op } = condition;
+	return 'value' in condition
+		? `${field} ${op} ${conditionValue(field, condition.value)}`
+		: `${field} ${op}`;
+}
+
+/**
+ * By which conditions the accounts of a support operation were chosen, a line each (all of them
+ * must hold). No line: no condition. Null where the API does not say, as for a request made before
+ * it did.
+ */
+export function selectorLines(request: ApprovalRequest): string[] | null {
+	const selector = request.attributes.selector;
+	if (!isRow(selector)) return null;
+	const keys = Object.keys(selector);
+	if (keys.length === 0) return [];
+	const conditions = keys.length === 1 && Array.isArray(selector.all) ? selector.all : [selector];
+	return conditions.map(conditionLine);
+}
+
 /**
  * What the API does not tell an approver about the operation. A field named `…_hash` stands for
  * content it keeps to itself.
  */
 export function unseenPart(request: ApprovalRequest): MessageKey | null {
-	if (request.surface === 'support_ops') return 'apv.unseen.support_ops';
+	if (request.surface === 'support_ops') {
+		return selectorLines(request) === null
+			? 'apv.unseen.support_ops'
+			: 'apv.unseen.support_ops.accounts';
+	}
 	if (request.surface === 'agent_mcp') return 'apv.unseen.agent_mcp';
 	return Object.keys(request.attributes).some((key) => key.endsWith('_hash'))
 		? 'apv.unseen.hash'
@@ -198,6 +255,8 @@ const REFUSALS: Readonly<Record<string, MessageKey>> = {
 	approval_request_expired: 'apv.error.expired',
 	self_approval_not_allowed: 'apv.blocked.own',
 	approver_mismatch: 'apv.blocked.notApprover',
+	approver_already_approved: 'apv.blocked.alreadyApproved',
+	approval_request_not_cancellable: 'apv.error.decided',
 	inactive_elevation_grant: 'apv.error.grantEnded',
 	AGENT_MCP_DISABLED: 'apv.agent.off',
 	AGENT_ELEVATION_NOT_FOUND: 'apv.agent.notFound',

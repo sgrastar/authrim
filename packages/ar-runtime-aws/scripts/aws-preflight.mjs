@@ -3,6 +3,8 @@ import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { setupDigest } from './setup-execution-state.mjs';
+import { TEMPLATE_PREFIX, TEMPLATE_STORE_TEMPLATE, templateUrl } from './setup-template-store.mjs';
 
 const execute = promisify(execFile);
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
@@ -19,7 +21,7 @@ const ROLES = {
   workload: ['cfn', 'workload-cfn'],
 };
 const HELP =
-  'AWS 読み取り診断: --account-id <12桁> --region <region> [--profile <profile>] [--phase bootstrap|foundation|workload] [--json]\n設定変更、ログイン、インストールは行いません。\n';
+  'AWS 読み取り診断: --account-id <12桁> --region <region> [--profile <profile>] [--phase bootstrap|foundation|workload] [--template-version-id <ID>] [--json]\n設定変更、ログイン、インストールは行いません。\n';
 
 async function runCommand(file, args) {
   try {
@@ -45,11 +47,14 @@ function validateOptions(options) {
   if (
     !options ||
     Object.keys(options).some(
-      (key) => !['accountId', 'region', 'profile', 'phase'].includes(key)
+      (key) => !['accountId', 'region', 'profile', 'phase', 'templateVersionId'].includes(key)
     ) ||
     !/^\d{12}$/u.test(options.accountId ?? '') ||
     !/^[a-z]{2}(?:-[a-z]+)+-\d$/u.test(options.region ?? '') ||
     !PHASES.includes(options.phase ?? 'foundation') ||
+    (options.templateVersionId !== undefined &&
+      (options.phase === 'bootstrap' ||
+        !/^[A-Za-z0-9._+/=-]{1,1024}$/u.test(options.templateVersionId))) ||
     (options.profile !== undefined && !/^[A-Za-z0-9_+=,.@-]{1,128}$/u.test(options.profile))
   ) {
     throw new Error('aws_preflight_options_invalid');
@@ -307,8 +312,9 @@ export async function runAwsPreflight(options, dependencies = {}) {
   else if (phase === 'bootstrap')
     add('caller', 'warning', 'bootstrap管理者の書込権限は、この読み取り診断では確定しません。');
 
-  const templateName =
-    phase === 'bootstrap' ? 'saml-idp-bootstrap-roles.yaml' : `saml-idp-${phase}.yaml`;
+  // Before anything exists, only the template store's own template can be validated: it is the one
+  // CloudFormation takes inline. Every other one is validated where it is deployed from.
+  const templateName = phase === 'bootstrap' ? TEMPLATE_STORE_TEMPLATE : `saml-idp-${phase}.yaml`;
   let template;
   try {
     template = await readFile(resolve(ROOT, 'deploy', templateName), 'utf8');
@@ -316,16 +322,14 @@ export async function runAwsPreflight(options, dependencies = {}) {
     add('template', 'fail', '同梱のCloudFormationテンプレートを読み込めません。');
     return report();
   }
-  const validation = await request([
-    'cloudformation',
-    'validate-template',
-    '--template-body',
-    template,
-  ]);
-  if (validation.error) failed('template', validation.error, 'CloudFormationテンプレート検証');
-  else if (!Array.isArray(validation.data.Parameters))
-    add('template', 'fail', 'CloudFormationの検証応答が不正です。');
-  else add('template', 'pass', 'CloudFormationのテンプレート検証が成功しました。');
+  const validateTemplate = async (source) => {
+    const validation = await request(['cloudformation', 'validate-template', ...source]);
+    if (validation.error) failed('template', validation.error, 'CloudFormationテンプレート検証');
+    else if (!Array.isArray(validation.data.Parameters))
+      add('template', 'fail', 'CloudFormationの検証応答が不正です。');
+    else add('template', 'pass', 'CloudFormationのテンプレート検証が成功しました。');
+  };
+  if (phase === 'bootstrap') await validateTemplate(['--template-body', template]);
 
   const inspectStack = async (kind, optional) => {
     const response = await request([
@@ -395,6 +399,60 @@ export async function runAwsPreflight(options, dependencies = {}) {
       'bootstrapのOperatorPrincipalArnに担当者を割り当ててください。'
     );
   else add('operator_binding', 'pass', 'bootstrapに担当者が割り当てられています。');
+  const templateBucket = parameters.TemplateBucketName;
+  const templateKey = `${TEMPLATE_PREFIX}${setupDigest(template)}/${templateName}`;
+  // One exact version, whose bytes are this checkout's: the version setup recorded when it is given
+  // (state.json, stages.templates.objects), otherwise the latest at the key.
+  const validateStoredTemplate = async () => {
+    const given = options.templateVersionId;
+    const head = await request([
+      's3api',
+      'head-object',
+      '--bucket',
+      templateBucket,
+      '--key',
+      templateKey,
+      '--expected-bucket-owner',
+      options.accountId,
+      '--checksum-mode',
+      'ENABLED',
+      ...(given === undefined ? [] : ['--version-id', given]),
+    ]);
+    if (head.error)
+      return add(
+        'template',
+        'fail',
+        `テンプレート用バケットにあるテンプレートを確認できません: ${head.error}`,
+        remedies[head.error] ??
+          '最新の版が削除されているか、まだアップロードされていないか、読取権限がありません。state.jsonのstages.templates.objectsに記録された版があれば、そのversionIdを--template-version-idに指定してください。'
+      );
+    const versionId = head.data.VersionId;
+    if (
+      typeof versionId !== 'string' ||
+      ['', 'null'].includes(versionId) ||
+      (given !== undefined && versionId !== given) ||
+      head.data.ChecksumSHA256 !== Buffer.from(setupDigest(template), 'hex').toString('base64')
+    )
+      return add(
+        'template',
+        'fail',
+        'テンプレート用バケットにあるテンプレートの内容が、手元のファイルと一致しません。',
+        'アップロード後に上書きされています。state.jsonのstages.templates.objectsに記録されたversionIdを--template-version-idに指定してください。'
+      );
+    await validateTemplate([
+      '--template-url',
+      templateUrl({ bucket: templateBucket, region: options.region, key: templateKey, versionId }),
+    ]);
+  };
+  if (/^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/u.test(templateBucket ?? ''))
+    await validateStoredTemplate();
+  else
+    add(
+      'template',
+      'fail',
+      'テンプレート用バケットがbootstrapに設定されていません。',
+      'セットアップのtemplatesステージで作成したバケットの名前を、bootstrapのTemplateBucketNameに指定してください。'
+    );
   const roles = {};
   for (const kind of Object.keys(ROLES)) {
     const result = await request([
@@ -484,6 +542,13 @@ export async function runAwsPreflight(options, dependencies = {}) {
         context: [],
       },
       {
+        // CloudFormation reads the template with the caller's credentials.
+        id: 'permissions_templates',
+        actions: ['s3:GetObject', 's3:GetObjectVersion'],
+        resource: `arn:${partition}:s3:::${templateBucket}/${templateKey}`,
+        context: [],
+      },
+      {
         id: 'permissions_passrole',
         actions: ['iam:PassRole'],
         resource: roleArn(phase),
@@ -497,6 +562,8 @@ export async function runAwsPreflight(options, dependencies = {}) {
       },
     ];
     for (const probe of probes) {
+      // Already reported by the template check: there is no bucket to ask about.
+      if (probe.id === 'permissions_templates' && !templateBucket) continue;
       const result = await request([
         'iam',
         'simulate-principal-policy',
@@ -578,6 +645,7 @@ async function main(args) {
     '--region': 'region',
     '--profile': 'profile',
     '--phase': 'phase',
+    '--template-version-id': 'templateVersionId',
   };
   for (let index = 0; index < args.length; index += 1) {
     const flag = args[index];

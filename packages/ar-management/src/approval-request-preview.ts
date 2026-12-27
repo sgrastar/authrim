@@ -14,6 +14,7 @@ import {
   ensureDatabaseAdapter,
   findApprovalRequestBindingViolation,
   generateInvestigationId,
+  isSameApprovalSubject,
   INTERNAL_APPROVAL_RESOURCE_CLASSES,
   normalizeApprovalResourceIds,
   normalizeStructuredReference,
@@ -263,7 +264,11 @@ export async function resolveApprovalSteps(
     }
 
     if (step.side === 'guardian_delegate') {
-      const delegates = await loadTargetDelegates(c, request);
+      // One step per person: someone related to the target in two ways is still one approver.
+      const delegates = (await loadTargetDelegates(c, request)).filter(
+        (relationship, index, all) =>
+          all.findIndex((other) => other.from_id === relationship.from_id) === index
+      );
       const chosen =
         step.subject_id === undefined
           ? delegates
@@ -299,6 +304,9 @@ export async function resolveApprovalSteps(
 
     // admin_operator: unnamed, any other admin approves it signed in (the decision checks it is not
     // the requester); named, it must be another active admin of the tenant.
+    if (step.subject_id === undefined && step.subject_type !== 'admin_user') {
+      throw new ApprovalStepResolutionError('an unnamed admin_operator step is taken by an admin');
+    }
     if (step.subject_id !== undefined) {
       if (step.subject_type !== 'admin_user') {
         throw new ApprovalStepResolutionError('a named admin_operator approver must be an admin');
@@ -320,6 +328,26 @@ export async function resolveApprovalSteps(
       }
     }
     resolved.push(step);
+  }
+
+  // Each step is another person's approval (a decision refuses a second step from the same
+  // approver), so a request naming one approver twice could never be completed.
+  const named = resolved.filter((step) => step.subject_id !== undefined);
+  if (
+    named.some((step, index) =>
+      named.some(
+        (other, otherIndex) =>
+          otherIndex < index &&
+          isSameApprovalSubject(
+            step.subject_type,
+            step.subject_id,
+            other.subject_type,
+            other.subject_id
+          )
+      )
+    )
+  ) {
+    throw new ApprovalStepResolutionError('each approval step needs a different approver');
   }
 
   return resolved;

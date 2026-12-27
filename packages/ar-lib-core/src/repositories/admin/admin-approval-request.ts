@@ -77,6 +77,16 @@ interface ApprovalRequestApprovalEntity extends BaseEntity {
   requested_at: number;
   decided_at: number | null;
   expires_at: number;
+  /** On a step a cancellation ended: who cancelled the request and why. Not part of the API. */
+  cancelled_by?: ApprovalRequestCancellation;
+}
+
+/** Who cancelled a request and why, kept in the write that cancels it. */
+export interface ApprovalRequestCancellation {
+  subject_type: string | null;
+  subject_id: string | null;
+  reason_code: string | null;
+  reason_note: string | null;
 }
 
 interface ElevationGrantEntity extends BaseEntity {
@@ -138,6 +148,32 @@ function deriveApprovalRequestStatus(
   if (steps.some((step) => step.status === 'approved')) return 'partially_approved';
   return 'pending';
 }
+
+/**
+ * Whether two approval subjects are the same one. A machine credential is recorded as an
+ * `admin_user` or a `service_principal` depending on the route, with the same principal id, so
+ * the two admin-side types are compared by id alone.
+ */
+export function isSameApprovalSubject(
+  leftType: string | null | undefined,
+  leftId: string | null | undefined,
+  rightType: string | null | undefined,
+  rightId: string | null | undefined
+): boolean {
+  if (!leftId || !rightId || leftId !== rightId) {
+    return false;
+  }
+  const adminSide = (type: string | null | undefined) =>
+    type === 'admin_user' || type === 'service_principal';
+  return leftType === rightType || (adminSide(leftType) && adminSide(rightType));
+}
+
+/** A request in one of these states can still be cancelled; the others have already ended. */
+const CANCELLABLE_REQUEST_STATUSES: readonly string[] = [
+  'pending',
+  'partially_approved',
+  'approved',
+];
 
 export class ApprovalRequestRepository extends BaseRepository<ApprovalRequestEntity> {
   constructor(adapter: DatabaseAdapter) {
@@ -339,6 +375,69 @@ export class ApprovalRequestRepository extends BaseRepository<ApprovalRequestEnt
       }
     }
     return this.getApprovalRequestById(id);
+  }
+
+  /**
+   * Cancels a request that has not ended: its pending and approved steps and its own status
+   * change in one write, made only if neither the steps nor the status changed since they were
+   * read. A request already denied, expired or cancelled keeps its outcome (`null`). Who
+   * cancelled it is written onto the steps in the same write, so the record made afterwards can
+   * be made again from it.
+   */
+  async cancelApprovalRequest(
+    id: string,
+    cancelledAt: number,
+    cancelledBy: ApprovalRequestCancellation
+  ): Promise<ApprovalRequest | null> {
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const current = await this.adapter.queryOne<{
+        status: string;
+        approvals_json?: string | null;
+      }>('SELECT id, status, approvals_json FROM approval_requests WHERE id = ?', [id]);
+      if (!current || !CANCELLABLE_REQUEST_STATUSES.includes(String(current.status))) {
+        return null;
+      }
+      const rawApprovals =
+        typeof current.approvals_json === 'string' ? current.approvals_json : '[]';
+      const now = getCurrentTimestamp();
+      const nextJson = JSON.stringify(
+        parseApprovalsJson(rawApprovals).map((step) =>
+          step.status === 'pending' || step.status === 'approved'
+            ? {
+                ...step,
+                status: 'cancelled',
+                decided_at: cancelledAt,
+                updated_at: now,
+                cancelled_by: cancelledBy,
+              }
+            : step
+        )
+      );
+      const result = await this.adapter.execute(
+        `UPDATE approval_requests
+            SET approvals_json = ?, status = 'cancelled', decided_at = ?, updated_at = ?
+          WHERE id = ?
+            AND approvals_json = ?
+            AND status = ?`,
+        [nextJson, cancelledAt, now, id, rawApprovals, current.status]
+      );
+      if (result.rowsAffected > 0) {
+        return this.getApprovalRequestById(id);
+      }
+    }
+    return null;
+  }
+
+  /** Who cancelled the request, as its cancellation wrote it; `null` if that was not kept. */
+  async getApprovalRequestCancellation(id: string): Promise<ApprovalRequestCancellation | null> {
+    const row = await this.adapter.queryOne<{ approvals_json?: string | null }>(
+      'SELECT approvals_json FROM approval_requests WHERE id = ?',
+      [id]
+    );
+    return (
+      parseApprovalsJson(row?.approvals_json).find((step) => step.cancelled_by)?.cancelled_by ??
+      null
+    );
   }
 
   async updateApprovalRequestDetailObjectCatalogId(
@@ -554,6 +653,11 @@ export class ApprovalRequestApprovalRepository extends BaseRepository<ApprovalRe
        * request denied or cancelled through another step in the meantime takes no more decisions.
        */
       openAt?: number;
+      /**
+       * Decide only if this subject has approved no other step of the request, as the write
+       * lands: of two steps the same person approves together, one is refused.
+       */
+      notAlreadyApprovedBy?: { subjectType: string | null; subjectId: string };
     }
   ): Promise<ApprovalRequestApproval | null> {
     const hasFieldUpdate =
@@ -580,6 +684,23 @@ export class ApprovalRequestApprovalRepository extends BaseRepository<ApprovalRe
       }
 
       if (options?.expectedStatus !== undefined && found.step.status !== options.expectedStatus) {
+        return null;
+      }
+      const approver = options?.notAlreadyApprovedBy;
+      if (
+        approver &&
+        found.steps.some(
+          (step, index) =>
+            index !== found.stepIndex &&
+            step.status === 'approved' &&
+            isSameApprovalSubject(
+              step.subject_type,
+              step.subject_id,
+              approver.subjectType,
+              approver.subjectId
+            )
+        )
+      ) {
         return null;
       }
       if (options?.openAt !== undefined) {

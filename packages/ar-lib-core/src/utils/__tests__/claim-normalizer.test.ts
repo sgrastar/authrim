@@ -204,9 +204,22 @@ describe('Claim Normalizer Utility', () => {
         expect(compareNormalized(normalized, 'contains', 'admin')).toBe(true);
       });
 
-      it('should support substring match for string values', () => {
-        const normalized = normalizeClaimValue('admin-user');
-        expect(compareNormalized(normalized, 'contains', 'admin')).toBe(true);
+      it('does not match a part of a single string value', () => {
+        // One string is a list of that one value: "admin" is not in ["not-admin"].
+        expect(compareNormalized(normalizeClaimValue('admin-user'), 'contains', 'admin')).toBe(
+          false
+        );
+        expect(compareNormalized(normalizeClaimValue('not-admin'), 'contains', 'admin')).toBe(
+          false
+        );
+        expect(compareNormalized(normalizeClaimValue('Global Admin'), 'contains', 'Admin')).toBe(
+          false
+        );
+      });
+
+      it('does not match a part of a list member', () => {
+        const normalized = normalizeClaimValue(['superadmin', 'editor']);
+        expect(compareNormalized(normalized, 'contains', 'admin')).toBe(false);
       });
     });
 

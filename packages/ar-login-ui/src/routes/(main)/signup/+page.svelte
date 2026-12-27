@@ -1407,6 +1407,8 @@
 		if (!data) return;
 		invitationEmailRequired = data.email_verification_required === true;
 		if (data.invited_email && !email.trim()) email = data.invited_email;
+		// A link opened on its tenant's own host carries no tenant name.
+		if (!inviteTenantName) inviteTenantName = data.tenant_name;
 	}
 
 	/**
@@ -1856,9 +1858,11 @@
 				provider.startUrl,
 				provider.startMode,
 				turnstileRequired ? { token: cfTurnstileResponse } : undefined,
-				undefined,
+				// The Flow this sign-up runs and the request it answers: the session is made for them,
+				// and finishing the sign-up is refused without them.
+				authorizationChallengeId || undefined,
 				inviteToken || undefined,
-				undefined,
+				runtimeFlow?.interaction.id,
 				'signup'
 			);
 

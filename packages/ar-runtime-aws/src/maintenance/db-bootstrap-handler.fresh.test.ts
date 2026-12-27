@@ -733,6 +733,26 @@ describe('contract: the fresh bootstrap’s secret passes the fresh serving load
   });
 });
 
+describe('fresh environment with the egress relay', () => {
+  const RELAY = { AUTHRIM_AWS_EGRESS_RELAY: 'enabled' };
+
+  it('parses the switch, and refuses another value or a restored kind', () => {
+    expect(mod.parseMaintenanceConfiguration(freshEnv(RELAY))).toMatchObject({ egressRelay: true });
+    expect(mod.parseMaintenanceConfiguration(freshEnv())).not.toHaveProperty('egressRelay');
+    const restored = freshEnv({
+      ...RELAY,
+      AUTHRIM_AWS_FIXTURE_KEY: 'fresh/1/fixture.json',
+      AUTHRIM_AWS_FIXTURE_VERSION_ID: 'version-1',
+      AUTHRIM_AWS_FIXTURE_SHA256: 'a'.repeat(64),
+    });
+    delete restored.AUTHRIM_AWS_DEPLOYMENT_KIND;
+    for (const env of [restored, freshEnv({ AUTHRIM_AWS_EGRESS_RELAY: 'yes' })])
+      expect(() => mod.parseMaintenanceConfiguration(env)).toThrow(
+        'aws_maintenance_configuration_invalid'
+      );
+  });
+});
+
 describe('fresh environment with the Control database', () => {
   const CONTROL = { AUTHRIM_AWS_CONTROL_DATABASE: 'enabled' };
 

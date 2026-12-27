@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, waitFor } from '@testing-library/svelte';
+import { ApiError } from '#lib/api/api-error.js';
 import { t } from '#lib/i18n/i18n.svelte.js';
 import ConnectionMapping from './ConnectionMapping.svelte';
 import { connectionMappingFixture } from './connection-mapping.fixture';
@@ -51,6 +52,30 @@ describe('in-place connection mapping actions', () => {
 			)
 		);
 		expect(view.getByRole('button', { name: t('common.save') })).toBeDisabled();
+	});
+
+	it('says why an app was refused a mapping that would stop sign-in, until it is tried again', async () => {
+		const fixture = connectionMappingFixture();
+		const { bind } = fixture.resources;
+		fixture.resources.bind = vi.fn(bind).mockRejectedValueOnce(
+			new ApiError(400, 'invalid_request', 'aws_admin_change_would_stop_sign_in', {
+				error: 'invalid_request',
+				error_description: 'aws_admin_change_would_stop_sign_in',
+				reason: 'aws_tenant_identity_mapping_dependency_unavailable'
+			})
+		);
+		const view = render(ConnectionMapping, {
+			resources: fixture.resources,
+			section: 'mapping',
+			guardNavigation: false
+		});
+		await fireEvent.click(await view.findByRole('button', { name: t('cm.createFrom') }));
+		await fireEvent.click(view.getByRole('button', { name: t('common.save') }));
+		const alert = await view.findByText(t('signInStop.mapping'), { exact: false });
+		expect(alert).toHaveTextContent(t('cm.bindingFailed'));
+		await fireEvent.click(view.getByRole('button', { name: t('cm.retryBinding') }));
+		await view.findByText(t('cm.saved'));
+		expect(view.queryByText(t('signInStop.mapping'), { exact: false })).toBeNull();
 	});
 
 	it('uses the mapping schema for warnings after output claim names', async () => {

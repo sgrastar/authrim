@@ -384,6 +384,9 @@ describe('AWS Admin API M5 (users) surface', () => {
     ['POST', '/api/admin/admin-invitations'],
     ['POST', '/api/admin/admin-invitations/inv-1/resend'],
     ['DELETE', '/api/admin/admin-invitations/inv-1'],
+    ['GET', '/api/admin/tenants/default/invitations'],
+    ['POST', '/api/admin/tenants/default/invitations'],
+    ['DELETE', '/api/admin/tenants/default/invitations/inv-1'],
   ];
 
   it.each(USERS)('reaches %s %s under m5_users only', (method, path) => {
@@ -416,6 +419,10 @@ describe('AWS Admin API M5 (users) surface', () => {
     ['POST', '/api/admin/users/operations/passkey-enrolment-links'],
     ['PATCH', '/api/admin/users/user-1'],
     ['POST', '/api/admin/users/'],
+    ['DELETE', '/api/admin/tenants/default/invitations'],
+    ['GET', '/api/admin/tenants/default/invitations/inv-1'],
+    ['POST', '/api/admin/tenants/default/invitations/inv-1/resend'],
+    ['DELETE', '/api/admin/tenants/default/invitations/inv%2D1'],
     ['GET', '/api/admin/users/operations/'],
     ['GET', '/api/admin/users/operations/a/b'],
     ['DELETE', '/api/admin/users/operations/account-create-1'],
@@ -918,6 +925,9 @@ describe('AWS Admin API M6 service flow and screen surface', () => {
     ['POST', '/api/admin/settings/bulk-apply'],
     ['GET', '/api/admin/settings/meta'],
     ['GET', '/api/admin/settings/meta/oauth'],
+    // Looks a host up before any provider names it
+    ['POST', '/api/admin/external-providers/discover-oidc'],
+    ['GET', '/api/admin/external-providers/discover-oidc'],
   ])('refuses %s %s under m6_tenants', (method, path) => {
     expect(isAwsAdminApiRoute(method, path, 'm6_tenants')).toBe(false);
   });

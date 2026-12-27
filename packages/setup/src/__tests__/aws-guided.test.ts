@@ -926,6 +926,54 @@ describe('aws init', () => {
       expect(h.subs()).not.toContain('signing-keys');
     });
 
+    it('lists the public addresses that do not answer as declared', async () => {
+      const h = harness(root, {
+        scripted: {
+          run: [
+            {
+              ok: false,
+              code: 'aws_setup_guided_address_mismatch',
+              addresses: [
+                { url: 'https://id.example.com/login', expected: 'served', statusCode: 404 },
+                { url: 'https://id.example.com/discover', expected: 'refused', statusCode: 200 },
+              ],
+            },
+          ],
+        },
+      });
+      expect(await h.execute()).toBe(2);
+      expect(h.text()).toContain('do not answer as they should');
+      expect(h.text()).toContain(
+        'https://id.example.com/login: should be available, but answered 404'
+      );
+      expect(h.text()).toContain(
+        'https://id.example.com/discover: should not be available (404), but answered 200'
+      );
+      expect(h.text()).toContain('code: aws_setup_guided_address_mismatch');
+    });
+
+    it.each([
+      [0, 'https://id.example.com/authorize: was not ready yet, and gave no answer'],
+      [503, 'https://id.example.com/authorize: was not ready yet, and still answered 503'],
+    ])('names the address a run gave up waiting for (status %i)', async (statusCode, line) => {
+      const url = 'https://id.example.com/authorize';
+      const h = harness(root, {
+        scripted: {
+          run: [
+            {
+              ok: false,
+              code: 'aws_setup_guided_run_timeout',
+              addresses: [{ url, expected: 'served', statusCode, waiting: true }],
+            },
+          ],
+        },
+      });
+      expect(await h.execute()).toBe(2);
+      expect(h.text()).toContain('waited too long');
+      expect(h.text()).toContain(line);
+      expect(h.text()).toContain('code: aws_setup_guided_run_timeout');
+    });
+
     it('a missing AWS sign-in can be fixed and the call repeated', async () => {
       const h = harness(root, {
         scripted: { run: [{ ok: false, code: 'aws_setup_login_required' }] },

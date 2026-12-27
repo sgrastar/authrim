@@ -50,7 +50,26 @@ import {
   readExecutionFixture,
   uploadExecutionArtifacts,
   uploadExecutionManifest,
+  uploadExecutionTemplates,
 } from './setup-artifacts.mjs';
+import {
+  EGRESS_RELAY_FUNCTION_OUTPUT,
+  EGRESS_RELAY_STACK,
+  EGRESS_RELAY_STAGE,
+  egressRelayConcurrency,
+  egressRelayDatabaseParameters,
+  egressRelayJobEnvironment,
+  egressRelayServingParameters,
+} from './setup-egress-relay.mjs';
+import {
+  storedTemplates,
+  storedTemplateSource,
+  TEMPLATE_BUCKET_OUTPUT,
+  TEMPLATE_STORE_STACK,
+  TEMPLATE_STORE_STAGE,
+  templateMaxBytes,
+  templateStored,
+} from './setup-template-store.mjs';
 import {
   emailDeliveryFoundationParameters,
   emailDeliveryRuntimeBindParameters,
@@ -361,6 +380,7 @@ export function freshJobConfiguration(config, state) {
     ...controlDatabaseEnvironment(config),
     ...adminAuditEnvironment(config),
     ...signingKeyStoreEnvironment(config, () => output(SIGNING_KEY_RECORD, SIGNING_KEY_ARN_OUTPUT)),
+    ...egressRelayJobEnvironment(config),
   };
 }
 
@@ -418,10 +438,22 @@ export async function executeAwsSetup(
     // A new environment: the bootstrap stage also creates the admin task's schedule role (its own
     // stack, recorded as ADMIN_TASK_ROLES_RECORD), whose ARN the workload stage passes when the
     // Admin API writes users.
+    // A reused roles stack keeps the parameters it was deployed with: without this bucket, its
+    // operator role could not read any template. Its record is saved before this is known, so it is
+    // part of what makes the bootstrap stage complete.
+    const operatorReadsTemplates = () =>
+      config.stacks.bootstrap.disposition !== 'reuse' ||
+      state.stages.bootstrap?.parameters?.TemplateBucketName ===
+        state.stages[TEMPLATE_STORE_STAGE]?.outputs?.[TEMPLATE_BUCKET_OUTPUT];
+    // The template store's stack record is complete before its uploads are: both are required, so
+    // an interrupted upload (or a template adopted since) runs the stage again.
     const stageComplete = (stage) =>
       state.stages[stage]?.status === 'complete' &&
+      (stage !== TEMPLATE_STORE_STAGE ||
+        storedTemplates(plan).every(([id, pin]) => templateStored(state, id, pin))) &&
       (stage !== 'bootstrap' ||
-        ((!aurora || state.stages[AURORA_ROLES_RECORD]?.status === 'complete') &&
+        (operatorReadsTemplates() &&
+          (!aurora || state.stages[AURORA_ROLES_RECORD]?.status === 'complete') &&
           (!signingKeys || state.stages[SIGNING_KEY_RECORD]?.status === 'complete') &&
           (!taskRoles || state.stages[ADMIN_TASK_ROLES_RECORD]?.status === 'complete')));
     const consoleOrigin = () => normalizeSetupAdminApi(config).origin;
@@ -494,6 +526,7 @@ export async function executeAwsSetup(
         ? { DynamoDbGatewayPrefixListId: foundation('DynamoDbGatewayPrefixListId') }
         : {};
     const boot = (key) => output('bootstrap', key);
+    const templateBucket = () => output(TEMPLATE_STORE_STAGE, TEMPLATE_BUCKET_OUTPUT);
     // The scheduled admin task runs where the Admin API writes users (its recovery stages) and
     // wherever end users sign in (the public hosts, freshEnvironment.oidc): the expired codes,
     // revocations and session clients of the state database are swept only by it, whatever the
@@ -517,6 +550,7 @@ export async function executeAwsSetup(
       return { AdminTaskEnabled: 'true', AdminTaskScheduleRoleArn: roleArn };
     };
     const signingKeyArn = () => output(SIGNING_KEY_RECORD, SIGNING_KEY_ARN_OUTPUT);
+    const relay = (key) => output(EGRESS_RELAY_STAGE, key);
     const access = (key) => output('access-bind', key);
     const origin = () =>
       browser
@@ -552,6 +586,7 @@ export async function executeAwsSetup(
       FoundationStackName: config.stacks.foundation.name,
       WorkloadStackName: config.stacks.workload.name,
       DbBootstrapStackName: config.stacks.database.name,
+      TemplateBucketName: templateBucket(),
     });
     const accessParams = (bound) => ({
       ...(config.stacks.access.parameters ?? {}),
@@ -577,7 +612,7 @@ export async function executeAwsSetup(
       const body = (
         await readSetupFile(
           join(root, 'packages/ar-runtime-aws/deploy', plan.templates[templateId].file),
-          { maxBytes: 51_200 }
+          { maxBytes: templateMaxBytes(templateId) }
         )
       ).toString();
       if (setupDigest(body) !== plan.templates[templateId].sha256) fail('template_changed');
@@ -590,6 +625,10 @@ export async function executeAwsSetup(
         save,
         spec,
         body,
+        templateSource:
+          templateId === TEMPLATE_STORE_STACK
+            ? { inline: true }
+            : storedTemplateSource({ plan, state, id: templateId }),
         parameters: { ...(previous ? state.stages[previous]?.parameters : {}), ...parameters },
         roleArn,
         allowUpdate: Boolean(update),
@@ -604,9 +643,32 @@ export async function executeAwsSetup(
       });
     }
     async function run(stage) {
+      if (stage === TEMPLATE_STORE_STAGE) {
+        // The bootstrap identity, the only one that exists yet, creates the store and fills it.
+        // Once created, a later run only uploads what is missing.
+        const store =
+          state.stages[stage]?.status === 'complete'
+            ? state.stages[stage]
+            : await stack(
+                stage,
+                TEMPLATE_STORE_STACK,
+                { FoundationStackName: config.stacks.foundation.name },
+                'bootstrap'
+              );
+        if (store.status !== 'complete') return store;
+        await uploadExecutionTemplates({
+          aws: await client('bootstrap'),
+          plan,
+          state,
+          save,
+          root,
+        });
+        return state.stages[stage];
+      }
       if (stage === 'bootstrap') {
         const roles = await stack(stage, 'bootstrap', bootstrapParams(), 'bootstrap');
         if (roles.status !== 'complete') return roles;
+        if (!operatorReadsTemplates()) fail('reuse_template_access_missing');
         if (aurora) {
           const auroraRoles = await stack(
             AURORA_ROLES_RECORD,
@@ -737,6 +799,24 @@ export async function executeAwsSetup(
               })
           ),
         };
+      if (stage === EGRESS_RELAY_STAGE) {
+        if (!fresh) return { skipped: true };
+        const artifact = asset('relay');
+        return stack(
+          stage,
+          EGRESS_RELAY_STACK,
+          {
+            WorkloadStackName: config.stacks.workload.name,
+            VpcId: foundation('VpcId'),
+            PrivateSubnetIds: foundation('PrivateSubnetIds'),
+            ArtifactBucket: foundation('AssetsBucketName'),
+            ArtifactKey: artifact.key,
+            ArtifactObjectVersion: artifact.versionId,
+            ReservedConcurrency: egressRelayConcurrency(config),
+          },
+          'bootstrap'
+        );
+      }
       if (stage === 'database') {
         // `users` without the schedule role is refused before the first stack update of the
         // phase that grants it (the database stack's profile), not only at the workload.
@@ -764,6 +844,7 @@ export async function executeAwsSetup(
             ...controlDatabaseStackParameters(config),
             ...adminAuditStackParameters(config),
             ...signingKeyStoreStackParameters(config, signingKeyArn),
+            ...egressRelayDatabaseParameters(config),
             BrowserSpSecretArn: browser ? output('access', 'BrowserSpSecretArn') : '',
             JobPermissionsBoundaryArn: browser
               ? access('DbBootstrapPermissionsBoundaryArn')
@@ -882,6 +963,7 @@ export async function executeAwsSetup(
                 ...emailDeliveryRuntimeBindParameters(config, () =>
                   foundation('SesEndpointSecurityGroupId')
                 ),
+                ...egressRelayServingParameters(config, relay),
                 // The API Gateway domain the workload may create: the issuer host (a new
                 // environment without public hosts: its console host).
                 IssuerHost: publicHost(),
@@ -940,6 +1022,7 @@ export async function executeAwsSetup(
             ...emailDeliveryWorkloadParameters(config, () =>
               foundation('SesEndpointSecurityGroupId')
             ),
+            ...egressRelayServingParameters(config, relay),
             ...logArchiveWorkloadParameters(config, () => foundation('LogArchiveBucketName')),
             IssuerHost: publicHost(),
             CertificateArn: fresh
@@ -982,6 +1065,22 @@ export async function executeAwsSetup(
             result.CodeSha256 !== Buffer.from(asset(name).sha256, 'hex').toString('base64')
           )
             fail('serving_function_changed');
+        }
+        if (fresh) {
+          // Read by the identity that created it: the operator role has no right to the relay.
+          const functionArn = relay(EGRESS_RELAY_FUNCTION_OUTPUT);
+          const result = await (
+            await client('bootstrap')
+          )('lambda', 'get-function-configuration', { FunctionName: functionArn });
+          if (
+            result.FunctionArn !== functionArn ||
+            result.State !== 'Active' ||
+            result.LastUpdateStatus !== 'Successful' ||
+            result.CodeSha256 !== Buffer.from(asset('relay').sha256, 'hex').toString('base64') ||
+            // In the VPC it would reach no identity provider.
+            result.VpcConfig?.VpcId
+          )
+            fail('egress_relay_changed');
         }
         return {
           receipt: {

@@ -19,6 +19,8 @@ import {
   normalizeExecutionConfig,
 } from './setup-execution-plan.mjs';
 import { parse } from 'yaml';
+import { createFakeTemplateStore } from './setup-template-store.test-fake.mjs';
+import { templateMaxBytes } from './setup-template-store.mjs';
 import { consolePackagePaths, LOGIN_UI_COPY, staticDigest } from './setup-guided-console.mjs';
 
 export const ACCOUNT = '123456789012';
@@ -73,9 +75,11 @@ const CHECKED_KINDS = [
   'edge',
   'tenant-edge',
   'bootstrap-task',
+  'templates',
+  'relay',
 ];
-function checkTemplateParameters(input) {
-  const template = parse(input.TemplateBody, { customTags: TEMPLATE_TAGS });
+function checkTemplateParameters(input, body) {
+  const template = parse(body, { customTags: TEMPLATE_TAGS });
   const declared = template.Parameters ?? {};
   const given = Object.fromEntries(
     (input.Parameters ?? []).map((item) => [item.ParameterKey, item.ParameterValue])
@@ -103,7 +107,9 @@ export function createFakeAws(root, { bootstrap = 'role', zone = true } = {}) {
   const operatorRole = `arn:aws:iam::${ACCOUNT}:role/authrim-dr/operator/${NAME}-bootstrap-operator`;
   const bootstrapRole = `arn:aws:iam::${ACCOUNT}:role/aws-reserved/sso.amazonaws.com/Admin`;
   const bootstrapUser = `arn:aws:iam::${ACCOUNT}:user/admin`;
+  const templateStore = createFakeTemplateStore({ name: NAME, account: ACCOUNT, region: REGION });
   const world = {
+    templateStore,
     stacks: new Map(),
     changes: new Map(),
     secrets: new Map(),
@@ -115,6 +121,8 @@ export function createFakeAws(root, { bootstrap = 'role', zone = true } = {}) {
     failOnce: undefined,
     failIf: undefined,
     sourceChanged: false,
+    // What get-function-configuration answers for the relay beyond the ordinary fields.
+    relayConfiguration: {},
     bootstrapPrincipalArn: bootstrap === 'role' ? bootstrapRole : bootstrapUser,
     assumeRequests: [],
     // Route 53: the account's public zone for example.test (absent: the manual mode).
@@ -123,6 +131,9 @@ export function createFakeAws(root, { bootstrap = 'role', zone = true } = {}) {
     // The manual mode: what the owner's DNS provider holds.
     externalDns: { validation: false, host: undefined },
     readyRequests: [],
+    // The address check's requests, and a status given for one of them (`(url) => 404`).
+    addressRequests: [],
+    addressStatus: undefined,
     packaged: 0,
     loginPackaged: [],
     // The tenant `default` as the job function sees it.
@@ -149,6 +160,7 @@ export function createFakeAws(root, { bootstrap = 'role', zone = true } = {}) {
   const role = (name) => `arn:aws:iam::${ACCOUNT}:role/authrim-dr/${name}`;
   const secret = (name) => `arn:aws:secretsmanager:${REGION}:${ACCOUNT}:secret:${name}-abcdef`;
   const outputs = {
+    templates: templateStore.outputs,
     bootstrap: {
       OperatorRoleArn: operatorRole,
       FoundationCfnServiceRoleArn: `arn:aws:iam::${ACCOUNT}:role/authrim-dr/cfn/${NAME}-bootstrap-foundation-cfn`,
@@ -176,6 +188,10 @@ export function createFakeAws(root, { bootstrap = 'role', zone = true } = {}) {
       HttpApiId: 'abcdefghij',
       DatabaseEndpointAddress: `fresh.${REGION}.rds.amazonaws.com`,
       DatabaseMasterSecretArn: secret('master'),
+    },
+    relay: {
+      EgressRelayFunctionArn: `arn:aws:lambda:${REGION}:${ACCOUNT}:function:relay`,
+      LambdaEndpointSecurityGroupId: 'sg-0e1a7',
     },
     db: {
       JobFunctionArn: `arn:aws:lambda:${REGION}:${ACCOUNT}:function:job`,
@@ -255,6 +271,7 @@ export function createFakeAws(root, { bootstrap = 'role', zone = true } = {}) {
       ...(p.SigningKeyKmsKeyArn
         ? { AUTHRIM_AWS_SIGNING_KEY_KMS_KEY_ARN: p.SigningKeyKmsKeyArn }
         : {}),
+      ...(p.EgressRelay === 'enabled' ? { AUTHRIM_AWS_EGRESS_RELAY: 'enabled' } : {}),
     };
   };
   const exactKeys = (value, required, optional = []) =>
@@ -366,6 +383,7 @@ export function createFakeAws(root, { bootstrap = 'role', zone = true } = {}) {
           loginClient: first,
           approvedOrigin: first,
           loginFlow: first,
+          signUpFlow: first,
           regionShard: first,
         },
       };
@@ -618,6 +636,14 @@ export function createFakeAws(root, { bootstrap = 'role', zone = true } = {}) {
         });
       }
     }
+    if (service === 's3api' && templateStore.owns(input))
+      return templateStore.s3(action, input, args);
+    let sentTemplate;
+    if (['validate-template', 'create-change-set'].includes(action)) {
+      const { body, refused } = templateStore.resolve(input);
+      if (refused) return refused;
+      sentTemplate = body;
+    }
     if (action === 'describe-stacks') {
       const stack = lookup(input.StackName);
       return stack ? okay({ Stacks: [stack] }) : missing();
@@ -630,7 +656,8 @@ export function createFakeAws(root, { bootstrap = 'role', zone = true } = {}) {
     }
     if (action === 'create-change-set') {
       const name = lookup(input.StackName)?.StackName ?? input.StackName;
-      if (CHECKED_KINDS.includes(name.replace(`${NAME}-`, ''))) checkTemplateParameters(input);
+      if (CHECKED_KINDS.includes(name.replace(`${NAME}-`, '')))
+        checkTemplateParameters(input, sentTemplate);
       const stack = lookup(name) ?? {
         StackName: name,
         StackId: `arn:aws:cloudformation:${REGION}:${ACCOUNT}:stack/${name}/${uuid}`,
@@ -639,6 +666,7 @@ export function createFakeAws(root, { bootstrap = 'role', zone = true } = {}) {
       world.stacks.set(name, stack);
       const change = {
         ...input,
+        TemplateBody: sentTemplate,
         StackId: stack.StackId,
         ChangeSetId: `change-${world.changes.size}`,
         Status: 'CREATE_COMPLETE',
@@ -721,16 +749,17 @@ export function createFakeAws(root, { bootstrap = 'role', zone = true } = {}) {
       });
     if (action === 'get-function-configuration') {
       const name = input.FunctionName.split(':').at(-1);
-      const key =
-        name === 'job'
-          ? parameters(`${NAME}-db`).ArtifactKey
-          : parameters(`${NAME}-workload`).ArtifactKey;
+      // The relay is the bootstrap administrator's: the operator role may not read it.
+      if (name === 'relay' && asOperator) return { exitCode: 254, stderr: 'AccessDenied: relay' };
+      const stackOf = { job: 'db', relay: 'relay' }[name] ?? 'workload';
+      const key = parameters(`${NAME}-${stackOf}`).ArtifactKey;
       return okay({
         FunctionArn: input.FunctionName,
         State: 'Active',
         LastUpdateStatus: 'Successful',
         CodeSha256: Buffer.from(key.split('/')[1], 'hex').toString('base64'),
         Environment: { Variables: name === 'job' ? jobEnvironment() : {} },
+        ...(name === 'relay' ? world.relayConfiguration : {}),
       });
     }
     if (operation === 'lambda/invoke') {
@@ -761,12 +790,12 @@ export function createFakeAws(root, { bootstrap = 'role', zone = true } = {}) {
     const templates = {};
     for (const [id, file] of Object.entries(executionTemplates(normalized))) {
       const bytes = await readSetupFile(join(root, 'packages/ar-runtime-aws/deploy', file), {
-        maxBytes: 51_200,
+        maxBytes: templateMaxBytes(id),
       });
       templates[id] = { file, sha256: setupDigest(bytes), bytes: bytes.length };
     }
     return {
-      formatVersion: 2,
+      formatVersion: 3,
       config: normalized,
       templates,
       sourceSha256: (world.sourceChanged ? 'b' : 'a').repeat(64),
@@ -786,7 +815,7 @@ export function createFakeAws(root, { bootstrap = 'role', zone = true } = {}) {
     verifyPlan,
     prepare: async () => {
       const artifacts = {};
-      for (const name of ['job', 'idp']) {
+      for (const name of ['job', 'idp', 'relay']) {
         const path = join(home, `${name}.zip`);
         await writeFile(path, name);
         artifacts[name] = { path, sha256: setupDigest(name), size: name.length };
@@ -851,9 +880,26 @@ export function createFakeAws(root, { bootstrap = 'role', zone = true } = {}) {
       resolve4: async () => [],
       resolve6: async () => [],
     },
-    httpsGet: async (url) => {
+    httpsGet: async (url, { statusOnly = false } = {}) => {
+      const { hostname, pathname, searchParams } = new URL(url);
+      if (statusOnly) {
+        world.addressRequests.push(url);
+        if (!world.hostPointed(hostname)) return { statusCode: 0, body: '' };
+        const refused = ['/device', '/ciba'];
+        // The discovery page opens an invitation link only.
+        if (!searchParams.get('invite_token')) refused.push('/discover');
+        // An issuer host apart from the login UI's has no enrolment page.
+        const built = world.loginPackaged.at(-1);
+        if (
+          built &&
+          built.PUBLIC_API_BASE_URL !== built.PUBLIC_AUTHRIM_ISSUER &&
+          new URL(built.PUBLIC_AUTHRIM_ISSUER).hostname === hostname
+        )
+          refused.push('/enroll/passkey');
+        const statusCode = world.addressStatus?.(url) ?? (refused.includes(pathname) ? 404 : 200);
+        return { statusCode, body: '' };
+      }
       world.readyRequests.push(url);
-      const { hostname, pathname } = new URL(url);
       if (!world.hostPointed(hostname)) return { statusCode: 0, body: '' };
       if (pathname === '/.well-known/jwks.json')
         return world.tenant.phase === 'enabled'

@@ -17,6 +17,7 @@ import {
   ApprovalRequestApprovalRepository,
   findApprovalRequestBindingViolation,
   getTenantSettingsDocument,
+  isSameApprovalSubject,
 } from '@authrim/ar-lib-core';
 import { appendApprovalTransportEvent } from './approval-transport-detail';
 
@@ -42,25 +43,6 @@ async function isSupportOpsSelfApprovalAllowed(c: AppContext, tenantId: string):
   const settings = await getTenantSettingsDocument(env ?? {}, tenantId, 'support-ops');
 
   return isBooleanTrue(settings?.['support_ops.allow_self_approval']);
-}
-
-/**
- * Whether two subjects are the same one. A machine credential is recorded as an `admin_user` or
- * a `service_principal` depending on the route, with the same principal id, so the two admin-side
- * types are compared by id alone.
- */
-function isSameApprovalSubject(
-  leftType: ApprovalApproverSubjectType | null,
-  leftId: string | null,
-  rightType: ApprovalApproverSubjectType | null,
-  rightId: string | null
-): boolean {
-  if (leftId === null || rightId === null || leftId !== rightId) {
-    return false;
-  }
-  const adminSide = (type: ApprovalApproverSubjectType | null) =>
-    type === 'admin_user' || type === 'service_principal';
-  return leftType === rightType || (adminSide(leftType) && adminSide(rightType));
 }
 
 async function assertApprovalDecisionPolicy(
@@ -158,6 +140,8 @@ async function assertApprovalDecisionPolicy(
           input.actorSubjectId
         )
       : input.approval.side === 'admin_operator' &&
+        // The approver is written onto the step, which is how the next check finds them again.
+        input.approval.subject_type === 'admin_user' &&
         input.actorSubjectType === 'admin_user' &&
         adminAuth?.authMethod === 'session';
     if (!actorMatches) {
@@ -167,7 +151,63 @@ async function assertApprovalDecisionPolicy(
       );
     }
   }
+  // A step that names its approver can be taken by nobody else. If that person took an unnamed
+  // step instead, the next check would keep them off their own, and the request could never be
+  // completed.
+  if (
+    input.nextStatus === 'approved' &&
+    !input.approval.subject_id?.trim() &&
+    input.approvals.some(
+      (step) =>
+        step.id !== input.approval.id &&
+        // A step already approved carries whoever approved it; the next check answers for those.
+        step.status === 'pending' &&
+        isSameApprovalSubject(
+          step.subject_type,
+          step.subject_id?.trim() || null,
+          input.actorSubjectType,
+          input.actorSubjectId
+        )
+    )
+  ) {
+    throw new ApprovalWorkflowPolicyError(
+      'approver_named_on_other_step',
+      'This approver is named on another step of this request and approves that one.'
+    );
+  }
+  // Each step is another person's approval: someone who approved one step approves no other,
+  // or a request that asks for two approvers would be completed by one.
+  if (input.nextStatus === 'approved' && hasApprovedAnotherStep(input)) {
+    throw alreadyApprovedError();
+  }
 }
+
+function hasApprovedAnotherStep(input: {
+  approval: Pick<ApprovalRequestApproval, 'id'>;
+  approvals: ReadonlyArray<
+    Pick<ApprovalRequestApproval, 'id' | 'status' | 'subject_type' | 'subject_id'>
+  >;
+  actorSubjectType: ApprovalApproverSubjectType | null;
+  actorSubjectId: string | null;
+}): boolean {
+  return input.approvals.some(
+    (step) =>
+      step.id !== input.approval.id &&
+      step.status === 'approved' &&
+      isSameApprovalSubject(
+        step.subject_type,
+        step.subject_id,
+        input.actorSubjectType,
+        input.actorSubjectId
+      )
+  );
+}
+
+const alreadyApprovedError = () =>
+  new ApprovalWorkflowPolicyError(
+    'approver_already_approved',
+    'This approver has already approved another step of this request.'
+  );
 
 function buildGrantAuthorizationDetails(request: ApprovalRequest): Record<string, unknown> {
   return {
@@ -325,9 +365,32 @@ export async function applyApprovalDecisionForRequest(
       decided_at: input.occurredAt ?? Date.now(),
     },
     // The step must still be pending when the write lands: of two decisions made together, one wins.
-    { expectedStatus: 'pending', openAt: Date.now() }
+    {
+      expectedStatus: 'pending',
+      openAt: Date.now(),
+      ...(input.nextStatus === 'approved' && input.actorSubjectId
+        ? {
+            notAlreadyApprovedBy: {
+              subjectType: input.actorSubjectType,
+              subjectId: input.actorSubjectId,
+            },
+          }
+        : {}),
+    }
   );
   if (!updatedApproval) {
+    // The write refuses for more than one reason; say which, from the steps as they are now.
+    if (
+      input.nextStatus === 'approved' &&
+      hasApprovedAnotherStep({
+        approval: input.approval,
+        approvals: await deps.approvalRepo.listApprovalsForRequest(input.request.id),
+        actorSubjectType: input.actorSubjectType,
+        actorSubjectId: input.actorSubjectId,
+      })
+    ) {
+      throw alreadyApprovedError();
+    }
     throw new ApprovalWorkflowPolicyError(
       'approval_step_not_pending',
       'Only pending approval steps can be decided.'

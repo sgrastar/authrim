@@ -412,7 +412,8 @@ describe('the state that is stored and the redirect that is returned', () => {
       expect.objectContaining({ id: 'provider-a' }),
       'https://auth.example.com/auth/external/corp/callback',
       'upstream-secret',
-      { kty: 'EC' }
+      { kty: 'EC' },
+      undefined
     );
     expect(mocks.createAuthorizationUrl).toHaveBeenCalledWith(
       expect.objectContaining({

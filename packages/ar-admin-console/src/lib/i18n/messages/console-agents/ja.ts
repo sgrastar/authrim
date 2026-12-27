@@ -1,0 +1,181 @@
+/**
+ * プラットフォーム → 管理者 → コンソール操作エージェント（`pages/console-agents`）の文言。
+ */
+export const jaConsoleAgents = {
+	'cag.tab.grants': 'エージェント',
+	'cag.tab.settings': '設定',
+	'cag.none': '—',
+	'cag.never': '未使用',
+	'cag.unit.seconds': '秒',
+	'cag.unit.perMinute': '回 / 分',
+	'cag.unit.sessions': 'セッション',
+	'cag.status.active': '有効',
+	'cag.status.suspended': '停止中',
+	'cag.status.expired': '期限切れ',
+	'cag.status.revoked': '失効済み',
+	'cag.filter.all': 'すべて',
+	'cag.col.agent': 'クライアント',
+	'cag.col.delegator': '委任した管理者',
+	'cag.col.purpose': '用途',
+	'cag.col.status': '状態',
+	'cag.col.expires': '有効期限',
+	'cag.col.used': '最終利用',
+	'cag.list.title': 'エージェントへの委任',
+	'cag.list.info':
+		'委任とは、AI エージェントが管理者 1 人の代わりに管理 API を使うための許可です。使えるのは委任に含まれる権限だけで、有効期限があります。',
+	'cag.list.failed': '委任の一覧を読み込めませんでした',
+	'cag.list.open': '{name} を開く',
+	'cag.list.noMatch': 'この状態の委任はありません',
+	'cag.list.empty': 'エージェントへの委任はまだありません',
+	'cag.list.emptyBody': '管理者の代わりに管理 API を使えるエージェントが、ここに表示されます。',
+	'cag.d.back': 'コンソール操作エージェント',
+	'cag.d.notFound': 'この委任は見つかりません',
+	'cag.d.failed': '委任を読み込めませんでした',
+	'cag.d.expiredNote':
+		'この委任は期限切れのため、エージェントは利用できません。いったん停止してから再開すると、新しい有効期限が設定されます。',
+	'cag.d.suspendedNote':
+		'この委任は停止中です。再開するまで、エージェントはこの委任で管理 API を使えません。',
+	'cag.d.consentNeeded':
+		'委任した管理者が、この委任の現在の内容にまだ同意していません。同意するまで、エージェントにトークンは発行されません。',
+	'cag.d.preauthorizationNeeded':
+		'この委任の現在の内容は、まだ管理者の事前承認を受けていません。承認されるまで、エージェントにトークンは発行されません。',
+	'cag.d.overview': '概要',
+	'cag.d.more': '詳しい情報',
+	'cag.d.client': 'クライアント ID',
+	'cag.d.machine': 'マシン',
+	'cag.d.grantor': '委任を作成した管理者',
+	'cag.d.delegation': '承認の方法',
+	'cag.d.revokedAt': '失効日時',
+	'cag.d.revokedBy': '失効させた管理者',
+	'cag.d.id': '委任 ID',
+	'cag.d.management': '管理の方法',
+	'cag.d.taskSet': 'タスクセット',
+	'cag.d.scopePolicy': 'スコープポリシー',
+	'cag.d.versioned': '{id}（バージョン {version}）',
+	'cag.d.consentVersion': '同意のバージョン',
+	'cag.d.generation': '世代',
+	'cag.d.created': '作成日時',
+	'cag.d.updated': '更新日時',
+	'cag.d.allowed': 'エージェントに許可していること',
+	'cag.d.allowed.info':
+		'エージェントは、委任した管理者の権限を超える操作はできません。その管理者が権限を失うと、エージェントも使えなくなります。',
+	'cag.d.permissions': '権限',
+	'cag.d.scopes': 'OAuth スコープ',
+	'cag.delegation.user_consent': '委任した管理者の同意',
+	'cag.delegation.admin_pre_authorized': '管理者による事前承認',
+	'cag.delegation.task_approved': 'タスクごとの承認',
+	'cag.management.managed': '管理者',
+	'cag.management.system_managed': 'システム',
+	'cag.suspend': '停止',
+	'cag.suspend.title': 'この委任を停止しますか？',
+	'cag.suspend.body':
+		'エージェントはこの委任で管理 API を使えなくなり、発行済みのトークンも失効します。あとで再開できます。',
+	'cag.resume': '再開',
+	'cag.resume.title': 'この委任を再開しますか？',
+	'cag.resume.body':
+		'今から 30 日間有効になります。エージェントが利用できるのは、同意または事前承認をあらためて受けてからです。',
+	'cag.revoke': '失効させる',
+	'cag.revoke.title': '委任の失効',
+	'cag.revoke.desc': 'エージェントのアクセスを完全に終わらせます。失効した委任は再開できません。',
+	'cag.revoke.confirmTitle': '{name} への委任を失効させますか？',
+	'cag.revoke.confirmBody':
+		'この操作は取り消せません。エージェントはこの委任を使えなくなり、発行済みのトークンも失効します。もう一度アクセスを許可するには、新しい委任が必要です。',
+	'cag.revoke.suspended':
+		'停止中の委任は失効させられません。いったん再開してから失効させてください。再開しても、同意または事前承認をあらためて受けるまで、エージェントは利用できません。',
+	'cag.toast.suspended': '委任を停止しました',
+	'cag.toast.resumed': '委任を再開しました',
+	'cag.toast.revoked': '委任を失効させました',
+	'cag.toast.saved': '設定を保存しました',
+	'cag.h.title': '履歴',
+	'cag.h.failed': '履歴を読み込めませんでした',
+	'cag.h.empty': 'この委任の記録はありません',
+	'cag.h.more': 'さらに古い記録を表示',
+	'cag.h.moreFailed': '古い記録を読み込めませんでした',
+	'cag.h.cut': '新しい順に {n} 件だけを表示しています。',
+	'cag.h.mayLag': '新しい記録は、ここに表示されるまで少し時間がかかることがあります。',
+	'cag.h.col.action': 'できごと',
+	'cag.h.col.actor': '実行者',
+	'cag.h.col.result': '結果',
+	'cag.h.col.at': '日時',
+	'cag.h.result.success': '成功',
+	'cag.h.result.failure': '失敗',
+	'cag.action.agent.grant.created': '委任を作成',
+	'cag.action.agent.grant.updated': '委任を変更',
+	'cag.action.agent.grant.suspended': '委任を停止',
+	'cag.action.agent.grant.resumed': '委任を再開',
+	'cag.action.agent.grant.revoked': '委任を失効',
+	'cag.action.agent.consent.granted': '同意',
+	'cag.action.agent.token.issued': 'トークンを発行',
+	'cag.action.agent.token.refreshed': 'トークンを更新',
+	'cag.action.agent.mcp.tool.executed': '操作を実行',
+	'cag.action.agent.mcp.tool.denied': '操作を拒否',
+	'cag.action.agent.mcp.tool.failed': '操作に失敗',
+	'cag.action.agent.elevation.requested': '確認を要求',
+	'cag.action.agent.elevation.granted': '確認を承認',
+	'cag.action.agent.elevation.denied': '確認を拒否',
+	'cag.set.failed': '設定を読み込めませんでした',
+	'cag.set.general': 'エージェントのアクセス',
+	'cag.set.enabled': 'コンソール操作エージェントを許可',
+	'cag.set.enabled.desc':
+		'有効な委任を持つエージェントが、このテナントの管理 API を使えます。オフにすると、エージェントからのリクエストはすべて拒否されます。',
+	'cag.set.maxTokenTtlSeconds': 'アクセストークンの有効時間',
+	'cag.set.maxTokenTtlSeconds.info':
+		'エージェントに発行するアクセストークンを使える最長の時間です。60〜900 秒で指定します。',
+	'cag.set.limits': '利用の上限',
+	'cag.set.limits.desc': '委任ごとに適用されます。',
+	'cag.set.requestRateLimitPerMinute': 'リクエスト数',
+	'cag.set.requestRateLimitPerMinute.info':
+		'エージェントからのリクエスト全体の上限です。使える機能の一覧を取得するだけのリクエストも含みます。10〜10,000 で指定します。',
+	'cag.set.sessionInitializationRateLimitPerMinute': '新しいセッション数',
+	'cag.set.sessionInitializationRateLimitPerMinute.info':
+		'エージェントが新しく開始できるセッションの数です。1〜1,000 で、上のリクエスト数以下にします。',
+	'cag.set.maxConcurrentSessions': '同時セッション数',
+	'cag.set.maxConcurrentSessions.info':
+		'エージェントが同時に開いておけるセッションの数です。1〜1,000 で指定します。',
+	'cag.set.rateLimitPerMinute': '1 つの操作の実行回数',
+	'cag.set.rateLimitPerMinute.info':
+		'エージェントが同じ操作を実行できる回数です。1〜1,000 で指定します。',
+	'cag.set.publicClientStandardRateLimitPerMinute': 'パブリッククライアントによる変更回数',
+	'cag.set.publicClientStandardRateLimitPerMinute.info':
+		'固有のシークレットや鍵を持たないクライアントのエージェントが、変更を伴う同じ操作を実行できる回数です。1〜60 で、上の「1 つの操作の実行回数」以下にします。',
+	'cag.set.elevation': 'リスクの高い操作の確認',
+	'cag.set.elevation.unused':
+		'この 2 つの設定は保存できますが、まだ動作には反映されません。変更しても、操作の確認方法は変わりません。',
+	'cag.set.elevationMode': '確認の方法',
+	'cag.set.elevationMode.info':
+		'エージェントがリスクの高い操作を実行する前に、だれが確認するかを選びます。',
+	'cag.set.mode.self_reauth': '委任した管理者が再認証する',
+	'cag.set.mode.approval': '承認リクエストで承認する',
+	'cag.set.mode.both': 'どちらの方法でもよい',
+	'cag.set.elevationTtlSeconds': '確認の有効時間',
+	'cag.set.elevationTtlSeconds.info':
+		'確認が済んだ操作を実行できる時間です。60〜300 秒で指定します。',
+	'cag.set.range': '{min}〜{max} の数値を入力してください。',
+	'cag.set.overRequests': 'リクエスト数以下にしてください。',
+	'cag.set.overActions': '「1 つの操作の実行回数」以下にしてください。',
+	'cag.set.changedElsewhere':
+		'このページを開いたあとに、別の場所で設定が変更されたため、保存しませんでした。読み込み直すと現在の値が表示され、入力した変更は破棄されます。',
+	'cag.set.reload': '読み込み直す',
+	'cag.error.off':
+		'このテナントではコンソール操作エージェントがオフになっています。先に「設定」タブで許可してください。',
+	'cag.error.notFound': 'この委任は見つかりません。',
+	'cag.error.changed':
+		'このページを開いたあとに委任の状態が変わりました。現在の状態を確認してから、もう一度お試しください。',
+	'cag.error.exists': '同じ管理者とエージェントの組み合わせで、有効な委任がほかにあります。',
+	'cag.error.configuration':
+		'この委任のタスクセットまたはスコープポリシーが使えなくなっているため、再開できません。',
+	'cag.error.beyondYou':
+		'この委任には、あなたが持っていない権限が含まれているため、再開できません。',
+	'cag.error.client':
+		'エージェントのクライアントが存在しないか、必要なスコープを要求できなくなっています。',
+	'cag.error.participant':
+		'この委任に関わる管理者が無効になっているか、必要な権限を持っていません。',
+	'cag.error.machine': 'このエージェントが使うマシンが有効でないか、必要な権限を持っていません。',
+	'cag.error.settingsInvalid': 'この値は保存できませんでした。数値を確認してください。',
+	'cag.error.forbidden': 'この操作をする権限がありません。',
+	'cag.error.refused':
+		'この操作は受け付けられませんでした。委任の権限が、関わる管理者の権限と合わなくなっている可能性があります。',
+	'cag.error.paused':
+		'環境を更新しているため、いまは変更できません。しばらくしてから、もう一度お試しください。',
+	'cag.error.generic': '問題が発生しました。もう一度お試しください。'
+};

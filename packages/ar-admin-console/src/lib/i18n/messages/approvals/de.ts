@@ -50,6 +50,8 @@ export const deApprovals: Record<keyof typeof jaApprovals, string> = {
 	'apv.unseen.title': 'Ein Teil dieses Vorgangs kann hier nicht angezeigt werden',
 	'apv.unseen.support_ops':
 		'Welche Konten betroffen sind und nach welchen Bedingungen sie gewählt wurden, wird nicht angegeben: nur ihre Zahl und ein Hash der Bedingungen. Fragen Sie vor der Freigabe bei der anfragenden Person nach.',
+	'apv.unseen.support_ops.accounts':
+		'Welche Konten betroffen sind, wird nicht angegeben: nur die Bedingungen, nach denen sie gewählt wurden, und ihre Zahl. Reicht das nicht, fragen Sie vor der Freigabe bei der anfragenden Person nach.',
 	'apv.unseen.agent_mcp':
 		'Die Werte, die der Agent sendet, werden nicht angegeben: nur die Aktion, eine Zusammenfassung und ein Hash der Werte. Fragen Sie vor der Freigabe bei der anfragenden Person nach.',
 	'apv.unseen.hash':
@@ -73,6 +75,8 @@ export const deApprovals: Record<keyof typeof jaApprovals, string> = {
 	'apv.f.matched': 'Konten, auf die die Bedingungen zutreffen',
 	'apv.f.actionable': 'Konten, die geändert würden',
 	'apv.f.blocked': 'Konten, die nicht geändert werden können',
+	'apv.f.conditions': 'Bedingungen, nach denen die Konten gewählt wurden',
+	'apv.f.conditions.none': 'Keine Bedingungen',
 	'apv.f.noReason': 'Kein Grund angegeben',
 	'apv.f.ticket': 'Zugehöriger Fall',
 	'apv.f.reference': 'Referenz',
@@ -107,6 +111,8 @@ export const deApprovals: Record<keyof typeof jaApprovals, string> = {
 		'Sie können Ihre eigene Anfrage nicht freigeben. Das muss eine andere Person aus der Administration tun.',
 	'apv.blocked.own.setting': 'Einstellungen zur Freigabe von Support-Vorgängen',
 	'apv.blocked.notApprover': 'Nur die benannten Personen können diese Anfrage freigeben.',
+	'apv.blocked.alreadyApproved':
+		'Sie haben bereits einen anderen Schritt dieser Anfrage freigegeben. Diesen Schritt muss eine andere Person freigeben.',
 	'apv.blocked.noPermission': 'Sie dürfen nicht über Anfragen entscheiden.',
 	'apv.changed':
 		'Die Anfrage hat sich seit der Anzeige geändert, deshalb wurde nichts gesendet. Prüfen Sie den aktuellen Stand.',

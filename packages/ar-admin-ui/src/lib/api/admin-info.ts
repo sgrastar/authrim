@@ -19,62 +19,63 @@ function resolveTenantId(tenantId?: string): string {
 	return resolved;
 }
 
+/** The endpoint addresses by group; an address the deployment does not serve is absent. */
 export interface TenantEndpoints {
 	well_known: {
-		openid_configuration: string;
-		oauth_authorization_server: string;
-		jwks: string;
-		webfinger: string;
+		openid_configuration?: string;
+		oauth_authorization_server?: string;
+		jwks?: string;
+		webfinger?: string;
 	};
 	oidc: {
-		authorization: string;
-		token: string;
-		userinfo: string;
-		introspection: string;
-		revocation: string;
-		end_session: string;
+		authorization?: string;
+		token?: string;
+		userinfo?: string;
+		introspection?: string;
+		revocation?: string;
+		end_session?: string;
 	};
 	oauth_extensions: {
-		device_authorization: string;
-		pushed_authorization_request: string;
-		dynamic_client_registration: string;
+		device_authorization?: string;
+		pushed_authorization_request?: string;
+		dynamic_client_registration?: string;
 	};
 	saml: {
-		sso: string;
-		idp_metadata: string;
-		sp_metadata: string;
+		sso?: string;
+		idp_metadata?: string;
+		sp_metadata?: string;
 		/** @deprecated Use sp_metadata for the SP metadata URL. */
-		metadata: string;
-		acs: string;
-		slo: string;
+		metadata?: string;
+		acs?: string;
+		slo?: string;
 	};
 	vc: {
-		credential_issuer_metadata: string;
-		credential: string;
-		batch_credential: string;
-		deferred_credential: string;
-		vp_token_request: string;
+		credential_issuer_metadata?: string;
+		credential?: string;
+		batch_credential?: string;
+		deferred_credential?: string;
+		vp_token_request?: string;
 	};
 	ciba: {
-		backchannel_authentication: string;
+		backchannel_authentication?: string;
 	};
 	scim: {
-		base: string;
-		users: string;
-		groups: string;
-		service_provider_config: string;
+		base?: string;
+		users?: string;
+		groups?: string;
+		service_provider_config?: string;
 	};
 	admin_api: {
-		base: string;
-		users: string;
-		clients: string;
-		sessions: string;
-		audit_logs: string;
-		settings: string;
-		tenants: string;
-		custom_claims: string;
-		roles: string;
-		webhooks: string;
+		base?: string;
+		users?: string;
+		clients?: string;
+		sessions?: string;
+		audit_logs?: string;
+		settings?: string;
+		tenants?: string;
+		custom_claims?: string;
+		roles?: string;
+		webhooks?: string;
 	};
 }
 

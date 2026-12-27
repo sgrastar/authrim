@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { lstat, readFile, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { HOSTED_TEMPLATE_MAX_BYTES } from './setup-template-store.mjs';
 
 const packageRoot = fileURLToPath(new URL('..', import.meta.url));
 const TEMPLATE_FILES = Object.freeze({
@@ -96,7 +97,7 @@ async function templateRecord(directory, name) {
     !metadata.isFile() ||
     metadata.isSymbolicLink() ||
     metadata.size < 1 ||
-    metadata.size > 51_200
+    metadata.size > HOSTED_TEMPLATE_MAX_BYTES
   )
     invalid();
   const bytes = await readFile(path);

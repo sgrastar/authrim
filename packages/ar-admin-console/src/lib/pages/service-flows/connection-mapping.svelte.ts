@@ -26,6 +26,8 @@ import {
 } from './connection-mapping-fields.js';
 import { setChangePreviewOf } from './connection-mapping-preview.js';
 import { ApiError, isUnexposedRouteError, ReleasePausedError } from '#lib/api/api-error.js';
+import { signInRefusalKey } from '#lib/api/sign-in-refusal.js';
+import type { MessageKey } from '#lib/i18n/i18n.svelte.js';
 import type { DestinationProfilesClient } from '#lib/api/destination-profiles.js';
 
 /** The catalog every tenant has: Authrim's own attributes. */
@@ -99,6 +101,8 @@ export class ConnectionMappingState {
 	} | null = null;
 	savedSet: MappingSetDetail | null = null;
 	bindingKey = '';
+	/** Why the app was refused the set, where that is known (nobody could sign in after it). */
+	bindingRefusal = $state<MessageKey | null>(null);
 	/** "See the changes": what the apps that use the set would receive from the draft. */
 	changes = $state<SetChangePreview | null>(null);
 	changesFor = $state('');
@@ -582,17 +586,20 @@ export class ConnectionMappingState {
 		this.phase = 'saving';
 		this.savedSet = copyValue(set);
 		this.bindingKey ||= crypto.randomUUID();
+		this.bindingRefusal = null;
 		try {
 			await this.resources.bind(set, this.bindingKey);
 			this.bound = set.id;
 			this.detail = copyValue(set);
 			this.phase = 'saved';
-		} catch {
+		} catch (error) {
+			this.bindingRefusal = signInRefusalKey(error);
 			this.phase = 'binding_failed';
 		}
 	}
 	async retryBinding() {
 		this.phase = 'saving';
+		this.bindingRefusal = null;
 		try {
 			const set =
 				this.savedSet ??

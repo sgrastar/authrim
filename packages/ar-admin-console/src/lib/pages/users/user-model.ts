@@ -8,6 +8,7 @@ import {
 	type UserLifecycleState
 } from '#lib/api/admin-users.js';
 import { ApiError } from '#lib/api/api-error.js';
+import { unsupportedChangeKey } from '#lib/api/unsupported-change.js';
 import type { MessageKey } from '#lib/i18n/i18n.svelte.js';
 import { inputTimeToMs } from '#lib/pages/team/team-model.js';
 import type { TimeZoneMode } from '#lib/ui/time/format-time.js';
@@ -46,6 +47,8 @@ export function emailProblem(email: string): MessageKey | null {
 
 /** Why adding a user was refused: the message, and whether it belongs to the email field. */
 export function createErrorOf(error: unknown): { key: MessageKey; field: 'email' | null } {
+	const unsupported = unsupportedChangeKey(error);
+	if (unsupported) return { key: unsupported, field: null };
 	if (error instanceof ApiError) {
 		if (error.status === 409) return { key: 'usr.new.emailTaken', field: 'email' };
 		if (error.status === 400) {

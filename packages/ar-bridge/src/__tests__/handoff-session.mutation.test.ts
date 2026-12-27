@@ -77,6 +77,10 @@ vi.mock('@authrim/ar-lib-core', async () => ({
   createAccountAuthContextFromHono: () => ({ coreAdapter: 'core' }),
   createPIIContextFromHono: () => ({ defaultPiiAdapter: 'pii' }),
   isAllowedOriginForClient: m.originAllowed,
+  getWebOriginRegistry: vi.fn(async () => ({ origins: [] })),
+  cloudflarePresentedOrigin: (
+    await vi.importActual<typeof import('@authrim/ar-lib-core')>('@authrim/ar-lib-core')
+  ).cloudflarePresentedOrigin,
   getChallengeStoreByChallengeId: m.challengeStore,
   getSessionStoreBySessionId: m.sessionStoreFor,
   getSessionStoreForNewSession: m.newSessionStore,

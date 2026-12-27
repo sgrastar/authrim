@@ -1,0 +1,188 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Authrim egress relay: one small Lambda function outside the VPC that sends the serving function's
+  HTTPS requests to external identity providers, and the private Lambda endpoint it is called through.
+
+Metadata:
+  AWSToolsMetrics:
+    AWSAgentToolkit: aws-cloudformation@3
+  com.aws.cloudformation.Context:
+    arch: >-
+      The private subnets have no route to the internet. Sign-in with an external identity provider
+      needs one, so the serving function invokes this function, which sends one checked request and
+      returns the reply. The fixed cost is the interface endpoint, billed per hour in each of the
+      two Availability Zones (estimate for ap-northeast-1: about 0.014 USD an hour each, 0.67 USD a
+      day together, plus about 0.01 USD per GB). It is there only so that sign-in can reach
+      external identity providers; a NAT gateway would cost several times as much.
+    must:
+      - Deployed by the bootstrap administrator, so no deployment role can change what has internet access.
+      - Nothing here may read a database, secret, key or bucket.
+      - Deleted after the workload stack, whose security group rules refer to the endpoint's group.
+
+Parameters:
+  WorkloadStackName:
+    Type: String
+    AllowedPattern: '^[a-zA-Z][a-zA-Z0-9-]{0,54}$'
+    Description: Stack whose serving function's role (<stack>-runtime) is the only one that may use the endpoint.
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: The foundation's private VPC; the endpoint is in it, the function is not.
+  PrivateSubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: The foundation's two private subnets.
+  ArtifactBucket:
+    Type: String
+    AllowedPattern: '^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$'
+  ArtifactKey:
+    Type: String
+    MinLength: 1
+    MaxLength: 1024
+    AllowedPattern: '^[^*?]+$'
+    Description: Versioned relay ZIP key; contains egress-relay.mjs only.
+  ArtifactObjectVersion:
+    Type: String
+    MinLength: 1
+    MaxLength: 1024
+    Description: Pinned S3 version of the relay ZIP.
+  ReservedConcurrency:
+    Type: Number
+    Default: 5
+    MinValue: 1
+    MaxValue: 100
+    Description: At least the serving function's, whose instances each wait for one relayed request at a time.
+
+Resources:
+  RelayLogGroup:
+    Type: AWS::Logs::LogGroup
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: One line per relayed request with the destination host, the status and the duration.
+        must:
+          - Never a path, query, header or body.
+    Properties:
+      LogGroupName: !Sub '/authrim/aws-egress-relay/${AWS::StackName}'
+      RetentionInDays: 14
+      Tags:
+        - Key: 'authrim:stack'
+          Value: !Ref 'AWS::StackName'
+
+  RelayRole:
+    Type: AWS::IAM::Role
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: The relay writes its own log lines and can do nothing else in AWS.
+        must:
+          - No statement other than the log group's; no managed policy.
+    Properties:
+      Path: /authrim-dr/relay/
+      RoleName: !Sub '${AWS::StackName}-function'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: own-log-group
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${RelayLogGroup}:*'
+
+  RelayFunction:
+    Type: AWS::Lambda::Function
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Sends one HTTPS request to a public address for the serving function.
+        must:
+          - No VpcConfig, or it would lose its internet access and gain the VPC's.
+          - No environment variable, URL, event source or resource policy; only a synchronous invocation.
+          - Timeout above the longest request the relay accepts (25 seconds) and within the caller's longest wait (27).
+    Properties:
+      FunctionName: !Ref 'AWS::StackName'
+      Description: Authrim relay for requests to external identity providers
+      Runtime: nodejs24.x
+      Architectures: [arm64]
+      Handler: egress-relay.handler
+      Role: !GetAtt RelayRole.Arn
+      Code:
+        S3Bucket: !Ref ArtifactBucket
+        S3Key: !Ref ArtifactKey
+        S3ObjectVersion: !Ref ArtifactObjectVersion
+      # Mostly waits; the memory buys CPU for the TLS handshake and room for the largest reply.
+      MemorySize: 512
+      Timeout: 26
+      ReservedConcurrentExecutions: !Ref ReservedConcurrency
+      LoggingConfig:
+        LogFormat: JSON
+        ApplicationLogLevel: INFO
+        SystemLogLevel: WARN
+        LogGroup: !Ref RelayLogGroup
+      Tags:
+        - Key: 'authrim:stack'
+          Value: !Ref 'AWS::StackName'
+
+  LambdaEndpointSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Restricts the private Lambda endpoint to the serving function's security group.
+        must:
+          - No VPC-wide or public ingress; the workload stack adds the serving function's group only.
+          - Replace EC2's default allow-all egress with a non-routable localhost-only rule.
+    Properties:
+      GroupDescription: Authrim private Lambda endpoint ingress
+      VpcId: !Ref VpcId
+      Tags:
+        - Key: 'authrim:stack'
+          Value: !Ref 'AWS::StackName'
+      SecurityGroupEgress:
+        - Description: Remove default allow-all egress; stateful replies remain allowed
+          IpProtocol: '-1'
+          CidrIp: 127.0.0.1/32
+
+  LambdaInterfaceEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Lets the serving function invoke the relay from the private subnets.
+        must:
+          - Keep private DNS on; the serving function calls the Region's Lambda host name.
+          - Allow only the relay function, only its invocation, and only the serving function's role.
+    Properties:
+      VpcId: !Ref VpcId
+      VpcEndpointType: Interface
+      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.lambda'
+      PrivateDnsEnabled: true
+      SubnetIds: !Ref PrivateSubnetIds
+      SecurityGroupIds:
+        - !Ref LambdaEndpointSecurityGroup
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: ServingFunctionInvokesRelay
+            Effect: Allow
+            # The role does not exist yet, so it is named in the condition and not as the principal.
+            Principal: '*'
+            Action: lambda:InvokeFunction
+            # Lambda asks for both forms in an endpoint policy; the function has no versions.
+            Resource:
+              - !GetAtt RelayFunction.Arn
+              - !Sub '${RelayFunction.Arn}:*'
+            Condition:
+              ArnEquals:
+                aws:PrincipalArn: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/authrim-dr/workload/${WorkloadStackName}-runtime'
+      Tags:
+        - Key: 'authrim:stack'
+          Value: !Ref 'AWS::StackName'
+
+Outputs:
+  EgressRelayFunctionArn:
+    Description: The relay function; the serving function's role may invoke exactly this one.
+    Value: !GetAtt RelayFunction.Arn
+  LambdaEndpointSecurityGroupId:
+    Description: Lambda private endpoint group; the workload stack adds the serving function's group.
+    Value: !Ref LambdaEndpointSecurityGroup

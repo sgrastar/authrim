@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import { parse } from 'yaml';
+import { HOSTED_TEMPLATE_MAX_BYTES } from './setup-template-store.mjs';
 
 const template = parse(
   await readFile(new URL('../deploy/saml-browser-workload.yaml', import.meta.url), 'utf8')
@@ -72,7 +73,7 @@ test('setup upload and verification reads are granted only on the configured res
       },
     }
   );
-  assert.ok(Buffer.byteLength(bootstrapBody) <= 51_200);
+  assert.ok(Buffer.byteLength(bootstrapBody) <= HOSTED_TEMPLATE_MAX_BYTES);
 });
 const routes = Object.entries(resources).filter(
   ([, resource]) => resource.Type === 'AWS::ApiGatewayV2::Route'

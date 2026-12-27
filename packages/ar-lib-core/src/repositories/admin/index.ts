@@ -192,6 +192,7 @@ export {
   ApprovalRequestRepository,
   ApprovalRequestApprovalRepository,
   ElevationGrantRepository,
+  isSameApprovalSubject,
 } from './admin-approval-request';
 
 // Admin infrastructure resources

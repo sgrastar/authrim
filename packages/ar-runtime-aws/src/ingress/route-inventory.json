@@ -181,6 +181,7 @@
       "role": "login-ui",
       "origin": "login-lambda",
       "servedOnSeparateLoginHost": true,
+      "loginOriginOnly": true,
       "servedFrom": "B2",
       "cloudflareRouterList": "LOGIN_UI_PATHS",
       "aws": "supported"
@@ -199,22 +200,21 @@
       "match": "prefix",
       "role": "login-ui",
       "origin": "login-lambda",
-      "servedOnSeparateLoginHost": false,
-      "servedFrom": "B1",
+      "servedOnSeparateLoginHost": true,
+      "requiredQueryParameter": "invite_token",
+      "servedFrom": "C",
       "cloudflareRouterList": "LOGIN_UI_PATHS",
-      "aws": "refused",
-      "refusedUntil": "G"
+      "aws": "supported"
     },
     {
       "pattern": "/invite",
       "match": "prefix",
       "role": "login-ui",
       "origin": "login-lambda",
-      "servedOnSeparateLoginHost": false,
-      "servedFrom": "B1",
+      "servedOnSeparateLoginHost": true,
+      "servedFrom": "C",
       "cloudflareRouterList": "LOGIN_UI_PATHS",
-      "aws": "refused",
-      "refusedUntil": "F"
+      "aws": "supported"
     },
     {
       "pattern": "/signup",
@@ -263,11 +263,10 @@
       "match": "prefix",
       "role": "login-ui",
       "origin": "login-lambda",
-      "servedOnSeparateLoginHost": false,
+      "servedOnSeparateLoginHost": true,
       "servedFrom": "B1",
       "cloudflareRouterList": "LOGIN_UI_PATHS",
-      "aws": "refused",
-      "refusedUntil": "F"
+      "aws": "supported"
     },
     {
       "pattern": "/.well-known/openid-configuration",

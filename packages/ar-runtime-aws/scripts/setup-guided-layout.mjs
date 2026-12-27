@@ -26,14 +26,16 @@ import { lstat, mkdir, chmod } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { AwsSetupError } from './setup-aws-cli.mjs';
 import { readSetupJson, writeSetupState } from './setup-execution-state.mjs';
-import { ENVIRONMENT_NAME } from './setup-execution-plan.mjs';
+import { ENVIRONMENT_NAME, EXISTING_ENVIRONMENT_NAME } from './setup-execution-plan.mjs';
 import { FINALIZE_WRITES } from './setup-guided-phase-two.mjs';
 
 /** The environment name: the foundation stack's name rule (setup-execution-plan.mjs). */
 export { ENVIRONMENT_NAME };
 
+/** The files of an environment, new or existing: `configure` applies the rule for new names. */
 export function guidedPaths(root, name) {
-  if (!ENVIRONMENT_NAME.test(name ?? '')) throw new AwsSetupError('aws_setup_guided_name_invalid');
+  if (!EXISTING_ENVIRONMENT_NAME.test(name ?? ''))
+    throw new AwsSetupError('aws_setup_guided_name_invalid');
   const directory = join(resolve(root), '.authrim', 'aws', name);
   return {
     directory,

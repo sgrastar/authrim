@@ -140,8 +140,19 @@ describe('the Admin API Core writer role at the users level', () => {
       `GRANT UPDATE ("status", "attempt_count", "lease_owner", "lease_expires_at", "next_attempt_at", "last_error_code", "completed_at", "dead_lettered_at", "metadata_json", "updated_at") ON TABLE "core_event_outbox" TO "${CORE_WRITER}"`,
       `GRANT INSERT ON TABLE "core_coordination_state" TO "${CORE_WRITER}"`,
       `GRANT UPDATE ("status", "epoch_or_version", "fencing_token", "correlation_id", "value_json", "expires_at", "created_at", "updated_at") ON TABLE "core_coordination_state" TO "${CORE_WRITER}"`,
+      `GRANT INSERT, DELETE ON TABLE "tenant_invitations" TO "${CORE_WRITER}"`,
+      `GRANT UPDATE ("use_count", "updated_at") ON TABLE "tenant_invitations" TO "${CORE_WRITER}"`,
+      // External sign-in: its state, a provider registered on the way, its invitation, role and groups.
+      `GRANT INSERT, DELETE ON TABLE "tenant_invitation_redemptions" TO "${CORE_WRITER}"`,
+      `GRANT UPDATE ("status", "user_id", "expires_at", "updated_at") ON TABLE "tenant_invitation_redemptions" TO "${CORE_WRITER}"`,
+      `GRANT INSERT ON TABLE "external_idp_auth_states" TO "${CORE_WRITER}"`,
+      `GRANT UPDATE ("consumed_at", "original_auth_request") ON TABLE "external_idp_auth_states" TO "${CORE_WRITER}"`,
+      `GRANT UPDATE ("slug", "name", "protocol", "provider_type", "enabled", "priority", "issuer", "client_id", "client_secret_encrypted", "authorization_endpoint", "token_endpoint", "userinfo_endpoint", "jwks_uri", "scopes", "token_endpoint_auth_method", "attribute_mapping", "auto_link_email", "jit_provisioning", "require_email_verified", "always_fetch_userinfo", "enable_sso", "provider_quirks", "icon_url", "icon_name", "button_color", "button_color_dark", "button_text", "use_request_object", "request_object_signing_alg", "private_key_jwk_encrypted", "public_key_jwk", "profile_update_fields", "updated_at") ON TABLE "external_identity_providers" TO "${CORE_WRITER}"`,
       `GRANT DELETE ON TABLE "role_assignments" TO "${CORE_WRITER}"`,
+      `GRANT INSERT ("id", "tenant_id", "subject_id", "role_id", "scope_type", "scope_target", "created_at", "updated_at") ON TABLE "role_assignments" TO "${CORE_WRITER}"`,
       `GRANT DELETE ON TABLE "group_memberships" TO "${CORE_WRITER}"`,
+      `GRANT INSERT ("id", "tenant_id", "group_id", "subject_id", "assignment_source", "source_ref", "starts_at", "expires_at", "stale_after", "created_at", "updated_at") ON TABLE "group_memberships" TO "${CORE_WRITER}"`,
+      `GRANT UPDATE ("lifecycle_state", "starts_at", "expires_at", "stale_after", "updated_at") ON TABLE "group_memberships" TO "${CORE_WRITER}"`,
       `GRANT INSERT, DELETE ON TABLE "dynamic_group_evaluations" TO "${CORE_WRITER}"`,
       `GRANT UPDATE ("input_revision", "user_id", "result_json", "unknown_groups_json", "binding_ref", "publication_generation", "cursor_id", "status", "lease_token", "lease_until", "error_code", "updated_at") ON TABLE "dynamic_group_evaluations" TO "${CORE_WRITER}"`,
       `GRANT INSERT, DELETE ON TABLE "passkeys" TO "${CORE_WRITER}"`,
@@ -159,7 +170,7 @@ describe('the Admin API Core writer role at the users level', () => {
     const writes = users.slice(clients.length).join('\n');
     expect(writes).not.toMatch(FORBIDDEN);
     // Never the password or external id, never a session write, never a Core audit DELETE.
-    expect(writes).not.toMatch(/password_hash|external_id|"sessions"/u);
+    expect(writes).not.toMatch(/password_hash|"external_id"|"sessions"/u);
     expect(writes).not.toMatch(/DELETE[^\n]*"core_audit_events"/u);
     // The enrolment link row is never deleted, and its namespace columns are never rewritten.
     expect(writes).not.toMatch(/DELETE[^\n]*"core_coordination_state"/u);
@@ -260,7 +271,8 @@ describe('the Admin API PII writer role', () => {
       `GRANT INSERT ON TABLE "pii_event_outbox" TO "${PII_WRITER}"`,
       `GRANT UPDATE ("status", "last_error", "lock_owner", "lock_expires_at", "next_attempt_at", "updated_at") ON TABLE "pii_event_outbox" TO "${PII_WRITER}"`,
       `GRANT UPDATE ("old_value_json", "new_value_json", "raw_values_erased_at") ON TABLE "pii_audit_events" TO "${PII_WRITER}"`,
-      `GRANT DELETE ON TABLE "linked_identities" TO "${PII_WRITER}"`,
+      `GRANT INSERT, DELETE ON TABLE "linked_identities" TO "${PII_WRITER}"`,
+      `GRANT UPDATE ("provisioning_state", "profile_data", "access_token_encrypted", "refresh_token_encrypted", "token_expires_at", "raw_claims", "last_login_at", "updated_at") ON TABLE "linked_identities" TO "${PII_WRITER}"`,
       `GRANT DELETE ON TABLE "screen_responses" TO "${PII_WRITER}"`,
       `GRANT DELETE ON TABLE "subject_identifiers" TO "${PII_WRITER}"`,
       `GRANT UPDATE ("epoch_or_version", "updated_at") ON TABLE "pii_coordination_state" TO "${PII_WRITER}"`,
@@ -268,11 +280,12 @@ describe('the Admin API PII writer role', () => {
     const writes = users.slice(reader.length).join('\n');
     expect(writes).not.toMatch(FORBIDDEN);
     // The one PII outbox INSERT is the update's `account.updated` row (S6 PR 3): no other PII
-    // table gains an INSERT beyond the record and the tombstone.
+    // table gains an INSERT beyond the record, the tombstone and an external sign-in's link.
     expect(writes.match(/GRANT INSERT[^\n]*/gu)).toEqual([
       `GRANT INSERT ON TABLE "account_pii_records" TO "${PII_WRITER}"`,
       `GRANT INSERT, DELETE ON TABLE "pii_erasure_tombstones" TO "${PII_WRITER}"`,
       `GRANT INSERT ON TABLE "pii_event_outbox" TO "${PII_WRITER}"`,
+      `GRANT INSERT, DELETE ON TABLE "linked_identities" TO "${PII_WRITER}"`,
     ]);
   });
 

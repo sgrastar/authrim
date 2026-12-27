@@ -30,6 +30,15 @@ import { enIpAllowlist } from './ip-allowlist/en';
 import { enCredentialIssuance } from './credential-issuance/en';
 import { enAccountPages } from './account-pages/en';
 import { enMachineAccess } from './machine-access/en';
+import { enDirectoryAuth } from './directory-auth/en';
+import { enConsoleAgents } from './console-agents/en';
+import { enDatabaseConnections } from './database-connections/en';
+import { enPlatformScale } from './platform-scale/en';
+import { enPlatformScaleOps } from './platform-scale-ops/en';
+import { enAdminPolicies } from './admin-policies/en';
+import { enAdminRelationships } from './admin-relationships/en';
+import { enAdminAttributes } from './admin-attributes/en';
+import { enEmailSettings } from './email-settings/en';
 import { enTenants } from './tenants/en';
 import { enPlatformAdmins } from './platform-admins/en';
 import { enDomains } from './domains/en';
@@ -38,6 +47,8 @@ import { enTenantDiscovery } from './tenant-discovery/en';
 import { enAuthMethods } from './auth-methods/en';
 import { enSessionProfiles } from './session-profiles/en';
 import { enProfileLayer } from './profile-layer/en';
+import { enSignInRefusal } from './sign-in-refusal/en';
+import { enUnsupportedChange } from './unsupported-change/en';
 import { enPlatformProfiles } from './platform-profiles/en';
 import { enLaunchers } from './launchers/en';
 import { enUsers } from './users/en';
@@ -96,6 +107,15 @@ export const en = {
 	...enCredentialIssuance,
 	...enAccountPages,
 	...enMachineAccess,
+	...enDirectoryAuth,
+	...enConsoleAgents,
+	...enDatabaseConnections,
+	...enPlatformScale,
+	...enPlatformScaleOps,
+	...enAdminPolicies,
+	...enAdminRelationships,
+	...enAdminAttributes,
+	...enEmailSettings,
 	...enTenants,
 	...enPlatformAdmins,
 	...enDomains,
@@ -104,6 +124,8 @@ export const en = {
 	...enAuthMethods,
 	...enSessionProfiles,
 	...enProfileLayer,
+	...enSignInRefusal,
+	...enUnsupportedChange,
 	...enPlatformProfiles,
 	...enLaunchers,
 	...enUsers,
@@ -338,6 +360,8 @@ export const en = {
 	'common.rateLimitedRetryIn': 'Too many requests. Wait about {seconds} seconds, then try again.',
 	'common.serviceUnavailable':
 		'The server is temporarily unavailable. Wait a moment, then try again.',
+	'common.apiSurfaceWidened':
+		'This environment now accepts more operations. Reload the page to see them all.',
 	'common.releasePaused':
 		'This environment is being updated. Changes cannot be saved until the update is finished. Wait a moment, then try again.',
 	'common.moreInfo': 'More information',

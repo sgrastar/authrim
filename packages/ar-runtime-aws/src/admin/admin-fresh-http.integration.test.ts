@@ -627,7 +627,7 @@ describe('fresh environment with OIDC ingress: X-Tenant-Id forwarding and tenant
       body: { error: 'not_found' },
     });
 
-    // Tenant info displays the issuer host (and Cloudflare-equivalent endpoint URLs) while ISSUER_URL stays unset.
+    // Tenant info displays the issuer host and the endpoints it serves while ISSUER_URL stays unset.
     expect((oidcAdmin.env() as unknown as Record<string, unknown>).ISSUER_URL).toBeUndefined();
     const info = await ask('/api/admin/tenants/default/info');
     expect(info.status).toBe(200);
@@ -650,13 +650,10 @@ describe('fresh environment with OIDC ingress: X-Tenant-Id forwarding and tenant
         authorization: `${ISSUER}/authorize`,
         token: `${ISSUER}/token`,
       },
-      scim: {
-        base: `${ISSUER}/scim/v2`,
-      },
-      admin_api: {
-        base: `${ISSUER}/api/admin`,
-      },
     });
+    // Not served by the issuer host: SCIM, and the Admin API that only the console's host answers.
+    expect(info.body).toHaveProperty('scim', {});
+    expect(info.body).toHaveProperty('admin_api', {});
 
     await oidcAdmin.close();
   });

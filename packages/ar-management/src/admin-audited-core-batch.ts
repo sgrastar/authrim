@@ -39,7 +39,7 @@ import { recordAdminOperationAudit } from './admin-operation-audit';
 type AdminContext = Context<{ Bindings: Env }>;
 
 /** The adapter's answer when a batch statement's `expectedRowsAffected` did not hold (rolled back). */
-const BATCH_ROWS_AFFECTED_MISMATCH = 'database_batch_rows_affected_mismatch';
+export const BATCH_ROWS_AFFECTED_MISMATCH = 'database_batch_rows_affected_mismatch';
 
 export interface AuditedCoreBatchInput {
   action: AdminDirectoryAction;

@@ -300,6 +300,8 @@ interface PluginDetailResponse {
   configSchema?: Record<string, unknown>;
   /** Disclaimer for community plugins (null for official plugins). Admin UI handles i18n. */
   disclaimer: string | null;
+  /** What a save or reset sends back as `expected_config_revision`. */
+  config_revision: string;
 }
 
 export interface ResolvedPluginConfigState {
@@ -1083,6 +1085,73 @@ export async function getPluginConfig(
   return { config: {}, source: 'default' };
 }
 
+/**
+ * The revision of a plugin's stored configuration as a tenant sees it: a digest of the stored
+ * global value and the tenant's override (secret fields are stored encrypted, so the digest is of
+ * their ciphertext). A read answers it as `config_revision`; a save or a reset that sends it back
+ * as `expected_config_revision` is refused with 409 when the stored configuration is no longer
+ * that one.
+ *
+ * The store has no conditional write: the comparison and the write are two steps. It stops a save
+ * made from a form that went stale; it does not order two saves sent within the same moment.
+ */
+export async function pluginConfigRevision(
+  kv: KVNamespace,
+  pluginId: string,
+  tenantId?: string
+): Promise<string> {
+  const stored = await readStoredPluginConfig(kv, pluginId, tenantId);
+  return storedPluginConfigRevision(stored.globalValue, stored.tenantValue);
+}
+
+/** The stored values a revision stands for: the global one and the tenant's override. */
+async function readStoredPluginConfig(
+  kv: KVNamespace,
+  pluginId: string,
+  tenantId?: string
+): Promise<{ globalValue: string | null; tenantValue: string | null }> {
+  const [globalValue, tenantValue] = await Promise.all([
+    kv.get(`plugins:config:${pluginId}`),
+    tenantId ? kv.get(`plugins:config:${pluginId}:tenant:${tenantId}`) : Promise.resolve(null),
+  ]);
+  return { globalValue, tenantValue };
+}
+
+/**
+ * The revision of exactly these stored values. A write answers the revision of what it read and
+ * wrote, not of a later read: a change another administrator makes right after it then refuses
+ * this caller's next save instead of being covered by it.
+ */
+async function storedPluginConfigRevision(
+  globalValue: string | null,
+  tenantValue: string | null
+): Promise<string> {
+  const digest = await crypto.subtle.digest(
+    'SHA-256',
+    new TextEncoder().encode(JSON.stringify([globalValue, tenantValue]))
+  );
+  return Array.from(new Uint8Array(digest).slice(0, 16), (byte) =>
+    byte.toString(16).padStart(2, '0')
+  ).join('');
+}
+
+/** `expected_config_revision` as sent: a revision, absent (no precondition), or `null` (not one). */
+function expectedConfigRevision(value: unknown): string | undefined | null {
+  if (value === undefined) return undefined;
+  return typeof value === 'string' && value.length > 0 && value.length <= 64 ? value : null;
+}
+
+function pluginConfigConflict(c: Context<{ Bindings: Env }>) {
+  return c.json(
+    {
+      error: 'conflict',
+      reason: 'version_conflict',
+      error_description: 'The plugin configuration changed since it was read. Read it again.',
+    },
+    409
+  );
+}
+
 export async function getResolvedPluginConfigState(
   kv: KVNamespace,
   env: Env,
@@ -1268,6 +1337,11 @@ export async function getPluginHandler(c: Context<{ Bindings: Env }>) {
           getDynamicPluginResourceProvisioning(c.env, { tenantId, pluginId }),
         ])
       : [null, null];
+  // Read before the configuration: a change in between leaves the older revision, and a save
+  // from this read is then refused.
+  const configRevision = dynamicStatus
+    ? String(dynamicStatus.configVersion)
+    : await pluginConfigRevision(kv, pluginId, tenantId);
   const resolved = dynamicStatus
     ? {
         config: {},
@@ -1321,6 +1395,7 @@ export async function getPluginHandler(c: Context<{ Bindings: Env }>) {
     config: maskSensitiveFields(resolved.config),
     configSchema: resolved.schema,
     disclaimer,
+    config_revision: configRevision,
   };
 
   return c.json(response);
@@ -1357,9 +1432,13 @@ export async function getPluginConfigHandler(c: Context<{ Bindings: Env }>) {
       missingRequiredFields: status.missingRequiredFields,
       configuredFields: status.configuredKeys,
       hasTenantOverride: false,
+      config_revision: String(status.configVersion),
     });
   }
 
+  // Read before the configuration, so a change in between makes the revision the older one (a
+  // save from this read is then refused, not let through).
+  const configRevision = await pluginConfigRevision(kv, pluginId, tenantId);
   const { config, source, configured, missingRequiredFields } = await getResolvedPluginConfigState(
     kv,
     c.env,
@@ -1378,6 +1457,7 @@ export async function getPluginConfigHandler(c: Context<{ Bindings: Env }>) {
     configured,
     missingRequiredFields,
     hasTenantOverride,
+    config_revision: configRevision,
   });
 }
 
@@ -1411,8 +1491,22 @@ export async function resetPluginConfigHandler(c: Context<{ Bindings: Env }>) {
   const notifierRefused = await notifierConfigCapabilityRefusal(c, pluginId, entry);
   if (notifierRefused) return notifierRefused;
 
+  const expected = expectedConfigRevision(c.req.query('expected_config_revision'));
+  if (expected === null) {
+    return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_VALUE, {
+      variables: { field: 'expected_config_revision' },
+    });
+  }
+  const stored = await readStoredPluginConfig(kv, pluginId, tenantId);
+  if (
+    expected !== undefined &&
+    expected !== (await storedPluginConfigRevision(stored.globalValue, stored.tenantValue))
+  ) {
+    return pluginConfigConflict(c);
+  }
+
   const overrideKey = `plugins:config:${pluginId}:tenant:${tenantId}`;
-  if ((await kv.get(overrideKey)) !== null) {
+  if (stored.tenantValue !== null) {
     await kv.delete(overrideKey);
     if (
       BUILTIN_NOTIFICATION_PROVIDER_IDS.has(pluginId) ||
@@ -1443,6 +1537,8 @@ export async function resetPluginConfigHandler(c: Context<{ Bindings: Env }>) {
     configured,
     missingRequiredFields,
     hasTenantOverride: false,
+    // The global value as read, and no override: what this reset left.
+    config_revision: await storedPluginConfigRevision(stored.globalValue, null),
   });
 }
 
@@ -1480,10 +1576,18 @@ export async function updatePluginConfigHandler(c: Context<{ Bindings: Env }>) {
     tenant_id?: string;
     /** Explicit list of secret fields to encrypt (optional, uses pattern matching if not provided) */
     secret_fields?: string[];
+    /** The `config_revision` the caller read; absent means "whatever is stored". */
+    expected_config_revision?: unknown;
   }>();
 
   if (!body.config || typeof body.config !== 'object') {
     return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_VALUE);
+  }
+  const expected = expectedConfigRevision(body.expected_config_revision);
+  if (expected === null) {
+    return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_VALUE, {
+      variables: { field: 'expected_config_revision' },
+    });
   }
 
   // Get existing config for audit logging
@@ -1510,7 +1614,10 @@ export async function updatePluginConfigHandler(c: Context<{ Bindings: Env }>) {
       });
     }
     const status = await getDynamicPluginStatus(c.env, tenantId, pluginId);
-    await pluginRunner(c.env).replaceDynamicPluginCredentials({
+    if (expected !== undefined && expected !== String(status.configVersion)) {
+      return pluginConfigConflict(c);
+    }
+    const replaced = await pluginRunner(c.env).replaceDynamicPluginCredentials({
       operationId: `dynamic-plugin-credentials-${crypto.randomUUID()}`,
       tenantId,
       pluginId,
@@ -1528,7 +1635,15 @@ export async function updatePluginConfigHandler(c: Context<{ Bindings: Env }>) {
       tenantId,
       config: {},
       encryptedFields: changedFields,
+      config_revision: String(replaced.configVersion),
     });
+  }
+  const stored = await readStoredPluginConfig(kv, pluginId, tenantId);
+  if (
+    expected !== undefined &&
+    expected !== (await storedPluginConfigRevision(stored.globalValue, stored.tenantValue))
+  ) {
+    return pluginConfigConflict(c);
   }
   const { config: existingConfig } = await getPluginConfig(kv, c.env, pluginId, tenantId);
 
@@ -1606,7 +1721,8 @@ export async function updatePluginConfigHandler(c: Context<{ Bindings: Env }>) {
   }
 
   // Save to KV
-  await kv.put(configKey, JSON.stringify(configToStore));
+  const written = JSON.stringify(configToStore);
+  await kv.put(configKey, written);
   if (
     !tenantId &&
     (BUILTIN_NOTIFICATION_PROVIDER_IDS.has(pluginId) ||
@@ -1655,6 +1771,10 @@ export async function updatePluginConfigHandler(c: Context<{ Bindings: Env }>) {
     tenantId: tenantId ?? null,
     config: maskSensitiveFields(newConfig),
     encryptedFields: secretFields,
+    // What was read, with the one value this request wrote.
+    config_revision: tenantId
+      ? await storedPluginConfigRevision(stored.globalValue, written)
+      : await storedPluginConfigRevision(written, null),
   });
 }
 

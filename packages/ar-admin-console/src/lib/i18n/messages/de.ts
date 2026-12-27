@@ -30,6 +30,15 @@ import { deIpAllowlist } from './ip-allowlist/de';
 import { deCredentialIssuance } from './credential-issuance/de';
 import { deAccountPages } from './account-pages/de';
 import { deMachineAccess } from './machine-access/de';
+import { deDirectoryAuth } from './directory-auth/de';
+import { deConsoleAgents } from './console-agents/de';
+import { deDatabaseConnections } from './database-connections/de';
+import { dePlatformScale } from './platform-scale/de';
+import { dePlatformScaleOps } from './platform-scale-ops/de';
+import { deAdminPolicies } from './admin-policies/de';
+import { deAdminRelationships } from './admin-relationships/de';
+import { deAdminAttributes } from './admin-attributes/de';
+import { deEmailSettings } from './email-settings/de';
 import { deTenants } from './tenants/de';
 import { dePlatformAdmins } from './platform-admins/de';
 import { deDomains } from './domains/de';
@@ -38,6 +47,8 @@ import { deTenantDiscovery } from './tenant-discovery/de';
 import { deAuthMethods } from './auth-methods/de';
 import { deSessionProfiles } from './session-profiles/de';
 import { deProfileLayer } from './profile-layer/de';
+import { deSignInRefusal } from './sign-in-refusal/de';
+import { deUnsupportedChange } from './unsupported-change/de';
 import { dePlatformProfiles } from './platform-profiles/de';
 import { deLaunchers } from './launchers/de';
 import { deUsers } from './users/de';
@@ -96,6 +107,15 @@ export const de = {
 	...deCredentialIssuance,
 	...deAccountPages,
 	...deMachineAccess,
+	...deDirectoryAuth,
+	...deConsoleAgents,
+	...deDatabaseConnections,
+	...dePlatformScale,
+	...dePlatformScaleOps,
+	...deAdminPolicies,
+	...deAdminRelationships,
+	...deAdminAttributes,
+	...deEmailSettings,
 	...deTenants,
 	...dePlatformAdmins,
 	...deDomains,
@@ -104,6 +124,8 @@ export const de = {
 	...deAuthMethods,
 	...deSessionProfiles,
 	...deProfileLayer,
+	...deSignInRefusal,
+	...deUnsupportedChange,
 	...dePlatformProfiles,
 	...deLaunchers,
 	...deUsers,
@@ -342,6 +364,8 @@ export const de = {
 		'Zu viele Anfragen. Warten Sie etwa {seconds} Sekunden und versuchen Sie es erneut.',
 	'common.serviceUnavailable':
 		'Der Server ist vorübergehend nicht erreichbar. Warten Sie einen Moment und versuchen Sie es erneut.',
+	'common.apiSurfaceWidened':
+		'Diese Umgebung lässt jetzt mehr Vorgänge zu. Laden Sie die Seite neu, um alle zu sehen.',
 	'common.releasePaused':
 		'Diese Umgebung wird gerade aktualisiert. Bis die Aktualisierung abgeschlossen ist, können keine Änderungen gespeichert werden. Warten Sie einen Moment und versuchen Sie es erneut.',
 	'common.moreInfo': 'Weitere Informationen',

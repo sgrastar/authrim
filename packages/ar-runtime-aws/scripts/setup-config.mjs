@@ -11,6 +11,8 @@ import {
   databaseEngineInputParameters,
 } from './setup-database-engine.mjs';
 import { SIGNING_KEY_STACK } from './setup-signing-key-store.mjs';
+import { EGRESS_RELAY_STACK } from './setup-egress-relay.mjs';
+import { TEMPLATE_STORE_STACK } from './setup-template-store.mjs';
 
 const fail = () => {
   throw new AwsSetupError('aws_setup_configuration_input_invalid');
@@ -123,6 +125,7 @@ export function createSetupConfiguration(input, outputPath) {
       },
     },
     stacks: {
+      [TEMPLATE_STORE_STACK]: { name: `${prefix}-templates`, disposition: 'create' },
       bootstrap: {
         name: bootstrap,
         disposition: 'create',
@@ -158,6 +161,10 @@ export function createSetupConfiguration(input, outputPath) {
       // Signing-key store only: the KMS key, created by the bootstrap administrator.
       ...(fresh && input.signingKeyStore !== undefined
         ? { [SIGNING_KEY_STACK]: { name: `${bootstrap}-kms`, disposition: 'create' } }
+        : {}),
+      // A new environment: the function that reaches external identity providers.
+      ...(fresh
+        ? { [EGRESS_RELAY_STACK]: { name: `${prefix}-relay`, disposition: 'create' } }
         : {}),
       database: { name: `${prefix}-db`, disposition: 'create' },
       workload: { name: `${prefix}-workload`, disposition: 'create' },

@@ -1,7 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { adminFetch } from './admin-request';
 import { errorFromResponse, isUnexposedRouteError } from './api-error';
-import { API_SURFACE_READ_TIMEOUT_MS, resetApiSurface } from './api-surface';
+import {
+	API_SURFACE_READ_TIMEOUT_MS,
+	API_SURFACE_RECHECK_AFTER_MS,
+	API_SURFACE_REFRESH_AFTER_MS,
+	onApiSurfaceWidened,
+	resetApiSurface
+} from './api-surface';
 import { ADMIN_API_MAX_IN_FLIGHT, PLACE_HOLD_MS } from './request-schedule';
 import { toast } from '#lib/ui/toast/toast.svelte.js';
 
@@ -92,6 +98,196 @@ describe('adminFetch and the served routes', () => {
 			expect(isUnexposedRouteError(error)).toBe(true);
 		}
 		expect(sent()).toEqual([SURFACE]);
+	});
+
+	it('reads the list again before refusing, once it is old enough, and sends what it now names', async () => {
+		const wider = { ...listed, exact: [...listed.exact, 'POST /api/admin/tenants'] };
+		let current: unknown = listed;
+		const { sent } = serve(() => json(200, current));
+		expect((await adminFetch('/api/admin/tenants', { method: 'POST' })).status).toBe(404);
+		// The deployment now serves the route, but the list was read a moment ago.
+		current = wider;
+		expect((await adminFetch('/api/admin/tenants', { method: 'POST' })).status).toBe(404);
+		expect(sent()).toEqual([SURFACE]);
+
+		await vi.advanceTimersByTimeAsync(API_SURFACE_REFRESH_AFTER_MS);
+		expect((await adminFetch('/api/admin/tenants', { method: 'POST' })).status).toBe(200);
+		// The newer list is the kept one: no further read for the same route.
+		expect((await adminFetch('/api/admin/tenants', { method: 'POST' })).status).toBe(200);
+		expect(sent()).toEqual([SURFACE, SURFACE, '/api/admin/tenants', '/api/admin/tenants']);
+	});
+
+	it('reads the list once for all the requests it refuses, and at most once per interval', async () => {
+		const { sent } = serve(() => json(200, listed));
+		await adminFetch('/api/admin/tenants');
+		await vi.advanceTimersByTimeAsync(API_SURFACE_REFRESH_AFTER_MS);
+		const answers = await Promise.all([
+			adminFetch('/api/admin/flows'),
+			adminFetch('/api/admin/screens'),
+			adminFetch('/api/admin/tenants', { method: 'POST' })
+		]);
+		expect(answers.map((response) => response.status)).toEqual([404, 404, 404]);
+		expect((await adminFetch('/api/admin/flows')).status).toBe(404);
+		expect(sent()).toEqual([SURFACE, '/api/admin/tenants', SURFACE]);
+		// A served request causes no read while the list is not yet old.
+		await vi.advanceTimersByTimeAsync(API_SURFACE_REFRESH_AFTER_MS * 3);
+		expect((await adminFetch('/api/admin/tenants')).status).toBe(200);
+		expect(sent().filter((path) => path === SURFACE)).toHaveLength(2);
+	});
+
+	it('keeps the list it has when the newer read gives no answer, and does not repeat the read at once', async () => {
+		let answer: () => Response = () => json(200, listed);
+		const { sent } = serve(() => answer());
+		await adminFetch('/api/admin/tenants');
+		answer = () => json(403, { error: 'forbidden' });
+		await vi.advanceTimersByTimeAsync(API_SURFACE_REFRESH_AFTER_MS);
+		expect((await adminFetch('/api/admin/flows')).status).toBe(404);
+		expect((await adminFetch('/api/admin/flows')).status).toBe(404);
+		// Still the first list: what it names is sent, what it does not name is not.
+		expect((await adminFetch('/api/admin/tenants')).status).toBe(200);
+		expect(sent().filter((path) => path === SURFACE)).toHaveLength(2);
+		expect(sent()).not.toContain('/api/admin/flows');
+	});
+
+	it('sends the newer read once, even when it is turned away', async () => {
+		let answer: () => Response = () => json(200, listed);
+		const { sent } = serve(() => answer());
+		const reads = () => sent().filter((path) => path === SURFACE).length;
+		await adminFetch('/api/admin/tenants');
+		answer = () => json(503, {});
+		await vi.advanceTimersByTimeAsync(API_SURFACE_REFRESH_AFTER_MS);
+		expect((await adminFetch('/api/admin/flows')).status).toBe(404);
+		expect(reads()).toBe(2);
+		await vi.advanceTimersByTimeAsync(API_SURFACE_REFRESH_AFTER_MS - 1);
+		expect((await adminFetch('/api/admin/flows')).status).toBe(404);
+		// The kept list still answers, and nothing was sent again in the meantime.
+		expect((await adminFetch('/api/admin/tenants')).status).toBe(200);
+		expect(reads()).toBe(2);
+		await vi.advanceTimersByTimeAsync(1);
+		await adminFetch('/api/admin/flows');
+		expect(reads()).toBe(3);
+	});
+
+	it('lets a read that was reset change nothing', async () => {
+		let release: (response: Response) => void = () => {};
+		let held = false;
+		const { sent } = serve(() =>
+			held ? new Promise<Response>((resolve) => (release = resolve)) : json(200, listed)
+		);
+		const reads = () => sent().filter((path) => path === SURFACE).length;
+		const listener = vi.fn();
+		const unsubscribe = onApiSurfaceWidened(listener);
+		await adminFetch('/api/admin/tenants');
+		await vi.advanceTimersByTimeAsync(API_SURFACE_REFRESH_AFTER_MS);
+		held = true;
+		const old = adminFetch('/api/admin/flows');
+		await vi.advanceTimersByTimeAsync(0);
+		expect(reads()).toBe(2);
+
+		resetApiSurface({ serves: (_method, pathname) => pathname === '/api/admin/screens' });
+		await vi.advanceTimersByTimeAsync(API_SURFACE_REFRESH_AFTER_MS / 2);
+		release(json(200, { surface: 'full' }));
+		// Its own waiter gets the answer it asked for.
+		expect((await old).status).toBe(200);
+		expect(listener).not.toHaveBeenCalled();
+		held = false;
+		expect((await adminFetch('/api/admin/screens')).status).toBe(200);
+		// The new surface is still the kept one, and its age is counted from the reset.
+		await vi.advanceTimersByTimeAsync(API_SURFACE_REFRESH_AFTER_MS / 2 - 1);
+		expect((await adminFetch('/api/admin/roles')).status).toBe(404);
+		expect(reads()).toBe(2);
+		await vi.advanceTimersByTimeAsync(1);
+		await adminFetch('/api/admin/roles');
+		expect(reads()).toBe(3);
+		unsubscribe();
+	});
+
+	it('lets a first read that was reset change nothing', async () => {
+		let release: (response: Response) => void = () => {};
+		const { sent } = serve(() => new Promise<Response>((resolve) => (release = resolve)));
+		const old = adminFetch('/api/admin/flows');
+		await vi.advanceTimersByTimeAsync(0);
+		resetApiSurface({ serves: () => false });
+		release(json(200, { surface: 'full' }));
+		expect((await old).status).toBe(200);
+		expect((await adminFetch('/api/admin/flows')).status).toBe(404);
+		expect(sent().filter((path) => path === SURFACE)).toHaveLength(1);
+	});
+
+	it('reads an old list in the background for a served request, without holding it', async () => {
+		let held = false;
+		const { sent } = serve(() => (held ? new Promise<Response>(() => {}) : json(200, listed)));
+		await adminFetch('/api/admin/tenants');
+		await vi.advanceTimersByTimeAsync(API_SURFACE_RECHECK_AFTER_MS - 1);
+		await adminFetch('/api/admin/tenants');
+		expect(sent().filter((path) => path === SURFACE)).toHaveLength(1);
+		held = true;
+		await vi.advanceTimersByTimeAsync(1);
+		// The newer read never answers here, and both requests are sent all the same.
+		expect((await adminFetch('/api/admin/tenants')).status).toBe(200);
+		expect((await adminFetch('/api/admin/tenants')).status).toBe(200);
+		expect(sent().filter((path) => path === SURFACE)).toHaveLength(2);
+	});
+
+	describe('telling that there is now more', () => {
+		/** The listeners' calls after `next` has replaced `first` as the kept list. */
+		async function replace(next: unknown, first: unknown = listed) {
+			let current = first;
+			const { sent } = serve(() => json(200, current));
+			const listener = vi.fn();
+			const unsubscribe = onApiSurfaceWidened(listener);
+			await adminFetch('/api/admin/tenants');
+			current = next;
+			await vi.advanceTimersByTimeAsync(API_SURFACE_RECHECK_AFTER_MS);
+			await adminFetch('/api/admin/tenants');
+			await vi.advanceTimersByTimeAsync(0);
+			unsubscribe();
+			return { listener, reads: sent().filter((path) => path === SURFACE).length };
+		}
+
+		it.each([
+			['a route', { ...listed, exact: [...listed.exact, 'POST /api/admin/tenants'] }],
+			[
+				'a method of a pattern',
+				{ ...listed, patterns: [{ ...listed.patterns[0], methods: ['GET', 'PATCH', 'DELETE'] }] }
+			],
+			['the whole API', { surface: 'full' }]
+		])('calls the listener once when the newer list adds %s', async (_name, next) => {
+			const { listener, reads } = await replace(next);
+			expect(reads).toBe(2);
+			expect(listener).toHaveBeenCalledTimes(1);
+		});
+
+		it.each([
+			['is the same', listed],
+			['is narrower', { ...listed, patterns: [] }],
+			[
+				'names a route a pattern already covered',
+				{ ...listed, exact: [...listed.exact, 'GET /api/admin/clients/app-1'] }
+			]
+		])('says nothing when the newer list %s', async (_name, next) => {
+			const { listener, reads } = await replace(next);
+			expect(reads).toBe(2);
+			expect(listener).not.toHaveBeenCalled();
+		});
+
+		it('never reads the whole API again', async () => {
+			const { listener, reads } = await replace(listed, { surface: 'full' });
+			expect(reads).toBe(1);
+			expect(listener).not.toHaveBeenCalled();
+		});
+
+		it('stops calling a listener that unsubscribed, and keeps one across a reset', async () => {
+			const gone = vi.fn();
+			const kept = vi.fn();
+			onApiSurfaceWidened(gone)();
+			const unsubscribe = onApiSurfaceWidened(kept);
+			resetApiSurface();
+			await replace({ surface: 'full' });
+			expect(gone).not.toHaveBeenCalled();
+			expect(kept).toHaveBeenCalledTimes(1);
+			unsubscribe();
+		});
 	});
 
 	it('sends the session and sign-in requests without reading the list', async () => {

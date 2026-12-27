@@ -1,6 +1,7 @@
 <script module lang="ts">
 	import { defineMeta } from '@storybook/sveltekit';
 	import { expect, fn, userEvent, waitFor, within } from 'storybook/test';
+	import { ApiError } from '#lib/api/api-error.js';
 	import { t } from '#lib/i18n/i18n.svelte.js';
 	import type { CreateClientInput } from '#lib/api/clients.js';
 	import type { CreateServiceProviderInput } from '#lib/api/saml-providers.js';
@@ -92,6 +93,19 @@
 	const nativeNavigate = fn(async (_path: string) => {});
 	const nativeResources: ConnectionCreationResources = {
 		clients: { create: nativeCreate },
+		samlProviders: { createServiceProvider: fn() },
+		canCreate: () => true
+	};
+	const refusedCreate = fn(async (_input: CreateClientInput): Promise<{ id: string }> => {
+		throw new ApiError(400, 'invalid_request', 'aws_admin_change_would_stop_sign_in', {
+			error: 'invalid_request',
+			error_description: 'aws_admin_change_would_stop_sign_in',
+			reason: 'aws_tenant_identity_mapping_dependency_unavailable'
+		});
+	});
+	const refusedNavigate = fn(async (_path: string) => {});
+	const refusedResources: ConnectionCreationResources = {
+		clients: { create: refusedCreate },
 		samlProviders: { createServiceProvider: fn() },
 		canCreate: () => true
 	};
@@ -333,5 +347,19 @@
 			enabled: false,
 			redirect_uris: []
 		});
+	}}
+/>
+
+<!-- An app after which nobody could sign in: refused with the reason, and the answers are kept. -->
+<Story
+	name="RP refused because nobody could sign in"
+	args={{ resources: refusedResources, onnavigate: refusedNavigate }}
+	play={async ({ canvas, canvasElement, userEvent }) => {
+		refusedNavigate.mockClear();
+		await rpForm(within(canvasElement), 'spa');
+		await userEvent.click(canvas.getByRole('button', { name: t('sf.create.save') }));
+		await canvas.findByText(t('signInStop.mapping'));
+		await expect(refusedNavigate).not.toHaveBeenCalled();
+		await expect(canvas.getByRole('button', { name: t('sf.create.save') })).toBeEnabled();
 	}}
 />

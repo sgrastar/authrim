@@ -5,9 +5,8 @@
  * is first created by signing in through an external provider (just-in-time provisioning) — not at
  * later sign-ins and not when tokens are issued. Higher priority runs first.
  *
- * The API reads a rule as always on (`is_active: true`), so which rules are on is read from the
- * list's `is_active` filter: all rules first, then those that are on. The table also holds identity-mapping provisioning rules (they have
- * no actions); those are not listed here.
+ * A change or a deletion carries the `updated_at` the page read (`expected_updated_at`): the
+ * server refuses it with 409 when the rule was changed in between.
  *
  * Times are milliseconds here.
  */
@@ -88,9 +87,17 @@ export interface RoleRulesClient {
 	get(ruleId: string, signal?: AbortSignal): Promise<RoleRule>;
 	/** A name already used answers 409; a role the admin may not give 403. */
 	create(input: RoleRuleInput): Promise<{ id: string }>;
-	/** Changed elsewhere meanwhile answers 409. */
-	update(ruleId: string, changes: RoleRuleChanges): Promise<void>;
-	remove(ruleId: string): Promise<void>;
+	/**
+	 * `expected`: the rule's `updated_at` as read. Changed elsewhere since then answers 409.
+	 * Answers the rule's new `updated_at`, for the next change from the same page.
+	 */
+	update(
+		ruleId: string,
+		changes: RoleRuleChanges,
+		expected?: number | null
+	): Promise<{ updated_at: number | null }>;
+	/** `expected` as for `update`. */
+	remove(ruleId: string, expected?: number | null): Promise<void>;
 	/** What the rules that are on would do for a person. Takes `admin:roles:write`. */
 	evaluate(person: RoleRulePerson): Promise<RoleRuleOutcome>;
 }
@@ -111,7 +118,7 @@ const msOf = (value: unknown): number | null => (number(value) > 0 ? number(valu
 const scopeOf = (value: unknown): RoleScopeType =>
 	ROLE_SCOPE_TYPES.includes(value as RoleScopeType) ? (value as RoleScopeType) : 'global';
 
-export function ruleFromRow(value: unknown, enabled: boolean): RoleRule {
+export function ruleFromRow(value: unknown): RoleRule {
 	const row = record(value);
 	return {
 		id: text(row.id),
@@ -123,7 +130,7 @@ export function ruleFromRow(value: unknown, enabled: boolean): RoleRule {
 		condition: row.condition ?? null,
 		actions: rows(row.actions) as RoleRuleAction[],
 		priority: number(row.priority),
-		enabled,
+		enabled: row.is_active === true || row.is_active === 1,
 		stop_processing: row.stop_processing === true || row.stop_processing === 1,
 		valid_from: msOf(row.valid_from),
 		valid_until: msOf(row.valid_until),
@@ -168,29 +175,19 @@ export function httpRoleRules(tenantId: string): RoleRulesClient {
 			)
 		);
 
-	async function scan(onlyOn: boolean, signal?: AbortSignal): Promise<RoleRule[]> {
-		const filter = onlyOn ? 'is_active=true&' : '';
-		const found: RoleRule[] = [];
+	const list = async (signal?: AbortSignal) => {
+		// By id, so a row moving between pages while they are read is not listed twice.
+		const byId = new Map<string, RoleRule>();
 		for (let offset = 0; ; offset += PAGE_SIZE) {
 			const body = await readJson(
-				await adminFetch(`${base}?${filter}limit=${PAGE_SIZE}&offset=${offset}`, {
-					signal,
-					tenantId
-				})
+				await adminFetch(`${base}?limit=${PAGE_SIZE}&offset=${offset}`, { signal, tenantId })
 			);
-			const page = rows(body.rules).map((row) => ruleFromRow(row, onlyOn));
-			found.push(...page);
-			if (page.length < PAGE_SIZE || offset + PAGE_SIZE >= number(body.total)) return found;
+			const page = rows(body.rules).map(ruleFromRow);
+			for (const rule of page) byId.set(rule.id, rule);
+			if (page.length < PAGE_SIZE || offset + PAGE_SIZE >= number(body.total)) break;
 		}
-	}
-
-	const list = async (signal?: AbortSignal) => {
-		// One after the other, the later answer winning: a rule switched on or off in between is
-		// listed once, with the state the second scan saw (scanning "on" and "off" instead could
-		// show it twice, or not at all). By id, so a row moving between pages is not doubled either.
-		const byId = new Map<string, RoleRule>();
-		for (const rule of await scan(false, signal)) byId.set(rule.id, rule);
-		for (const rule of await scan(true, signal)) byId.set(rule.id, rule);
+		// A rule always has an action; a row without one is not a role rule (a server that still
+		// lists the identity-mapping provisioning rules of the same table).
 		return [...byId.values()].filter((rule) => rule.actions.length > 0).sort(byPriority);
 	};
 
@@ -205,11 +202,16 @@ export function httpRoleRules(tenantId: string): RoleRulesClient {
 			const body = await write(base, 'POST', bodyOf(input));
 			return { id: text(body.id) };
 		},
-		async update(ruleId, changes) {
-			await write(ruleUrl(ruleId), 'PUT', bodyOf(changes));
+		async update(ruleId, changes, expected) {
+			const body = await write(ruleUrl(ruleId), 'PUT', {
+				...bodyOf(changes),
+				...(expected ? { expected_updated_at: seconds(expected) } : {})
+			});
+			return { updated_at: msOf(body.updated_at) };
 		},
-		async remove(ruleId) {
-			await write(ruleUrl(ruleId), 'DELETE');
+		async remove(ruleId, expected) {
+			const query = expected ? `?expected_updated_at=${seconds(expected)}` : '';
+			await write(`${ruleUrl(ruleId)}${query}`, 'DELETE');
 		},
 		async evaluate(person) {
 			const body = await readJson(

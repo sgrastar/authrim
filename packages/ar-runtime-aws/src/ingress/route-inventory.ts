@@ -27,6 +27,18 @@ export interface AwsRouteInventoryEntry {
   origin: AwsRouteOrigin;
   /** The separate login host (login origin other than the issuer's) routes this path. */
   servedOnSeparateLoginHost: boolean;
+  /**
+   * A login UI path that only works on the tenant's login origin, because what it does is bound to
+   * that origin (a passkey enrolment link). The issuer host has the other login UI paths in every
+   * layout, but this one only when it is the login host too.
+   */
+  loginOriginOnly?: true;
+  /**
+   * A login UI path served only when the query carries this parameter with a value, and refused
+   * otherwise: `/discover` opens an invitation link, but there is no tenant directory to choose
+   * from without one. CloudFront cannot tell the two apart, so the login UI's gate does.
+   */
+  requiredQueryParameter?: string;
   servedFrom: AwsRouteServedFrom;
   /** The Cloudflare router list the path belongs to, when it is one of them. */
   cloudflareRouterList?: 'LOGIN_UI_PATHS' | 'ADMIN';
@@ -44,7 +56,12 @@ const REQUIRED_KEYS = [
   'servedFrom',
   'aws',
 ] as const;
-const OPTIONAL_KEYS = ['cloudflareRouterList', 'refusedUntil'] as const;
+const OPTIONAL_KEYS = [
+  'loginOriginOnly',
+  'requiredQueryParameter',
+  'cloudflareRouterList',
+  'refusedUntil',
+] as const;
 const ROLES: readonly string[] = ['admin', 'login-ui', 'api'];
 const ORIGINS: readonly string[] = [
   'console-static',
@@ -76,6 +93,17 @@ function parseEntry(value: unknown): AwsRouteInventoryEntry {
   if (typeof servedOnSeparateLoginHost !== 'boolean') invalid();
   if (typeof servedFrom !== 'string' || !SERVED_FROM.includes(servedFrom)) invalid();
   if (aws !== 'supported' && aws !== 'refused') invalid();
+  const { loginOriginOnly } = record;
+  if ('loginOriginOnly' in record && (loginOriginOnly !== true || role !== 'login-ui')) invalid();
+  const { requiredQueryParameter } = record;
+  if (
+    'requiredQueryParameter' in record &&
+    (typeof requiredQueryParameter !== 'string' ||
+      !/^[a-z][a-z_]*$/u.test(requiredQueryParameter) ||
+      role !== 'login-ui' ||
+      aws !== 'supported')
+  )
+    invalid();
   const list = record.cloudflareRouterList;
   if (list !== undefined && list !== 'LOGIN_UI_PATHS' && list !== 'ADMIN') invalid();
   const refusedUntil = record.refusedUntil;
@@ -87,6 +115,8 @@ function parseEntry(value: unknown): AwsRouteInventoryEntry {
     role: role as AwsRouteRole,
     origin: origin as AwsRouteOrigin,
     servedOnSeparateLoginHost,
+    ...(loginOriginOnly === true ? { loginOriginOnly } : {}),
+    ...(typeof requiredQueryParameter === 'string' ? { requiredQueryParameter } : {}),
     servedFrom: servedFrom as AwsRouteServedFrom,
     ...(list !== undefined ? { cloudflareRouterList: list } : {}),
     aws,
@@ -158,6 +188,30 @@ export function isLoginUiPath(path: string): boolean {
   );
 }
 
+const hasRequiredQuery = (entry: AwsRouteInventoryEntry, query?: URLSearchParams): boolean =>
+  entry.requiredQueryParameter === undefined || !!query?.get(entry.requiredQueryParameter);
+
+/**
+ * A path the login UI answers at `stage`: supported, and reached by it. `onLoginOrigin` is whether
+ * the host asked is a login origin: false for an issuer host apart from the login host, which has
+ * no path bound to the login origin. `query` is the request's query; without one, a path that needs
+ * a parameter is not served.
+ */
+export function isServedLoginUiPath(
+  path: string,
+  stage: AwsRuntimeStage,
+  onLoginOrigin = true,
+  query?: URLSearchParams
+): boolean {
+  return inventoryForStage(stage).some(
+    (entry) =>
+      entry.role === 'login-ui' &&
+      (onLoginOrigin || !entry.loginOriginOnly) &&
+      hasRequiredQuery(entry, query) &&
+      matchesInventoryEntry(entry, path)
+  );
+}
+
 /**
  * The API paths a separate login host forwards to the API: the only paths where a request may
  * arrive with the login UI's signed statement.
@@ -169,11 +223,19 @@ export function isLoginApiPath(path: string): boolean {
   );
 }
 
-/** The refused login UI entry `path` falls under, for the login host to answer 404 with. */
-export function loginUiRefusedPath(path: string): AwsRouteInventoryEntry | undefined {
+/**
+ * The refused login UI entry `path` falls under, for the login host to answer 404 with: one AWS does
+ * not support, or one asked for without the query parameter it needs.
+ */
+export function loginUiRefusedPath(
+  path: string,
+  query?: URLSearchParams
+): AwsRouteInventoryEntry | undefined {
   return AWS_ROUTE_INVENTORY.find(
     (entry) =>
-      entry.role === 'login-ui' && entry.aws === 'refused' && matchesInventoryEntry(entry, path)
+      entry.role === 'login-ui' &&
+      (entry.aws === 'refused' || !hasRequiredQuery(entry, query)) &&
+      matchesInventoryEntry(entry, path)
   );
 }
 

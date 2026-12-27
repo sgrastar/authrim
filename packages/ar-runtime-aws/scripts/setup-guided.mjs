@@ -53,8 +53,11 @@
  * once and never stored.
  *
  * Every command prints exactly one JSON line on stdout; a refusal is `{ status: 'blocked', code }`
- * with exit status 2. Ctrl+C / SIGTERM: see setup-guided-interrupt.mjs (the request in flight
- * finishes, the locks are released, `aws_setup_guided_interrupted`; the same command resumes). `run` and `finalize` also print progress lines `{ stage, status }` on stderr.
+ * with exit status 2, plus `addresses` (`{ url, expected, statusCode }`) when public addresses do
+ * not answer as declared (`aws_setup_guided_address_mismatch`), or when the run gave up waiting for
+ * one (`aws_setup_guided_run_timeout`; that entry also has `waiting: true`, and `statusCode` 0 when
+ * nothing answered).
+ * Ctrl+C / SIGTERM: see setup-guided-interrupt.mjs (the request in flight finishes, the locks are released, `aws_setup_guided_interrupted`; the same command resumes). `run` and `finalize` also print progress lines `{ stage, status }` on stderr.
  * The setup token appears only in `issue-admin`'s stdout line; operator credentials appear nowhere.
  * Files live in the fixed layout of setup-guided-layout.mjs; digests are carried internally and
  * every apply/resume still re-derives the plan (verifyExecutionPlan).
@@ -70,6 +73,7 @@ import {
 } from './setup-execution-state.mjs';
 import {
   createExecutionPlan,
+  ENVIRONMENT_NAME,
   EXECUTION_STAGES,
   normalizeExecutionConfig,
 } from './setup-execution-plan.mjs';
@@ -149,6 +153,15 @@ import {
   phaseTwoState,
   phaseTwoWrites,
 } from './setup-guided-phase-two.mjs';
+import {
+  EGRESS_RELAY_STACK,
+  ENVIRONMENT_PREDATES_EGRESS_RELAY,
+  hasEgressRelay,
+} from './setup-egress-relay.mjs';
+import {
+  ENVIRONMENT_PREDATES_TEMPLATE_STORE,
+  TEMPLATE_STORE_STACK,
+} from './setup-template-store.mjs';
 
 const fail = (code) => {
   throw new AwsSetupError(`aws_setup_guided_${code}`);
@@ -328,17 +341,24 @@ function runSegments(stages) {
 
 /**
  * The guided stages, polled until complete, blocked or out of time: `observe(progress)` runs them
- * once (runGuidedStages) and the phase waits between two observations.
+ * once (runGuidedStages) and the phase waits between two observations. Out of time while a public
+ * address was not ready, the refusal names it.
  */
 async function guidedPhase({ observe, dependencies }) {
   const now = dependencies.now ?? Date.now;
   const sleep = dependencies.sleep ?? ((ms) => new Promise((done) => setTimeout(done, ms)));
   const progress = dependencies.progress ?? (() => undefined);
   const deadline = now() + (dependencies.timeoutMs ?? GUIDED_RUN_TIMEOUT_MS);
+  let waitingFor;
   for (;;) {
-    if (now() > deadline) fail('run_timeout');
+    if (now() > deadline) {
+      const error = new AwsSetupError('aws_setup_guided_run_timeout');
+      if (waitingFor) error.addresses = [{ ...waitingFor, waiting: true }];
+      throw error;
+    }
     const result = await observe(progress);
     if (result.status === 'complete') return result;
+    waitingFor = result.waitingFor;
     progress({ stage: result.stage, status: 'waiting' });
     await sleep(dependencies.pollMs ?? GUIDED_POLL_MS);
   }
@@ -382,6 +402,7 @@ async function guidedStageContext({
  */
 function tenantPhase({ stages, paths, plan, planSha256, root, session, dependencies }) {
   let stage = stages[0];
+  let waitingFor;
   return guidedPhase({
     dependencies,
     observe: async (progress) => {
@@ -407,10 +428,11 @@ function tenantPhase({ stages, paths, plan, planSha256, root, session, dependenc
       } catch (error) {
         // Only the lock's own refusal for a live holder: this observation never started.
         if (!entered && error instanceof AwsSetupError && error.code === 'aws_setup_locked')
-          return { status: 'inProgress', stage };
+          return { status: 'inProgress', stage, waitingFor };
         throw error;
       }
       if (result.stage) stage = result.stage;
+      waitingFor = result.waitingFor;
       return result;
     },
   });
@@ -612,6 +634,17 @@ const commands = {
     const given = await readSetupJson(resolve(options.answers));
     let answers = normalizeGuidedAnswers(given);
     const paths = guidedPaths(home, answers.name);
+    // A name only an environment older than the template store or the egress relay can have: never
+    // a new one's.
+    if (!ENVIRONMENT_NAME.test(answers.name)) {
+      const older = await readGuidedFile(paths.config);
+      if (older === undefined) fail('answers_invalid');
+      throw new AwsSetupError(
+        older.stacks?.[TEMPLATE_STORE_STACK] === undefined
+          ? ENVIRONMENT_PREDATES_TEMPLATE_STORE
+          : ENVIRONMENT_PREDATES_EGRESS_RELAY
+      );
+    }
     return withGuidedLock(paths, dependencies, async () => {
       const saved = await readGuidedFile(paths.answers);
       // Read again beside the saved answers: what they never held is not defaulted in now.
@@ -657,6 +690,10 @@ const commands = {
         existing !== undefined && existing.stacks?.[ADMIN_TASK_ROLES_STACK] === undefined;
       const olderThanTenantEdge =
         existing !== undefined && existing.stacks?.[TENANT_EDGE_STACK] === undefined;
+      const olderThanTemplateStore =
+        existing !== undefined && existing.stacks?.[TEMPLATE_STORE_STACK] === undefined;
+      const olderThanEgressRelay =
+        existing !== undefined && existing.stacks?.[EGRESS_RELAY_STACK] === undefined;
       if (olderThanAdminTask && (options.writes === 'users' || options.writes === 'tenants'))
         throw new AwsSetupError(SETUP_USERS_REQUIRES_NEW_ENVIRONMENT);
       // The console package first, before any AWS write: its digests go into the config and so
@@ -738,6 +775,9 @@ const commands = {
       );
       if (olderThanAdminTask) delete config.stacks[ADMIN_TASK_ROLES_STACK];
       if (olderThanTenantEdge) delete config.stacks[TENANT_EDGE_STACK];
+      // Compares equal as before; its next `run` is refused by name (createExecutionPlan).
+      if (olderThanTemplateStore) delete config.stacks[TEMPLATE_STORE_STACK];
+      if (olderThanEgressRelay) delete config.stacks[EGRESS_RELAY_STACK];
       if (existing && !same(existing, config)) fail('config_changed');
       // Every check has passed. The choice is saved before the config: a configure stopped between
       // the two is run again (no config yet) and repeats the choice, instead of leaving a
@@ -780,6 +820,10 @@ const commands = {
     const through = options.through ?? 'complete';
     if (![...EXECUTION_STAGES, ...GUIDED_STAGES].includes(through)) fail('arguments_invalid');
     const { paths, config, record } = await loadEnvironment(home, options.name);
+    // Refused before any stage: the first one (domain) already writes DNS records.
+    if (config.stacks?.[TEMPLATE_STORE_STACK] === undefined)
+      throw new AwsSetupError(ENVIRONMENT_PREDATES_TEMPLATE_STORE);
+    if (!hasEgressRelay(config)) throw new AwsSetupError(ENVIRONMENT_PREDATES_EGRESS_RELAY);
     const stages = guidedRunStages(config);
     // `complete` is the end of the whole sequence (the console included).
     if (!stages.includes(through)) fail('arguments_invalid');
@@ -1129,7 +1173,13 @@ const commands = {
 /** Where the tenant stages stand: absent, inProgress, blocked or complete. */
 function tenantStep(consoleState) {
   const stages = consoleState?.stages ?? {};
-  if (TENANT_STAGES.every((stage) => stages[stage]?.status === 'complete')) return 'complete';
+  // `status` is complete once the last stage was: an environment finished before a stage was added
+  // to the list stays complete (its next `run` goes through the added one).
+  if (
+    consoleState?.status === 'complete' ||
+    TENANT_STAGES.every((stage) => stages[stage]?.status === 'complete')
+  )
+    return 'complete';
   const current = consoleState?.currentStage;
   if (TENANT_STAGES.includes(current))
     return consoleState.status === 'blocked' ? 'blocked' : 'inProgress';

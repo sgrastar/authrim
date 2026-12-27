@@ -37,6 +37,11 @@ Parameters:
     Default: authrim-dr-saml
     MaxLength: 56
     AllowedPattern: '^[A-Za-z][A-Za-z0-9-]{0,127}$'
+  TemplateBucketName:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$'
+    Description: The template store's bucket; empty lets the operator read no template.
   AssetsBucketName:
     Type: String
     Default: ''
@@ -69,6 +74,14 @@ Parameters:
     Type: String
     Default: ''
     AllowedPattern: '^$|^sg-[0-9a-f]+$'
+  LambdaEndpointSecurityGroupId:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^sg-[0-9a-f]+$'
+  EgressRelayFunctionArn:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^arn:(aws|aws-cn|aws-us-gov):lambda:[a-z0-9-]+:[0-9]{12}:function:[A-Za-z0-9-]{1,64}$'
   HttpApiId:
     Type: String
     Default: ''
@@ -138,6 +151,7 @@ Conditions:
   HasOperatorPrincipal: !Not [!Equals [!Ref OperatorPrincipalArn, '']]
   IsIamUserOperator: !Equals [!Ref OperatorPrincipalMode, iam-user]
   HasIamUserOperator: !And [!Condition HasOperatorPrincipal, !Condition IsIamUserOperator]
+  HasTemplateBucket: !Not [!Equals [!Ref TemplateBucketName, '']]
   HasAssetsBucket: !Not [!Equals [!Ref AssetsBucketName, '']]
   HasAssetObjectPrefix: !Not [!Equals [!Ref AssetObjectPrefix, '']]
   HasRuntimeSecret: !Not [!Equals [!Ref RuntimeSecretArn, '']]
@@ -146,6 +160,8 @@ Conditions:
   HasSecretsEndpointSecurityGroup: !Not [!Equals [!Ref SecretsEndpointSecurityGroupId, '']]
   HasKmsEndpointSecurityGroup: !Not [!Equals [!Ref KmsEndpointSecurityGroupId, '']]
   HasSesEndpointSecurityGroup: !Not [!Equals [!Ref SesEndpointSecurityGroupId, '']]
+  HasLambdaEndpointSecurityGroup: !Not [!Equals [!Ref LambdaEndpointSecurityGroupId, '']]
+  HasEgressRelay: !Not [!Equals [!Ref EgressRelayFunctionArn, '']]
   HasHttpApiId: !Not [!Equals [!Ref HttpApiId, '']]
   HasIssuerHost: !Not [!Equals [!Ref IssuerHost, '']]
   HasFoundationIngressBinding: !And
@@ -250,6 +266,17 @@ Resources:
               Action: ses:SendEmail
               # prettier-ignore
               Resource: [!Sub 'arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:identity/*', !Sub 'arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:configuration-set/*']
+            - !Ref 'AWS::NoValue'
+          - !If
+            - HasEgressRelay
+            - Sid: BoundEgressRelay
+              Effect: Allow
+              Action: lambda:InvokeFunction
+              Resource: !Ref EgressRelayFunctionArn
+              # The serving function by its fixed name, not whatever else is given the serving role:
+              # the workload's deployment role can change the grant there, but not this.
+              # prettier-ignore
+              Condition: { ArnEquals: { lambda:SourceFunctionArn: !Sub 'arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${WorkloadStackName}-serving' } }
             - !Ref 'AWS::NoValue'
           - Sid: BoundLogArchiveReadOnly
             Effect: Allow
@@ -534,6 +561,10 @@ Resources:
                       - HasSesEndpointSecurityGroup
                       - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/${SesEndpointSecurityGroupId}'
                       - !Ref 'AWS::NoValue'
+                    - !If
+                      - HasLambdaEndpointSecurityGroup
+                      - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/${LambdaEndpointSecurityGroupId}'
+                      - !Ref 'AWS::NoValue'
                 - !Ref 'AWS::NoValue'
               - Sid: InspectWorkloadNetwork
                 Effect: Allow
@@ -799,6 +830,16 @@ Resources:
                 Effect: Allow
                 Action: cloudformation:ValidateTemplate
                 Resource: '*'
+              # CloudFormation reads a TemplateURL with the caller's credentials. This one
+              # statement covers every stack the operator deploys, the console's and the login UI's
+              # included: their policies are attached to this same role.
+              - !If
+                - HasTemplateBucket
+                - Sid: ReadStoredTemplates
+                  Effect: Allow
+                  Action: [s3:GetObject, s3:GetObjectVersion]
+                  Resource: !Sub 'arn:${AWS::Partition}:s3:::${TemplateBucketName}/templates/*'
+                - !Ref 'AWS::NoValue'
               - Sid: InspectBootstrapForPreflight
                 Effect: Allow
                 Action: cloudformation:DescribeStacks

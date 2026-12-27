@@ -250,7 +250,8 @@
 		border-color: var(--danger);
 	}
 
-	.is-off .number__box {
+	/* The number fades, not the box: the unit beside it is text that must stay readable. */
+	.is-off input {
 		opacity: 0.55;
 	}
 

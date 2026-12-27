@@ -59,8 +59,6 @@ export const enRoleRules: Record<keyof typeof jaRoleRules, string> = {
 	'rr.condition.none': 'No condition yet',
 	'rr.condition.empty': 'Add at least one condition.',
 	'rr.condition.tooLong': 'The domains or pattern are too long.',
-	'rr.condition.listContains':
-		'If the provider sends a list claim as a single text instead of a list, the value also matches a part of that text (“admin” matches “not-admin”). Make sure the provider sends a list.',
 	'rr.condition.notDrawable':
 		'This condition cannot be edited here (it was made with the API). It is kept as it is.',
 	'rr.field.emailDomain': 'Email domain',

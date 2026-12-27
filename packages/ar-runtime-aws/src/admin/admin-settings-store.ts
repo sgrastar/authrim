@@ -19,6 +19,11 @@
  *   copy to write, so it only acknowledges a settings document key whose canonical document already
  *   holds exactly `value` (same version); every other key or value is refused. A save then ends
  *   `applied`, and nothing can be written through this binding.
+ *   The authentication methods cache revision keys (global and per tenant) are acknowledged too,
+ *   with nothing kept: a save moves them so that answers cached under the old revision are not
+ *   served again, and this runtime keeps no copy of that answer which a revision would invalidate
+ *   (there is no edge cache here, and the settings are read on every call). They keep reading as
+ *   absent.
  * - `list({ prefix })`: only one client's documents (`settings:client:<tenant>:<client>:`), read
  *   from the canonical rows; what a copy of an application's policy asks for. Any other prefix, and
  *   a list without one, is refused: nothing here enumerates tenants or clients.
@@ -37,6 +42,10 @@ import {
   type SettingScope,
 } from '@authrim/ar-lib-core/utils/settings-manager';
 import { sanitizeObject } from '@authrim/ar-lib-core/utils/security';
+import {
+  AUTHENTICATION_METHODS_CACHE_GLOBAL_REVISION_KEY,
+  buildAuthenticationMethodsTenantCacheRevisionKey,
+} from '@authrim/ar-lib-core/utils/authentication-methods-cache';
 
 const PART = '([A-Za-z0-9_-]{1,128})';
 const PLATFORM_KEY = new RegExp(`^settings:platform:${PART}$`, 'u');
@@ -69,6 +78,18 @@ function documentOf(key: string): { category: string; scope: SettingScope } | nu
   if (!parsed || !isKnownSettingsCategory(parsed.category)) return null;
   // Exactly the key the Settings API stores the document under, nothing that merely parses.
   return settingsStorageKey(parsed.category, parsed.scope) === key ? parsed : null;
+}
+
+const TENANT_ID = new RegExp(`^${PART}$`, 'u');
+const TENANT_REVISION_PREFIX = buildAuthenticationMethodsTenantCacheRevisionKey('');
+
+/** Whether `key` is exactly a revision key of the authentication methods answer. */
+function isAuthenticationMethodsRevisionKey(key: string): boolean {
+  if (key === AUTHENTICATION_METHODS_CACHE_GLOBAL_REVISION_KEY) return true;
+  return (
+    key.startsWith(TENANT_REVISION_PREFIX) &&
+    TENANT_ID.test(key.slice(TENANT_REVISION_PREFIX.length))
+  );
 }
 
 type ConfigGetType = 'text' | 'json' | { type: 'text' | 'json' };
@@ -111,6 +132,7 @@ export function createAwsAdminSettingsStore(admin: DatabaseAdapter): AwsAdminSet
     runtimeCacheTtlMs: 0,
     get: get as AwsAdminSettingsStore['get'],
     async put(key: string, value: string): Promise<void> {
+      if (isAuthenticationMethodsRevisionKey(key)) return;
       const named = documentOf(key);
       if (!named || typeof value !== 'string') refused();
       let parsed: unknown;

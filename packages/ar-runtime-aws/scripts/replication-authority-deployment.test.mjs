@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import { parse } from 'yaml';
+import { HOSTED_TEMPLATE_MAX_BYTES } from './setup-template-store.mjs';
 
 const body = await readFile(
   new URL('../deploy/replication-authority.yaml', import.meta.url),
@@ -23,7 +24,7 @@ const template = parse(body, { customTags });
 const resources = template.Resources;
 
 test('authority deployment creates no tenant databases, secret material, DNS or asynchronous execution', () => {
-  assert(Buffer.byteLength(body) < 51_200);
+  assert(Buffer.byteLength(body) < HOSTED_TEMPLATE_MAX_BYTES);
   assert(
     !Object.values(resources).some((value) =>
       /RDS|DynamoDB|SecretsManager|Route53|EventSourceMapping|EventBridge|Scheduler/u.test(
@@ -120,7 +121,7 @@ test('replication templates retain their attribution and resource change-safety 
 });
 
 test('replicated serving is opt-in on the same runtime bundle and creates no data store or network route', () => {
-  assert(Buffer.byteLength(servingBody) < 51_200);
+  assert(Buffer.byteLength(servingBody) < HOSTED_TEMPLATE_MAX_BYTES);
   assert(
     !Object.values(serving.Resources).some((value) =>
       /RDS|DynamoDB|SecretsManager|Route53|NatGateway|EC2::Route|EventSourceMapping|Scheduler/u.test(

@@ -29,6 +29,15 @@ import { jaIpAllowlist } from './ip-allowlist/ja';
 import { jaCredentialIssuance } from './credential-issuance/ja';
 import { jaAccountPages } from './account-pages/ja';
 import { jaMachineAccess } from './machine-access/ja';
+import { jaDirectoryAuth } from './directory-auth/ja';
+import { jaConsoleAgents } from './console-agents/ja';
+import { jaDatabaseConnections } from './database-connections/ja';
+import { jaPlatformScale } from './platform-scale/ja';
+import { jaPlatformScaleOps } from './platform-scale-ops/ja';
+import { jaAdminPolicies } from './admin-policies/ja';
+import { jaAdminRelationships } from './admin-relationships/ja';
+import { jaAdminAttributes } from './admin-attributes/ja';
+import { jaEmailSettings } from './email-settings/ja';
 import { jaTenants } from './tenants/ja';
 import { jaPlatformAdmins } from './platform-admins/ja';
 import { jaDomains } from './domains/ja';
@@ -37,6 +46,8 @@ import { jaTenantDiscovery } from './tenant-discovery/ja';
 import { jaAuthMethods } from './auth-methods/ja';
 import { jaSessionProfiles } from './session-profiles/ja';
 import { jaProfileLayer } from './profile-layer/ja';
+import { jaSignInRefusal } from './sign-in-refusal/ja';
+import { jaUnsupportedChange } from './unsupported-change/ja';
 import { jaPlatformProfiles } from './platform-profiles/ja';
 import { jaLaunchers } from './launchers/ja';
 import { jaUsers } from './users/ja';
@@ -98,6 +109,15 @@ export const ja = {
 	...jaCredentialIssuance,
 	...jaAccountPages,
 	...jaMachineAccess,
+	...jaDirectoryAuth,
+	...jaConsoleAgents,
+	...jaDatabaseConnections,
+	...jaPlatformScale,
+	...jaPlatformScaleOps,
+	...jaAdminPolicies,
+	...jaAdminRelationships,
+	...jaAdminAttributes,
+	...jaEmailSettings,
 	...jaTenants,
 	...jaPlatformAdmins,
 	...jaDomains,
@@ -106,6 +126,8 @@ export const ja = {
 	...jaAuthMethods,
 	...jaSessionProfiles,
 	...jaProfileLayer,
+	...jaSignInRefusal,
+	...jaUnsupportedChange,
 	...jaPlatformProfiles,
 	...jaLaunchers,
 	...jaUsers,
@@ -341,6 +363,8 @@ export const ja = {
 		'リクエストが多すぎます。{seconds}秒ほど待ってからもう一度お試しください。',
 	'common.serviceUnavailable':
 		'サーバーが一時的に応答できません。少し待ってからもう一度お試しください。',
+	'common.apiSurfaceWidened':
+		'この環境で使える操作が増えました。ページを再読み込みすると、すべて表示されます。',
 	'common.releasePaused':
 		'環境を更新しています。更新が終わるまで変更は保存できません。少し待ってからもう一度お試しください。',
 	'common.moreInfo': '詳しい説明',

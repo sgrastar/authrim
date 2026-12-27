@@ -212,7 +212,13 @@ describe('ensureDynamicClientRegistration', () => {
     });
     mocks.updateProvider.mockResolvedValue({ id: 'prov-1' });
     await run(p);
-    expect(mocks.fromProvider).toHaveBeenCalledWith(p, 'https://rp.example/cb', 'old-secret');
+    expect(mocks.fromProvider).toHaveBeenCalledWith(
+      p,
+      'https://rp.example/cb',
+      'old-secret',
+      undefined,
+      undefined
+    );
     expect(mocks.registerClient).toHaveBeenCalledWith({
       redirect_uris: ['https://rp.example/cb'],
       client_name: 'Custom',

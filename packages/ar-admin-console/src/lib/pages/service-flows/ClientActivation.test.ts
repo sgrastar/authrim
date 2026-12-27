@@ -68,3 +68,32 @@ it('ends the activation spinner while guidance for an unregistered second factor
 	close?.(true);
 	expect(operation).toHaveBeenCalledOnce();
 });
+
+it('says why turning off the app the sign-in page uses was refused', async () => {
+	const view = render(ClientActivation, {
+		client: {
+			id: 'login-ui',
+			name: 'Login UI',
+			redirectUris: [],
+			enabled: true,
+			enableBlockers: [],
+			applicationType: 'web',
+			authMethod: 'none',
+			pkce: true,
+			updatedAt: 1000
+		},
+		canEdit: true,
+		update: vi.fn().mockRejectedValue(
+			new ApiError(400, 'invalid_request', 'aws_admin_change_would_stop_sign_in', {
+				error: 'invalid_request',
+				error_description: 'aws_admin_change_would_stop_sign_in',
+				reason: 'aws_login_client_unavailable'
+			})
+		),
+		onupdated: vi.fn(),
+		onreload: vi.fn()
+	});
+	await fireEvent.click(view.getByRole('button', { name: t('sf.live.disable') }));
+	expect(await view.findByText(t('signInStop.appUnavailable'))).toBeVisible();
+	expect(view.queryByText(t('sf.live.activationFailed'))).toBeNull();
+});

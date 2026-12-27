@@ -534,6 +534,17 @@ export type AdminSignInChangeGuard = (input: {
 export interface TenantInfoIssuerPort {
   issuerOriginOf(tenantId: string): string | undefined;
   loginOriginOf?(tenantId: string): string | undefined;
+  /**
+   * Whether this deployment serves the login UI page at `path` (a URL pathname), so the info read
+   * offers no address that answers 404. Absent: every login UI page is served.
+   */
+  servesLoginUiPath?(path: string): boolean;
+  /**
+   * Whether the tenant's issuer address answers at `path` (a URL pathname; one ending in `/` asks
+   * for the paths below it). The info read leaves out an endpoint it does not answer. Absent:
+   * every endpoint is served.
+   */
+  servesPath?(tenantId: string, path: string): boolean | Promise<boolean>;
 }
 
 /**
@@ -745,6 +756,12 @@ export interface Env extends LogIcebergSettingsEnv {
   SAML_ACCOUNT_PROVISIONER?: AuthAccountProvisioningServiceBinding &
     Pick<ExternalIdpAccountProvisioningServiceBinding, 'publishExternalIdpRoute'>;
   EXTERNAL_IDP_ACCOUNT_PROVISIONER?: ExternalIdpAccountProvisioningServiceBinding;
+  /** How external IdP sign-in reaches providers; absent on Cloudflare (the global `fetch`). */
+  EXTERNAL_IDP_HTTP_PORT?: import('./external-idp-http').ExternalIdpHttpPort;
+  /** Commits a provider change with its audit record; absent on Cloudflare. */
+  EXTERNAL_PROVIDER_WRITE_PORT?: import('./external-provider-admin').ExternalProviderWritePort;
+  /** Provider administration in this process; absent on Cloudflare, where the bridge is bound. */
+  EXTERNAL_IDP_ADMIN_LOCAL?: import('./external-provider-admin').ExternalIdpAdminLocalPort;
   PLUGIN_RUNNER?: PluginRunnerServiceBinding; // Narrow Plugin Runner RPC facade
   VC_ISSUER?: VCIssuerServiceBinding; // Least-privilege credential-offer creation facade
   ADMIN_CREDENTIAL_ELIGIBILITY?: AdminCredentialEligibilityServiceBinding; // ar-vc → ar-management issuance-time admin eligibility re-check

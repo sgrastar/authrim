@@ -1495,22 +1495,23 @@ export async function findAccountDeletionStateOnTenantShards(
   const sources = await activeRouteSources(env, tenantId);
   const found = (
     await mapConcurrent([...sources.core.values()], FANOUT_CONCURRENCY, async (shard) => {
-      const session = d1Source(shard.source).withSession('first-primary');
-      const account = await session
-        .prepare('SELECT lifecycle_state FROM identity_accounts WHERE tenant_id = ? AND id = ?')
-        .bind(tenantId, accountId)
-        .first<{ lifecycle_state: string }>();
+      const source = isDatabaseAdapter(shard.source) ? shard.source : d1Source(shard.source);
+      const store = noRetryDatabaseAdapter(source, 'account-deletion-state');
+      const account = await store.queryOne<{ lifecycle_state: string }>(
+        'SELECT lifecycle_state FROM identity_accounts WHERE tenant_id = ? AND id = ?',
+        [tenantId, accountId],
+        { consistencyClass: 'primary_required' }
+      );
       if (!account) return null;
-      const removals = await session
-        .prepare(
-          `SELECT COUNT(*) AS total,
-                  CAST(COALESCE(SUM(CASE WHEN status = 'succeeded' THEN 1 ELSE 0 END), 0) AS BIGINT) AS succeeded
-             FROM core_event_outbox
-            WHERE tenant_id = ? AND outbox_kind = 'account_routing'
-              AND subject_id = ? AND event_type = 'account_deleted'`
-        )
-        .bind(tenantId, accountId)
-        .first<{ total: number | null; succeeded: number | null }>();
+      const removals = await store.queryOne<{ total: number | null; succeeded: number | null }>(
+        `SELECT COUNT(*) AS total,
+                CAST(COALESCE(SUM(CASE WHEN status = 'succeeded' THEN 1 ELSE 0 END), 0) AS BIGINT) AS succeeded
+           FROM core_event_outbox
+          WHERE tenant_id = ? AND outbox_kind = 'account_routing'
+            AND subject_id = ? AND event_type = 'account_deleted'`,
+        [tenantId, accountId],
+        { consistencyClass: 'primary_required' }
+      );
       return {
         lifecycleState: account.lifecycle_state,
         removals: {

@@ -20,7 +20,7 @@
  * URL, role name or key material.
  */
 import { Client } from 'pg';
-import { PostgresAdapter, type DatabaseAdapter } from '@authrim/ar-lib-core';
+import { PostgresAdapter, type DatabaseAdapter, type Env } from '@authrim/ar-lib-core';
 import type { LogIcebergRuntimeEnv } from '@authrim/ar-lib-core/services/log-iceberg-runtime';
 import type { KeyStateDataKeyPort } from '@authrim/ar-lib-core/services/tenant-portability/key-manager-state-envelope';
 import {
@@ -49,6 +49,7 @@ import {
 import { initializeTenantSecrets } from '../keys/tenant-secrets';
 import { AWS_RUNTIME_STAGE } from '../stage';
 import type { AwsSamlDeploymentSecrets } from '../startup/deployment-config';
+import type { AwsSignInCapabilities } from '../startup/sign-in-capabilities';
 import { createAwsStateStores } from '../storage/create-state-stores';
 import { createPostgresAuditRuntimePorts } from '../storage/postgres-audit';
 import { createAwsFreshTenantEnv } from '../tenant/fresh-tenant-env';
@@ -79,6 +80,7 @@ import {
   type TenantBootstrapWriteContext,
 } from './tenant-bootstrap-writes';
 import { writeTenantPasskeyLoginFlow } from './tenant-bootstrap-login-flow';
+import { writeTenantSignUpFlow } from '../tenant/sign-up-flow';
 
 export { TenantBootstrapError };
 export const TENANT_BOOTSTRAP_ACTIONS = ['tenant-bootstrap', 'tenant-enable', 'tenant-status'];
@@ -198,6 +200,7 @@ export interface TenantBootstrapResult {
     loginClient: boolean;
     approvedOrigin: boolean;
     loginFlow: boolean;
+    signUpFlow: boolean;
     regionShard: boolean;
   };
 }
@@ -312,6 +315,7 @@ export async function tenantBootstrap(
   const settings = await writeTenantRuntimeSettings(context);
   const login = await writeTenantLoginClient(context, deployment.loginUiOrigin);
   const loginFlow = await writeTenantPasskeyLoginFlow(context);
+  const signUpFlow = await writeTenantSignUpFlow(context);
   const regionShard = await writeTenantRegionShard(context, input.regionShard);
   await context.reapplyReaderGrants();
   await context.assertTenantReady(deployment);
@@ -330,6 +334,7 @@ export async function tenantBootstrap(
       loginClient: login.loginClient,
       approvedOrigin: login.approvedOrigin,
       loginFlow,
+      signUpFlow,
       regionShard,
     },
   };
@@ -485,6 +490,8 @@ export interface OpenTenantBootstrapInput {
   kmsKeyArn: string;
   /** Test seam: the data key port in place of KMS through `kmsClient`. */
   dataKeys?: AbortableKeyStateDataKeyPort;
+  /** What the environment's serving runtime can do; the job itself does none of it. */
+  signIn: AwsSignInCapabilities;
   /** Test seam: the readiness's grant check (default: the PostgreSQL catalogue check). */
   assertGrantsReady?: AwsTenantReadinessInput['assertGrantsReady'];
 }
@@ -591,6 +598,7 @@ export function openTenantBootstrapContext(input: OpenTenantBootstrapInput): {
         kmsKeyArn: input.kmsKeyArn,
         flowHmacSecret: input.runtime.flowHmacSecret,
         lookupReadKeys: input.runtime.lookupReadKeys,
+        signIn: input.signIn,
         ...(input.assertGrantsReady ? { assertGrantsReady: input.assertGrantsReady } : {}),
       });
     },
@@ -614,6 +622,25 @@ export function openTenantBootstrapContext(input: OpenTenantBootstrapInput): {
   };
 }
 
+function notInMaintenance(): Promise<never> {
+  return Promise.reject(new Error('aws_sign_in_unavailable_in_maintenance'));
+}
+
+/**
+ * The readiness asks only whether the serving runtime has these ports, so the job has stand-ins
+ * for the ones it has: a call through one fails.
+ */
+function servingPortStandIns(signIn: AwsSignInCapabilities): Partial<Env> {
+  return {
+    ...(signIn.provisionsAccounts
+      ? { ACCOUNT_PROVISIONER: notInMaintenance as unknown as Env['ACCOUNT_PROVISIONER'] }
+      : {}),
+    ...(signIn.reachesExternalProviders
+      ? { EXTERNAL_IDP: { fetch: notInMaintenance } as unknown as Env['EXTERNAL_IDP'] }
+      : {}),
+  };
+}
+
 /**
  * The serving runtime's readiness check (tenant/tenant-readiness.ts) on the tenant Env built as
  * the serving runtime builds it (tenant/fresh-tenant-env.ts), over the given connections: the
@@ -634,6 +661,7 @@ export async function assertOwnerSideTenantReady(input: {
   kmsKeyArn: string;
   flowHmacSecret: string;
   lookupReadKeys: AwsSamlDeploymentSecrets['lookupReadKeys'];
+  signIn: AwsSignInCapabilities;
   assertGrantsReady?: AwsTenantReadinessInput['assertGrantsReady'];
 }): Promise<void> {
   if (input.tenantId !== TENANT_ID) throw new TenantBootstrapError('aws_tenant_bootstrap_invalid');
@@ -668,7 +696,7 @@ export async function assertOwnerSideTenantReady(input: {
   });
   await assertAwsFreshTenantReady({
     tenantId: TENANT_ID,
-    env,
+    env: { ...env, ...servingPortStandIns(input.signIn) },
     coreEndUserDb: input.coreEndUserDb,
     settingsReaderDb: input.settingsReaderDb,
     piiEndUserDb: input.piiEndUserDb,

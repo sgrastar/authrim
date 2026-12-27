@@ -37,16 +37,20 @@ describe('host map', () => {
     expect(roles(issuerIsLogin.get('admin.example.test'))).toEqual(['admin']);
 
     const issuerIsAdmin = buildAwsHostMap(LAYOUTS.issuerIsAdmin);
-    expect(roles(issuerIsAdmin.get('id.example.test'))).toEqual(['admin', 'issuer']);
+    // The issuer host has the login role in every layout: it serves the login UI's pages too.
+    expect(roles(issuerIsAdmin.get('id.example.test'))).toEqual(['admin', 'issuer', 'login']);
     expect(roles(issuerIsAdmin.get('login.example.test'))).toEqual(['login']);
 
     const loginIsAdmin = buildAwsHostMap(LAYOUTS.loginIsAdmin);
     expect(loginIsAdmin.size).toBe(2);
-    expect(roles(loginIsAdmin.get('id.example.test'))).toEqual(['issuer']);
+    expect(roles(loginIsAdmin.get('id.example.test'))).toEqual(['issuer', 'login']);
     expect(roles(loginIsAdmin.get('login.example.test'))).toEqual(['admin', 'login']);
 
     const allSeparate = buildAwsHostMap(LAYOUTS.allSeparate);
     expect(allSeparate.size).toBe(3);
+    expect(roles(allSeparate.get('id.example.test'))).toEqual(['issuer', 'login']);
+    expect(roles(allSeparate.get('login.example.test'))).toEqual(['login']);
+    expect(roles(allSeparate.get('admin.example.test'))).toEqual(['admin']);
     expect(allSeparate.get('login.example.test')?.origin).toBe(LOGIN);
   });
 
@@ -147,6 +151,8 @@ describe('dispatch sweep', () => {
     expect(dispatchAwsRequest(login, 'POST', '/api/auth/passkey/verify', 'C')).toBe('tenant');
     // The login UI's own API path is never the API's.
     expect(dispatchAwsRequest(issuer, 'POST', '/api/set-language', 'D')).toBe('not_found');
+    // Nor is the enrolment page, which the edge leaves to the API on an issuer host of its own.
+    expect(dispatchAwsRequest(issuer, 'GET', '/enroll/passkey', 'D')).toBe('not_found');
   });
 
   it('answers the console and the login API, and no issuer path, on a host they share', () => {

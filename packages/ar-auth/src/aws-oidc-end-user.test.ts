@@ -48,6 +48,9 @@ function requestObject(claims: Record<string, unknown>): string {
 const EXPECTED_ROUTES = [
   'GET /api/v1/consent-statements/:slug',
   'GET /api/v1/registration-fields',
+  'GET /api/v1/invitations/validate',
+  'POST /api/v1/invitations/email-verification/send',
+  'POST /api/v1/invitations/email-verification/verify',
   'POST /api/v1/auth/passkey-enrolment/options',
   'POST /api/v1/auth/passkey-enrolment/verify',
   'POST /api/v1/auth/passkey-enrolment/status',
@@ -82,7 +85,7 @@ afterEach(() => {
 });
 
 describe('the end-user allow-set', () => {
-  it('is exactly the sign-in and logout routes, the statement read and the enrolment calls', () => {
+  it('is exactly the sign-in and logout routes, the statement read, and the invitation and enrolment calls', () => {
     expect(AWS_OIDC_END_USER_ROUTES).toEqual(EXPECTED_ROUTES);
   });
 
@@ -127,6 +130,11 @@ describe('the end-user allow-set', () => {
       ['GET', '/api/v1/auth/direct/logout'],
       ['POST', '/api/v1/auth/direct/session/'],
       ['POST', '/api/v1/auth/passkey-enrolment/%6Fptions'],
+      ['GET', '/api/v1/invitations'],
+      ['GET', '/api/v1/invitations/validate/'],
+      ['GET', '/api/v1/invitations/%76alidate'],
+      ['POST', '/api/v1/invitations/validate'],
+      ['GET', '/api/v1/invitations/email-verification/send'],
       ['GET', '/api/v1/consent-statements/%74erms'],
       ['GET', '/api/v1/consent-statements/a/b'],
       ['GET', '/api/v1/consent-statements/'],
@@ -141,7 +149,14 @@ describe('the end-user allow-set', () => {
     ]) {
       expect(isAwsOidcEndUserRoute(method, path), `${method} ${path}`).toBe(false);
       // A preflight of a mounted path is answered whatever method the neighbour named.
-      if (!['/api/sessions/status', '/api/v1/auth/direct/logout'].includes(path))
+      if (
+        ![
+          '/api/sessions/status',
+          '/api/v1/auth/direct/logout',
+          '/api/v1/invitations/validate',
+          '/api/v1/invitations/email-verification/send',
+        ].includes(path)
+      )
         expect(isAwsOidcEndUserRoute('OPTIONS', path), `OPTIONS ${path}`).toBe(false);
     }
   });

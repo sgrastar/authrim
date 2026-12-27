@@ -2,6 +2,12 @@
 // from its current stream, with the real canonical store, settings manager and runtime readers.
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import {
+  AUTHENTICATION_METHODS_CACHE_GLOBAL_REVISION_KEY,
+  buildAuthenticationMethodsTenantCacheRevisionKey,
+  bumpAuthenticationMethodsCacheRevision,
+  readAuthenticationMethodsCacheRevision,
+} from '@authrim/ar-lib-core/utils/authentication-methods-cache';
 import { resolvePlatformSettingsWithSources } from '@authrim/ar-lib-core/services/effective-settings';
 import { DatabaseSettingsCanonicalStore } from '@authrim/ar-lib-core/services/settings-canonical-store';
 import { ALL_CATEGORY_META } from '@authrim/ar-lib-core/types/settings/catalog';
@@ -131,6 +137,30 @@ describe('the fresh admin Env SETTINGS binding', () => {
     await expect(settings.delete(KEY)).rejects.toThrow('aws_admin_settings_write_refused');
     await expect(settings.list()).rejects.toThrow('aws_admin_settings_write_refused');
     expect(db.prepare('SELECT * FROM settings_documents').all()).toEqual(before);
+  });
+
+  it('acknowledges an authentication methods cache revision and keeps nothing', async () => {
+    const { adapter } = adminDatabase();
+    const settings = createAwsAdminSettingsStore(adapter);
+    const env = { SETTINGS: settings as unknown as KVNamespace };
+    for (const tenantId of [null, 'default']) {
+      await expect(bumpAuthenticationMethodsCacheRevision(env, tenantId)).resolves.toEqual(
+        expect.any(String)
+      );
+    }
+    expect(await settings.get(AUTHENTICATION_METHODS_CACHE_GLOBAL_REVISION_KEY)).toBeNull();
+    expect(
+      await settings.get(buildAuthenticationMethodsTenantCacheRevisionKey('default'))
+    ).toBeNull();
+    expect(await readAuthenticationMethodsCacheRevision(env, 'default')).toBe('0.0');
+    for (const key of [
+      `${AUTHENTICATION_METHODS_CACHE_GLOBAL_REVISION_KEY}:extra`,
+      buildAuthenticationMethodsTenantCacheRevisionKey(''),
+      buildAuthenticationMethodsTenantCacheRevisionKey('default:extra'),
+      'cache:authentication-methods:v2:revision:global',
+    ]) {
+      await expect(settings.put(key, 'r1')).rejects.toThrow('aws_admin_settings_write_refused');
+    }
   });
 
   it("lists one client's documents from the canonical rows, and nothing wider", async () => {

@@ -1,9 +1,10 @@
 <script lang="ts">
 	import type { FlowEditorState } from '@authrim/ar-lib-core';
 	import { isUnexposedRouteError } from '#lib/api/api-error.js';
+	import { signInRefusalKey } from '#lib/api/sign-in-refusal.js';
 	import type { RpServiceFlowClient, RpServiceFlowDefinition } from '#lib/api/rp-service-flow.js';
 	import { MAX_FLOW_CONSENT_STEPS } from '@authrim/ar-lib-core/types/flow-step-condition';
-	import { t } from '#lib/i18n/i18n.svelte.js';
+	import { t, type MessageKey } from '#lib/i18n/i18n.svelte.js';
 	import { Draft } from '#lib/ui/save/draft.svelte.js';
 	import SaveScope from '#lib/ui/save/SaveScope.svelte';
 	import Card from '#lib/ui/patterns/Card.svelte';
@@ -68,7 +69,7 @@
 	let loading = $state(false),
 		saving = $state(false),
 		failed = $state(false),
-		saveFailed = $state(false),
+		saveFailed = $state<MessageKey | null>(null),
 		saved = $state(false),
 		unsupported = $state(false),
 		revision = $state(0);
@@ -166,7 +167,7 @@
 	async function save() {
 		if (!canEdit || source?.readOnly || disabled || !valid || unsupported)
 			throw new Error(t('cs.serviceFlow.invalid'));
-		saveFailed = false;
+		saveFailed = null;
 		saved = false;
 		try {
 			const definition =
@@ -181,7 +182,7 @@
 			editor = definition;
 			saved = true;
 		} catch (error) {
-			saveFailed = true;
+			saveFailed = signInRefusalKey(error) ?? 'cs.serviceFlow.saveFailed';
 			throw error;
 		}
 	}
@@ -232,7 +233,7 @@
 							)}</Callout
 						>{/if}
 					{#if saveFailed}<Callout tone="warning" live
-							>{t('cs.serviceFlow.saveFailed')}
+							>{t(saveFailed)}
 							<Button onclick={requestReload}>{t('sf.live.reload')}</Button></Callout
 						>{/if}
 					{#if saved && !draft.dirty}<Callout tone="info" live>{t('sf.live.saved')}</Callout>{/if}
@@ -305,7 +306,7 @@
 								variant="secondary"
 								onclick={() => {
 									controls.discard();
-									saveFailed = false;
+									saveFailed = null;
 									saved = false;
 								}}
 								disabled={!controls.dirty || disabled || saving}>{t('common.cancel')}</Button

@@ -10,6 +10,7 @@
 	import { SETTINGS_PARTS, SETTINGS_LABELS } from './connection-settings';
 	import { publicKeyProblem } from './public-client-keys';
 	import { ApiError } from '#lib/api/api-error.js';
+	import { signInRefusalKey } from '#lib/api/sign-in-refusal.js';
 	import { StepUpCancelledError } from '#lib/api/admin-step-up.js';
 	import type { ClientDetail } from '#lib/api/clients.js';
 	import type {
@@ -232,7 +233,7 @@
 						? 'sf.live.conflict'
 						: httpsRedirectOnly
 							? 'sf.error.redirectHttpsOnly'
-							: 'common.saveFailed'
+							: (signInRefusalKey(error) ?? 'common.saveFailed')
 			);
 			throw new SaveStopped();
 		}

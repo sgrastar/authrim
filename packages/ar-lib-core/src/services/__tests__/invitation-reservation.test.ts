@@ -51,6 +51,7 @@ describe('invitation use reservations in the real schema', () => {
   beforeEach(() => {
     const opened = sqliteAdapter();
     db = opened.db;
+    db.exec('PRAGMA foreign_keys = ON');
     adapter = {
       ...opened.adapter,
       transaction: async () => {
@@ -66,6 +67,82 @@ describe('invitation use reservations in the real schema', () => {
          VALUES (?, ?, ?, ?, ?, ?)`
       ).run(tenant, `${tenant}-code`, `${tenant}-key`, tenant, NOW, NOW);
     }
+  });
+
+  it('holds the invitation, and the reservations it gives back, before a batch reads the count', async () => {
+    createInvitation('inv-1', 1);
+    const batches: string[][] = [];
+    const watched = {
+      ...adapter,
+      batch: (statements: Parameters<DatabaseAdapter['batch']>[0]) => {
+        batches.push(statements.map(({ sql }) => sql.replace(/\s+/g, ' ')));
+        return adapter.batch(statements);
+      },
+    };
+    const input = { invitationId: 'inv-1', tenantId: 'tenant-a', now: NOW };
+    const { reservationId } = (await reserveInvitationUse(watched, {
+      ...input,
+      holder: 'user:a',
+    })) as { reservationId: string };
+    await releaseInvitationReservation(watched, { ...input, reservationId });
+
+    expect(batches).toHaveLength(3);
+    for (const [first] of batches)
+      expect(first).toBe(
+        'UPDATE tenant_invitations SET use_count = use_count WHERE id = ? AND tenant_id = ?'
+      );
+    for (const [, second] of [batches[0], batches[2]])
+      expect(second).toMatch(
+        /^UPDATE tenant_invitation_redemptions SET updated_at = updated_at WHERE .*status = 'reserved'/
+      );
+  });
+
+  it.each(['40001', '40P01'])(
+    'tries again when the database lets a concurrent sign-up win (%s), then answers unavailable',
+    async (code) => {
+      createInvitation('inv-1', 1);
+      let refusals = 0;
+      const refusing = (times: number) => {
+        refusals = 0;
+        return {
+          ...adapter,
+          batch: async (statements: Parameters<DatabaseAdapter['batch']>[0]) => {
+            if (statements[1].sql.includes('INSERT INTO') && refusals < times) {
+              refusals += 1;
+              throw Object.assign(new Error('concurrent write'), { code });
+            }
+            return adapter.batch(statements);
+          },
+        };
+      };
+      const input = { invitationId: 'inv-1', tenantId: 'tenant-a', holder: 'user:a', now: NOW };
+
+      expect(await reserveInvitationUse(refusing(Infinity), input)).toEqual({
+        status: 'unavailable',
+      });
+      expect(refusals).toBe(3);
+      expect(useCount('inv-1')).toBe(0);
+      expect((await reserveInvitationUse(refusing(2), input)).status).toBe('reserved');
+      expect(useCount('inv-1')).toBe(1);
+    }
+  );
+
+  it('passes on any other storage failure', async () => {
+    createInvitation('inv-1', 1);
+    const failing = {
+      ...adapter,
+      batch: async () => {
+        throw Object.assign(new Error('connection lost'), { code: '08006' });
+      },
+    };
+    await expect(
+      reserveInvitationUse(failing, {
+        invitationId: 'inv-1',
+        tenantId: 'tenant-a',
+        holder: 'user:a',
+        now: NOW,
+      })
+    ).rejects.toThrow('connection lost');
   });
 
   it('counts a use when a sign-up starts and refuses one past the limit', async () => {
@@ -387,5 +464,74 @@ describe('invitation use reservations in the real schema', () => {
     ).toBe(true);
     // Read only: the use itself comes back with the next reservation.
     expect(useCount('inv-1')).toBe(1);
+  });
+
+  it('never counts below zero when more uses come back than were counted', async () => {
+    createInvitation('inv-1', 5);
+    const input = { invitationId: 'inv-1', tenantId: 'tenant-a', now: NOW };
+    const first = await reserveInvitationUse(adapter, { ...input, holder: 'user:a' });
+    await reserveInvitationUse(adapter, { ...input, holder: 'user:b' });
+    await reserveInvitationUse(adapter, { ...input, holder: 'user:c' });
+    const setCount = (count: number) =>
+      db.prepare('UPDATE tenant_invitations SET use_count = ? WHERE id = ?').run(count, 'inv-1');
+
+    setCount(0);
+    await releaseInvitationReservation(adapter, {
+      ...input,
+      reservationId: (first as { reservationId: string }).reservationId,
+    });
+    expect(useCount('inv-1')).toBe(0);
+
+    setCount(1);
+    await releaseExpiredInvitationReservations(
+      adapter,
+      'inv-1',
+      'tenant-a',
+      NOW + INVITATION_RESERVATION_TTL_SECONDS
+    );
+    expect(useCount('inv-1')).toBe(0);
+    expect(reservations('inv-1')).toEqual([]);
+  });
+
+  it('moves the expiry of a held use on, never back', async () => {
+    createInvitation('inv-1', 5);
+    const input = { invitationId: 'inv-1', tenantId: 'tenant-a', holder: 'user:a', now: NOW };
+    const expiry = () =>
+      Number(
+        (
+          db
+            .prepare(
+              `SELECT expires_at FROM tenant_invitation_redemptions WHERE invitation_id = 'inv-1'`
+            )
+            .get() as { expires_at: number }
+        ).expires_at
+      );
+    await reserveInvitationUse(adapter, { ...input, ttlSeconds: 600 });
+    await reserveInvitationUse(adapter, { ...input, ttlSeconds: 60 });
+    expect(expiry()).toBe(NOW + 600);
+    await reserveInvitationUse(adapter, { ...input, ttlSeconds: 900 });
+    expect(expiry()).toBe(NOW + 900);
+  });
+
+  it('reads the counters as numbers when the driver returns them as strings', async () => {
+    createInvitation('inv-1', -1);
+    const strings = {
+      ...adapter,
+      queryOne: async (sql: string, params?: unknown[]) => {
+        const row = await adapter.queryOne<Record<string, unknown>>(sql, params);
+        return (
+          row &&
+          Object.fromEntries(
+            Object.entries(row).map(([key, value]) => [
+              key,
+              typeof value === 'number' ? String(value) : value,
+            ])
+          )
+        );
+      },
+    } as DatabaseAdapter;
+    const invitation = (await findInvitationById(strings, 'inv-1', 'tenant-a'))!;
+    expect(invitation).toMatchObject({ max_uses: -1, use_count: 0, expires_at: NOW + 86_400 });
+    expect(await invitationHasUsesLeft(strings, invitation, NOW)).toBe(true);
   });
 });

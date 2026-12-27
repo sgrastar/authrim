@@ -25,7 +25,7 @@ const PAGE_LOAD_ORIGIN_CALLS: readonly RegExp[] = [
 	// The lite `/callback` (as the SPA's callback page loads): the handoff of a social sign-in this
 	// browser's transaction started (single use, checked by ar-bridge for its state and client),
 	// and the status of an account still being made (a read).
-	/^\/handoff\/finalize$/u,
+	/^(?:\/auth\/external)?\/handoff\/finalize$/u,
 	/^\/api\/external\/provisioning\/status$/u
 ];
 

@@ -145,6 +145,16 @@ describe("a tenant's save", () => {
       { 'authentication-methods.human_verification.login_enabled': true },
       'aws_human_verification_unsupported',
     ],
+    [
+      METHODS,
+      { 'authentication-methods.totp.signup_enabled': true },
+      'aws_login_methods_unsupported',
+    ],
+    [
+      METHODS,
+      { 'authentication-methods.human_verification.signup_enabled': true },
+      'aws_human_verification_unsupported',
+    ],
     ['feature-flags', { 'feature.flow_runtime.enabled': false }, 'aws_login_flow_feature_disabled'],
     ['login-ui', { 'login-ui.lite_mode': 'always' }, 'aws_login_ui_lite_mode_unsupported'],
     [
@@ -179,6 +189,15 @@ describe("a tenant's save", () => {
     const without = guard({ provisionsAccounts: false });
     expect(await without(email)).toBe('aws_login_methods_unsupported');
     expect(await without(register)).toBe('aws_registration_unsupported');
+  });
+
+  it('allows external providers only where the deployment reaches them', async () => {
+    const providers = forTenant('default', METHODS, {
+      ...READY,
+      'authentication-methods.external_provider_usage': '["google"]',
+    });
+    expect(await guard()(providers)).toBe('aws_external_providers_unsupported');
+    expect(await guard({ reachesExternalProviders: true })(providers)).toBeNull();
   });
 
   it('judges documents saved together as they would be together', async () => {

@@ -15,6 +15,7 @@ import {
 } from './setup-login-ui-config.mjs';
 import { CONSOLE_RESOURCE_TYPES, consoleStaticBucketName } from './setup-console-config.mjs';
 import { ENVIRONMENT_NAME, ENVIRONMENT_STACK_SUFFIXES } from './setup-execution-plan.mjs';
+import { HOSTED_TEMPLATE_MAX_BYTES } from './setup-template-store.mjs';
 
 const customTags = [
   { tag: '!Ref', resolve: (value) => ({ Ref: value }) },
@@ -32,7 +33,7 @@ const list = (value) => (Array.isArray(value) ? value : [value]);
 
 test('both templates fit inline with room to spare', () => {
   for (const body of [workloadBody, rolesBody])
-    assert.ok(Buffer.byteLength(body) <= 51_200 - 1_024);
+    assert.ok(Buffer.byteLength(body) <= HOSTED_TEMPLATE_MAX_BYTES);
   assert.equal(workload.Metadata.AWSToolsMetrics.AWSAgentToolkit, 'aws-cloudformation@3');
   assert.equal(roles.Metadata.AWSToolsMetrics.AWSAgentToolkit, 'aws-cloudformation@3');
 });

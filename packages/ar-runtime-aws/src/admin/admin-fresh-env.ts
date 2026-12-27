@@ -9,7 +9,9 @@
  * - `ISSUER_URL`: absent. The administrator WebAuthn origin check then allows the console's origin
  *   (`ADMIN_UI_URL`) alone. Where the environment has an issuer (`issuerOrigin`, from the
  *   manifest's `oidc` block), `TENANT_INFO_ISSUER` supplies it for the read-only tenant info screen
- *   (`GET /api/admin/tenants/:id/info`) without setting `ISSUER_URL`.
+ *   (`GET /api/admin/tenants/:id/info`) without setting `ISSUER_URL`. It also says which login UI
+ *   pages and which endpoints of the issuer host this build serves, from the route inventory, so
+ *   that screen shows no other.
  * - `UI_URL`: the login UI's origin (the manifest's `oidc` block `loginUiOrigin`) where the
  *   environment has one, absent otherwise, with `LOGIN_UI_EXECUTION_HOST_MODE` `dedicated` and
  *   `LOGIN_UI_ENABLED` `true` (`false` otherwise). A
@@ -90,8 +92,12 @@ import {
   type AwsDynamicMultiTenantDataConfig,
 } from '../data-runtime';
 import { CONTROL_ROLLOUT_READER_TABLES } from '../control/control-rollout-tables';
+import { isAdminPath, isServedApiPath, isServedLoginUiPath } from '../ingress/route-inventory';
+import { AWS_RUNTIME_STAGE } from '../stage';
+import { awsSignInCapabilities } from '../startup/sign-in-capabilities';
 import type { RateLimitStore } from '../storage/state-ports';
 import {
+  AWS_ADMIN_API_ALLOWLISTS,
   AWS_ADMIN_API_PROFILE_WRITES_CORE,
   AWS_ADMIN_API_PROFILE_WRITES_LOOKUP,
   AWS_ADMIN_API_PROFILE_WRITES_PII,
@@ -126,6 +132,9 @@ import {
   type AwsAdminDatabases,
   type AwsAdminRuntime,
 } from './admin-env';
+import { createAwsExternalIdpAdmin } from './admin-external-idp';
+import { createAwsExternalIdpHttpPort } from '../egress/external-idp-http';
+import type { EgressRelayInvoker } from '../egress/relay-contract';
 import { PLATFORM_SUPER_ADMIN_ROLE_ID, PLATFORM_TENANT_ID } from './admin-setup-state';
 import type { AwsAdminChallengeKeyStore } from './admin-webauthn-challenge-store';
 
@@ -442,6 +451,11 @@ export interface CreateAwsFreshAdminEnvInput {
     dataKeys: KeyStateDataKeyPort;
     registryKeys?: AwsLocalRuntimeRegistryKeys;
   };
+  /**
+   * The relay requests to external identity providers leave through. Absent: none can be reached,
+   * and none can be set up.
+   */
+  externalIdpRelay?: EgressRelayInvoker;
   /** Optional outbound notification delivery port (disabled by default; Amazon SES when enabled). */
   notificationDeliveryPort?: NotificationDeliveryPort;
   emailFrom?: string;
@@ -466,8 +480,12 @@ function httpsOriginOf(value: string): string {
 
 function createPlatformTenantInfoIssuer(
   issuerOrigin: string,
-  options: { multiTenant: boolean; loginUiOrigin?: string }
+  options: { multiTenant: boolean; loginUiOrigin?: string; adminApi: AwsAdminApiConfig }
 ): TenantInfoIssuerPort {
+  // A tenant's own subdomain is its login origin too; the platform's issuer host is one only when
+  // the login UI has no host of its own.
+  const isLoginOrigin = (tenantId: string): boolean =>
+    tenantId !== PLATFORM_TENANT_ID || (options.loginUiOrigin ?? issuerOrigin) === issuerOrigin;
   return Object.freeze({
     issuerOriginOf: (tenantId: string): string | undefined => {
       if (tenantId === PLATFORM_TENANT_ID) return issuerOrigin;
@@ -484,6 +502,24 @@ function createPlatformTenantInfoIssuer(
           },
         }
       : {}),
+    servesLoginUiPath: (path: string): boolean => isServedLoginUiPath(path, AWS_RUNTIME_STAGE),
+    // As the host dispatch answers it: an issuer host has the API and the login UI, and the console
+    // and its Admin API only where it is the console's host too (never a tenant's own subdomain).
+    // There the Admin API answers what the allowlist of this Env's own route profile has.
+    servesPath: async (tenantId: string, path: string): Promise<boolean> => {
+      if (!isAdminPath(path))
+        return (
+          isServedApiPath('GET', path, AWS_RUNTIME_STAGE) ||
+          isServedLoginUiPath(path, AWS_RUNTIME_STAGE, isLoginOrigin(tenantId))
+        );
+      if (tenantId !== PLATFORM_TENANT_ID || options.adminApi.origin !== issuerOrigin) return false;
+      // Where the Admin API begins: every profile serves paths below it, this info read among them.
+      if (path === '/api/admin/') return true;
+      // Loaded here, not at start-up: the module brings the whole Admin API, which only an admin
+      // request (the one asking) needs.
+      const { isAwsAdminApiRoute } = await import('@authrim/ar-management/aws-admin-api');
+      return isAwsAdminApiRoute('GET', path, AWS_ADMIN_API_ALLOWLISTS[options.adminApi.profile]);
+    },
   });
 }
 
@@ -631,6 +667,7 @@ export function createAwsFreshAdminEnv(input: CreateAwsFreshAdminEnvInput): Env 
       : {
           TENANT_INFO_ISSUER: createPlatformTenantInfoIssuer(verifiedIssuerOrigin, {
             multiTenant: writesTenants,
+            adminApi: input.config,
             ...(verifiedLoginOrigin ? { loginUiOrigin: verifiedLoginOrigin } : {}),
           }),
         };
@@ -683,6 +720,17 @@ export function createAwsFreshAdminEnv(input: CreateAwsFreshAdminEnvInput): Env 
           }),
         }
       : {};
+  // Providers are managed under the profile that has the data keys their secrets are sealed with.
+  const externalIdpEnv =
+    input.externalIdpRelay && input.tenantProvisioning
+      ? {
+          EXTERNAL_IDP_ADMIN_LOCAL: createAwsExternalIdpAdmin({
+            core: input.databases.core,
+            dataKeys: input.tenantProvisioning.dataKeys,
+            http: createAwsExternalIdpHttpPort(input.externalIdpRelay),
+          }),
+        }
+      : {};
   const emailEnv = {
     ...(input.notificationDeliveryPort !== undefined
       ? { NOTIFICATION_DELIVERY_PORT: input.notificationDeliveryPort }
@@ -700,7 +748,7 @@ export function createAwsFreshAdminEnv(input: CreateAwsFreshAdminEnvInput): Env 
       : {}
   );
   return composeAwsAdminEnv(
-    { ...base, ...login, ...issuer, ...tenantsEnv, ...emailEnv },
+    { ...base, ...login, ...issuer, ...tenantsEnv, ...externalIdpEnv, ...emailEnv },
     {
       tenantId: PLATFORM_TENANT_ID,
       config: input.config,
@@ -716,7 +764,10 @@ export function createAwsFreshAdminEnv(input: CreateAwsFreshAdminEnvInput): Env 
               dataPorts,
               issuerOrigin: verifiedIssuerOrigin,
               loginUiOrigin: verifiedLoginOrigin,
-              provisionsAccounts: writesUsers,
+              ...awsSignInCapabilities({
+                profile: input.config.profile,
+                egressRelay: input.externalIdpRelay !== undefined,
+              }),
               ...(input.tenantProvisioning ? { dataKeys: input.tenantProvisioning.dataKeys } : {}),
             }),
           }
@@ -1297,6 +1348,8 @@ export interface CreateAwsFreshAdminRuntimeInput {
   loginUiOrigin?: string;
   /** Required under `m6_tenants`: KMS data keys and token family id for new tenant provisioning. */
   tenantProvisioning?: CreateAwsFreshAdminEnvInput['tenantProvisioning'];
+  /** See CreateAwsFreshAdminEnvInput. */
+  externalIdpRelay?: EgressRelayInvoker;
   /** Optional outbound notification delivery port (disabled by default; Amazon SES when enabled). */
   notificationDeliveryPort?: NotificationDeliveryPort;
   emailFrom?: string;
@@ -1428,6 +1481,7 @@ export function createAwsFreshAdminRuntime(
       ...(input.config.profile === 'm6_tenants' && input.tenantProvisioning
         ? { tenantProvisioning: input.tenantProvisioning }
         : {}),
+      ...(input.externalIdpRelay ? { externalIdpRelay: input.externalIdpRelay } : {}),
       ...(input.notificationDeliveryPort !== undefined
         ? { notificationDeliveryPort: input.notificationDeliveryPort }
         : {}),

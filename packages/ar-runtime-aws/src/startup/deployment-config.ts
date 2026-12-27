@@ -331,6 +331,25 @@ export function parseAwsSamlDeploymentLocation(
   return result;
 }
 
+/**
+ * The relay external sign-in goes out through (egress/relay-invoker.ts), from
+ * `AUTHRIM_AWS_EGRESS_RELAY_FUNCTION_ARN`: an unqualified function of this account and Region.
+ * Absent: the deployment has no relay and external sign-in is not served.
+ */
+export function parseAwsEgressRelayFunctionArn(
+  environment: Readonly<Record<string, string | undefined>>,
+  location: Pick<AwsFreshEnvironmentLocation, 'region' | 'bucketOwner'>
+): string | undefined {
+  const arn = environment.AUTHRIM_AWS_EGRESS_RELAY_FUNCTION_ARN;
+  if (arn === undefined) return undefined;
+  const parts =
+    /^arn:aws(?:-cn|-us-gov)?:lambda:([a-z0-9-]+):(\d{12}):function:[A-Za-z0-9_-]{1,64}$/u.exec(
+      arn
+    );
+  if (!parts || parts[1] !== location.region || parts[2] !== location.bucketOwner) invalid();
+  return arn;
+}
+
 /** The pinned secret and manifest every deployment kind reads; no issuer. */
 function parsePinnedLocation(
   environment: Readonly<Record<string, string | undefined>>

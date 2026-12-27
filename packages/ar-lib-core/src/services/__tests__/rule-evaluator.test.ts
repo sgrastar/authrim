@@ -58,6 +58,30 @@ describe('Rule Evaluator Service', () => {
 
       expect(evaluator).toBeInstanceOf(RuleEvaluator);
     });
+
+    it('loads the role rules only, not the provisioning rules of the same table', async () => {
+      const query = vi.fn().mockResolvedValue([]);
+      const adapter = {
+        query,
+        queryOne: vi.fn().mockResolvedValue(null),
+        execute: vi.fn(),
+        transaction: vi.fn(),
+        batch: vi.fn(),
+        isHealthy: vi.fn(),
+        getType: vi.fn().mockReturnValue('mock'),
+        close: vi.fn(),
+      };
+
+      await createRuleEvaluator(adapter as never).evaluate({
+        email_verified: true,
+        idp_claims: {},
+        provider_id: 'google',
+        tenant_id: 'default',
+      });
+
+      expect(query).toHaveBeenCalledTimes(1);
+      expect(String(query.mock.calls[0][0])).toContain("rule_kind = 'rbac'");
+    });
   });
 
   describe('Basic Rule Evaluation', () => {

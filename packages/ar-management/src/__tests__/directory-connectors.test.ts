@@ -56,6 +56,9 @@ function createKV(initial: Record<string, unknown> = {}) {
     put: vi.fn(async (key: string, value: string) => {
       values.set(key, value);
     }),
+    delete: vi.fn(async (key: string) => {
+      values.delete(key);
+    }),
   };
 }
 
@@ -358,6 +361,221 @@ describe('directory connectors admin API', () => {
 
     expect(response.status).toBe(200);
     expect(JSON.stringify(body)).toContain('managed:campus');
+  });
+
+  describe('managed secrets on save', () => {
+    const SECRET_KEY = 'settings:tenant:tenant-a:directory-connector-secret:campus';
+    const CONFIG_KEY = 'settings:tenant:tenant-a:directory-connectors';
+    const relayConnector = {
+      ...validConfig.connectors[0],
+      transport: 'relay',
+      endpoint_url: '',
+      key_id: 'kid_old',
+      secret_ref: 'managed:campus',
+    };
+    const storedRelay = { ...validConfig, connectors: [relayConnector] };
+    const oldSecret = { active: { keyId: 'kid_old', secret: 'wwsec_old', createdAt: 'x' } };
+    const settingsOf = (context: unknown) =>
+      (context as { _settings: ReturnType<typeof createKV> })._settings;
+
+    it('removes the managed secret of a connector that was taken away', async () => {
+      const context = createContext(
+        'tenant-a',
+        { ...validConfig, enabled: false, connectors: [] },
+        { [CONFIG_KEY]: storedRelay, [SECRET_KEY]: oldSecret }
+      ) as never;
+
+      const response = await updateDirectoryConnectorsHandler(context);
+
+      expect(response.status).toBe(200);
+      expect(settingsOf(context).delete).toHaveBeenCalledWith(SECRET_KEY);
+      expect(await settingsOf(context).get(SECRET_KEY)).toBeNull();
+      const audit = JSON.stringify(mocks.createAuditLogFromContext.mock.calls);
+      expect(audit).toContain('"removed_secret_connector_ids":["campus"]');
+      expect(audit).not.toContain('wwsec_old');
+    });
+
+    it('removes the managed secret when the connector stops using one', async () => {
+      const context = createContext('tenant-a', validConfig, {
+        [CONFIG_KEY]: storedRelay,
+        [SECRET_KEY]: oldSecret,
+      }) as never;
+
+      const response = await updateDirectoryConnectorsHandler(context);
+
+      expect(response.status).toBe(200);
+      expect(await settingsOf(context).get(SECRET_KEY)).toBeNull();
+    });
+
+    it('keeps the managed secret of a connector that is only edited', async () => {
+      const context = createContext(
+        'tenant-a',
+        { ...storedRelay, auto_provision: false },
+        { [CONFIG_KEY]: storedRelay, [SECRET_KEY]: oldSecret }
+      ) as never;
+
+      const response = await updateDirectoryConnectorsHandler(context);
+
+      expect(response.status).toBe(200);
+      expect(settingsOf(context).delete).not.toHaveBeenCalled();
+      expect(await settingsOf(context).get(SECRET_KEY)).not.toBeNull();
+    });
+
+    it('removes the secret when the ID is given to another connector identity', async () => {
+      const context = createContext(
+        'tenant-a',
+        {
+          ...storedRelay,
+          connectors: [{ ...relayConnector, connector_id: 'wwcon_9K4M2Q9F7D3H6P1X' }],
+        },
+        { [CONFIG_KEY]: storedRelay, [SECRET_KEY]: oldSecret }
+      ) as never;
+
+      const response = await updateDirectoryConnectorsHandler(context);
+
+      expect(response.status).toBe(200);
+      expect(await settingsOf(context).get(SECRET_KEY)).toBeNull();
+    });
+
+    it('does not hand a left-over secret to a connector added under a used ID', async () => {
+      // The record outlived its connector (removed before this clean-up existed).
+      const context = createContext('tenant-a', storedRelay, { [SECRET_KEY]: oldSecret }) as never;
+
+      const response = await updateDirectoryConnectorsHandler(context);
+
+      expect(response.status).toBe(200);
+      expect(await settingsOf(context).get(SECRET_KEY)).toBeNull();
+      const settings = settingsOf(context);
+      const deleteOrder = settings.delete.mock.invocationCallOrder[0];
+      const configPut = settings.put.mock.calls.findIndex(([key]) => key === CONFIG_KEY);
+      expect(deleteOrder).toBeLessThan(settings.put.mock.invocationCallOrder[configPut]);
+    });
+
+    it('refuses the save when a left-over secret cannot be removed', async () => {
+      const context = createContext('tenant-a', storedRelay, { [SECRET_KEY]: oldSecret }) as never;
+      settingsOf(context).delete.mockRejectedValueOnce(new Error('kv down'));
+
+      const response = await updateDirectoryConnectorsHandler(context);
+
+      expect(response.status).toBe(500);
+      expect(settingsOf(context).put).not.toHaveBeenCalledWith(CONFIG_KEY, expect.anything());
+    });
+
+    it('refuses the removal when the secret cannot be removed, leaving the document', async () => {
+      const context = createContext(
+        'tenant-a',
+        { ...validConfig, enabled: false, connectors: [] },
+        { [CONFIG_KEY]: storedRelay, [SECRET_KEY]: oldSecret }
+      ) as never;
+      settingsOf(context).delete.mockRejectedValueOnce(new Error('kv down'));
+
+      const response = await updateDirectoryConnectorsHandler(context);
+
+      expect(response.status).toBe(500);
+      expect(settingsOf(context).put).not.toHaveBeenCalled();
+    });
+
+    it('removes the secret before the document that takes the connector away', async () => {
+      const context = createContext(
+        'tenant-a',
+        { ...validConfig, enabled: false, connectors: [] },
+        { [CONFIG_KEY]: storedRelay, [SECRET_KEY]: oldSecret }
+      ) as never;
+
+      await updateDirectoryConnectorsHandler(context);
+
+      const settings = settingsOf(context);
+      expect(settings.delete.mock.invocationCallOrder[0]).toBeLessThan(
+        settings.put.mock.invocationCallOrder[0]
+      );
+    });
+
+    it('keeps the secret of a connector in use when the stored document fails validation', async () => {
+      const context = createContext('tenant-a', storedRelay, {
+        [CONFIG_KEY]: {
+          ...storedRelay,
+          auto_provision: 'false',
+          // Padded values are read trimmed, as the relay reads them.
+          connectors: [{ ...relayConnector, id: ' campus ', secret_ref: ' managed:campus ' }],
+        },
+        [SECRET_KEY]: oldSecret,
+      }) as never;
+
+      const response = await updateDirectoryConnectorsHandler(context);
+
+      expect(response.status).toBe(200);
+      expect(settingsOf(context).delete).not.toHaveBeenCalled();
+    });
+
+    it('still clears a left-over secret when the stored document fails validation', async () => {
+      const context = createContext('tenant-a', storedRelay, {
+        [CONFIG_KEY]: { ...validConfig, auto_provision: 'false', connectors: [] },
+        [SECRET_KEY]: oldSecret,
+      }) as never;
+
+      const response = await updateDirectoryConnectorsHandler(context);
+
+      expect(response.status).toBe(200);
+      expect(await settingsOf(context).get(SECRET_KEY)).toBeNull();
+    });
+
+    it('waits for every removal before refusing the save', async () => {
+      const other = { ...relayConnector, id: 'library', connector_id: 'wwcon_9K4M2Q9F7D3H6P1X' };
+      const context = createContext(
+        'tenant-a',
+        { ...validConfig, enabled: false, connectors: [] },
+        { [CONFIG_KEY]: { ...storedRelay, connectors: [relayConnector, other] } }
+      ) as never;
+      let finishSecond: () => void = () => undefined;
+      let secondDone = false;
+      settingsOf(context)
+        .delete.mockRejectedValueOnce(new Error('kv down'))
+        .mockImplementationOnce(
+          () =>
+            new Promise<void>((resolve) => {
+              finishSecond = () => {
+                secondDone = true;
+                resolve();
+              };
+            })
+        );
+
+      const pending = updateDirectoryConnectorsHandler(context);
+      let answered = false;
+      void pending.then(() => (answered = true));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(answered).toBe(false);
+      finishSecond();
+
+      expect((await pending).status).toBe(500);
+      expect(secondDone).toBe(true);
+    });
+  });
+
+  it('does not keep a record left under the ID as the previous key on rotation', async () => {
+    // The connector uses an environment secret; a managed record was left under its ID.
+    const context = createContext(
+      'tenant-a',
+      undefined,
+      {
+        'settings:tenant:tenant-a:directory-connectors': {
+          ...validConfig,
+          connectors: [{ ...validConfig.connectors[0], transport: 'relay', endpoint_url: '' }],
+        },
+        'settings:tenant:tenant-a:directory-connector-secret:campus': {
+          active: { keyId: 'kid_old', secret: 'wwsec_old', createdAt: 'x' },
+        },
+      },
+      'campus'
+    ) as never;
+
+    const response = await rotateDirectoryConnectorSecretHandler(context);
+
+    expect(response.status).toBe(200);
+    const settings = (context as { _settings: ReturnType<typeof createKV> })._settings;
+    const record = await settings.get('settings:tenant:tenant-a:directory-connector-secret:campus');
+    expect(record).not.toContain('wwsec_old');
+    expect(record).not.toContain('previous');
   });
 
   it('issues an Authrim-managed one-time relay secret without auditing the secret', async () => {

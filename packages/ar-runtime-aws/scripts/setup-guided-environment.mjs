@@ -40,7 +40,7 @@ import {
   normalizeExecutionConfig,
   OPERATOR_ASSUME_ROLE,
 } from './setup-execution-plan.mjs';
-import { ENVIRONMENT_NAME } from './setup-guided-layout.mjs';
+import { EXISTING_ENVIRONMENT_NAME } from './setup-execution-plan.mjs';
 import {
   EDGE_STACK,
   GUIDED_TENANT_ID,
@@ -195,7 +195,8 @@ export function normalizeGuidedAnswers(answers, saved) {
     !plain(answers) ||
     Object.keys(answers).some((key) => !allowed.includes(key)) ||
     required.some((key) => typeof answers[key] !== 'string') ||
-    !ENVIRONMENT_NAME.test(answers.name) ||
+    // `configure` applies the narrower rule for new names.
+    !EXISTING_ENVIRONMENT_NAME.test(answers.name) ||
     !REGION.test(answers.region) ||
     !PROFILE.test(answers.bootstrapProfile) ||
     !arn(answers.certificateArn, answers.region) ||

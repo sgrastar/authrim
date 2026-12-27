@@ -14,6 +14,7 @@ const ENTRIES = [
   'db-bootstrap',
   'synthetic-backup-cli',
   'browser-sp',
+  'egress-relay',
 ];
 
 /** Pins the bytes esbuild actually consumed, including shared dist and installed dependency inputs. */

@@ -22,6 +22,7 @@ import {
 	refusalText,
 	rejectionStep,
 	requestHref,
+	selectorLines,
 	unseenPart,
 	usesGrant
 } from './approvals-model';
@@ -85,6 +86,27 @@ describe('approvals model', () => {
 		});
 	});
 
+	it('gives each step to another administrator', () => {
+		const two = request({
+			approvals: [
+				approvalStepRow({ id: 'step_1' }),
+				approvalStepRow({ id: 'step_2', subject_id: 'adm_1' })
+			]
+		});
+		// The step that names them, not the one anybody could take.
+		expect(approvalChoice(two, 'adm_1', NOW, false)).toMatchObject({ step: { id: 'step_2' } });
+		expect(approvalChoice(two, 'adm_2', NOW, false)).toMatchObject({ step: { id: 'step_1' } });
+		const half = request({
+			status: 'partially_approved',
+			approvals: [
+				approvalStepRow({ id: 'step_1', status: 'approved', subject_id: 'adm_1' }),
+				approvalStepRow({ id: 'step_2' })
+			]
+		});
+		expect(approvalChoice(half, 'adm_1', NOW, false)).toEqual({ blocked: 'alreadyApproved' });
+		expect(approvalChoice(half, 'adm_2', NOW, false)).toMatchObject({ step: { id: 'step_2' } });
+	});
+
 	it('lets the requester approve a support operation only where the tenant allows it', () => {
 		expect(approvalChoice(support(), 'adm_3', NOW, false)).toEqual({ blocked: 'own' });
 		expect(approvalChoice(support(), 'adm_3', NOW, true)).toHaveProperty('step');
@@ -110,8 +132,35 @@ describe('approvals model', () => {
 		expect(decisionBasis(support({ scope_json: scope }))).not.toBe(shown);
 	});
 
+	it('reads the conditions a support operation chose its accounts by', () => {
+		expect(selectorLines(support())).toEqual([
+			'created_at gte 2025-12-01T00:00:00.000Z',
+			'email_verified eq false'
+		]);
+		const scoped = (selector: unknown) => {
+			const scope = supportRow(1).scope_json as { attributes: object };
+			return support({ scope_json: { ...scope, attributes: { ...scope.attributes, selector } } });
+		};
+		expect(selectorLines(scoped({}))).toEqual([]);
+		expect(selectorLines(scoped(undefined))).toBeNull();
+		expect(
+			selectorLines(scoped({ field: 'status', op: 'in', value: ['locked', 'suspended'] }))
+		).toEqual(['status in locked, suspended']);
+		expect(selectorLines(scoped({ field: 'updated_at', op: 'exists' }))).toEqual([
+			'updated_at exists'
+		]);
+		expect(
+			selectorLines(scoped({ field: 'created_at', op: 'gte', value: 1767225600000.5 }))
+		).toEqual(['created_at gte 1767225600000.5']);
+		// A choice between conditions is not flattened into "all of them".
+		const either = { any: [{ field: 'status', op: 'eq', value: 'locked' }] };
+		expect(selectorLines(scoped(either))).toEqual([JSON.stringify(either)]);
+	});
+
 	it('says what the API does not show', () => {
-		expect(unseenPart(support())).toBe('apv.unseen.support_ops');
+		expect(unseenPart(support())).toBe('apv.unseen.support_ops.accounts');
+		const before = { ...(supportRow(1).scope_json as object), attributes: { selector_hash: 'x' } };
+		expect(unseenPart(support({ scope_json: before }))).toBe('apv.unseen.support_ops');
 		expect(unseenPart(request({ request_surface: 'agent_mcp' }))).toBe('apv.unseen.agent_mcp');
 		expect(unseenPart(request({ scope_json: { attributes: { body_hash: 'x' } } }))).toBe(
 			'apv.unseen.hash'

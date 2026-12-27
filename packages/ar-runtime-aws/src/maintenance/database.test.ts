@@ -1633,7 +1633,7 @@ describe('optional admin database family', () => {
       expect(() => tenantPiiEndUserGrantStatements('bad"role')).toThrow();
     });
 
-    it('gives the Core end-user role exactly the writes of enrolment and sign-in', () => {
+    it('gives the Core end-user role exactly the writes of enrolment, sign-in and invited sign-up', () => {
       const writes = tenantCoreEndUserGrantStatements('test_core_end_user').filter(
         (sql) => !/^(GRANT USAGE|REVOKE|GRANT SELECT)/u.test(sql)
       );
@@ -1655,11 +1655,18 @@ describe('optional admin database family', () => {
         'GRANT UPDATE ("account_id", "version_id", "version", "status", "revision", "withdrawal_generation", "granted_at", "withdrawn_at", "expires_at", "client_id", "ip_address_hash", "user_agent", "receipt_id", "retain_until", "consent_settings_snapshot_at", "record_retention_days_snapshot", "reconsent_interval_days_snapshot", "content_hash", "history_json", "updated_at") ON TABLE "user_consent_records" TO "test_core_end_user"',
         'GRANT INSERT ON TABLE "idempotency_records" TO "test_core_end_user"',
         'GRANT UPDATE ("status", "response_body", "updated_at") ON TABLE "idempotency_records" TO "test_core_end_user"',
+        'GRANT UPDATE ("use_count", "updated_at") ON TABLE "tenant_invitations" TO "test_core_end_user"',
+        'GRANT INSERT, DELETE ON TABLE "tenant_invitation_redemptions" TO "test_core_end_user"',
+        'GRANT UPDATE ("status", "user_id", "expires_at", "updated_at") ON TABLE "tenant_invitation_redemptions" TO "test_core_end_user"',
+        'GRANT INSERT ("id", "tenant_id", "subject_id", "role_id", "scope_type", "scope_target", "created_at", "updated_at") ON TABLE "role_assignments" TO "test_core_end_user"',
+        'GRANT INSERT ("id", "tenant_id", "group_id", "subject_id", "assignment_source", "source_ref", "starts_at", "expires_at", "stale_after", "created_at", "updated_at") ON TABLE "group_memberships" TO "test_core_end_user"',
+        'GRANT UPDATE ("lifecycle_state", "starts_at", "expires_at", "stale_after", "updated_at") ON TABLE "group_memberships" TO "test_core_end_user"',
       ]);
-      // Never a DELETE, nor the expiry or lease of a coordination row.
-      expect(writes.join('\n')).not.toMatch(
-        /DELETE|"expires_at"[^\n]*"core_coordination_state"|"lease_owner"/u
-      );
+      // Never a DELETE but that of an invitation's reserved use (given back, or expired), nor the
+      // expiry or lease of a coordination row.
+      expect(
+        writes.filter((sql) => !sql.includes('ON TABLE "tenant_invitation_redemptions"')).join('\n')
+      ).not.toMatch(/DELETE|"expires_at"[^\n]*"core_coordination_state"|"lease_owner"/u);
       expect(() => tenantCorePublicationGrantStatements('bad"role')).toThrow();
       expect(() => tenantLookupPublicationGrantStatements('bad"role')).toThrow();
     });

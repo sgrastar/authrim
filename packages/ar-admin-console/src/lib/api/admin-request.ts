@@ -7,7 +7,7 @@
  * the environment is being updated, so the shell can say so on every page (`releasePause`).
  */
 import { isReleasePause } from './api-error';
-import { loadApiSurface } from './api-surface';
+import { loadApiSurface, recheckApiSurface, refreshApiSurface } from './api-surface';
 import { releasePause } from './release-pause.svelte';
 import { noteUnavailableAnswer } from './request-notices';
 import { abortable, scheduledFetch } from './request-schedule';
@@ -92,18 +92,28 @@ async function isServed(input: string, request: RequestInit): Promise<boolean> {
 	) {
 		return true;
 	}
+	const readWith = (options?: { once: boolean }) => (signal: AbortSignal) =>
+		scheduledFetch(
+			`${API_BASE_URL}${API_SURFACE_PATH}`,
+			{ credentials: 'include', signal },
+			options
+		);
+	// A newer read is one request: the next comes after the interval, not from the retries.
+	const reread = readWith({ once: true });
+	const method = (request.method ?? 'GET').toUpperCase();
 	// The read is shared by every request waiting on it, so no one request's signal cancels it;
 	// an aborted request only stops waiting.
-	const surface = await abortable<Awaited<ReturnType<typeof loadApiSurface>>>(
-		request.signal,
-		(resolve, reject) => {
-			loadApiSurface((signal) =>
-				scheduledFetch(`${API_BASE_URL}${API_SURFACE_PATH}`, { credentials: 'include', signal })
-			).then(resolve, reject);
+	const waitFor = (load: typeof loadApiSurface, read: Parameters<typeof loadApiSurface>[0]) =>
+		abortable<Awaited<ReturnType<typeof loadApiSurface>>>(request.signal, (resolve, reject) => {
+			load(read).then(resolve, reject);
 			return () => {};
-		}
-	);
-	return surface.serves((request.method ?? 'GET').toUpperCase(), pathname);
+		});
+	if ((await waitFor(loadApiSurface, readWith())).serves(method, pathname)) {
+		recheckApiSurface(reread);
+		return true;
+	}
+	// The deployment may serve more than when the list was read: ask again before refusing.
+	return (await waitFor(refreshApiSurface, reread)).serves(method, pathname);
 }
 
 export async function adminFetch(

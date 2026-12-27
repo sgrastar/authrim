@@ -116,6 +116,24 @@ describe('editing an end user using its tenant schema', () => {
 		await waitFor(() => expect(client.update).toHaveBeenCalledTimes(2));
 		expect(vi.mocked(client.update).mock.calls[1][2]).toBe(key);
 	});
+
+	it('says in words what this environment cannot change', async () => {
+		const client = createFakeAdminUsers({ delay: 0 });
+		const user = (await client.list({})).users[0]!;
+		client.profile = vi.fn().mockResolvedValue({ fields: [field('email', { value: user.email })] });
+		const code = 'aws_admin_user_email_change_unsupported';
+		client.update = vi
+			.fn()
+			.mockRejectedValue(new ApiError(400, 'invalid_request', code, { error_description: code }));
+		const view = render(Harness, { client, userId: user.id, onsaved: vi.fn() });
+		await fireEvent.click(view.getByRole('button', { name: t('usr.d.edit') }));
+		await fireEvent.input(await view.findByLabelText('email'), {
+			target: { value: 'new@example.test' }
+		});
+		await fireEvent.click(view.getByRole('button', { name: t('usr.d.edit.save') }));
+		await view.findByText(t('unsupportedChange.userEmail'));
+		expect(view.queryByText(code)).toBeNull();
+	});
 });
 
 describe('the basic card and the attribute table edit disjoint fields', () => {

@@ -4,6 +4,8 @@
 	import { ApiError } from '#lib/api/api-error.js';
 	import { createFakeAuthenticationMethodProfiles } from '#lib/api/fake/authentication-method-profiles-fake.js';
 	import { t } from '#lib/i18n/i18n.svelte.js';
+	import Toaster from '#lib/ui/toast/Toaster.svelte';
+	import { toast } from '#lib/ui/toast/toast.svelte.js';
 	import AuthenticationMethodProfilePage from './AuthenticationMethodProfilePage.svelte';
 
 	const { Story } = defineMeta({
@@ -28,6 +30,17 @@
 		async create() {
 			throw new ApiError(409, 'profile_name_taken', 'Profile name already exists', {
 				error: 'profile_name_taken'
+			});
+		}
+	});
+	/** Turning the passkey off would leave nobody able to sign in: the save is refused. */
+	const wouldStopSignIn = () => ({
+		...createFakeAuthenticationMethodProfiles(),
+		async update() {
+			throw new ApiError(400, 'invalid_request', 'aws_admin_settings_would_stop_sign_in', {
+				error: 'invalid_request',
+				error_description: 'aws_admin_settings_would_stop_sign_in',
+				reason: 'aws_passkey_method_disabled'
 			});
 		}
 	});
@@ -201,5 +214,33 @@
 			listHref="/admin/authentication/methods"
 			{oncreated}
 		/>
+	{/snippet}
+</Story>
+
+<!-- A save after which nobody could sign in: refused with the reason, and the edit stays unsaved. -->
+<Story
+	name="Refused because nobody could sign in"
+	play={async ({ canvas, canvasElement, userEvent }) => {
+		toast.dismissAll();
+		const [passkeyLogin] = await canvas.findAllByRole('checkbox', {
+			name: new RegExp(t('am.methods.passkey'))
+		});
+		await userEvent.click(passkeyLogin);
+		await userEvent.click(await canvas.findByRole('button', { name: t('common.save') }));
+		await within(canvasElement.ownerDocument.body).findByText(t('signInStop.passkeyOff'));
+		await expect(passkeyLogin).not.toBeChecked();
+	}}
+>
+	{#snippet template()}
+		<AuthenticationMethodProfilePage
+			client={wouldStopSignIn()}
+			{directoryStatusClient}
+			tenantId="acme"
+			id="default"
+			canWrite
+			listHref="/admin/authentication/methods"
+			{oncreated}
+		/>
+		<Toaster />
 	{/snippet}
 </Story>

@@ -35,7 +35,11 @@ import type {
 } from '@authrim/ar-lib-core';
 import { getChallengeStoreForLease } from '@authrim/ar-lib-core';
 import { getCookie } from 'hono/cookie';
-import { getAuthStateCookieName, matchesAuthStateCookie } from '../utils/state';
+import {
+  getAuthStateCookieName,
+  matchesAuthStateCookie,
+  MAX_AUTH_STATE_LENGTH,
+} from '../utils/state';
 
 /** The challenge store calls this module makes (the sharded stub is untyped). */
 interface RelayStore {
@@ -71,7 +75,7 @@ export interface RelayedCallbackParams {
 const MAX_LENGTHS: Record<keyof RelayedCallbackParams, number> = {
   code: 4096,
   idToken: 16384,
-  state: 512,
+  state: MAX_AUTH_STATE_LENGTH,
   error: 256,
   errorDescription: 2048,
   issuer: 2048,

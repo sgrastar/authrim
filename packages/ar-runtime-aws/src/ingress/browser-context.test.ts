@@ -149,14 +149,31 @@ describe('login UI statement', () => {
     }
   });
 
-  it('is dropped on a host without the login role and on a path outside the login API', async () => {
+  it('is accepted on the issuer host with a login host of its own, only when it names the issuer host', async () => {
+    const presentedOrigin = { kind: 'present', origin: ISSUER, source: 'origin' } as const;
     const onIssuer = await signLoginUiAssertion(
       SECRET,
-      assertion({ publicHost: 'id.example.test', hostBrowserOrigin: ISSUER })
+      assertion({ publicHost: 'id.example.test', hostBrowserOrigin: ISSUER, presentedOrigin })
     );
     expect(await resolve({ header: onIssuer, host: 'id.example.test' })).toMatchObject({
-      viaLoginUi: false,
+      viaLoginUi: true,
       hostRole: 'issuer',
+      clientIp: '198.51.100.20',
+      hostBrowserOrigin: ISSUER,
+      presentedOrigin,
+    });
+    const forLogin = await signLoginUiAssertion(SECRET, assertion());
+    expect(await resolve({ header: forLogin, host: 'id.example.test' })).toMatchObject(DROPPED);
+  });
+
+  it('is dropped on a host without the login role and on a path outside the login API', async () => {
+    const onConsole = await signLoginUiAssertion(
+      SECRET,
+      assertion({ publicHost: 'admin.example.test', hostBrowserOrigin: ADMIN })
+    );
+    expect(await resolve({ header: onConsole, host: 'admin.example.test' })).toMatchObject({
+      ...DROPPED,
+      hostRole: 'admin',
     });
     const jwks = await signLoginUiAssertion(
       SECRET,
@@ -324,6 +341,25 @@ describe('tenant request rebuild', () => {
     for (const request of [withAbsent, withForeign, own]) {
       expect(request.headers.has('x-authrim-browser-origin')).toBe(false);
       expect(request.headers.has('x-authrim-ui-proxy')).toBe(false);
+    }
+  });
+
+  it('never turns a separate login origin into the issuer on the issuer host', async () => {
+    const signed = (origin: string) =>
+      signLoginUiAssertion(
+        SECRET,
+        assertion({
+          publicHost: 'id.example.test',
+          hostBrowserOrigin: ISSUER,
+          presentedOrigin: { kind: 'present', origin, source: 'origin' },
+        })
+      );
+    for (const origin of [LOGIN, ISSUER]) {
+      const request = await rebuilt(SEPARATE, 'id.example.test', await signed(origin));
+      expect(request.headers.get('origin')).toBe(origin);
+      expect(presentedHeader(request)).toEqual({ kind: 'present', origin, source: 'origin' });
+      expect(request.headers.has('x-authrim-ui-proxy')).toBe(false);
+      expect(request.headers.has('x-authrim-browser-origin')).toBe(false);
     }
   });
 

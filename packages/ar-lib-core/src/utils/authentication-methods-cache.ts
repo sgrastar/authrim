@@ -1,6 +1,6 @@
 import type { Env } from '../types/env';
 
-const AUTHENTICATION_METHODS_CACHE_GLOBAL_REVISION_KEY =
+export const AUTHENTICATION_METHODS_CACHE_GLOBAL_REVISION_KEY =
   'cache:authentication-methods:v1:revision:global';
 const AUTHENTICATION_METHODS_CACHE_TENANT_REVISION_PREFIX =
   'cache:authentication-methods:v1:revision:tenant:';

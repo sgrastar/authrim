@@ -274,6 +274,23 @@ describe('live connection completeness', { timeout: 15_000 }, () => {
 		await view.findByText(t('sf.error.redirectHttpsOnly'));
 		expect(view.queryByText(t('common.saveFailed'))).toBeNull();
 	});
+
+	it('says why a save that would stop sign-in was refused', async () => {
+		const view = fixture(['https://portal.example/callback']);
+		view.updateBasics.mockRejectedValueOnce(
+			new ApiError(400, 'invalid_request', 'aws_admin_change_would_stop_sign_in', {
+				error: 'invalid_request',
+				error_description: 'aws_admin_change_would_stop_sign_in',
+				reason: 'aws_login_origin_unavailable'
+			})
+		);
+		await fireEvent.input(view.getByRole('textbox', { name: t('sf.row.name') }), {
+			target: { value: 'Renamed' }
+		});
+		await fireEvent.click(view.getByRole('button', { name: t('common.save') }));
+		await view.findByText(t('signInStop.appOrigin'));
+		expect(view.queryByText(t('common.saveFailed'))).toBeNull();
+	});
 });
 
 function liveStory(options: LiveClientFixtureOptions = {}) {

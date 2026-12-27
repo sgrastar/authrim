@@ -7,6 +7,7 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import { argRec, callArg } from './helpers/mock-args';
 import { M, setupCallbackMocks } from './helpers/callback-mocks';
 import { STATE, callback, paramsOf } from './helpers/callback-harness';
+import { getAuthStateCookieName, withStartOrigin } from '../utils/state';
 
 const CUSTOM = 'https://login.custom.example';
 
@@ -227,5 +228,109 @@ describe('taking the kept answer on the custom domain', () => {
   it('answers a request without a provider with an error', async () => {
     const response = await callback({ path: '/noprovider', query: '' });
     expect(error(response)).toEqual(['invalid_request', 'Missing provider']);
+  });
+});
+
+describe('passing the answer on to the login UI host its sign-in started on', () => {
+  const LOGIN = 'https://login.example.com';
+  const state = withStartOrigin(STATE, LOGIN);
+  const answer = `code=a%2Fb+c&state=${encodeURIComponent(state)}&iss=x`;
+
+  /** The registry's active rows, as the store holds them. */
+  let registered: { client_id: string }[];
+  beforeEach(() => {
+    M.relayOrigin.mockReturnValue(null);
+    registered = [{ client_id: 'login-ui' }];
+    M.tenantQuery.mockImplementation(async (sql: string) =>
+      sql.includes('web_origin_registry') ? registered : [{ client_id: 'login-ui' }]
+    );
+  });
+
+  it.each([
+    ['withdrawn', []],
+    ["now another client's", [{ client_id: 'client-a' }]],
+  ])('refuses the answer when that host is %s', async (_name, rows) => {
+    registered = rows;
+    for (const shape of [
+      { query: answer },
+      { method: 'POST', query: '', body: { code: 'c1', state } },
+    ] as const) {
+      const response = await callback({ ...shape, bound: false });
+      expect(error(response)).toEqual(['invalid_state', 'State is not bound to this browser']);
+      expect(response.headers.get('Location')).not.toMatch(/\/auth\/external\/|c1|relay=/u);
+    }
+    M.relayOrigin.mockReturnValue(CUSTOM);
+    await callback({ method: 'POST', query: '', body: { state }, bound: false });
+    expect(M.tenantQuery).toHaveBeenCalledWith(expect.stringContaining('is_active = 1'), [
+      'default',
+      LOGIN,
+    ]);
+    expect(M.keepRelayed).not.toHaveBeenCalled();
+    nothingDone();
+  });
+
+  function nothingDone() {
+    expect(M.consumeAuthState).not.toHaveBeenCalled();
+    expect(M.fromProvider).not.toHaveBeenCalled();
+  }
+
+  it.each([
+    ['an answer', answer],
+    ['an error', `error=access_denied&state=${encodeURIComponent(state)}`],
+  ])('answers 302 with the query unchanged for %s', async (_name, query) => {
+    const response = await callback({ query, bound: false });
+    expect(response.status).toBe(302);
+    expect(response.headers.get('Location')).toBe(`${LOGIN}/auth/external/corp/callback?${query}`);
+    expect(response.headers.get('Cache-Control')).toBe('no-store');
+    expect(response.headers.get('Referrer-Policy')).toBe('no-referrer');
+    expect(response.headers.getSetCookie()).toEqual([]);
+    expect(M.isPending).toHaveBeenCalledWith(expect.anything(), 'default', 'provider-a', state);
+    nothingDone();
+  });
+
+  it('relays a form post there', async () => {
+    const response = await callback({
+      method: 'POST',
+      query: '',
+      body: { code: 'c1', state },
+      bound: false,
+    });
+    expect(response.status).toBe(303);
+    expect(response.headers.get('Location')).toBe(
+      `${LOGIN}/auth/external/corp/callback?relay=handle-1`
+    );
+    nothingDone();
+  });
+
+  it('relays a form post there also when the tenant has a custom domain', async () => {
+    M.relayOrigin.mockReturnValue(CUSTOM);
+    const response = await callback({ method: 'POST', query: '', body: { state }, bound: false });
+    expect(new URL(response.headers.get('Location') ?? '').origin).toBe(LOGIN);
+  });
+
+  it('refuses a state that is not waiting, and goes nowhere with it', async () => {
+    M.isPending.mockResolvedValue(false);
+    const response = await callback({ query: answer, bound: false });
+    expect(error(response)[0]).toBe('invalid_state');
+    expect(response.headers.get('Location')).not.toContain('/auth/external/');
+    nothingDone();
+  });
+
+  it.each([
+    ['came through the login UI host', { 'X-Authrim-Ui-Proxy': 'login-ui' }],
+    ['is addressed to that host', { 'X-Authrim-Forwarded-Host': 'login.example.com' }],
+  ])('does not pass on an answer that %s', async (_name, headers) => {
+    const response = await callback({ query: answer, bound: false, headers });
+    expect(error(response)).toEqual(['invalid_state', 'State is not bound to this browser']);
+    expect(response.headers.get('Location')).not.toContain('/auth/external/');
+  });
+
+  it("handles where it is an answer that comes with the state's cookie", async () => {
+    await callback({
+      query: answer,
+      bound: false,
+      headers: { Cookie: `${await getAuthStateCookieName(state)}=${encodeURIComponent(state)}` },
+    });
+    expect(M.consumeAuthState).toHaveBeenCalled();
   });
 });

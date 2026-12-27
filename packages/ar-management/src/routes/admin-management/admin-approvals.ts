@@ -6,11 +6,10 @@
  * issues short-lived elevation grants when a request reaches full approval.
  */
 
-import { samlDrAll } from '@authrim/ar-lib-core/services/tenant-portability/saml-dr-writer';
 import { Hono } from 'hono';
 import type { Context } from 'hono';
 import { legacyUrlString, z } from '../../zod';
-import type { Env, AdminAuthContext } from '@authrim/ar-lib-core';
+import type { AdminAuthContext, ApprovalApproverSubjectType, Env } from '@authrim/ar-lib-core';
 import {
   adminAuthMiddleware,
   requireDedicatedAdminDatabaseAdapter,
@@ -1534,27 +1533,59 @@ adminApprovalsRouter.post('/:requestId/cancel', async (c) => {
       return createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND);
     }
 
-    const approvals = await approvalRepo.listApprovalsForRequest(request.id);
-    await samlDrAll(
-      approvals
-        .filter((approval) => approval.status === 'pending' || approval.status === 'approved')
-        .map((approval) =>
-          approvalRepo.updateApproval(approval.id, {
-            status: 'cancelled',
-            decided_at: Date.now(),
-          })
-        )
-    );
-    const refreshed = await approvalRepo.listApprovalsForRequest(request.id);
-    const updatedRequest = await requestRepo.updateApprovalRequestStatus(request.id, 'cancelled', {
-      decidedAt: Date.now(),
+    // One write, made only while the request has not ended: a denied or expired request keeps
+    // its outcome, and a decision landing at the same moment is not overwritten.
+    const cancelled = await requestRepo.cancelApprovalRequest(request.id, Date.now(), {
+      subject_type: 'admin_user',
+      subject_id: c.get('adminAuth')?.userId ?? null,
+      reason_code: body.reason_code ?? null,
+      reason_note: body.reason_note ?? null,
     });
-    const effectiveRequest = updatedRequest ?? request;
+    if (!cancelled) {
+      const current = (await requestRepo.getApprovalRequestById(request.id)) ?? request;
+      const steps = await approvalRepo.listApprovalsForRequest(request.id);
+      // An ended request holds no grant. A cancellation that stopped before ending its grant is
+      // finished by asking again, so cancelling a cancelled request succeeds.
+      const ended = ['cancelled', 'denied', 'expired'].includes(current.status);
+      const grants = ended
+        ? await syncElevationGrantsForRequest(grantRepo, current, steps)
+        : await grantRepo.listElevationGrantsForRequest(request.id);
+      if (current.status === 'cancelled') {
+        // The same for its record, if it is not there yet: it names who cancelled the request
+        // (kept with the cancellation), never whoever asks again.
+        const recorded = (await loadApprovalTransportDetail(c, adapter, current))?.events.some(
+          (event) => event.kind === 'request_cancelled'
+        );
+        const by = recorded ? null : await requestRepo.getApprovalRequestCancellation(current.id);
+        const withDetail = recorded
+          ? current
+          : await appendApprovalTransportEvent(c, adapter, requestRepo, current, {
+              kind: 'request_cancelled',
+              actorSubjectType: (by?.subject_type ?? null) as ApprovalApproverSubjectType | null,
+              actorSubjectId: by?.subject_id ?? null,
+              requestStatus: 'cancelled',
+              reasonCode: by?.reason_code ?? null,
+              reasonNote: by?.reason_note ?? null,
+              occurredAt: current.decided_at ?? undefined,
+            });
+        return c.json(formatApprovalResponse(withDetail, steps, grants));
+      }
+      return c.json(
+        {
+          error: 'approval_request_not_cancellable',
+          error_description: 'Only a pending or approved request can be cancelled.',
+        },
+        409
+      );
+    }
+    const refreshed = await approvalRepo.listApprovalsForRequest(request.id);
+    // The grant ends before anything else is recorded: what follows may fail, the access may not stay.
+    const grants = await syncElevationGrantsForRequest(grantRepo, cancelled, refreshed);
     const requestWithDetail = await appendApprovalTransportEvent(
       c,
       adapter,
       requestRepo,
-      effectiveRequest,
+      cancelled,
       {
         kind: 'request_cancelled',
         actorSubjectType: 'admin_user',
@@ -1564,7 +1595,6 @@ adminApprovalsRouter.post('/:requestId/cancel', async (c) => {
         reasonNote: body.reason_note ?? null,
       }
     );
-    const grants = await syncElevationGrantsForRequest(grantRepo, requestWithDetail, refreshed);
 
     return c.json(formatApprovalResponse(requestWithDetail, refreshed, grants));
   } catch (error) {

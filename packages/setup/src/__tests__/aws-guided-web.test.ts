@@ -1657,4 +1657,27 @@ describe('AWS web: the public hosts and the sign-in side', () => {
       group: 'tenantNotReady',
     });
   });
+
+  it('hands over the public addresses that do not answer as declared', async () => {
+    const addresses = [
+      { url: 'https://id.example.com/login', expected: 'served' as const, statusCode: 404 },
+    ];
+    const fake = fakeEngine(root, {
+      steps: { ...ready, tenant: 'inProgress' },
+      scripted: {
+        run: [{ ok: false, code: 'aws_setup_guided_address_mismatch', addresses }],
+      },
+    });
+    const { request, settle } = client(setupRunner(root, fake));
+    expect((await request('/continue', { name: 'prod' })).status).toBe(202);
+    expect(await settle()).toMatchObject({
+      state: 'blocked',
+      code: 'aws_setup_guided_address_mismatch',
+      group: 'addressMismatch',
+      addresses,
+    });
+    // The next attempt starts without them.
+    expect((await request('/continue', { name: 'prod' })).status).toBe(202);
+    expect(await settle()).not.toHaveProperty('addresses');
+  });
 });

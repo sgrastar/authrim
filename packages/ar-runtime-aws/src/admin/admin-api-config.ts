@@ -49,6 +49,22 @@ export interface AwsAdminApiConfig {
   origin: string;
 }
 
+/**
+ * The ar-management Admin API profile each route profile serves. `m1_settings` (composed only with
+ * mode `read_write`) is the one that reaches a write handler beyond sign-out: its allowlist is the
+ * whole boundary, the shared read-only middleware no longer refuses anything under it.
+ */
+export const AWS_ADMIN_API_ALLOWLISTS = {
+  m0: 'm0',
+  m0_setup: 'm0',
+  m1_settings: 'm1_settings',
+  m2_admin: 'm2_admin',
+  m3_directory: 'm3_directory',
+  m4_clients: 'm4_clients',
+  m5_users: 'm5_users',
+  m6_tenants: 'm6_tenants',
+} as const satisfies Record<AwsAdminApiRouteProfile, string>;
+
 const PROFILES: ReadonlySet<string> = new Set<AwsAdminApiRouteProfile>([
   'm0',
   'm0_setup',

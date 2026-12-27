@@ -193,15 +193,28 @@ export type AwsAdminTaskOutcome =
 
 const SAFE_TEXT = /^[A-Za-z0-9_.:-]{0,120}$/u;
 
-/** Only counts, flags and code-like strings reach the log; any other text is withheld. */
+/**
+ * A key of the task's own records. Hyphens included: several parts of a tick are named with one
+ * (`state-sweep`), and a key this refuses is left out of the line without a trace.
+ */
+const SAFE_KEY = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/u;
+
+const safeString = (value: string): string => (SAFE_TEXT.test(value) ? value : '[withheld]');
+
+/**
+ * Only counts, flags and code-like strings reach the log, alone or in a list; any other text is
+ * withheld.
+ */
 function safeContext(context: Record<string, unknown> | undefined): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(context ?? {})) {
-    if (!/^[A-Za-z][A-Za-z0-9_]{0,63}$/u.test(key)) continue;
+    if (!SAFE_KEY.test(key)) continue;
     if (typeof value === 'number' || typeof value === 'boolean' || value === null) out[key] = value;
-    else if (typeof value === 'string') out[key] = SAFE_TEXT.test(value) ? value : '[withheld]';
-    else if (typeof value === 'object' && !Array.isArray(value))
-      out[key] = safeContext(value as Record<string, unknown>);
+    else if (typeof value === 'string') out[key] = safeString(value);
+    else if (Array.isArray(value))
+      // Names only: anything in a list that is not a string is left out.
+      out[key] = value.filter((item): item is string => typeof item === 'string').map(safeString);
+    else if (typeof value === 'object') out[key] = safeContext(value as Record<string, unknown>);
   }
   return out;
 }

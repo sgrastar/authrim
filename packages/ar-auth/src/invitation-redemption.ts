@@ -25,6 +25,7 @@ import {
   createAuthContextFromHono,
   createErrorResponse,
   getChallengeStoreByChallengeId,
+  getTenantIdFromContext,
 } from '@authrim/ar-lib-core';
 import {
   applyInvitationAssignments,
@@ -78,6 +79,21 @@ export function signupInvitationErrorResponse(
 /** Where invitations and their reservations are kept: the tenant metadata database. */
 export function invitationDatabase(c: Context<{ Bindings: Env }>, tenantId: string) {
   return createAuthContextFromHono(c, tenantId).coreAdapter;
+}
+
+/**
+ * Whether the invitation is another tenant's on a runtime whose hosts each serve one tenant
+ * (`RuntimeDataPorts.invitationTenant`): it is answered as an unknown token there, so the answer
+ * says nothing of the other tenant. Elsewhere an invitation may lead to another tenant.
+ */
+export function invitationUnknownOnHost(
+  c: Context<{ Bindings: Env }>,
+  invitation: Pick<TenantInvitationRecord, 'tenant_id'>
+): boolean {
+  return (
+    c.env.RUNTIME_DATA_PORTS?.invitationTenant === 'host_tenant' &&
+    invitation.tenant_id !== getTenantIdFromContext(c)
+  );
 }
 
 /** The challenge-store calls the invitation steps make (the store stub itself is untyped). */

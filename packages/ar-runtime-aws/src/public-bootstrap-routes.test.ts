@@ -175,7 +175,7 @@ describe('the stage B1 mounts against the route inventory', () => {
     const signIn = AWS_OIDC_END_USER_ROUTES.filter(
       (route) => !route.includes('/passkey-enrolment/') && !route.includes('/consent-statements/')
     );
-    expect(signIn).toHaveLength(25);
+    expect(signIn).toHaveLength(28);
     for (const route of signIn) {
       const path = concrete(route.split(' ')[1]);
       expect(servedApiEntry(path, 'C'), route).toBeDefined();
@@ -360,6 +360,8 @@ async function expectAnswers(app: Served, origin: string) {
   expect(await discovery.json()).toMatchObject({
     single_tenant_mode: true,
     is_common_entry_host: false,
+    // Tells the discovery page that an invitation link is this host's own tenant's.
+    invitation_tenant: 'host_tenant',
     default_candidate: { tenant_id: TENANT, tenant_code: TENANT, source: 'tenant_slug' },
   });
 
@@ -529,6 +531,48 @@ describe('the login UI statement on a separate login host', () => {
       expect(response.status).toBe(200);
       expect(countedIps(stateStores.rateLimit.check)).toEqual([VIEWER_IP]);
     }
+  });
+});
+
+describe('the login UI on the issuer host beside a login host of its own', () => {
+  const path = '/api/v1/login/interactions/start';
+
+  it('accepts a sign-in call from a page on the issuer host, and none from a foreign origin', async () => {
+    await databases.prepare();
+    const { app } = serve();
+    const start = (host: string, origin: string) =>
+      app.request(`${host}${path}`, {
+        method: 'POST',
+        headers: { ...HOP, origin, 'content-type': 'application/json' },
+        body: '{}',
+      });
+    for (const origin of [ISSUER, LOGIN])
+      expect((await start(ISSUER, origin)).status, origin).toBe(200);
+    for (const origin of ['https://evil.example.test', ADMIN, 'null'])
+      expect((await start(ISSUER, origin)).status, origin).toBe(403);
+  });
+
+  it("counts the login UI server's calls there under the visitor it vouches for", async () => {
+    await databases.prepare();
+    const { app, stateStores } = serve();
+    const target = '/api/auth/authentication-methods';
+    const statement = await signLoginUiAssertion(PROXY_SECRET, {
+      v: 1,
+      hostRole: 'login',
+      publicHost: new URL(ISSUER).host,
+      hostBrowserOrigin: ISSUER,
+      presentedOrigin: { kind: 'absent' },
+      method: 'GET',
+      target,
+      ts: Date.now(),
+      clientIp: '192.0.2.44',
+    });
+    const response = await app.request(`${ISSUER}${target}`, {
+      headers: { ...HOP, 'x-authrim-login-ui-assertion': statement },
+    });
+    expect(response.status).toBe(200);
+    const [[counted]] = stateStores.rateLimit.check.mock.calls as unknown as [[{ key: string }]];
+    expect(counted.key).toMatch(/:192\.0\.2\.44$/u);
   });
 });
 

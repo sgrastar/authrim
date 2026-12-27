@@ -14,6 +14,7 @@ import {
 } from './setup-console-config.mjs';
 import { ENVIRONMENT_NAME, ENVIRONMENT_STACK_SUFFIXES } from './setup-execution-plan.mjs';
 import { EDGE_RESOURCE_TYPES } from './setup-guided-hosts.mjs';
+import { HOSTED_TEMPLATE_MAX_BYTES } from './setup-template-store.mjs';
 
 const customTags = [
   { tag: '!Ref', resolve: (value) => ({ Ref: value }) },
@@ -35,7 +36,7 @@ const text = (value) => (typeof value === 'string' ? value : JSON.stringify(valu
 const bySid = (sid) => service.find((statement) => statement.Sid === sid);
 
 test('a separate, small bootstrap-side stack: three resources, two outputs, under the size limit', () => {
-  assert.ok(Buffer.byteLength(body) < 51_200);
+  assert.ok(Buffer.byteLength(body) < HOSTED_TEMPLATE_MAX_BYTES);
   assert.deepEqual(Object.keys(resources).sort(), [
     'ConsoleCfnServiceRole',
     'ConsoleFunctionRole',

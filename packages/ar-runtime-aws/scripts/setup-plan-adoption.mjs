@@ -17,6 +17,7 @@ import {
   AURORA_ROLES_STACK,
   planDatabaseEngine,
 } from './setup-database-engine.mjs';
+import { TEMPLATE_STORE_STACK, TEMPLATE_STORE_STAGE } from './setup-template-store.mjs';
 import { normalizeSetupUi } from './setup-ui-config.mjs';
 import {
   canonicalSetupJson,
@@ -109,8 +110,8 @@ export function validatePlanAdoption({
   requireHash(canonicalSetupJson(previousPlan), previousPlanSha256, 'previous_plan_digest');
   requireHash(canonicalSetupJson(plan), planSha256, 'plan_digest');
   if (
-    previousPlan.formatVersion !== 2 ||
-    plan.formatVersion !== 2 ||
+    previousPlan.formatVersion !== 3 ||
+    plan.formatVersion !== 3 ||
     !HASH.test(previousPlan.sourceSha256 ?? '') ||
     !HASH.test(plan.sourceSha256 ?? '') ||
     previousPlan.sourceSha256 === plan.sourceSha256 ||
@@ -153,6 +154,7 @@ async function reconcileStacks({ aws, plan, state }) {
   const config = plan.config;
   const stages = state.stages;
   const definitions = [
+    [TEMPLATE_STORE_STAGE, TEMPLATE_STORE_STACK, TEMPLATE_STORE_STACK, undefined],
     ['bootstrap', 'bootstrap', 'bootstrap', undefined],
     ...(planDatabaseEngine(config) === 'aurora-postgresql'
       ? [[AURORA_ROLES_RECORD, AURORA_ROLES_STACK, AURORA_ROLES_STACK, undefined]]

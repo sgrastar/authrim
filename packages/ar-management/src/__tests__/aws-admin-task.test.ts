@@ -1126,6 +1126,107 @@ describe('one AWS admin task tick', () => {
   });
 });
 
+describe('the record a tick leaves in the log', () => {
+  const NAMES = [
+    'prune',
+    'recovery',
+    'credential-publication',
+    'routing',
+    'settlement',
+    'consent-projection',
+    'state-sweep',
+    'platform-maintenance',
+  ] as const;
+  const worked = { units: 1, failed: 0, skipped_for_time: false };
+
+  function everyStage(): AwsAdminTaskStages {
+    const call = async () => ({ units: 1, failed: 0, more: false });
+    return {
+      ...(Object.fromEntries(NAMES.map((name) => [name, call])) as Omit<
+        AwsAdminTaskStages,
+        'position'
+      >),
+      position: async () => '',
+    };
+  }
+
+  async function record(
+    stages: AwsAdminTaskStages,
+    clock: () => number = () => START,
+    state = memoryState()
+  ) {
+    const logger = log();
+    await runAwsAdminTaskTick({
+      env: {} as Env,
+      tenantId: 'default',
+      state,
+      log: logger,
+      startedAtMs: START,
+      nowMs: clock,
+      stages,
+    });
+    const call = logger.info.mock.calls.find(([name]) => name === 'admin_task_tick_completed');
+    return call?.[1] as Record<string, unknown>;
+  }
+
+  it('reports every stage, the one that took the first place and that none waits', async () => {
+    const state = memoryState();
+    state.values.set(AWS_ADMIN_TASK_WAITING_KEY, 'state-sweep');
+    expect(await record(everyStage(), () => START, state)).toEqual({
+      ...Object.fromEntries(NAMES.map((name) => [name, worked])),
+      unfinished_repeats: 0,
+      absent_stages: [],
+      first_stage: 'state-sweep',
+      waiting_stages: [],
+      waiting_stages_saved: true,
+    });
+  });
+
+  it('says so when the list left waiting could not be saved', async () => {
+    const state = memoryState();
+    state.values.set(AWS_ADMIN_TASK_WAITING_KEY, 'state-sweep');
+    const put = state.put;
+    let writes = 0;
+    // The save at the start of the tick goes through; the one at its end does not.
+    state.put = (async (key: string, value: string) => {
+      writes += 1;
+      if (key === AWS_ADMIN_TASK_WAITING_KEY && writes > 1) throw new Error('unavailable');
+      return put(key, value);
+    }) as typeof state.put;
+    const written = await record(everyStage(), () => START, state);
+    expect(written.waiting_stages).toEqual([]);
+    expect(written.waiting_stages_saved).toBe(false);
+    // What the next tick reads is the list saved at the start, not the one reported.
+    expect(state.values.get(AWS_ADMIN_TASK_WAITING_KEY)).not.toBe('');
+  });
+
+  it('marks a stage skipped for time and lists it as waiting', async () => {
+    let now = START;
+    const stages = everyStage();
+    stages.routing = async () => {
+      now = START + AWS_ADMIN_TASK_BOUNDS_MS.settlementStart;
+      return { units: 1, failed: 0, more: false };
+    };
+    const written = await record(stages, () => now);
+    expect(written.settlement).toEqual({ units: 0, failed: 0, skipped_for_time: true });
+    expect(written.first_stage).toBeNull();
+    expect(written.waiting_stages).toEqual(['settlement', 'state-sweep', 'consent-projection']);
+    expect(written.absent_stages).toEqual([]);
+  });
+
+  it('tells a stage the tick does not have from one with nothing to do', async () => {
+    const stages = everyStage();
+    delete stages['consent-projection'];
+    stages.settlement = async () => ({ units: 0, failed: 0, more: false });
+    const written = await record(stages);
+    const idle = { units: 0, failed: 0, skipped_for_time: false };
+    expect(written['consent-projection']).toEqual(idle);
+    expect(written.settlement).toEqual(idle);
+    expect(written.absent_stages).toEqual(['consent-projection']);
+    expect(written.waiting_stages).toEqual([]);
+  });
+});
+
 describe('the settlement stage loop', () => {
   const UUID = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
   const intent = (user: string, n: number) => `account-lifecycle-intent:${user}:${UUID(n)}`;
@@ -2157,6 +2258,7 @@ describe('platform-maintenance backup permit fencing, invitation constraint, cur
         nowMs += 1_000;
         return 2;
       }),
+      pruneExternalSignInStates: vi.fn(async () => 1),
     };
 
     const sliceBudget = AWS_ADMIN_TASK_FIRST_PLACE_MS['platform-maintenance'].slice;
@@ -2215,9 +2317,10 @@ describe('platform-maintenance backup permit fencing, invitation constraint, cur
     expect(executedSql.some((s) => s.includes('DELETE FROM password_reset_tokens'))).toBe(true);
     expect(executedSql.some((s) => s.includes('DELETE FROM idempotency_records'))).toBe(true);
     expect(prunedControlPermits).toBe(1);
+    expect(hooks.pruneExternalSignInStates).toHaveBeenCalledTimes(1);
     expect(state.values.get(AWS_ADMIN_TASK_PLATFORM_MAINTENANCE_SUBSTAGE_KEY)).toBe('0');
 
-    // Unstarved full window (120 s budget): all 5 sub-stages complete in one pass and reset cursor to ''.
+    // Unstarved full window (120 s budget): all 6 sub-stages complete in one pass and reset cursor to ''.
     const t4 = START + 2_700_000;
     nowMs = t4;
     const fullWindow = await runAwsScheduledPlatformMaintenance({

@@ -452,6 +452,7 @@
 						>{/if}
 					{#if shared.phase === 'binding_failed'}<Callout tone="warning" live
 							>{t('cm.bindingFailed')}
+							{#if shared.bindingRefusal}{t(shared.bindingRefusal)}{/if}
 							<Button
 								size="sm"
 								disabled={disabled || readonly}

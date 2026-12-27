@@ -391,7 +391,8 @@ function failure(result, operation) {
     )
   )
     return new AwsSetupError('aws_setup_login_required');
-  if (/AccessDenied|UnauthorizedOperation/iu.test(raw))
+  // The last one is how CloudFormation reports that the caller may not read a TemplateURL object.
+  if (/AccessDenied|UnauthorizedOperation|S3 error: Access Denied/iu.test(raw))
     return new AwsSetupError('aws_setup_access_denied');
   if (/AlreadyExists|AlreadyExistsException|ResourceExistsException/iu.test(raw))
     return new AwsSetupError('aws_setup_already_exists');

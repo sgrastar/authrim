@@ -27,6 +27,8 @@ export interface ResourceType {
 	/** Set once, when the type is made: equal to `updated_at` until the type is saved again. */
 	created_at: number | null;
 	updated_at: number | null;
+	/** The server's revision of the type as read; sent back with a save or a deletion. */
+	revision_token?: string | null;
 }
 
 export interface RegisteredResource {
@@ -103,15 +105,19 @@ export interface CheckResourcesClient {
 	): Promise<CursorPage<ResourceType>>;
 	getType(resourceType: string, signal?: AbortSignal): Promise<ResourceType>;
 	/**
-	 * Creates the type or replaces its whole map; the API takes no precondition. `lastCheck` runs
-	 * right before each send (after a step-up prompt too): when it throws, nothing is written.
+	 * Creates the type or replaces its whole map. `lastCheck` runs right before each send (after
+	 * a step-up prompt too): when it throws, nothing is written. `expected`: the `revision_token`
+	 * read, or `null` for "there is no such type yet"; the server answers 409 when what is stored
+	 * is something else. Left out, the write applies to whatever is stored.
 	 */
 	putType(
 		resourceType: string,
 		relations: Record<string, string>,
-		lastCheck?: () => Promise<void>
+		lastCheck?: () => Promise<void>,
+		expected?: string | null
 	): Promise<ResourceType>;
-	removeType(resourceType: string): Promise<void>;
+	/** `expected` as for `putType` (a token only). */
+	removeType(resourceType: string, expected?: string | null): Promise<void>;
 	listResources(
 		query?: RegisteredResourceQuery,
 		signal?: AbortSignal
@@ -156,7 +162,8 @@ export function resourceTypeFromRow(value: unknown): ResourceType {
 			)
 		),
 		created_at: msOrNull(row.created_at),
-		updated_at: msOrNull(row.updated_at)
+		updated_at: msOrNull(row.updated_at),
+		revision_token: text(row.revision_token) || null
 	};
 }
 
@@ -242,13 +249,21 @@ export function httpCheckResources(tenantId: string): CheckResourcesClient {
 		async getType(resourceType, signal) {
 			return resourceTypeFromRow(await get(typeUrl(resourceType), signal));
 		},
-		async putType(resourceType, relations, lastCheck) {
+		async putType(resourceType, relations, lastCheck, expected) {
 			return resourceTypeFromRow(
-				await write(typeUrl(resourceType), 'PUT', { relations }, lastCheck)
+				await write(
+					typeUrl(resourceType),
+					'PUT',
+					{ relations, ...(expected === undefined ? {} : { expected_revision_token: expected }) },
+					lastCheck
+				)
 			);
 		},
-		async removeType(resourceType) {
-			await write(typeUrl(resourceType), 'DELETE');
+		async removeType(resourceType, expected) {
+			await write(
+				`${typeUrl(resourceType)}${search({ expected_revision_token: expected ?? undefined })}`,
+				'DELETE'
+			);
 		},
 		async listResources({ resource_type, resource_id, cursor, limit } = {}, signal) {
 			const body = await get(

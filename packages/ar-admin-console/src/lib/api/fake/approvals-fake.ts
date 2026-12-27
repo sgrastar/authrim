@@ -122,6 +122,12 @@ export function supportRow(n: number, over: Row = {}): Row {
 			redaction_level: 'summary_only',
 			attributes: {
 				support_action_id: `sact_${n}`,
+				selector: {
+					all: [
+						{ field: 'created_at', op: 'gte', value: 1_764_547_200_000 },
+						{ field: 'email_verified', op: 'eq', value: false }
+					]
+				},
 				selector_hash: 'b1946ac92492d2347c6235b4d2611184',
 				counts: { matched_count: 130, actionable_count: 120, blocked_count: null }
 			}

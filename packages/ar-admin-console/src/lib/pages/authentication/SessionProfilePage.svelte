@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { onDestroy, tick, untrack } from 'svelte';
 	import { ApiError } from '#lib/api/api-error.js';
+	import { signInRefusalKey } from '#lib/api/sign-in-refusal.js';
 	import type {
 		SessionProfile,
 		SessionProfilesClient,
@@ -223,10 +224,15 @@
 				void load();
 				return;
 			}
+			const refused = signInRefusalKey(error);
 			toast.error(
-				error instanceof ApiError && error.status === 409
-					? t('sp.page.conflict')
-					: t('sp.page.saveFailed')
+				refused
+					? t(refused)
+					: error instanceof ApiError && error.status === 409
+						? t('sp.page.conflict')
+						: t('sp.page.saveFailed'),
+				// Long enough to need reading: it stays until it is closed.
+				refused ? { duration: 0 } : undefined
 			);
 		} finally {
 			busy = false;
@@ -247,9 +253,11 @@
 			if (gone || turn !== loads || id !== target) return;
 			setProfile(profile);
 			toast.success(t('pl.revertSuccess'));
-		} catch {
+		} catch (error) {
 			if (gone || turn !== loads || id !== target) return;
-			toast.error(t('pl.revertFailed'));
+			const refused = signInRefusalKey(error);
+			// Long enough to need reading: it stays until it is closed.
+			toast.error(t(refused ?? 'pl.revertFailed'), refused ? { duration: 0 } : undefined);
 		} finally {
 			busy = false;
 		}

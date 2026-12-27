@@ -10,6 +10,8 @@ import app from './index';
  * - the sign-in Flow's interaction calls (start, submit, back, cancel, authenticate);
  * - the Direct Auth passkey sign-in (start, finish) and the managed session it ends with;
  * - the public consent statement read and the passkey enrolment link's three calls;
+ * - an invitation's three calls: what the sign-up page reads of it, and the code that proves its
+ *   email address;
  * - RP-initiated logout (`/logout`, GET and POST) and the login UI's Direct Auth logout.
  *
  * Back-channel logout from an app (`/logout/backchannel`) and the session management iframe
@@ -45,6 +47,9 @@ const LOGOUT_PATH = '/logout';
 const ROUTES: readonly RouteShape[] = Object.freeze([
   shape('GET', '/api/v1/consent-statements/:slug'),
   shape('GET', '/api/v1/registration-fields'),
+  shape('GET', '/api/v1/invitations/validate'),
+  shape('POST', '/api/v1/invitations/email-verification/send'),
+  shape('POST', '/api/v1/invitations/email-verification/verify'),
   shape('POST', '/api/v1/auth/passkey-enrolment/options'),
   shape('POST', '/api/v1/auth/passkey-enrolment/verify'),
   shape('POST', '/api/v1/auth/passkey-enrolment/status'),

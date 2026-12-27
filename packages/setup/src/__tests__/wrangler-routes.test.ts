@@ -541,10 +541,21 @@ describe('generateRoutes', () => {
     );
     expect(authConfig.send_email).toBeUndefined();
     expect(managementConfig.send_email).toBeUndefined();
+    expect(authConfig.vars).toMatchObject({ EXTERNAL_IDP_CALLER_PROPS: 'v1' });
+    expect(managementConfig.vars).toMatchObject({ EXTERNAL_IDP_CALLER_PROPS: 'v1' });
+    expect(bridgeConfig.vars).not.toHaveProperty('EXTERNAL_IDP_CALLER_PROPS');
     expect(
       authConfig.services?.filter((service) => service.binding !== 'LOG_ARCHIVE_WRITER')
     ).toEqual([
-      { binding: 'EXTERNAL_IDP', service: 'emailtest-ar-bridge' },
+      {
+        binding: 'EXTERNAL_IDP',
+        service: 'emailtest-ar-bridge',
+        props: {
+          caller: 'ar-auth',
+          environmentId: 'emailtest',
+          audience: 'authrim-external-idp-forward-v1',
+        },
+      },
       {
         binding: 'ACCOUNT_PROVISIONER',
         service: 'emailtest-ar-management',
@@ -632,7 +643,15 @@ describe('generateRoutes', () => {
     expect(
       managementConfig.services?.filter((service) => service.binding !== 'LOG_ARCHIVE_WRITER')
     ).toEqual([
-      { binding: 'EXTERNAL_IDP', service: 'emailtest-ar-bridge' },
+      {
+        binding: 'EXTERNAL_IDP',
+        service: 'emailtest-ar-bridge',
+        props: {
+          caller: 'ar-management',
+          environmentId: 'emailtest',
+          audience: 'authrim-external-idp-forward-v1',
+        },
+      },
       {
         binding: 'EXTERNAL_IDP_ADMIN',
         service: 'emailtest-ar-bridge',

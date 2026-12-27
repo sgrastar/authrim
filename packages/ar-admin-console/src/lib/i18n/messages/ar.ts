@@ -30,6 +30,15 @@ import { arIpAllowlist } from './ip-allowlist/ar';
 import { arCredentialIssuance } from './credential-issuance/ar';
 import { arAccountPages } from './account-pages/ar';
 import { arMachineAccess } from './machine-access/ar';
+import { arDirectoryAuth } from './directory-auth/ar';
+import { arConsoleAgents } from './console-agents/ar';
+import { arDatabaseConnections } from './database-connections/ar';
+import { arPlatformScale } from './platform-scale/ar';
+import { arPlatformScaleOps } from './platform-scale-ops/ar';
+import { arAdminPolicies } from './admin-policies/ar';
+import { arAdminRelationships } from './admin-relationships/ar';
+import { arAdminAttributes } from './admin-attributes/ar';
+import { arEmailSettings } from './email-settings/ar';
 import { arTenants } from './tenants/ar';
 import { arPlatformAdmins } from './platform-admins/ar';
 import { arDomains } from './domains/ar';
@@ -38,6 +47,8 @@ import { arTenantDiscovery } from './tenant-discovery/ar';
 import { arAuthMethods } from './auth-methods/ar';
 import { arSessionProfiles } from './session-profiles/ar';
 import { arProfileLayer } from './profile-layer/ar';
+import { arSignInRefusal } from './sign-in-refusal/ar';
+import { arUnsupportedChange } from './unsupported-change/ar';
 import { arPlatformProfiles } from './platform-profiles/ar';
 import { arLaunchers } from './launchers/ar';
 import { arUsers } from './users/ar';
@@ -96,6 +107,15 @@ export const ar = {
 	...arCredentialIssuance,
 	...arAccountPages,
 	...arMachineAccess,
+	...arDirectoryAuth,
+	...arConsoleAgents,
+	...arDatabaseConnections,
+	...arPlatformScale,
+	...arPlatformScaleOps,
+	...arAdminPolicies,
+	...arAdminRelationships,
+	...arAdminAttributes,
+	...arEmailSettings,
 	...arTenants,
 	...arPlatformAdmins,
 	...arDomains,
@@ -104,6 +124,8 @@ export const ar = {
 	...arAuthMethods,
 	...arSessionProfiles,
 	...arProfileLayer,
+	...arSignInRefusal,
+	...arUnsupportedChange,
 	...arPlatformProfiles,
 	...arLaunchers,
 	...arUsers,
@@ -338,6 +360,8 @@ export const ar = {
 	'common.rateLimitedRetryIn':
 		'طلبات كثيرة جدًا. انتظر قليلًا ثم أعد المحاولة (مدة الانتظار بالثواني: {seconds}).',
 	'common.serviceUnavailable': 'الخادم غير متاح مؤقتًا. انتظر قليلًا ثم أعد المحاولة.',
+	'common.apiSurfaceWidened':
+		'أصبحت هذه البيئة تقبل المزيد من العمليات. أعد تحميل الصفحة لعرضها كلها.',
 	'common.releasePaused':
 		'يجري تحديث هذه البيئة. لا يمكن حفظ التغييرات حتى ينتهي التحديث. انتظر قليلًا ثم أعد المحاولة.',
 	'common.moreInfo': 'مزيد من المعلومات',

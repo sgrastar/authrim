@@ -47,6 +47,9 @@ function createKV(initial: Record<string, unknown> = {}) {
     put: vi.fn(async (key: string, value: string) => {
       values.set(key, value);
     }),
+    delete: vi.fn(async (key: string) => {
+      values.delete(key);
+    }),
   };
 }
 

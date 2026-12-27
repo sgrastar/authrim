@@ -113,6 +113,14 @@ export function createFakeRoleRules(options: FakeRoleRulesOptions = {}): RoleRul
 		if (!found) throw new ApiError(404, 'not_found', 'Rule not found');
 		return found;
 	};
+	const same = (rule: RoleRule, expected?: number | null) => {
+		if (expected && expected !== rule.updated_at)
+			throw new ConflictError('The rule changed; read it again', {
+				error: 'conflict',
+				reason: 'version_conflict',
+				error_description: 'The rule changed; read it again'
+			});
+	};
 	const unique = (name: string, except?: string) => {
 		if (rules.some((rule) => rule.name === name && rule.id !== except))
 			throw new ConflictError(`Rule with name "${name}" already exists`, {
@@ -140,17 +148,21 @@ export function createFakeRoleRules(options: FakeRoleRulesOptions = {}): RoleRul
 			rules.push({ ...structuredClone(input), id, updated_at: NOW });
 			return { id };
 		},
-		async update(id, changes) {
+		async update(id, changes, expected) {
 			await wait();
 			fail('update');
 			const rule = find(id);
+			same(rule, expected);
 			if (changes.name !== undefined) unique(changes.name, id);
-			Object.assign(rule, structuredClone(changes), { updated_at: NOW });
+			// As the server: every write moves `updated_at` forward.
+			const updated_at = Math.max(NOW, (rule.updated_at ?? 0) + 1000);
+			Object.assign(rule, structuredClone(changes), { updated_at });
+			return { updated_at };
 		},
-		async remove(id) {
+		async remove(id, expected) {
 			await wait();
 			fail('remove');
-			find(id);
+			same(find(id), expected);
 			rules = rules.filter((rule) => rule.id !== id);
 		},
 		async evaluate(person: RoleRulePerson) {

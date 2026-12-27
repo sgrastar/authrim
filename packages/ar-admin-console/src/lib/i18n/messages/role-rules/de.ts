@@ -59,8 +59,6 @@ export const deRoleRules: Record<keyof typeof jaRoleRules, string> = {
 	'rr.condition.none': 'Noch keine Bedingung',
 	'rr.condition.empty': 'Fügen Sie mindestens eine Bedingung hinzu.',
 	'rr.condition.tooLong': 'Die Domains oder das Muster sind zu lang.',
-	'rr.condition.listContains':
-		'Sendet der Anbieter einen Listen-Claim als einzelnen Text statt als Liste, trifft der Wert auch auf einen Teil dieses Textes zu („admin“ passt auf „not-admin“). Stellen Sie sicher, dass der Anbieter eine Liste sendet.',
 	'rr.condition.notDrawable':
 		'Diese Bedingung kann hier nicht bearbeitet werden (per API erstellt). Sie bleibt unverändert.',
 	'rr.field.emailDomain': 'E-Mail-Domain',

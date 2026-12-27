@@ -209,7 +209,8 @@ export const TENANT_AREAS: readonly NavArea[] = [
 			{
 				id: 'directory',
 				label: 'nav.auth.directory',
-				group: 'nav.group.signin'
+				group: 'nav.group.signin',
+				requires: { permission: 'admin:directory_auth:read' }
 			},
 			{
 				id: 'session-profiles',
@@ -298,7 +299,8 @@ export const TENANT_AREAS: readonly NavArea[] = [
 			{
 				id: 'emails',
 				label: 'nav.custom.emails',
-				spaced: true
+				spaced: true,
+				requires: { permission: 'admin:settings:read' }
 			}
 		]
 	},
@@ -490,15 +492,21 @@ export const PLATFORM_AREAS: readonly NavArea[] = [
 			},
 			{
 				id: 'attributes',
-				label: 'nav.pa.attributes'
+				label: 'nav.pa.attributes',
+				// The page also asks for `admin:admin_roles:read`, as the API's two checks do.
+				requires: { permission: 'admin:admin_users:read' }
 			},
 			{
 				id: 'relationships',
-				label: 'nav.pa.relationships'
+				label: 'nav.pa.relationships',
+				requires: { permission: 'admin:admin_roles:read' }
 			},
 			{
 				id: 'policies',
-				label: 'nav.pa.policies'
+				label: 'nav.pa.policies',
+				requires: { permission: 'admin:admin_roles:read' },
+				// …/policies/<id> and …/policies/new: a policy's page.
+				details: true
 			},
 			{
 				id: 'machine',
@@ -507,7 +515,11 @@ export const PLATFORM_AREAS: readonly NavArea[] = [
 			},
 			{
 				id: 'agents',
-				label: 'nav.pa.agents'
+				label: 'nav.pa.agents',
+				// The agents (their grants) or the agent settings: either read permission opens it.
+				requires: { anyPermission: ['admin:agent_grants:read', 'admin:agent_settings:read'] },
+				// …/agents/<id>: a grant's page.
+				details: true
 			}
 		]
 	},
@@ -523,11 +535,16 @@ export const PLATFORM_AREAS: readonly NavArea[] = [
 			},
 			{
 				id: 'database-connections',
-				label: 'nav.data.sources'
+				label: 'nav.data.sources',
+				requires: { permission: 'admin:database_connections:list' },
+				// …/database-connections/<id>: a connection's page.
+				details: true
 			},
 			{
 				id: 'scale',
-				label: 'nav.pi.scale'
+				label: 'nav.pi.scale',
+				// The page also asks for the super admin role, as the API does.
+				requires: { permission: 'admin:settings:read' }
 			},
 			{
 				id: 'storage',

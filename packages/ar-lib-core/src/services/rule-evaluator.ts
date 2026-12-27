@@ -163,7 +163,7 @@ export class RuleEvaluator {
         valid_from, valid_until,
         created_by, created_at, updated_at
       FROM role_assignment_rules
-      WHERE tenant_id = ? AND is_active = 1
+      WHERE tenant_id = ? AND rule_kind = 'rbac' AND is_active = 1
       ORDER BY priority DESC
     `;
 
@@ -187,7 +187,7 @@ export class RuleEvaluator {
       actions: JSON.parse(row.actions_json) as RuleAction[],
       priority: row.priority,
       is_active: true,
-      stop_processing: row.stop_processing === 1,
+      stop_processing: Number(row.stop_processing) === 1,
       valid_from: row.valid_from ?? undefined,
       valid_until: row.valid_until ?? undefined,
       created_by: row.created_by ?? undefined,

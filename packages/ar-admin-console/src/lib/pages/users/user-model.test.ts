@@ -41,6 +41,19 @@ describe('user model', () => {
 		).toEqual({ key: 'usr.new.emailInvalid', field: 'email' });
 	});
 
+	it('says what this environment cannot save, in the dialog', () => {
+		const refused = (code: string) =>
+			createErrorOf(new ApiError(400, 'invalid_request', code, { error_description: code }));
+		expect(refused('aws_admin_user_custom_fields_unsupported')).toEqual({
+			key: 'unsupportedChange.userCustomFields',
+			field: null
+		});
+		expect(refused('aws_admin_user_type_unsupported')).toEqual({
+			key: 'unsupportedChange.userType',
+			field: null
+		});
+	});
+
 	it('keeps other refusals in the dialog', () => {
 		expect(
 			createErrorOf(

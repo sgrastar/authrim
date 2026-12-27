@@ -1375,6 +1375,8 @@ app.use('*', async (c, next) => {
       'Retry-After',
       'ETag',
       'Location',
+      // The server's clock, which the console sets its countdowns by (an approval's time left).
+      'Date',
     ],
     maxAge: 86400,
     credentials: allowCredentials,

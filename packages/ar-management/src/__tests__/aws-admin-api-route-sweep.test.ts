@@ -190,18 +190,20 @@ describe('the AWS Admin API profiles against every registered route', () => {
   });
 
   // `m5_users` is `m4_clients` plus user create/update/lifecycle/delete, creation operation state,
-  // passkey enrolment links, and administrator team invitations.
-  it('reaches under m5_users the writes of m4_clients plus user lifecycle, enrolment link and admin invitation writes', () => {
+  // passkey enrolment links, and the invitations of administrators and of a tenant's end users.
+  it('reaches under m5_users the writes of m4_clients plus user lifecycle, enrolment link and invitation writes', () => {
     expect(
       reachable(writes, 'm5_users').filter(
         (entry) => !reachable(writes, 'm4_clients').includes(entry)
       )
     ).toEqual([
       'DELETE /api/admin/admin-invitations/id-1',
+      'DELETE /api/admin/tenants/id-1/invitations/inv_id-1',
       'DELETE /api/admin/users/id-1',
       'DELETE /api/admin/users/id-1/passkey-enrolment-links/current',
       'POST /api/admin/admin-invitations',
       'POST /api/admin/admin-invitations/id-1/resend',
+      'POST /api/admin/tenants/id-1/invitations',
       'POST /api/admin/users',
       'POST /api/admin/users/id-1/activate',
       'POST /api/admin/users/id-1/lock',
@@ -214,11 +216,12 @@ describe('the AWS Admin API profiles against every registered route', () => {
     );
   });
 
-  it('reaches under m5_users the reads of m4_clients plus admin invitations, a creation operation and an enrolment link', () => {
+  it('reaches under m5_users the reads of m4_clients plus invitations, a creation operation and an enrolment link', () => {
     const reads = registered(READS);
     const before = new Set(reachable(reads, 'm4_clients'));
     expect(reachable(reads, 'm5_users').filter((entry) => !before.has(entry))).toEqual([
       'GET /api/admin/admin-invitations',
+      'GET /api/admin/tenants/id-1/invitations',
       'GET /api/admin/users/id-1/passkey-enrolment-links/current',
       'GET /api/admin/users/operations/operationId-1',
     ]);
@@ -226,8 +229,8 @@ describe('the AWS Admin API profiles against every registered route', () => {
   });
 
   // `m6_tenants` is `m5_users` plus tenant creation, the service flow and screen pages, consent
-  // statements, settings and profiles. Settings are saved by category name, so the sweep's stand-in category shows none.
-  it('reaches under m6_tenants the writes of m5_users plus tenant creation, service flow, screen, consent statement and profile writes', () => {
+  // statements, external identity providers, settings and profiles. Settings are saved by category name, so the sweep's stand-in category shows none.
+  it('reaches under m6_tenants the writes of m5_users plus tenant creation, service flow, screen, consent statement, external provider and profile writes', () => {
     expect(
       reachable(writes, 'm6_tenants').filter(
         (entry) => !reachable(writes, 'm5_users').includes(entry)
@@ -237,6 +240,7 @@ describe('the AWS Admin API profiles against every registered route', () => {
       'DELETE /api/admin/consent-statements/id-1',
       'DELETE /api/admin/consent-statements/sid-1/versions/vid-1',
       'DELETE /api/admin/consent-statements/sid-1/versions/vid-1/localizations/lang-1',
+      'DELETE /api/admin/external-providers/id-1',
       'DELETE /api/admin/screens/id-1',
       'DELETE /api/admin/session-profiles/id-1',
       'PATCH /api/admin/flows/id-1',
@@ -245,6 +249,8 @@ describe('the AWS Admin API profiles against every registered route', () => {
       'POST /api/admin/consent-statements',
       'POST /api/admin/consent-statements/sid-1/versions',
       'POST /api/admin/consent-statements/sid-1/versions/vid-1/activate',
+      'POST /api/admin/external-providers',
+      'POST /api/admin/external-providers/id-1/register',
       'POST /api/admin/flows',
       'POST /api/admin/flows/id-1/publish',
       'POST /api/admin/screens',
@@ -256,6 +262,7 @@ describe('the AWS Admin API profiles against every registered route', () => {
       'PUT /api/admin/consent-statements/id-1',
       'PUT /api/admin/consent-statements/sid-1/versions/vid-1',
       'PUT /api/admin/consent-statements/sid-1/versions/vid-1/localizations/lang-1',
+      'PUT /api/admin/external-providers/id-1',
       'PUT /api/admin/flow-assignments',
       'PUT /api/admin/screens/id-1',
       'PUT /api/admin/session-profiles/id-1',
@@ -308,7 +315,7 @@ describe('the AWS Admin API profiles against every registered route', () => {
     ]);
   });
 
-  it('reaches under m6_tenants the reads of m5_users plus tenants, service flows, screens, settings and what those pages choose from', () => {
+  it('reaches under m6_tenants the reads of m5_users plus tenants, service flows, screens, external providers, settings and what those pages choose from', () => {
     const reads = registered(READS);
     const before = new Set(reachable(reads, 'm5_users'));
     expect(reachable(reads, 'm6_tenants').filter((entry) => !before.has(entry))).toEqual([
@@ -323,6 +330,8 @@ describe('the AWS Admin API profiles against every registered route', () => {
       'GET /api/admin/consent-statements/sid-1/versions/vid-1/localizations',
       'GET /api/admin/consent-statements/usage',
       'GET /api/admin/custom-claims',
+      'GET /api/admin/external-providers',
+      'GET /api/admin/external-providers/id-1',
       'GET /api/admin/flow-assignments',
       'GET /api/admin/flows/id-1',
       'GET /api/admin/screens',
