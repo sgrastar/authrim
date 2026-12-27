@@ -243,7 +243,9 @@ export function httpMachineAccess(tenantId?: string): MachineAccessClient {
 		});
 	/** A write that hands out access: its step-up refusal is met once, then it is repeated. */
 	const grant = (url: string, method: string, body: unknown) =>
-		withStepUp(async (receipt) => readJson(await send(url, method, body, receipt)));
+		withStepUp(async (receipt) => readJson(await send(url, method, body, receipt)), undefined, {
+			tenantId
+		});
 	/** A write that takes access away: never asks for step-up. */
 	const plain = async (url: string, method: string, body?: unknown) =>
 		readJson(await send(url, method, body));

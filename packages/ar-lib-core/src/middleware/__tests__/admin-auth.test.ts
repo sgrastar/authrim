@@ -225,6 +225,15 @@ function createTestApp(
     return c.json({ success: true, adminAuth });
   });
 
+  app.all('/api/admin/me/step-up/approvals/*', (c) => {
+    const adminAuth = (c as unknown as { get(key: string): unknown }).get('adminAuth');
+    return c.json({ success: true, adminAuth });
+  });
+  app.post('/api/admin/me/step-up/approvals', (c) => {
+    const adminAuth = (c as unknown as { get(key: string): unknown }).get('adminAuth');
+    return c.json({ success: true, adminAuth });
+  });
+
   app.post('/api/admin/me/reauth/second-factor/verify', (c) => {
     const adminAuth = (c as unknown as { get(key: string): unknown }).get('adminAuth');
     return c.json({ success: true, adminAuth });
@@ -2431,6 +2440,11 @@ describe('adminAuthMiddleware', () => {
       const tenantOperation = await call('GET', '/api/admin/test');
       const reauth = await call('POST', '/api/admin/me/reauth/passkey/verify');
       const receipt = await call('POST', '/api/admin/me/step-up/receipts');
+      const approvals = [
+        await call('POST', '/api/admin/me/step-up/approvals'),
+        await call('GET', '/api/admin/me/step-up/approvals/apr_request'),
+        await call('POST', '/api/admin/me/step-up/approvals/apr_request/cancel'),
+      ];
       const secondFactor = await call('POST', '/api/admin/me/reauth/second-factor/verify');
       const enrollment = await call('POST', '/api/admin/me/second-factors/webauthn/options');
       const totpEnroll = await call('POST', '/api/admin/me/second-factors/totp/enroll');
@@ -2460,6 +2474,12 @@ describe('adminAuthMiddleware', () => {
         tenantId: 'default',
         sessionTenantId: 'default',
       });
+      // A request for another admin's approval (L3) is the admin's own too: its tenant comes from
+      // the stored requirement, so the selection must not decide who is authenticated.
+      for (const response of approvals) {
+        expect(response.status).toBe(200);
+        expect((await response.json<Body>()).adminAuth.tenantId).toBe('default');
+      }
       expect(secondFactor.status).toBe(200);
       expect((await secondFactor.json<Body>()).adminAuth.tenantId).toBe('default');
       expect(enrollment.status).toBe(200);

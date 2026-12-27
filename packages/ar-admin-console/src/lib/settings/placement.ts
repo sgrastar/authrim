@@ -45,6 +45,11 @@ export interface SettingsSection {
 	 * only the platform set (`scopes: ['platform']`) that belong with a tenant page's own.
 	 */
 	level?: 'platform';
+	/**
+	 * A section most tenants never need: its settings stay out of the page until another
+	 * setting's map holds this value, one of them is set here, or the admin asks to see them.
+	 */
+	optional?: { key: string; includes: string; show: MessageKey };
 	settings: readonly PlacedSetting[];
 }
 
@@ -415,6 +420,26 @@ export const TEAM: SettingsPageDef = {
 				{ key: 'session.ttl.admin_passkey', depth: 'primary' },
 				{ key: 'security.admin_step_up_overrides', depth: 'primary' },
 				{ key: 'security.admin_second_factor_allowed_kinds', depth: 'primary' }
+			]
+		},
+		{
+			// L3: only where an operation above is raised to it (or the admin asks to see it).
+			id: 'admin-step-up-approval',
+			title: 'set.section.stepUpApproval',
+			description: 'set.section.stepUpApproval.desc',
+			optional: {
+				key: 'security.admin_step_up_overrides',
+				includes: 'L3',
+				show: 'set.section.stepUpApproval.show'
+			},
+			settings: [
+				{ key: 'security.admin_step_up_l3_applies_to_roles', depth: 'primary' },
+				{ key: 'security.admin_step_up_l3_include_top_rank', depth: 'primary' },
+				{ key: 'security.admin_step_up_l3_approver_rank', depth: 'primary' },
+				{ key: 'security.admin_step_up_l3_approver_scope', depth: 'primary' },
+				{ key: 'security.admin_step_up_l3_request_ttl_seconds', depth: 'advanced' },
+				{ key: 'security.admin_step_up_l3_approval_use_window_seconds', depth: 'advanced' },
+				{ key: 'security.admin_step_up_l3_max_open_requests', depth: 'advanced' }
 			]
 		},
 		{

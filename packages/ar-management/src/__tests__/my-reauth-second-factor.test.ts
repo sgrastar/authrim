@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { Hono } from 'hono';
-import type { Env } from '@authrim/ar-lib-core';
+import { adminSessionAuditDigest, type Env } from '@authrim/ar-lib-core';
 
 const mocks = vi.hoisted(() => ({
   listActiveByUser: vi.fn(),
@@ -214,9 +214,10 @@ describe('second-factor re-authentication', () => {
       );
       expect(mocks.writeAdminAuditLog.mock.calls[0]?.[1]).toMatchObject({
         action: 'admin.second_factor.verified',
-        resourceId: 'sess-1',
+        resourceId: await adminSessionAuditDigest('sess-1'),
         metadata: { second_factor_id: 'sf-1' },
       });
+      expect(JSON.stringify(mocks.writeAdminAuditLog.mock.calls[0]?.[1])).not.toContain('sess-1');
     });
 
     it.each([

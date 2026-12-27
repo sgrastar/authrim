@@ -240,6 +240,32 @@ export async function clientTrustPolicy(
   });
 }
 
+const SUMMARY_NAME_LENGTH = 200;
+const SUMMARY_IDS_LENGTH = 4_000;
+
+/**
+ * What a second admin is shown about a client operation (L3). Only give values the operation hash
+ * covers: a target ID, or a field of the request or of the client at the hashed version.
+ */
+export function clientApprovalSummary(input: {
+  clientIds?: readonly string[];
+  clientName?: unknown;
+}): Record<string, string> {
+  const ids = input.clientIds?.join(', ') ?? '';
+  const name = typeof input.clientName === 'string' ? input.clientName.trim() : '';
+  return {
+    ...(ids
+      ? {
+          client_id:
+            ids.length > SUMMARY_IDS_LENGTH
+              ? `${ids.slice(0, SUMMARY_IDS_LENGTH)}… (${input.clientIds?.length})`
+              : ids,
+        }
+      : {}),
+    ...(name ? { client_name: name.slice(0, SUMMARY_NAME_LENGTH) } : {}),
+  };
+}
+
 export function requireClientTrustStepUp(
   c: unknown,
   input: {
@@ -248,6 +274,8 @@ export function requireClientTrustStepUp(
     level: AdminStepUpLevel;
     resourceVersion?: string;
     params: Record<string, unknown>;
+    /** The client's name, where the request or the hashed version of the client gives it. */
+    clientName?: unknown;
   }
 ): Promise<Response | null> {
   if (input.level === 'L0') return Promise.resolve(null);
@@ -256,6 +284,10 @@ export function requireClientTrustStepUp(
     targetIds: input.targetIds,
     resourceVersion: input.resourceVersion,
     params: input.params,
+    approvalSummary: clientApprovalSummary({
+      clientIds: input.targetIds,
+      clientName: input.clientName,
+    }),
   };
   return requireAdminStepUp(
     c as Parameters<typeof requireAdminStepUp>[0],

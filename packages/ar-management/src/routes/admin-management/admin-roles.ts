@@ -30,11 +30,13 @@ import {
   requireDedicatedAdminDatabaseAdapter,
   ADMIN_ROLES,
   allOfGuards,
+  adminStepUpDisplayList,
   type AdminRole,
   type AdminRoleAssignmentScopeType,
 } from '@authrim/ar-lib-core';
 import type { AdminAuditRowInput } from '../../admin-shared';
 import { runAuditedAdminMutation } from '../../admin-audited-mutation';
+import { expirySummary, readAdminSummary, roleSummary } from './approval-summary';
 import { ensureCrossTenantPlacement } from './cross-tenant-placement';
 import { requireAdminStepUp } from '../../admin-step-up-gate';
 import {
@@ -551,6 +553,13 @@ adminRolesRouter.patch('/:id/assignments/:assignmentId', async (c) => {
       return createErrorResponse(c, AR_ERROR_CODES.ADMIN_CONFLICT);
     }
 
+    // An earlier end, or one tenant instead of all, also takes something from its holder.
+    const shortens =
+      (typeof body.expires_at === 'number' &&
+        (assignment.expires_at === null ||
+          assignment.expires_at === undefined ||
+          body.expires_at < assignment.expires_at)) ||
+      (assignment.scope_type === 'global' && normalizedScope.scopeType !== 'global');
     // Any change to an assignment is treated as a grant (it may widen the scope or extend it).
     const stepUpRefused = await requireAdminStepUp(c as never, {
       operation: 'admin.role.grant',
@@ -562,6 +571,16 @@ adminRolesRouter.patch('/:id/assignments/:assignmentId', async (c) => {
         scope_id: normalizedScope.scopeId ?? null,
         expires_at: body.expires_at === undefined ? 'unchanged' : body.expires_at,
       },
+      alsoCovers: shortens ? ['admin.role_assignment.shorten'] : undefined,
+      onlyAffectsAdminId: assignment.admin_user_id,
+      approvalSummary: async () => ({
+        ...(await readAdminSummary(adapter, tenantId, assignment.admin_user_id)),
+        ...roleSummary(role),
+        role_scope: normalizedScope.scopeType,
+        ...(body.expires_at === undefined
+          ? {}
+          : { role_expires_at: expirySummary(body.expires_at) }),
+      }),
     });
     if (stepUpRefused) return stepUpRefused;
 
@@ -705,6 +724,12 @@ adminRolesRouter.delete('/:id/assignments/:assignmentId', async (c) => {
         scope_type: assignment.scope_type,
         scope_id: assignment.scope_id ?? null,
       },
+      onlyAffectsAdminId: assignment.admin_user_id,
+      approvalSummary: async () => ({
+        ...(await readAdminSummary(adapter, tenantId, assignment.admin_user_id)),
+        ...roleSummary(role),
+        role_scope: assignment.scope_type,
+      }),
     });
     if (stepUpRefused) return stepUpRefused;
 
@@ -1010,8 +1035,10 @@ adminRolesRouter.patch('/:id', async (c) => {
 
     // Adding permissions, pointing the role at another parent or raising its level gives more to
     // every admin who already holds it (directly or through inheritance), so it is a role grant.
-    // Removing permissions only, lowering the level or editing text stays ungated. Spent right
-    // before the write.
+    // Removing permissions or changing the level or the parent can take the right to approve from
+    // its holders or put them out of rank, so it is a role update, which asks for something only
+    // where the tenant uses L3 (or raised it). Adding permissions only, or editing text, is not.
+    // Spent right before the write.
     const heldPermissions = new Set(existing.permissions);
     const addsPermissions =
       body.permissions !== undefined &&
@@ -1019,21 +1046,43 @@ adminRolesRouter.patch('/:id', async (c) => {
     // A higher level lets every holder act on more admins' accounts.
     const raisesLevel =
       body.hierarchy_level !== undefined && body.hierarchy_level > existing.hierarchy_level;
-    if (addsPermissions || inheritanceChanges || raisesLevel) {
+    const grants = addsPermissions || inheritanceChanges || raisesLevel;
+    const keptPermissions = new Set(body.permissions ?? existing.permissions);
+    const removedPermissions = [
+      ...new Set(existing.permissions.filter((permission) => !keptPermissions.has(permission))),
+    ].sort();
+    const levelChanges =
+      body.hierarchy_level !== undefined && body.hierarchy_level !== existing.hierarchy_level;
+    const updates = removedPermissions.length > 0 || levelChanges || inheritanceChanges;
+    if (grants || updates) {
+      const permissions = [...keptPermissions].sort();
+      const inheritsFrom =
+        body.inherits_from === undefined
+          ? (existing.inherits_from ?? null)
+          : body.inherits_from || null;
+      const hierarchyLevel = body.hierarchy_level ?? existing.hierarchy_level;
       const stepUpRefused = await requireAdminStepUp(c as never, {
-        operation: 'admin.role.grant',
+        operation: grants ? 'admin.role.grant' : 'admin.role.update',
+        alsoCovers: grants && updates ? ['admin.role.update'] : undefined,
         targetTenantId: tenantId,
         targetIds: [id],
         // Bound to what the role ends up as, whatever made the change need a step-up: a receipt
         // for one shape of the role does not save another.
         params: {
           role_definition: id,
-          permissions: [...new Set(body.permissions ?? existing.permissions)].sort(),
-          inherits_from:
-            body.inherits_from === undefined
-              ? (existing.inherits_from ?? null)
-              : body.inherits_from || null,
-          hierarchy_level: body.hierarchy_level ?? existing.hierarchy_level,
+          permissions,
+          inherits_from: inheritsFrom,
+          hierarchy_level: hierarchyLevel,
+          ...(removedPermissions.length > 0 ? { removes_permissions: removedPermissions } : {}),
+        },
+        approvalSummary: {
+          ...roleSummary(existing),
+          ...(removedPermissions.length > 0
+            ? { removes_permissions: adminStepUpDisplayList(removedPermissions) }
+            : {}),
+          permissions: permissions.length > 0 ? adminStepUpDisplayList(permissions) : '-',
+          hierarchy_level: hierarchyLevel,
+          inherits_from: inheritsFrom ?? '-',
         },
       });
       if (stepUpRefused) return stepUpRefused;
@@ -1162,6 +1211,16 @@ adminRolesRouter.delete('/:id', async (c) => {
     if (await new AdminGroupRepository(adapter, tenantId).roleIsGranted(id)) {
       return createErrorResponse(c, AR_ERROR_CODES.ADMIN_CONFLICT);
     }
+
+    // Nobody holds it, but another role may still inherit from it.
+    const stepUpRefused = await requireAdminStepUp(c as never, {
+      operation: 'admin.role.update',
+      targetTenantId: tenantId,
+      targetIds: [id],
+      params: { role_definition: id, change: 'delete' },
+      approvalSummary: { ...roleSummary(existing), deletes_role: true },
+    });
+    if (stepUpRefused) return stepUpRefused;
 
     await runAuditedAdminMutation(c, adapter, async (db) => {
       const changed = await new AdminRoleRepository(db).deleteRole(id);

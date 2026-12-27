@@ -16,6 +16,8 @@
 	import ClaimListField from './ClaimListField.svelte';
 	import { RBAC_CLAIMS } from './claim-list';
 	import SignInMethodsField from './SignInMethodsField.svelte';
+	import StepUpLevelsField from './StepUpLevelsField.svelte';
+	import StepUpRolesField from './StepUpRolesField.svelte';
 	import DiscoveryMethodsField from './DiscoveryMethodsField.svelte';
 	import JsonSettingField from './JsonSettingField.svelte';
 	import { formatSetting } from './setting-format';
@@ -145,6 +147,7 @@
 				>
 				<span class="setting__default">{fallbackText}</span>
 			</div>
+			<!-- JSON text, the operation levels and the chosen roles take the whole column. -->
 			<div class="setting__control" class:setting__control--wide={meta.type === 'json'}>
 				{#if meta.type === 'boolean'}
 					<Select
@@ -193,6 +196,23 @@
 					/>
 				{:else if key === 'security.admin_second_factor_allowed_kinds'}
 					<AllowedKindsField
+						{changed}
+						disabled={inherited}
+						value={entry.v}
+						onvalue={(next) => (entry.v = next)}
+					/>
+				{:else if key === 'security.admin_step_up_overrides'}
+					<StepUpLevelsField
+						{error}
+						{changed}
+						disabled={inherited}
+						value={entry.v}
+						onvalue={(next) => (entry.v = next)}
+					/>
+				{:else if key === 'security.admin_step_up_l3_applies_to_roles'}
+					<StepUpRolesField
+						{label}
+						{error}
 						{changed}
 						disabled={inherited}
 						value={entry.v}

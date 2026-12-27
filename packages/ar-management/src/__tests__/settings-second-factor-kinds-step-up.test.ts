@@ -4,6 +4,8 @@ import { Hono } from 'hono';
 const mocks = vi.hoisted(() => ({
   requireAdminStepUp: vi.fn(async (): Promise<Response | null> => null),
   listActiveByUser: vi.fn(),
+  readPolicy: vi.fn(),
+  resolveLevel: vi.fn(),
   writeAdminAuditLog: vi.fn(),
   notice: vi.fn(),
   consoleNotice: vi.fn(),
@@ -29,6 +31,8 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
     ...actual,
     AdminSecondFactorRepository: MockAdminSecondFactorRepository,
     requireDedicatedAdminDatabaseAdapter: vi.fn(() => ({})),
+    readAdminStepUpPolicy: mocks.readPolicy,
+    resolveAdminStepUpLevelForActor: mocks.resolveLevel,
   };
 });
 
@@ -115,12 +119,22 @@ describe('decideStepUpSettings: allowed second-factor kinds', () => {
   });
 });
 
+/** The policy as the gate reads it: the same as the document unless a test says otherwise. */
+const policyOf = (values: Record<string, unknown>) => ({
+  overrides: values[OVERRIDES],
+  enforced: undefined,
+  allowedKinds: values[KEY],
+  l3: {},
+});
+
 function manager(before: Record<string, unknown>, after: Record<string, unknown>) {
   return {
     patch: vi.fn(async () => ({ candidate: { before, after } })),
-    getAll: vi.fn(async () => ({ inherited: { values: {} } })),
+    getAll: vi.fn(async () => ({ values: before, inherited: { values: {} } })),
   };
 }
+
+let policy: ReturnType<typeof policyOf>;
 
 async function gate(
   options: {
@@ -130,6 +144,7 @@ async function gate(
     pending?: StepUpSettingsPending;
   } = {}
 ) {
+  policy = policyOf(options.before ?? {});
   const app = new Hono();
   app.post('/x', async (c) => {
     c.set('adminAuth' as never, mocks.auth as never);
@@ -176,7 +191,61 @@ describe('widening the allowed second-factor kinds', () => {
     mocks.requireAdminStepUp.mockResolvedValue(null);
     mocks.listActiveByUser.mockResolvedValue([]);
     mocks.writeAdminAuditLog.mockResolvedValue('audit-1');
+    mocks.readPolicy.mockImplementation(async () => policy);
+    mocks.resolveLevel.mockResolvedValue({ level: 'L2', configured: 'L2', l3: 'not_configured' });
   });
+
+  it('goes to the normal gate where the change needs another admin', async () => {
+    mocks.resolveLevel.mockResolvedValue({ level: 'L3', configured: 'L3', l3: 'required' });
+    mocks.requireAdminStepUp.mockImplementation(async () =>
+      Response.json({ error: 'step_up_required', required_level: 'L3' }, { status: 403 })
+    );
+    // A stale passkey makes no difference: the passkey-only way is not taken at all.
+    mocks.auth = human({ authenticationTimeMs: Date.now() - 3_600_000 });
+    const pending: StepUpSettingsPending = {};
+
+    expect(await gate({ pending })).toEqual({
+      status: 403,
+      body: { error: 'step_up_required', required_level: 'L3' },
+    });
+
+    expect(mocks.readPolicy).toHaveBeenCalledWith(undefined, 'tenant-a');
+    expect(mocks.resolveLevel).toHaveBeenCalledWith(
+      undefined,
+      expect.objectContaining({
+        operations: ['admin_step_up.policy.relax'],
+        policy,
+        targetTenantId: 'tenant-a',
+      })
+    );
+    expect(mocks.writeAdminAuditLog).not.toHaveBeenCalled();
+    expect(pending.afterSave).toBeUndefined();
+  });
+
+  it.each(['fallback_no_approver', 'not_applicable', 'not_configured'])(
+    'keeps the passkey-only way when no approval is needed (%s)',
+    async (l3) => {
+      mocks.resolveLevel.mockResolvedValue({ level: 'L2', configured: 'L3', l3 });
+      expect((await gate({ pending: {} })).status).toBe(200);
+      expect(mocks.requireAdminStepUp).not.toHaveBeenCalled();
+      expect(mocks.writeAdminAuditLog).toHaveBeenCalledOnce();
+    }
+  );
+
+  it.each([mocks.readPolicy, mocks.resolveLevel])(
+    'refuses when whether an approval is needed cannot be told',
+    async (lookup) => {
+      lookup.mockRejectedValue(new Error('down'));
+      const pending: StepUpSettingsPending = {};
+      expect(await gate({ pending })).toEqual({
+        status: 503,
+        body: expect.objectContaining({ error: 'step_up_unavailable' }) as unknown,
+      });
+      expect(mocks.requireAdminStepUp).not.toHaveBeenCalled();
+      expect(mocks.writeAdminAuditLog).not.toHaveBeenCalled();
+      expect(pending.afterSave).toBeUndefined();
+    }
+  );
 
   it('keeps L2 for an admin who has a second factor that counts', async () => {
     mocks.listActiveByUser.mockResolvedValue([{ id: 'sf-1', kind: 'webauthn_credential' }]);
@@ -187,7 +256,10 @@ describe('widening the allowed second-factor kinds', () => {
     expect(mocks.requireAdminStepUp).toHaveBeenCalledOnce();
     expect(mocks.requireAdminStepUp).toHaveBeenCalledWith(
       expect.anything(),
-      expect.objectContaining({ operation: 'admin_step_up.policy.relax' })
+      expect.objectContaining({
+        operation: 'admin_step_up.policy.relax',
+        approvalSummary: { scope: 'tenant', second_factor_allowed_kinds: 'hardware, totp' },
+      })
     );
     expect(pending.afterSave).toBeUndefined();
   });

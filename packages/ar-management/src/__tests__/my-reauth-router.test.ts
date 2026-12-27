@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { Hono } from 'hono';
-import type { Env } from '@authrim/ar-lib-core';
+import { adminSessionAuditDigest, type Env } from '@authrim/ar-lib-core';
 
 const mocks = vi.hoisted(() => ({
   getPasskeysByUser: vi.fn(),
@@ -244,10 +244,11 @@ describe('myReauthRouter', () => {
         expect.anything(),
         expect.objectContaining({
           action: 'admin.reauthenticated',
-          resourceId: 'sess-1',
+          resourceId: await adminSessionAuditDigest('sess-1'),
           result: 'success',
         })
       );
+      expect(JSON.stringify(mocks.writeAdminAuditLog.mock.calls[0]?.[1])).not.toContain('sess-1');
     });
 
     it('refuses a bearer token before consuming the challenge', async () => {

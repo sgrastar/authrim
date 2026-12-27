@@ -5471,8 +5471,9 @@ paths:
       description: >-
         Update mutable Admin Console user fields such as name, email, status, and MFA flag. A new
         email address must be valid and free in the tenant (409 email_in_use), needs L2
-        (admin.email.update; 403 AdminStepUpRequired), and both the old and the new address are
-        told after the change.
+        (admin.email.update; 403 AdminStepUpRequired), and both the old and the new address are told
+        after the change. Suspending an account is admin.account.suspend, as at /suspend: no step-up
+        by itself, L3 while the tenant uses L3 for any operation, unless it is the caller's own.
       security:
         - adminBearer: []
         - adminSessionCookie: []
@@ -5487,12 +5488,14 @@ paths:
         '200':
           $ref: '#/components/responses/AdminDeleteResult'
         '403':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/AdminStepUpRequired'
         '404':
           $ref: '#/components/responses/Error'
       description: >-
         Soft-delete an Admin Console user by marking it inactive. Self-deletion and removal of the
-        last platform admin are rejected.
+        last platform admin are rejected. Needs no step-up by itself (admin.account.delete), but L3
+        (another admin's approval) while the tenant uses L3 for any operation, or what the tenant
+        raised it to.
       security:
         - adminBearer: []
         - adminSessionCookie: []
@@ -6168,7 +6171,8 @@ paths:
       summary: Delete an admin role.
       description: >-
         Deletes a custom tenant Admin role after verifying it is not system/built-in and has no
-        assignments.
+        assignments. Needs no step-up by itself (admin.role.update), but L3 (another admin's
+        approval) while the tenant uses L3 for any operation, or what the tenant raised it to.
       responses:
         '200':
           $ref: '#/components/responses/AdminDeleteResult'
@@ -6177,7 +6181,7 @@ paths:
         '401':
           $ref: '#/components/responses/Error'
         '403':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/AdminStepUpRequired'
         '404':
           $ref: '#/components/responses/Error'
         '409':
@@ -6229,7 +6233,9 @@ paths:
       description: >-
         Updates mutable fields on a custom tenant Admin role. System roles and roles outside the
         tenant are rejected; callers can only grant permissions and hierarchy levels allowed by
-        their own role.
+        their own role. Adding permissions, changing the parent or raising the level needs L2
+        (admin.role.grant). Removing permissions, or changing the level or the parent, is also
+        admin.role.update: no step-up by itself, L3 while the tenant uses L3 for any operation.
       responses:
         '200':
           $ref: '#/components/responses/AdminManagementRole'
@@ -6238,7 +6244,7 @@ paths:
         '401':
           $ref: '#/components/responses/Error'
         '403':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/AdminStepUpRequired'
         '404':
           $ref: '#/components/responses/Error'
       parameters:
@@ -6330,7 +6336,8 @@ paths:
       summary: Delete an admin role assignment.
       description: >-
         Removes a role assignment by id. Platform administrator assignments cannot be removed when
-        this would leave no active platform administrator.
+        this would leave no active platform administrator. L2 as admin.role.revoke; L3 while the
+        tenant uses L3 for any operation, unless the caller removes it from themselves.
       responses:
         '200':
           $ref: '#/components/responses/AdminActionResult'
@@ -6339,7 +6346,7 @@ paths:
         '401':
           $ref: '#/components/responses/Error'
         '403':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/AdminStepUpRequired'
         '404':
           $ref: '#/components/responses/Error'
         '409':
@@ -6367,7 +6374,9 @@ paths:
       summary: Update an admin role assignment.
       description: >-
         Updates an assignment scope binding or expiration after validating tenant ownership,
-        duplicate assignment conflicts, and global-scope authorization.
+        duplicate assignment conflicts, and global-scope authorization. L2 as admin.role.grant. An
+        earlier end, or one tenant instead of all, is also admin.role_assignment.shorten: L3 while
+        the tenant uses L3 for any operation, unless it is the caller's own role.
       responses:
         '200':
           $ref: '#/components/responses/AdminManagementRoleAssignment'
@@ -6376,7 +6385,7 @@ paths:
         '401':
           $ref: '#/components/responses/Error'
         '403':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/AdminStepUpRequired'
         '404':
           $ref: '#/components/responses/Error'
         '409':
@@ -6486,7 +6495,8 @@ paths:
       summary: Remove an admin user role assignment.
       description: >-
         Removes a specific role assignment from an Admin user after checking tenant ownership and
-        platform administrator safety rules.
+        platform administrator safety rules. L2 as admin.role.revoke; L3 while the tenant uses L3
+        for any operation, unless the caller removes it from themselves.
       responses:
         '200':
           $ref: '#/components/responses/AdminActionResult'
@@ -6495,7 +6505,7 @@ paths:
         '401':
           $ref: '#/components/responses/Error'
         '403':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/AdminStepUpRequired'
         '404':
           $ref: '#/components/responses/Error'
         '409':
@@ -6525,7 +6535,8 @@ paths:
       description: >-
         Removes a role from an Admin user. Platform administrator roles cannot be removed if doing
         so would remove the last active platform administrator or the caller removes their own
-        platform admin role.
+        platform admin role. L2 as admin.role.revoke; L3 while the tenant uses L3 for any operation,
+        unless the caller removes it from themselves.
       responses:
         '200':
           $ref: '#/components/responses/AdminActionResult'
@@ -6534,7 +6545,7 @@ paths:
         '401':
           $ref: '#/components/responses/Error'
         '403':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/AdminStepUpRequired'
         '404':
           $ref: '#/components/responses/Error'
         '409':
@@ -6563,7 +6574,9 @@ paths:
       summary: Suspend an admin user.
       description: >-
         Suspends an Admin user in the current tenant. The handler rejects self-suspension and
-        suspending the last active platform administrator.
+        suspending the last active platform administrator. Needs no step-up by itself
+        (admin.account.suspend), but L3 (another admin's approval) while the tenant uses L3 for any
+        operation, or what the tenant raised it to.
       responses:
         '200':
           $ref: '#/components/responses/AdminActionResult'
@@ -6572,7 +6585,7 @@ paths:
         '401':
           $ref: '#/components/responses/Error'
         '403':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/AdminStepUpRequired'
         '404':
           $ref: '#/components/responses/Error'
         '409':
@@ -31006,7 +31019,9 @@ paths:
       summary: List approval requests
       description: >-
         Lists approval requests with their approval steps and grants. Optional filters include
-        status and investigation_id.
+        status, investigation_id and request_surface. A request of the surface admin_step_up also
+        carries `step_up` with where its approval stands now; the status filter goes by the stored
+        status.
       responses:
         '200':
           $ref: '#/components/responses/AdminApprovalList'
@@ -31028,6 +31043,14 @@ paths:
           schema:
             type: string
           description: Investigation or case ID filter.
+        - name: request_surface
+          in: query
+          required: false
+          schema:
+            type: string
+          description: >-
+            Only requests of this surface. admin_step_up lists the requests for another admin's
+            approval of an admin operation (step-up L3).
         - name: limit
           in: query
           required: false
@@ -31044,10 +31067,14 @@ paths:
       summary: Create approval request
       description: >-
         Creates an approval request and its required approval steps. The workflow may send initial
-        notifications after the request is created.
+        notifications after the request is created. The request_surface admin_step_up is refused
+        with 409 (`approval_surface_reserved`), here and in the preview: such a request is filed
+        only at POST /api/admin/me/step-up/approvals.
       responses:
         '201':
           $ref: '#/components/responses/AdminApproval'
+        '409':
+          $ref: '#/components/responses/Error'
         default:
           $ref: '#/components/responses/Error'
       requestBody:
@@ -31061,7 +31088,10 @@ paths:
         - Approvals
       operationId: getApiAdminApprovalsByRequestId
       summary: Get approval request
-      description: 'Returns an approval request by public request ID, including steps and grants.'
+      description: >-
+        Returns an approval request by public request ID, including steps and grants. A request of
+        the surface admin_step_up also has `step_up`: the operation, who asks, and whether the
+        calling admin may decide it.
       responses:
         '200':
           $ref: '#/components/responses/AdminApproval'
@@ -31087,7 +31117,10 @@ paths:
         Cancels pending or approved steps and marks the approval request as cancelled. A request
         that is already denied or expired is refused with 409
         (`approval_request_not_cancellable`). Cancelling a cancelled request succeeds and ends any
-        grant still active.
+        grant still active. A request of the surface admin_step_up is cancelled only while it
+        waits, or once approved and not yet used; otherwise it is refused with the same 409.
+        A deployment that serves only part of the Admin API (AWS) cancels requests of that surface
+        only and refuses any other with 409 (`approval_surface_unavailable`).
       responses:
         '200':
           $ref: '#/components/responses/AdminApproval'
@@ -31171,7 +31204,10 @@ paths:
         - Approvals
       operationId: postApiAdminApprovalsByRequestIdGrantsByGrantIdSubjectToken
       summary: Create elevation subject token
-      description: Issues a short-lived subject token for OAuth token exchange from an active elevation grant.
+      description: >-
+        Issues a short-lived subject token for OAuth token exchange from an active elevation grant.
+        Not for a request of the surface admin_step_up
+        (409 `approval_surface_reserved`).
       responses:
         '200':
           $ref: '#/components/responses/AdminApprovalSubjectToken'
@@ -31232,13 +31268,57 @@ paths:
         approved by a different approver: an approver who has approved another step of the same
         request is refused with 409 (`approver_already_approved`), and an approver named on
         another step is refused on an unnamed one (`approver_named_on_other_step`).
+        A request of the surface admin_step_up (another admin's approval of an admin operation) is
+        decided only by an eligible signed-in admin, never the one who asks
+        (`self_approval_not_allowed`, 409). It takes the approver's own step-up
+        (operation admin_step_up.approval.decide, receipt in authrim-step-up-receipt); a body with
+        `method` or a `transport_*` field is refused with 400. No grant is issued.
+        A deployment that serves only part of the Admin API (AWS) decides requests of that surface
+        only and refuses any other with 409 (`approval_surface_unavailable`).
       responses:
         '200':
           $ref: '#/components/responses/AdminApproval'
+        '403':
+          description: >-
+            Not allowed. For the surface admin_step_up also step_up_human_required (a machine or
+            agent principal), step_up_approver_not_eligible (`reason` says why), or
+            step_up_required for the approver's own step-up.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/Error'
+                  - $ref: '#/components/schemas/AdminStepUpApproverNotEligible'
+                  - type: object
+                    required: [error, required_level, step_up_id, missing]
+                    properties:
+                      error:
+                        type: string
+                        const: step_up_required
+                      error_description:
+                        type: string
+                      required_level:
+                        type: string
+                        const: L2
+                      step_up_id:
+                        type: string
+                      expires_at:
+                        type: integer
+                      missing:
+                        type: array
+                        items:
+                          type: string
+                          enum: [passkey, second_factor]
         '409':
           $ref: '#/components/responses/Error'
         '429':
           $ref: '#/components/responses/Error'
+        '503':
+          description: 'Surface admin_step_up, step_up_unavailable: nothing was decided.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         default:
           $ref: '#/components/responses/Error'
       parameters:
@@ -31254,6 +31334,12 @@ paths:
           schema:
             type: string
           description: Approval step ID.
+        - name: authrim-step-up-receipt
+          in: header
+          required: false
+          schema:
+            type: string
+          description: The approver's step-up receipt, for a request of the surface admin_step_up.
       requestBody:
         $ref: '#/components/requestBodies/AdminApprovalDecision'
       security:
@@ -31267,7 +31353,8 @@ paths:
       summary: Issue approval completion artifact
       description: >-
         Issues a completion artifact and returns the artifact, completion path, requirements, and
-        refreshed approval request.
+        refreshed approval request. Not for a request of the surface admin_step_up
+        (409 `approval_surface_reserved`).
       responses:
         '200':
           $ref: '#/components/responses/AdminApprovalArtifact'
@@ -31299,14 +31386,37 @@ paths:
         - Approvals
       operationId: postApiAdminApprovalsByRequestIdStepsByApprovalIdDeny
       summary: Deny approval step
-      description: Denies a pending approval step and updates the request workflow state.
+      description: >-
+        Denies a pending approval step and updates the request workflow state.
+        A request of the surface admin_step_up (another admin's approval of an admin operation) is
+        decided only by an eligible signed-in admin, never the one who asks
+        (`self_approval_not_allowed`, 409). Denying needs no step-up; `method` and
+        `transport_*` fields are refused with 400.
+        A deployment that serves only part of the Admin API (AWS) decides requests of that surface
+        only and refuses any other with 409 (`approval_surface_unavailable`).
       responses:
         '200':
           $ref: '#/components/responses/AdminApproval'
+        '403':
+          description: >-
+            Not allowed. For the surface admin_step_up also step_up_human_required (a machine or
+            agent principal), step_up_approver_not_eligible (`reason` says why).
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/Error'
+                  - $ref: '#/components/schemas/AdminStepUpApproverNotEligible'
         '409':
           $ref: '#/components/responses/Error'
         '429':
           $ref: '#/components/responses/Error'
+        '503':
+          description: 'Surface admin_step_up, step_up_unavailable: nothing was decided.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         default:
           $ref: '#/components/responses/Error'
       parameters:
@@ -31333,10 +31443,14 @@ paths:
         - Approvals
       operationId: getApiAdminApprovalsByRequestIdStepsByApprovalIdGuide
       summary: Get approval step guide
-      description: Returns method and transport guidance for completing an approval step.
+      description: >-
+        Returns method and transport guidance for completing an approval step. Not for a request of the surface admin_step_up
+        (409 `approval_surface_reserved`).
       responses:
         '200':
           $ref: '#/components/responses/AdminApprovalStepGuide'
+        '409':
+          $ref: '#/components/responses/Error'
         default:
           $ref: '#/components/responses/Error'
       parameters:
@@ -31361,7 +31475,9 @@ paths:
         - Approvals
       operationId: postApiAdminApprovalsByRequestIdStepsByApprovalIdRemind
       summary: Send approval reminder
-      description: 'Sends a reminder for a pending approval step, subject to notification cooldown checks.'
+      description: >-
+        Sends a reminder for a pending approval step, subject to notification cooldown checks. Not for a request of the surface admin_step_up
+        (409 `approval_surface_reserved`).
       responses:
         '200':
           $ref: '#/components/responses/AdminApproval'
@@ -31395,7 +31511,9 @@ paths:
         - Approvals
       operationId: postApiAdminApprovalsByRequestIdStepsByApprovalIdResend
       summary: Resend approval notification
-      description: 'Resends notification for a pending approval step, subject to notification cooldown checks.'
+      description: >-
+        Resends notification for a pending approval step, subject to notification cooldown checks. Not for a request of the surface admin_step_up
+        (409 `approval_surface_reserved`).
       responses:
         '200':
           $ref: '#/components/responses/AdminApproval'
@@ -36358,9 +36476,15 @@ paths:
       description: >-
         Every catalog operation's step-up level in the selected tenant (the catalog floor, raised by
         the tenant's security.admin_step_up_overrides, or L0 when the platform switched enforcement
-        off and the operation is not always enforced), with how long the session's passkey and
+        off and the operation is not always enforced). While the tenant uses L3 for any operation, the
+        ones that can take an approver away or relax the policy (admin.account.suspend,
+        admin.account.delete, admin.role.revoke, admin.role.update, admin.role_assignment.shorten
+        and admin_step_up.policy.relax) are L3 too. Also tells how long the session's passkey and
         second factor stay fresh. Lets the console tell an admin before an operation that it will ask
-        for a passkey (L1) or a passkey and a security key (L2). A hint only: each operation's own
+        for a passkey (L1), a passkey and a security key (L2), or those and another admin's approval
+        (L3). L3 is shown only when it applies to the calling admin and the tenant has another admin
+        whose rank, scope and permission let them approve (even one who still needs a second factor
+        of an allowed kind); otherwise the level is L2. When that cannot be determined, the tenant's level is shown. A hint only: each operation's own
         gate decides, and an operation that acts on another tenant (the admin's own second factors
         act on the home tenant) is judged against that tenant's settings. Signed-in admins only.
       x-authrim-route-coverage: inferred-from-source
@@ -36423,10 +36547,12 @@ paths:
                             - L0
                             - L1
                             - L2
+                            - L3
                           description: The level asked of a signed-in admin in this tenant.
                         catalog_level:
                           type: string
                           enum:
+                            - L0
                             - L1
                             - L2
                           description: The catalog floor, which a tenant may raise but not lower.
@@ -36465,7 +36591,9 @@ paths:
         Exchange the step_up_id from a 403 step_up_required response for a single-use receipt, once
         the session's evidence is fresh enough for the operation's level. The step-up request is
         consumed by the one issuance that succeeds; while evidence is missing it stays usable.
-        Repeat the operation with the receipt in the authrim-step-up-receipt header.
+        Repeat the operation with the receipt in the authrim-step-up-receipt header. For an L3
+        operation this also spends the approval of another admin, once, within the tenant's use
+        window and only while that admin may still approve.
         A selected tenant runtime snapshot is not required.
       x-authrim-route-coverage: inferred-from-source
       requestBody:
@@ -36489,12 +36617,17 @@ paths:
                 required:
                   - step_up_receipt
                   - expires_at
+                  - level
                 properties:
                   step_up_receipt:
                     type: string
                   expires_at:
                     type: integer
                     description: Expiry in milliseconds since the epoch.
+                  level:
+                    type: string
+                    enum: [L1, L2, L3]
+                    description: The level the receipt was issued for.
         '400':
           description: The step-up request was not found, has expired, was already used, or belongs to another session.
           content:
@@ -36524,6 +36657,297 @@ paths:
                       enum:
                         - passkey
                         - second_factor
+        '409':
+          description: >-
+            step_up_approval_required: no usable approval of this operation (`approval` says where
+            it stands; the step-up request stays usable). step_up_approval_stale: the approver may no
+            longer approve under the current rules, and the approval was closed.
+            step_up_approval_not_required: the operation no longer needs another admin; repeat it.
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - error
+                properties:
+                  error:
+                    type: string
+                    enum:
+                      - step_up_approval_required
+                      - step_up_approval_stale
+                      - step_up_approval_not_required
+                  error_description:
+                    type: string
+                  approval:
+                    $ref: '#/components/schemas/AdminStepUpApprovalState'
+        '503':
+          description: >-
+            step_up_unavailable: the approval could not be checked or recorded. At L3 the approval is
+            spent before the receipt is stored, so any failure after that point (this one or a 500)
+            loses the approval: the operator asks for it again.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+        - adminSessionCookie: []
+  /api/admin/me/step-up/approvals:
+    post:
+      tags:
+        - Admin Passkeys
+      operationId: postApiAdminMeStepUpApprovals
+      summary: Ask another admin to approve an operation
+      description: >-
+        For an operation refused with required_level L3: files a request for one other admin's
+        approval of exactly that operation, and tells the admins who may give it. The caller's
+        passkey and second factor must be fresh. A request already open for the same operation is
+        returned instead (200). The step-up request is not consumed. Signed-in admins only. A
+        selected tenant runtime snapshot is not required.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - step_up_id
+              properties:
+                step_up_id:
+                  type: string
+                note:
+                  type: string
+                  maxLength: 500
+                  description: Shown to the approver.
+      responses:
+        '200':
+          description: A request for this operation is already waiting, or approved and unused.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminStepUpApprovalFiled'
+        '201':
+          description: The request was filed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminStepUpApprovalFiled'
+        '400':
+          description: >-
+            invalid_step_up: the step-up request was not found, has expired, was already used, or
+            belongs to another session. invalid_request: the note is not valid.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: No admin session.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: >-
+            step_up_human_required: a machine or agent principal. step_up_evidence_required: the
+            caller must verify the factors in `missing` first.
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - error
+                properties:
+                  error:
+                    type: string
+                    enum: [step_up_human_required, step_up_evidence_required]
+                  error_description:
+                    type: string
+                  missing:
+                    type: array
+                    items:
+                      type: string
+                      enum: [passkey, second_factor]
+        '409':
+          description: >-
+            step_up_approval_not_required: the operation does not need another admin (any more).
+            step_up_approval_unavailable: no other admin has the rank, scope and permission to
+            approve it, so it needs no approval. Repeat the operation in both
+            cases.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: >-
+            step_up_approval_limit: as many of the caller's requests are waiting as the tenant
+            allows (security.admin_step_up_l3_max_open_requests).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: 'step_up_unavailable: the request could not be checked, stored or recorded.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+        - adminSessionCookie: []
+  /api/admin/me/step-up/approvals/{requestId}:
+    get:
+      tags:
+        - Admin Passkeys
+      operationId: getApiAdminMeStepUpApprovalsByRequestId
+      summary: Show an own approval request
+      description: >-
+        Where one of the caller's own requests for another admin's approval stands. Anyone else's
+        request is not found. Signed-in admins only.
+      parameters:
+        - name: requestId
+          in: path
+          required: true
+          schema:
+            type: string
+          description: Public approval request ID.
+      responses:
+        '200':
+          description: The request.
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - approval_request_id
+                  - status
+                  - operation
+                  - expires_at
+                  - decided_at
+                  - use_before
+                  - form
+                  - approver
+                properties:
+                  approval_request_id:
+                    type: string
+                  status:
+                    type: string
+                    enum: [pending, approved, denied, cancelled, expired, used]
+                    description: expired also covers an approval not used within the use window.
+                  operation:
+                    type: string
+                  expires_at:
+                    type: integer
+                    description: Until when (ms since the epoch) the request can be decided.
+                  decided_at:
+                    type: [integer, 'null']
+                  use_before:
+                    type: [integer, 'null']
+                    description: Until when (ms since the epoch) an approval can be used.
+                  form:
+                    $ref: '#/components/schemas/AdminStepUpApprovalForm'
+                  approver:
+                    description: Who decided; null while nobody has.
+                    oneOf:
+                      - type: object
+                        required: [id, email]
+                        properties:
+                          id:
+                            type: string
+                          email:
+                            type: [string, 'null']
+                      - type: 'null'
+        '401':
+          description: No admin session.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: 'step_up_human_required: a machine or agent principal.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: The caller has no such request.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: 'step_up_unavailable: the request could not be read.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+        - adminSessionCookie: []
+  /api/admin/me/step-up/approvals/{requestId}/cancel:
+    post:
+      tags:
+        - Admin Passkeys
+      operationId: postApiAdminMeStepUpApprovalsByRequestIdCancel
+      summary: Withdraw an own approval request
+      description: >-
+        Closes one of the caller's own requests while it waits, or once approved and not yet used.
+        Signed-in admins only.
+      parameters:
+        - name: requestId
+          in: path
+          required: true
+          schema:
+            type: string
+          description: Public approval request ID.
+      responses:
+        '200':
+          description: The request was withdrawn.
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - approval_request_id
+                  - status
+                properties:
+                  approval_request_id:
+                    type: string
+                  status:
+                    type: string
+                    const: cancelled
+        '401':
+          description: No admin session.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: 'step_up_human_required: a machine or agent principal.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: The caller has no such request.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: 'approval_request_not_cancellable: denied, expired, used or closed already.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: 'step_up_unavailable: the request could not be read, or the change not recorded.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         default:
           $ref: '#/components/responses/Error'
       security:
@@ -41822,7 +42246,7 @@ paths:
       'post':
         {
           'summary': 'Create a tenant export request',
-          'description': 'Requires admin:backups:read, admin:backups:manage, admin:backups:export and a human Admin session with MFA authenticated within five minutes. Selecting sensitive log details also requires admin:backups:sensitive. At least one category must be selected. The server fixes the authenticated tenant, canonical issuer and running product version. The same idempotency key may retry only the same request and actor. Creates a durable operation waiting for its wrapped content key; it does not return a completed artifact.',
+          'description': 'Requires admin:backups:read, admin:backups:manage, admin:backups:export and a human Admin session with MFA authenticated within five minutes. Selecting sensitive log details also requires admin:backups:sensitive. At least one category must be selected. The server fixes the authenticated tenant, canonical issuer and running product version. The same idempotency key may retry only the same request and actor. Creates a durable operation waiting for its wrapped content key; it does not return a completed artifact. Needs admin step-up (tenant.backup.export, receipt in authrim-step-up-receipt); a 403 then has the fields of AdminStepUpRequired. The idempotency key is part of what is verified: repeat the request with the same key.',
           'requestBody':
             {
               'required': true,
@@ -41934,23 +42358,7 @@ paths:
                         },
                     },
                 },
-              '403':
-                {
-                  'description': 'The request was rejected.',
-                  'content':
-                    {
-                      'application/json':
-                        {
-                          'schema':
-                            {
-                              'type': 'object',
-                              'additionalProperties': false,
-                              'required': ['error'],
-                              'properties': { 'error': { 'type': 'string' } },
-                            },
-                        },
-                    },
-                },
+              '403': { '$ref': '#/components/responses/AdminStepUpRequired' },
               '409':
                 {
                   'description': 'The request was rejected.',
@@ -43255,7 +43663,10 @@ paths:
         '409':
           $ref: '#/components/responses/Error'
       description: >-
-        Delete the group with its members and grants: every member loses what it gave. Judged as removing those assignments (the caller may remove each role; L2 as admin.role.revoke); 409 last_tenant_admin when it would leave the tenant without an administrator.
+        Delete the group with its members and grants: every member loses what it gave. Judged as
+        removing those assignments (the caller may remove each role; L2 as admin.role.revoke); 409
+        last_tenant_admin when it would leave the tenant without an administrator. L3 while the
+        tenant uses L3 for any operation.
       security:
         - adminBearer: []
         - adminSessionCookie: []
@@ -43356,7 +43767,9 @@ paths:
         '409':
           $ref: '#/components/responses/Error'
       description: >-
-        They lose what the group gave them. L2 as admin.role.revoke; 409 last_tenant_admin when it would leave the tenant without an administrator.
+        They lose what the group gave them. L2 as admin.role.revoke; 409 last_tenant_admin when it
+        would leave the tenant without an administrator. L3 while the tenant uses L3 for any
+        operation.
       security:
         - adminBearer: []
         - adminSessionCookie: []
@@ -43462,7 +43875,9 @@ paths:
         '409':
           $ref: '#/components/responses/Error'
       description: >-
-        A later end, or none, gives the role for longer and is judged as granting it (admin.role.grant); an earlier one is judged as removing it (admin.role.revoke, and 409 last_tenant_admin).
+        A later end, or none, gives the role for longer and is judged as granting it
+        (admin.role.grant); an earlier one is judged as removing it (admin.role.revoke, and 409
+        last_tenant_admin). An earlier end needs L3 while the tenant uses L3 for any operation.
       security:
         - adminBearer: []
         - adminSessionCookie: []
@@ -43496,7 +43911,8 @@ paths:
         '409':
           $ref: '#/components/responses/Error'
       description: >-
-        Every member loses the role (unless they hold it otherwise). L2 as admin.role.revoke; 409 last_tenant_admin.
+        Every member loses the role (unless they hold it otherwise). L2 as admin.role.revoke; 409
+        last_tenant_admin. L3 while the tenant uses L3 for any operation.
       security:
         - adminBearer: []
         - adminSessionCookie: []
@@ -47385,8 +47801,12 @@ components:
         security.admin_step_up_enforced off). admin_fresh_auth_required (L1): re-authenticate with
         a passkey and repeat. step_up_required (L2): verify what `missing` lists, exchange
         `step_up_id` at POST /api/admin/me/step-up/receipts and repeat the same request once with
-        the receipt in the authrim-step-up-receipt header. step_up_human_required: a machine token
-        without the operation's admin:step_up_exempt:<operation> permission, or an agent.
+        the receipt in the authrim-step-up-receipt header. step_up_required with required_level L3
+        (a tenant may raise an operation to it; operations that can take an approver away or relax the
+        step-up policy have it while the tenant uses L3 for any other) also needs another admin's approval of exactly this
+        operation: `approval` says where it stands, and POST /api/admin/me/step-up/approvals asks
+        for it. step_up_human_required: a machine token without the operation's
+        admin:step_up_exempt:<operation> permission, or an agent.
       content:
         application/json:
           schema:
@@ -47401,7 +47821,7 @@ components:
                 type: string
               required_level:
                 type: string
-                enum: [L1, L2]
+                enum: [L1, L2, L3]
               step_up_id:
                 type: string
               expires_at:
@@ -47413,6 +47833,9 @@ components:
                   enum: [passkey, second_factor]
               fresh_auth_required:
                 type: boolean
+              approval:
+                description: Only with required_level L3.
+                $ref: '#/components/schemas/AdminStepUpApprovalState'
     SettingsLegacyImportReport:
       headers:
         X-Authrim-Log-Consistency:
@@ -83509,6 +83932,123 @@ components:
         resolved_policy:
           type: object
           additionalProperties: true
+    AdminStepUpApprovalForm:
+      type: [string, 'null']
+      enum: [escalation, peer, null]
+      description: >-
+        How the approver ranks against the admin who asks: escalation (above) or peer (equal).
+    AdminStepUpApprovalState:
+      type: object
+      description: Where the approval of exactly this operation by another admin stands.
+      required: [status, request_id, expires_at, form]
+      properties:
+        status:
+          type: string
+          enum: [none, pending, approved]
+          description: none also when an earlier request was denied, withdrawn, used or expired.
+        request_id:
+          type: [string, 'null']
+        expires_at:
+          type: [integer, 'null']
+          description: >-
+            Milliseconds since the epoch: until when a pending request can be decided, or an
+            approval can be used.
+        form:
+          $ref: '#/components/schemas/AdminStepUpApprovalForm'
+    AdminStepUpApprovalFiled:
+      type: object
+      required:
+        - approval_request_id
+        - status
+        - expires_at
+        - operation
+        - target_tenant_id
+        - approver_count
+      properties:
+        approval_request_id:
+          type: string
+        status:
+          type: string
+          enum: [pending, approved]
+        expires_at:
+          type: [integer, 'null']
+        operation:
+          type: string
+        target_tenant_id:
+          type: string
+        approver_count:
+          type: integer
+          description: >-
+            How many admins may approve it now. 0 when those who could have no active second factor
+            of a kind the tenant allows: the request waits until one of them does.
+    AdminStepUpApproverNotEligible:
+      type: object
+      required: [error, reason]
+      properties:
+        error:
+          type: string
+          const: step_up_approver_not_eligible
+        error_description:
+          type: string
+        reason:
+          type: string
+          enum: [rank, scope, permission, second_factor]
+    AdminStepUpApprovalDetail:
+      type: object
+      description: >-
+        For a request of the surface admin_step_up. can_approve, form_if_approved and
+        refusal_reason are about the calling admin, and are checked again when deciding.
+      required: [operation, operator, display, can_approve, form_if_approved, refusal_reason]
+      properties:
+        operation:
+          type: string
+        operator:
+          type: object
+          required: [id, email]
+          properties:
+            id:
+              type: string
+            email:
+              type: [string, 'null']
+        display:
+          type: object
+          description: What the operation acts on.
+          additionalProperties:
+            type: [string, number, boolean]
+        can_approve:
+          type: boolean
+        form_if_approved:
+          $ref: '#/components/schemas/AdminStepUpApprovalForm'
+        refusal_reason:
+          type: [string, 'null']
+          enum: [self, rank, scope, permission, second_factor, null]
+        status:
+          type: string
+          enum: [pending, approved, denied, expired, cancelled, used]
+          description: >-
+            Where the approval stands now: an approval past the tenant's current use window is
+            expired, and one the operator has used is used. Left out, with use_before, when the
+            tenant's use window cannot be read.
+        use_before:
+          type: [integer, 'null']
+          description: >-
+            Epoch milliseconds until when an approval may be used; null when there is no approval.
+    AdminStepUpApprovalStanding:
+      type: object
+      description: Where the approval of a listed request of the surface admin_step_up stands.
+      additionalProperties: false
+      required: [status, use_before]
+      properties:
+        status:
+          type: string
+          enum: [pending, approved, denied, expired, cancelled, used]
+          description: >-
+            Where the approval stands now: an approval past the tenant's current use window is
+            expired, and one the operator has used is used.
+        use_before:
+          type: [integer, 'null']
+          description: >-
+            Epoch milliseconds until when an approval may be used; null when there is no approval.
     AdminApprovalStep:
       type: object
       additionalProperties: false
@@ -83570,6 +84110,10 @@ components:
             - type: integer
             - type: 'null'
         expires_at:
+          type: integer
+        used_at:
+          description: >-
+            Surface admin_step_up only, once the approval was used (ms since the epoch).
           type: integer
         created_at:
           type: integer
@@ -83702,6 +84246,15 @@ components:
               type: array
               items:
                 $ref: '#/components/schemas/AdminApprovalNotificationResult'
+            step_up:
+              description: >-
+                Only for a request of the surface admin_step_up: in the detail, null when the stored
+                request is not well-formed; in the list, only where the approval stands, left out
+                when that cannot be determined.
+              oneOf:
+                - $ref: '#/components/schemas/AdminStepUpApprovalDetail'
+                - $ref: '#/components/schemas/AdminStepUpApprovalStanding'
+                - type: 'null'
     AdminApprovalListResponse:
       type: object
       additionalProperties: false

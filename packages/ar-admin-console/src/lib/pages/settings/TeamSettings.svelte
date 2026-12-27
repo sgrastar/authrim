@@ -1,8 +1,10 @@
 <script lang="ts">
 	import type { AdminAccess } from '#lib/access/access.js';
+	import type { RoleChoice } from '#lib/api/admin-team.js';
 	import type { SettingsClient } from '#lib/api/settings.js';
 	import { TEAM } from '#lib/settings/placement.js';
 	import SettingsPage from '#lib/settings/SettingsPage.svelte';
+	import { setStepUpRoleSource } from '#lib/settings/step-up-roles.js';
 
 	/**
 	 * Settings → Administrators → Sign-in settings: how admins sign in to this console. A settings page: what it
@@ -19,9 +21,14 @@
 		framed?: boolean;
 		/** Unsaved changes and a running save, for the team page's tabs. */
 		onstate?: (state: { dirty: boolean; saving: boolean }) => void;
+		/** The tenant's admin roles, to choose whom two-person approval applies to. */
+		roles?: (signal?: AbortSignal) => Promise<RoleChoice[]>;
 	}
 
-	let { client, tenantId, access, framed = true, onstate }: Props = $props();
+	let { client, tenantId, access, framed = true, onstate, roles }: Props = $props();
+
+	// Read when the field asks, so a tenant that never shows it makes no request.
+	setStepUpRoleSource(async (signal) => (roles ? roles(signal) : []));
 </script>
 
 <SettingsPage

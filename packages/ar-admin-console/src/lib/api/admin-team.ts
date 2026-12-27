@@ -416,17 +416,20 @@ export function httpAdminTeam(tenantId: string): AdminTeamClient {
 		body: unknown,
 		read: (response: Response) => Promise<T>
 	) =>
-		withStepUp(async (receipt) =>
-			read(
-				await adminFetch(url, {
-					method,
-					tenantId,
-					headers: stepUpHeaders(receipt),
-					...(body === undefined
-						? {}
-						: { includeJsonContentType: true, body: JSON.stringify(body) })
-				})
-			)
+		withStepUp(
+			async (receipt) =>
+				read(
+					await adminFetch(url, {
+						method,
+						tenantId,
+						headers: stepUpHeaders(receipt),
+						...(body === undefined
+							? {}
+							: { includeJsonContentType: true, body: JSON.stringify(body) })
+					})
+				),
+			undefined,
+			{ tenantId }
 		);
 	const done = async (response: Response) => void (await readJson(response));
 	const adminAction = (adminId: string, action: string) =>

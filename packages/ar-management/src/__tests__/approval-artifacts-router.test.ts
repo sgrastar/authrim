@@ -162,8 +162,7 @@ vi.mock('../approval-completion-receipt', () => ({
 }));
 
 vi.mock('../approval-workflow', async (importOriginal) => ({
-  ApprovalWorkflowPolicyError: (await importOriginal<typeof import('../approval-workflow')>())
-    .ApprovalWorkflowPolicyError,
+  ...(await importOriginal<typeof import('../approval-workflow')>()),
   applyApprovalDecisionForRequest: mockApplyApprovalDecisionForRequest,
 }));
 

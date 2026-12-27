@@ -24,7 +24,14 @@ export interface SecuritySettings {
 
   // Admin step-up
   'security.admin_step_up_enforced': boolean;
-  'security.admin_step_up_overrides': Record<string, 'L1' | 'L2'>;
+  'security.admin_step_up_overrides': Record<string, 'L1' | 'L2' | 'L3'>;
+  'security.admin_step_up_l3_applies_to_roles': string[];
+  'security.admin_step_up_l3_include_top_rank': boolean;
+  'security.admin_step_up_l3_approver_rank': 'higher_only' | 'peers_allowed';
+  'security.admin_step_up_l3_approver_scope': 'tenant' | 'operator_groups';
+  'security.admin_step_up_l3_request_ttl_seconds': number;
+  'security.admin_step_up_l3_approval_use_window_seconds': number;
+  'security.admin_step_up_l3_max_open_requests': number;
   'security.admin_second_factor_allowed_kinds': Array<'hardware' | 'totp'>;
   'security.admin_keyring_dc_api': boolean;
   'security.admin_sign_in_methods': Array<'passkey' | 'vc'>;
@@ -188,7 +195,96 @@ export const SECURITY_SETTINGS_META: Record<keyof SecuritySettings, SettingMeta>
     default: {},
     label: 'Admin Step-up Levels',
     description:
-      'Raise the re-authentication an admin operation needs, by operation (L1: a recent passkey; L2: a recent passkey and second factor). An operation cannot be set below its built-in level',
+      'Raise the re-authentication an admin operation needs, by operation (L1: a recent passkey; L2: a recent passkey and second factor; L3: L2 and the approval of another admin). An operation cannot be set below its built-in level',
+    visibility: 'admin',
+  },
+  'security.admin_step_up_l3_applies_to_roles': {
+    key: 'security.admin_step_up_l3_applies_to_roles',
+    // Per tenant: which of its admins need a second person is the tenant's own decision.
+    scopes: ['tenant'],
+    type: 'json',
+    default: ['*'],
+    label: 'Two-person Approval Roles',
+    description:
+      'The admin roles whose operations need the approval of another admin where the operation is raised to L3: role names, or * for every role',
+    visibility: 'admin',
+  },
+  'security.admin_step_up_l3_include_top_rank': {
+    key: 'security.admin_step_up_l3_include_top_rank',
+    scopes: ['tenant'],
+    type: 'boolean',
+    default: false,
+    label: 'Two-person Approval for the Highest Rank',
+    description:
+      "Whether L3 also applies to the admins of the tenant's highest rank, who then need the approval of another admin of that rank. Off, they go ahead at L2",
+    visibility: 'admin',
+  },
+  'security.admin_step_up_l3_approver_rank': {
+    key: 'security.admin_step_up_l3_approver_rank',
+    scopes: ['tenant'],
+    type: 'enum',
+    enum: ['higher_only', 'peers_allowed'],
+    default: 'higher_only',
+    label: 'Two-person Approval Approver Rank',
+    description:
+      "Who may approve an L3 operation: only an admin who ranks higher than the operator, or one of the same rank too. An operator of the tenant's highest rank can always be approved by another of that rank",
+    visibility: 'admin',
+  },
+  'security.admin_step_up_l3_approver_scope': {
+    key: 'security.admin_step_up_l3_approver_scope',
+    scopes: ['tenant'],
+    type: 'enum',
+    enum: ['tenant', 'operator_groups'],
+    default: 'tenant',
+    label: 'Two-person Approval Approver Range',
+    description:
+      "Where the approver of an L3 operation comes from: the whole tenant, or an admin group the operator belongs to. Admins of the tenant's highest rank can always approve",
+    visibility: 'admin',
+  },
+  'security.admin_step_up_l3_request_ttl_seconds': {
+    key: 'security.admin_step_up_l3_request_ttl_seconds',
+    // A malformed or out-of-range value falls back to the default rather than to a long lifetime.
+    scopes: ['platform', 'tenant'],
+    type: 'number',
+    default: 3600,
+    envKey: 'ADMIN_STEP_UP_L3_REQUEST_TTL_SECONDS',
+    envNumber: 'strict-in-range',
+    label: 'Two-person Approval Request Lifetime',
+    description: 'How long a request for the approval of an L3 operation stays open',
+    unit: 'seconds',
+    min: 300,
+    max: 86400,
+    integer: true,
+    visibility: 'admin',
+  },
+  'security.admin_step_up_l3_approval_use_window_seconds': {
+    key: 'security.admin_step_up_l3_approval_use_window_seconds',
+    scopes: ['platform', 'tenant'],
+    type: 'number',
+    default: 900,
+    envKey: 'ADMIN_STEP_UP_L3_APPROVAL_USE_WINDOW_SECONDS',
+    envNumber: 'strict-in-range',
+    label: 'Two-person Approval Use Window',
+    description: 'How long after an L3 operation was approved the operator may still carry it out',
+    unit: 'seconds',
+    min: 60,
+    max: 3600,
+    integer: true,
+    visibility: 'admin',
+  },
+  'security.admin_step_up_l3_max_open_requests': {
+    key: 'security.admin_step_up_l3_max_open_requests',
+    scopes: ['platform', 'tenant'],
+    type: 'number',
+    default: 3,
+    envKey: 'ADMIN_STEP_UP_L3_MAX_OPEN_REQUESTS',
+    envNumber: 'strict-in-range',
+    label: 'Two-person Approval Open Requests',
+    description:
+      'How many requests for the approval of an L3 operation one admin may have open at a time in a tenant',
+    min: 1,
+    max: 20,
+    integer: true,
     visibility: 'admin',
   },
   'security.admin_second_factor_allowed_kinds': {
@@ -420,6 +516,13 @@ export const SECURITY_DEFAULTS: SecuritySettings = {
   'security.dpop_nonce_resource_overrides': {},
   'security.admin_step_up_enforced': true,
   'security.admin_step_up_overrides': {},
+  'security.admin_step_up_l3_applies_to_roles': ['*'],
+  'security.admin_step_up_l3_include_top_rank': false,
+  'security.admin_step_up_l3_approver_rank': 'higher_only',
+  'security.admin_step_up_l3_approver_scope': 'tenant',
+  'security.admin_step_up_l3_request_ttl_seconds': 3600,
+  'security.admin_step_up_l3_approval_use_window_seconds': 900,
+  'security.admin_step_up_l3_max_open_requests': 3,
   'security.admin_second_factor_allowed_kinds': ['hardware'],
   'security.admin_keyring_dc_api': false,
   'security.admin_sign_in_methods': ['passkey'],

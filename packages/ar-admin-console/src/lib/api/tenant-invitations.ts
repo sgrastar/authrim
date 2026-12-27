@@ -121,38 +121,46 @@ export const httpTenantInvitations: TenantInvitationsClient = {
 		};
 	},
 	async create(tenantId, input) {
-		return withStepUp(async (receipt) => {
-			const response = await adminFetch(invitationsUrl(tenantId), {
-				method: 'POST',
-				tenantId,
-				headers: stepUpHeaders(receipt),
-				includeJsonContentType: true,
-				body: JSON.stringify({
-					invited_email: input.email,
-					role_id: input.roleId,
-					group_id: input.groupId,
-					max_uses: input.maxUses ?? -1,
-					expires_in_hours: input.expiresInHours
-				})
-			});
-			if (!response.ok) throw await errorFromResponse(response);
-			const body = record(await response.json());
-			return {
-				id: text(body.id),
-				inviteUrl: text(body.invite_url),
-				expiresAt: count(body.expires_at) * 1000,
-				emailSent: body.email_sent === true
-			};
-		});
+		return withStepUp(
+			async (receipt) => {
+				const response = await adminFetch(invitationsUrl(tenantId), {
+					method: 'POST',
+					tenantId,
+					headers: stepUpHeaders(receipt),
+					includeJsonContentType: true,
+					body: JSON.stringify({
+						invited_email: input.email,
+						role_id: input.roleId,
+						group_id: input.groupId,
+						max_uses: input.maxUses ?? -1,
+						expires_in_hours: input.expiresInHours
+					})
+				});
+				if (!response.ok) throw await errorFromResponse(response);
+				const body = record(await response.json());
+				return {
+					id: text(body.id),
+					inviteUrl: text(body.invite_url),
+					expiresAt: count(body.expires_at) * 1000,
+					emailSent: body.email_sent === true
+				};
+			},
+			undefined,
+			{ tenantId }
+		);
 	},
 	async cancel(tenantId, invitationId) {
-		await withStepUp(async (receipt) => {
-			const response = await adminFetch(
-				`${invitationsUrl(tenantId)}/${encodeURIComponent(invitationId)}`,
-				{ method: 'DELETE', tenantId, headers: stepUpHeaders(receipt) }
-			);
-			if (!response.ok) throw await errorFromResponse(response);
-		});
+		await withStepUp(
+			async (receipt) => {
+				const response = await adminFetch(
+					`${invitationsUrl(tenantId)}/${encodeURIComponent(invitationId)}`,
+					{ method: 'DELETE', tenantId, headers: stepUpHeaders(receipt) }
+				);
+				if (!response.ok) throw await errorFromResponse(response);
+			},
+			undefined,
+			{ tenantId }
+		);
 	}
 };
 

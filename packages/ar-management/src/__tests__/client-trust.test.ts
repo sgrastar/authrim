@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { clientRowForCreate, type CreateClientInput } from '@authrim/ar-lib-core';
 import {
   classifyClientTrustTransition,
+  clientApprovalSummary,
   clientTrustDigest,
   clientTrustSettings,
 } from '../client-trust';
@@ -188,5 +189,22 @@ describe('effective enabled configuration', () => {
     expect(clientEnableBlockers({ ...ciba, backchannel_token_delivery_mode: 'ping' })).toEqual([
       'backchannel_client_notification_endpoint',
     ]);
+  });
+});
+
+describe('clientApprovalSummary', () => {
+  it('shows the clients and the name, bounded, and only what is there', () => {
+    expect(clientApprovalSummary({ clientIds: ['a', 'b'], clientName: ' Shop ' })).toEqual({
+      client_id: 'a, b',
+      client_name: 'Shop',
+    });
+    expect(clientApprovalSummary({ clientName: null })).toEqual({});
+    const long = clientApprovalSummary({
+      clientIds: Array.from({ length: 1000 }, (_, index) => `client-${index}`),
+      clientName: 'x'.repeat(500),
+    });
+    expect(long.client_id).toMatch(/… \(1000\)$/);
+    expect(long.client_id.length).toBeLessThan(4_020);
+    expect(long.client_name).toHaveLength(200);
   });
 });

@@ -192,5 +192,11 @@ export const deNotices: Record<keyof typeof jaNotices, string> = {
 	'nt.dlv.status.sent': 'Gesendet',
 	'nt.dlv.status.failed': 'Noch nicht gesendet (erneuter Versuch)',
 	'nt.dlv.status.dead_letter': 'Konnte nicht gesendet werden (Versuche beendet)',
-	'nt.dlv.status.skipped': 'Nicht gesendet (laut Einstellungen)'
+	'nt.dlv.status.skipped': 'Nicht gesendet (laut Einstellungen)',
+	'notice.msg.step_up_approval_requested': '{operator} bittet um Ihre Freigabe: {operation}',
+	'notice.msg.step_up_approval_completed':
+		'{approver} hat den Vorgang von {operator} freigegeben: {operation} ({form})',
+	'notice.msg.step_up_approval_denied': '{approver} hat Ihre Anfrage abgelehnt: {operation}',
+	'notice.msg.step_up_approval_fallback':
+		'Niemand kann freigeben, daher kann {operator} „{operation}“ ohne Zwei-Personen-Freigabe ausführen'
 };

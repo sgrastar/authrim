@@ -1094,7 +1094,8 @@ export interface Env extends LogIcebergSettingsEnv {
    * Deployment composition only (never KV; set per request by an ingress that serves a subset of
    * the Admin API): the routes it serves, as `METHOD /path` entries and, for paths with
    * parameters, RegExp sources. The Admin console reads it so as not to send requests the ingress
-   * would refuse; it grants nothing. Unset where the whole API is served.
+   * would refuse; it grants nothing. While set, approval requests other than two-person approval
+   * are not decided or cancelled. Unset where the whole API is served.
    */
   ADMIN_API_SURFACE?: {
     exact: readonly string[];

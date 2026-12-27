@@ -68,7 +68,11 @@ import {
   resolveApprovalNotificationPolicy,
 } from '../approval-notification-policy';
 import { verifyApprovalOtpChallenge } from '../approval-otp';
-import { ApprovalWorkflowPolicyError, applyApprovalDecisionForRequest } from '../approval-workflow';
+import {
+  ApprovalWorkflowPolicyError,
+  applyApprovalDecisionForRequest,
+  isAdminStepUpApprovalRequest,
+} from '../approval-workflow';
 
 const ApprovalArtifactDecisionSchema = z.object({
   decision: z.enum(['approved', 'denied']),
@@ -215,6 +219,11 @@ async function loadPendingApprovalArtifactState(
   const approval = await approvalRepo.getApprovalById(artifact.approval_id);
 
   if (!request || !approval || approval.approval_request_id !== request.id) {
+    return null;
+  }
+  // No artifact is ever issued for an admin step-up request; one that names such a request opens
+  // nothing: no page, no code, no method switch, no decision.
+  if (isAdminStepUpApprovalRequest(request)) {
     return null;
   }
   if (approval.status !== 'pending') {

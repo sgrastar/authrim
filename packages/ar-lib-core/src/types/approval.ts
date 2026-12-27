@@ -44,7 +44,9 @@ export type ApprovalTransportMethod =
   | 'portal_confirm'
   | 'email_otp'
   | 'sms_otp'
-  | 'reauth';
+  | 'reauth'
+  /** The approver's own admin session with fresh L2 evidence (admin step-up L3 only). */
+  | 'admin_step_up_l2';
 
 export type ApprovalNotificationAction = 'initial' | 'resend' | 'remind';
 
@@ -225,6 +227,8 @@ export interface ApprovalRequestApproval {
   requested_at: number;
   decided_at: number | null;
   expires_at: number;
+  /** When the approval was spent (admin step-up L3 only; absent on other surfaces). */
+  used_at?: number | null;
   created_at: number;
   updated_at: number;
 }

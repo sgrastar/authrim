@@ -37,8 +37,12 @@
 		effectText,
 		isOwnRequest,
 		isOpen,
+		isStepUpRequest,
 		refusalText,
 		rejectionStep,
+		shownStatus,
+		stepUpRefusalText,
+		stepUpUsedAt,
 		surfaceName,
 		unseenPart,
 		type ApprovalsAccess
@@ -47,6 +51,7 @@
 	import DecisionDialog, { type Decision } from './DecisionDialog.svelte';
 	import GrantBadge from './GrantBadge.svelte';
 	import OperationFacts from './OperationFacts.svelte';
+	import StepUpOutcome from './StepUpOutcome.svelte';
 
 	/**
 	 * Platform → Approvals → Approval queue → one request: what it covers, what an approver cannot
@@ -131,7 +136,7 @@
 		return admin ? admin.name || admin.email : null;
 	};
 
-	const status = $derived(request && approvalStatus(request, clock.now));
+	const status = $derived(request && shownStatus(request, clock.now));
 	const choice = $derived(
 		request ? approvalChoice(request, adminId, clock.now, selfApproval) : null
 	);
@@ -172,19 +177,33 @@
 				decision = null;
 				return;
 			}
+			let decided: ApprovalRequest;
 			if (making === 'approve') {
-				request = await client.approve(tenant.id, requestId, step!.id, note);
+				decided = await client.approve(tenant.id, requestId, step!.id, note);
 			} else if (making === 'reject') {
-				request = await client.reject(tenant.id, requestId, step!.id, note);
+				decided = await client.reject(tenant.id, requestId, step!.id, note);
 			} else {
-				request = await client.cancel(tenant.id, requestId, note);
+				decided = await client.cancel(tenant.id, requestId, note);
 			}
+			// The answer to a decision may omit the L3 part: it is read again for where the approval
+			// stands now. Failing that, what it is about (which does not change) is kept.
+			const { stepUp } = current;
+			request =
+				stepUp && !decided.stepUp
+					? await client.get(tenant.id, requestId).catch(() => ({
+							...decided,
+							stepUp: { ...stepUp, status: undefined, useBefore: null }
+						}))
+					: decided;
 			decision = null;
 			toast.success(t(`apv.${making}.done`));
 		} catch (failure) {
 			error = refusalText(failure);
 			// Refused for its state (run out, decided meanwhile): show it as it now is.
-			if (failure instanceof ApiError && failure.status === 409) {
+			// 403 `step_up_approver_not_eligible`: what this admin may do changed as well.
+			const notEligible =
+				failure instanceof ApiError && failure.body.error === 'step_up_approver_not_eligible';
+			if (failure instanceof ApiError && (failure.status === 409 || notEligible)) {
 				request = await client.get(tenant.id, requestId).catch(() => request);
 			}
 		} finally {
@@ -223,6 +242,7 @@
 			{#if status}
 				<Badge tone={APPROVAL_TONE[status]} dot>{t(`sop.approval.${status}`)}</Badge>
 			{/if}
+			{#if request && stepUpUsedAt(request)}<Badge>{t('apv.stepUp.used')}</Badge>{/if}
 		{/snippet}
 		{#snippet actions()}
 			{#if request && access.cancel && canCancel(request, clock.now)}
@@ -257,7 +277,13 @@
 			>{/if}
 		{#if waiting && !access.decide}
 			<Callout>{t('apv.blocked.noPermission')}</Callout>
-		{:else if choice && 'blocked' in choice && choice.blocked !== 'closed'}
+		{:else if choice && 'blocked' in choice && choice.blocked === 'notEligible'}
+			<Callout title={t('apv.stepUp.notEligible')}>
+				{stepUpRefusalText(request.stepUp?.refusalReason)}
+			</Callout>
+		{:else if choice && 'blocked' in choice && choice.blocked === 'own' && isStepUpRequest(request)}
+			<Callout>{stepUpRefusalText('self')}</Callout>
+		{:else if choice && 'blocked' in choice && choice.blocked !== 'closed' && choice.blocked !== 'notEligible'}
 			<Callout>
 				{t(`apv.blocked.${choice.blocked}`)}
 				{#if choice.blocked === 'own' && request.surface === 'support_ops'}
@@ -283,6 +309,22 @@
 				/>
 			</Disclosure>
 		</Card>
+
+		{#if isStepUpRequest(request) && !waiting}
+			{@const decided = request.steps.find((step) => step.subjectId && step.status !== 'pending')}
+			<Card title={t('apv.stepUp.outcome')}>
+				<StepUpOutcome
+					{status}
+					decidedBy={decided?.subjectId
+						? (adminName(decided.subjectId) ?? decided.subjectId)
+						: null}
+					decidedAt={request.decidedAt}
+					form={decided?.form ?? null}
+					usedAt={stepUpUsedAt(request)}
+					useBefore={request.stepUp?.useBefore ?? null}
+				/>
+			</Card>
+		{/if}
 
 		<Card title={t('apv.d.request')}>
 			<DetailList ruled>

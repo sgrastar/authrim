@@ -15,6 +15,11 @@
  */
 import { API_BASE_URL, adminFetch } from './admin-request';
 import { stepUpHeaders, withStepUp } from './admin-step-up';
+import {
+	stepUpApprovalForm,
+	type StepUpApprovalForm,
+	type StepUpApprovalStatus
+} from './admin-step-up-approval';
 import { ApiError, errorFromResponse } from './api-error';
 
 /** How many requests a list holds (the API's most). */
@@ -39,6 +44,37 @@ export interface ApprovalStep {
 	/** Epoch ms. */
 	decidedAt: number | null;
 	expiresAt: number;
+	/** L3 only: how the approval counted (`escalation` / `peer`), once approved. */
+	form?: StepUpApprovalForm | null;
+	/** L3 only: when the operator used the approval. */
+	usedAt?: number | null;
+}
+
+/** Why this admin may not decide an L3 request. */
+export type StepUpRefusalReason = 'self' | 'rank' | 'scope' | 'permission' | 'second_factor';
+
+/** What an approver is told about an L3 (two-person approval) request. */
+export interface StepUpRequestDetail {
+	operation: string;
+	operator: { id: string; email: string | null };
+	/** Facts about the operation, as the server summarizes it. */
+	display: Record<string, string | number | boolean>;
+	canApprove: boolean;
+	/** The form an approval by this admin would take. */
+	formIfApproved: StepUpApprovalForm | null;
+	/** Set where `canApprove` is false and the API says why. */
+	refusalReason: StepUpRefusalReason | null;
+	/** Where the approval stands by the tenant's use window; absent where the API does not say. */
+	status?: StepUpApprovalStatus;
+	/** Until when an approval may be used. */
+	useBefore?: number | null;
+}
+
+/** Where an L3 approval stands by the tenant's use window. */
+export interface StepUpStanding {
+	status: StepUpApprovalStatus;
+	/** Until when an approval may be used. */
+	useBefore: number | null;
 }
 
 /** Temporary access given by an approved request. */
@@ -88,6 +124,10 @@ export interface ApprovalRequest {
 	decidedAt: number | null;
 	steps: ApprovalStep[];
 	grants: ApprovalGrant[];
+	/** Given by the request's own read for the `admin_step_up` surface. */
+	stepUp?: StepUpRequestDetail;
+	/** Given by the list for that surface: only where the approval stands. */
+	stepUpStanding?: StepUpStanding;
 }
 
 export interface ApprovalList {
@@ -156,9 +196,64 @@ function referenceFrom(value: unknown): ApprovalReference | null {
 	return text(row.id) ? { system: text(row.system), id: text(row.id) } : null;
 }
 
+const REFUSAL_REASONS: readonly StepUpRefusalReason[] = [
+	'self',
+	'rank',
+	'scope',
+	'permission',
+	'second_factor'
+];
+
+const STEP_UP_STATUSES: readonly StepUpApprovalStatus[] = [
+	'pending',
+	'approved',
+	'denied',
+	'expired',
+	'cancelled',
+	'used'
+];
+
+const stepUpStatusFrom = (row: Row): StepUpApprovalStatus | undefined =>
+	STEP_UP_STATUSES.find((known) => known === row.status);
+
+/** The list's short form, which does not describe the operation. */
+function stepUpStandingFrom(value: unknown): StepUpStanding | undefined {
+	const row = record(value);
+	const status = stepUpStatusFrom(row);
+	return status && !text(row.operation)
+		? { status, useBefore: numberOrNull(row.use_before) }
+		: undefined;
+}
+
+function stepUpDetailFrom(value: unknown): StepUpRequestDetail | undefined {
+	const row = record(value);
+	if (!text(row.operation)) return undefined;
+	const operator = record(row.operator);
+	const status = stepUpStatusFrom(row);
+	return {
+		...(status ? { status } : {}),
+		useBefore: numberOrNull(row.use_before),
+		operation: text(row.operation),
+		operator: { id: text(operator.id), email: textOrNull(operator.email) },
+		display: Object.fromEntries(
+			Object.entries(record(row.display)).filter(([, item]) =>
+				['string', 'number', 'boolean'].includes(typeof item)
+			)
+		) as Record<string, string | number | boolean>,
+		// Only an explicit yes offers the decision.
+		canApprove: row.can_approve === true,
+		formIfApproved: stepUpApprovalForm(row.form_if_approved),
+		refusalReason: REFUSAL_REASONS.find((reason) => reason === row.refusal_reason) ?? null
+	};
+}
+
 export function approvalFromRow(row: Row): ApprovalRequest {
 	const scope = record(row.scope_json);
+	const stepUp = stepUpDetailFrom(row.step_up);
+	const stepUpStanding = stepUpStandingFrom(row.step_up);
 	return {
+		...(stepUp ? { stepUp } : {}),
+		...(stepUpStanding ? { stepUpStanding } : {}),
 		id: text(row.public_request_id),
 		tenantId: text(row.tenant_id),
 		surface: text(row.request_surface),
@@ -192,7 +287,12 @@ export function approvalFromRow(row: Row): ApprovalRequest {
 			status: text(step.status),
 			note: textOrNull(step.reason_note),
 			decidedAt: numberOrNull(step.decided_at),
-			expiresAt: numberOrNull(step.expires_at) ?? 0
+			expiresAt: numberOrNull(step.expires_at) ?? 0,
+			// A rejection records the relation too; there is no kind of approval to show for it.
+			...(step.status !== 'denied' && stepUpApprovalForm(step.relation_type)
+				? { form: stepUpApprovalForm(step.relation_type) }
+				: {}),
+			...(numberOrNull(step.used_at) ? { usedAt: numberOrNull(step.used_at) } : {})
 		})),
 		grants: list(row.grants).map((grant) => ({
 			id: text(grant.public_grant_id),
@@ -285,17 +385,21 @@ async function read(url: string, tenantId: string, signal?: AbortSignal): Promis
 }
 
 function send(url: string, tenantId: string, body: Row): Promise<Row> {
-	return withStepUp(async (receipt) => {
-		const response = await adminFetch(url, {
-			method: 'POST',
-			includeJsonContentType: true,
-			headers: stepUpHeaders(receipt),
-			body: JSON.stringify(body),
-			tenantId
-		});
-		if (!response.ok) throw readableByStepUp(await errorFromResponse(response));
-		return record(await response.json());
-	});
+	return withStepUp(
+		async (receipt) => {
+			const response = await adminFetch(url, {
+				method: 'POST',
+				includeJsonContentType: true,
+				headers: stepUpHeaders(receipt),
+				body: JSON.stringify(body),
+				tenantId
+			});
+			if (!response.ok) throw readableByStepUp(await errorFromResponse(response));
+			return record(await response.json());
+		},
+		undefined,
+		{ tenantId }
+	);
 }
 
 /** The API refuses an empty note, so none is sent. */

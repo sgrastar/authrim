@@ -65,7 +65,8 @@ const ADMIN_API_AUDIENCE = 'authrim:admin-api';
 const ADMIN_UI_BFF_MODE_HEADER = 'X-Authrim-Admin-UI-Api-Mode';
 const ADMIN_UI_BFF_MODE_VALUE = 'cross-site-proxy-bff';
 
-interface AdminAuthRoleRow {
+/** A role as admin authentication reads it, through an assignment or for its inheritance. */
+export interface AdminAuthRoleRow {
   id: string;
   name: string;
   permissions_json: string;
@@ -173,6 +174,82 @@ function collectInheritedRolePermissions(
   if (parent) {
     collectInheritedRolePermissions(parent, rolesById, permissions, visitedIds);
   }
+}
+
+/**
+ * Which rows of `admin_effective_role_assignments ra` joined to `admin_roles r` count for a tenant:
+ * a role of the admin's home tenant (or a built-in one), assigned for every tenant or for the
+ * target tenant, and not expired. A legacy tenant assignment without a scope applies to the
+ * tenant it was made in. The one statement of this rule: session authentication and the choice
+ * of step-up approvers both read through it.
+ *
+ * `homeTenant` is a bound parameter for one admin, or `au.tenant_id` when the statement joins
+ * `admin_users au`. Parameters, in order: the home tenant (only when bound), the target tenant
+ * twice, the current time.
+ */
+export function applicableAdminRoleAssignmentSql(homeTenant: '?' | 'au.tenant_id'): string {
+  return `(
+           r.tenant_id = ${homeTenant}
+           OR (r.tenant_id = 'default' AND r.is_system = 1)
+         )
+         AND (
+           ra.scope_type = 'global'
+           OR (
+             ra.scope_type = 'tenant'
+             AND (
+               ra.scope_id = ?
+               OR (ra.scope_id IS NULL AND ? = ra.tenant_id)
+             )
+           )
+         )
+         AND (ra.expires_at IS NULL OR ra.expires_at > ?)`;
+}
+
+/** What an admin's applicable role rows add up to for the target tenant. */
+export interface AdminRoleGrants {
+  roles: string[];
+  permissions: Set<string>;
+  hierarchyLevel: number;
+  /**
+   * What only the global assignments give. `roles` and `permissions` add up every assignment
+   * that applies to the target tenant (global ones and the tenant's), so a tenant-only role is
+   * among them; a decision that needs a role to hold for every tenant reads these.
+   */
+  globalRoles: string[];
+  globalPermissions: Set<string>;
+  globalHierarchyLevel: number;
+  hasGlobalScope: boolean;
+}
+
+/**
+ * Adds up one admin's applicable roles. `rolesById` holds every role of the admin's home tenant
+ * and the built-in ones, for the inheritance walk.
+ */
+export function resolveAdminRoleGrants(
+  assignedRoles: readonly AdminAuthRoleRow[],
+  rolesById: Map<string, AdminAuthRoleRow>
+): AdminRoleGrants {
+  const grants: AdminRoleGrants = {
+    roles: [],
+    permissions: new Set(),
+    hierarchyLevel: 0,
+    globalRoles: [],
+    globalPermissions: new Set(),
+    globalHierarchyLevel: 0,
+    hasGlobalScope: false,
+  };
+  for (const role of assignedRoles) {
+    grants.roles.push(role.name);
+    grants.hierarchyLevel = Math.max(grants.hierarchyLevel, role.hierarchy_level);
+    collectInheritedRolePermissions(role, rolesById, grants.permissions);
+    if (Number(role.has_global_scope ?? 0) > 0) {
+      grants.hasGlobalScope = true;
+      grants.globalHierarchyLevel = Math.max(grants.globalHierarchyLevel, role.hierarchy_level);
+      grants.globalRoles.push(role.name);
+      collectInheritedRolePermissions(role, rolesById, grants.globalPermissions);
+    }
+  }
+  return grants;
 }
 
 async function getAdminAccessTokenVerificationKey(
@@ -619,21 +696,7 @@ export async function authenticateAdminSessionForTenant(
        JOIN admin_roles r ON ra.admin_role_id = r.id
        WHERE ra.admin_user_id = ?
          AND ra.tenant_id = ?
-         AND (
-           r.tenant_id = ?
-           OR (r.tenant_id = 'default' AND r.is_system = 1)
-         )
-         AND (
-           ra.scope_type = 'global'
-           OR (
-             ra.scope_type = 'tenant'
-             AND (
-               ra.scope_id = ?
-               OR (ra.scope_id IS NULL AND ? = ra.tenant_id)
-             )
-           )
-         )
-         AND (ra.expires_at IS NULL OR ra.expires_at > ?)
+         AND ${applicableAdminRoleAssignmentSql('?')}
        GROUP BY r.id, r.name, r.permissions_json, r.hierarchy_level, r.inherits_from
        ORDER BY r.hierarchy_level DESC`,
       [
@@ -657,29 +720,8 @@ export async function authenticateAdminSessionForTenant(
       rolesById.set(role.id, role);
     }
 
-    const roles: string[] = [];
-    const allPermissions = new Set<string>();
-    // What only the global assignments give. `roles` and `permissions` add up every assignment
-    // that applies to this request (global ones and the requested tenant's), so a tenant-only
-    // role is among them; a decision that needs a role to hold for every tenant reads these.
-    const globalRoles: string[] = [];
-    const globalPermissions = new Set<string>();
-    let maxHierarchyLevel = 0;
-    let globalHierarchyLevel = 0;
-    let hasGlobalScope = false;
-
-    for (const role of rolesResult) {
-      roles.push(role.name);
-      maxHierarchyLevel = Math.max(maxHierarchyLevel, role.hierarchy_level);
-      const isGlobalRole = Number(role.has_global_scope ?? 0) > 0;
-      hasGlobalScope = hasGlobalScope || isGlobalRole;
-      collectInheritedRolePermissions(role, rolesById, allPermissions);
-      if (isGlobalRole) {
-        globalHierarchyLevel = Math.max(globalHierarchyLevel, role.hierarchy_level);
-        globalRoles.push(role.name);
-        collectInheritedRolePermissions(role, rolesById, globalPermissions);
-      }
-    }
+    const grants = resolveAdminRoleGrants(rolesResult, rolesById);
+    const roles = grants.roles;
 
     // Check if user has any of the required roles
     const hasRequiredRole = roles.some((role) => requiredRoles.includes(role));
@@ -708,14 +750,14 @@ export async function authenticateAdminSessionForTenant(
       userId: adminUser.id,
       authMethod: 'session',
       roles,
-      globalRoles,
-      globalPermissions: Array.from(globalPermissions),
-      globalHierarchyLevel,
+      globalRoles: grants.globalRoles,
+      globalPermissions: Array.from(grants.globalPermissions),
+      globalHierarchyLevel: grants.globalHierarchyLevel,
       tenantId: session.tenant_id,
       sessionTenantId: session.tenant_id,
       email: adminUser.email,
-      permissions: Array.from(allPermissions),
-      hierarchyLevel: maxHierarchyLevel,
+      permissions: Array.from(grants.permissions),
+      hierarchyLevel: grants.hierarchyLevel,
       maxGrantTier: adminMaxGrantTier(roles),
       mfaVerified: Boolean(session.mfa_verified),
       // The last verified passkey (sign-in or in-session re-authentication). A session created
@@ -735,7 +777,9 @@ export async function authenticateAdminSessionForTenant(
         : {}),
       sessionId: session.id,
       sessionExpiresAt: session.expires_at,
-      tenantScope: hasGlobalScope ? ['*'] : [session.derived_target_tenant_id ?? session.tenant_id],
+      tenantScope: grants.hasGlobalScope
+        ? ['*']
+        : [session.derived_target_tenant_id ?? session.tenant_id],
     };
   } catch (error) {
     log.error('Admin session authentication failed', {}, error as Error);
@@ -822,6 +866,9 @@ function isPlatformAdminSessionPath(path: string): boolean {
     // second-factor enrollment challenges are kept, under the session's own tenant.
     /^\/api\/admin\/me\/reauth\/(?:passkey|second-factor)\/(?:options|verify)\/?$/u.test(path) ||
     /^\/api\/admin\/me\/step-up\/receipts\/?$/u.test(path) ||
+    // A request for another admin's approval (L3) belongs to the admin who filed it; the tenant it
+    // acts on comes from the stored step-up requirement or request, not from the selection.
+    /^\/api\/admin\/me\/step-up\/approvals(?:\/[^/]+(?:\/cancel)?)?\/?$/u.test(path) ||
     /^\/api\/admin\/me\/second-factors(?:\/webauthn\/(?:options|verify)|\/totp\/(?:enroll(?:\/verify)?|verify)|\/[^/]+)?\/?$/u.test(
       path
     ) ||

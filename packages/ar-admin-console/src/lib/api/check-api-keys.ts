@@ -98,19 +98,23 @@ export function httpCheckApiKeys(tenantId: string): CheckApiKeysClient {
 	const base = `${API_BASE_URL}/api/admin/check-api-keys`;
 	return {
 		async create(input) {
-			return withStepUp(async (receipt) => {
-				const response = await adminFetch(base, {
-					method: 'POST',
-					tenantId,
-					headers: stepUpHeaders(receipt),
-					includeJsonContentType: true,
-					body: JSON.stringify(checkApiKeyBody(input))
-				});
-				if (!response.ok) throw await errorFromResponse(response);
-				const created = createdCheckApiKeyFrom(await response.json().catch(() => ({})));
-				if (!created.api_key) throw new MalformedResponseError('check-api-keys');
-				return created;
-			});
+			return withStepUp(
+				async (receipt) => {
+					const response = await adminFetch(base, {
+						method: 'POST',
+						tenantId,
+						headers: stepUpHeaders(receipt),
+						includeJsonContentType: true,
+						body: JSON.stringify(checkApiKeyBody(input))
+					});
+					if (!response.ok) throw await errorFromResponse(response);
+					const created = createdCheckApiKeyFrom(await response.json().catch(() => ({})));
+					if (!created.api_key) throw new MalformedResponseError('check-api-keys');
+					return created;
+				},
+				undefined,
+				{ tenantId }
+			);
 		},
 		async list(page = 1, limit = 20, signal) {
 			const response = await adminFetch(`${base}?page=${page}&limit=${limit}`, {
@@ -130,14 +134,18 @@ export function httpCheckApiKeys(tenantId: string): CheckApiKeysClient {
 			};
 		},
 		async revoke(keyId) {
-			await withStepUp(async (receipt) => {
-				const response = await adminFetch(`${base}/${encodeURIComponent(keyId)}`, {
-					method: 'DELETE',
-					tenantId,
-					headers: stepUpHeaders(receipt)
-				});
-				if (!response.ok) throw await errorFromResponse(response);
-			});
+			await withStepUp(
+				async (receipt) => {
+					const response = await adminFetch(`${base}/${encodeURIComponent(keyId)}`, {
+						method: 'DELETE',
+						tenantId,
+						headers: stepUpHeaders(receipt)
+					});
+					if (!response.ok) throw await errorFromResponse(response);
+				},
+				undefined,
+				{ tenantId }
+			);
 		}
 	};
 }

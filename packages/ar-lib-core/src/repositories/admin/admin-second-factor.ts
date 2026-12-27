@@ -8,6 +8,7 @@
  */
 
 import type { DatabaseAdapter } from '../../db/adapter';
+import { chunkForBoundParameters, sqlPlaceholders } from '../../db/bound-parameters';
 import { generateId, getCurrentTimestamp } from '../base';
 
 export type AdminSecondFactorKind = 'webauthn_credential' | 'keyring_holder_key' | 'totp';
@@ -224,6 +225,29 @@ export class AdminSecondFactorRepository {
       [adminUserId]
     );
     return rows.map((row) => this.rowToFactor(row));
+  }
+
+  /**
+   * The kinds of active second factor each of these admins has. An admin with none is not in the
+   * map.
+   */
+  async listActiveKindsByUsers(
+    adminUserIds: readonly string[]
+  ): Promise<Map<string, AdminSecondFactorKind[]>> {
+    const kinds = new Map<string, AdminSecondFactorKind[]>();
+    for (const ids of chunkForBoundParameters([...new Set(adminUserIds)])) {
+      const rows = await this.adapter.query<{ admin_user_id: string; factor_role: string }>(
+        `SELECT DISTINCT admin_user_id, factor_role FROM admin_credentials
+          WHERE admin_user_id IN (${sqlPlaceholders(ids.length)}) AND ${ACTIVE_SECOND_FACTOR_SQL}`,
+        ids
+      );
+      for (const row of rows) {
+        const known = kinds.get(row.admin_user_id) ?? [];
+        known.push(kindOf(row.factor_role));
+        kinds.set(row.admin_user_id, known);
+      }
+    }
+    return kinds;
   }
 
   async findActiveByCredentialId(credentialId: string): Promise<AdminSecondFactor | null> {

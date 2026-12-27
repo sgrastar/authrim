@@ -40,6 +40,7 @@ import {
   resolveAdminSecondFactorAllowedKinds,
   sealAdminTotpSecret,
   verifyTotpCode,
+  adminSessionAuditDigest,
 } from '@authrim/ar-lib-core';
 import { writeAdminAuditLog } from '../../admin-shared';
 import { refuseAdminFreshAuth, requireAdminStepUp } from '../../admin-step-up-gate';
@@ -529,7 +530,7 @@ myTotpFactorRouter.post('/verify', async (c) => {
     await writeAdminAuditLog(c, {
       action: 'admin.second_factor.verified',
       resourceType: 'admin_session',
-      resourceId: auth.sessionId,
+      resourceId: await adminSessionAuditDigest(auth.sessionId),
       result: 'success',
       metadata: { second_factor_id: matched.factorId, kind: 'totp' },
     });

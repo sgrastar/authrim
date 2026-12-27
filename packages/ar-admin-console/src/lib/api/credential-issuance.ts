@@ -166,7 +166,7 @@ export function httpCredentialIssuance(tenantId: string): CredentialIssuanceClie
 					})
 				),
 			undefined,
-			{ operation }
+			{ tenantId, operation }
 		);
 
 	return {

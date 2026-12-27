@@ -65,6 +65,7 @@
 		metaOf,
 		readBadge,
 		sectionView,
+		sectionWanted,
 		valuesFrom,
 		type Loaded,
 		type Values
@@ -144,6 +145,8 @@
 	/** Why the API refused a value, by setting key, from the last save. */
 	let refusals = $state<Record<string, string>>({});
 	const invalid = new SvelteSet<string>();
+	/** Optional sections the admin asked to see. */
+	const revealed = new SvelteSet<string>();
 	let conflict = $state<{ changed: string[]; resolve: (choice: ConflictChoice) => void } | null>(
 		null
 	);
@@ -322,35 +325,41 @@
 								title={t(section.title)}
 								description={section.description ? t(section.description) : undefined}
 							>
-								{@const notices = sectionNotices(section, draft!.value)}
-								{#if notices.length > 0}
-									<div class="settings__notices">
-										{#each notices as notice (notice.id)}
-											<Callout tone={notice.tone} title={t(`settings.notice.${notice.id}.title`)}
-												>{t(`settings.notice.${notice.id}.body`)}</Callout
-											>
-										{/each}
-									</div>
-								{/if}
-								<div class="settings__fields">
-									{@render rows(section, view.primary)}
-									{#if view.advanced.length > 0}
-										<div class="settings__more">
-											<Disclosure
-												boxed
-												title={t('settings.advanced')}
-												description={section.advanced ? t(section.advanced) : undefined}
-											>
-												{#snippet meta()}
-													{#if view.setHere > 0}
-														<Badge>{t('settings.setHere', { n: view.setHere })}</Badge>
-													{/if}
-												{/snippet}
-												{@render rows(section, view.advanced)}
-											</Disclosure>
+								{#if section.optional && !revealed.has(section.id) && !sectionWanted(section, draft!.value)}
+									<Button size="sm" onclick={() => revealed.add(section.id)}>
+										{t(section.optional.show)}
+									</Button>
+								{:else}
+									{@const notices = sectionNotices(section, draft!.value)}
+									{#if notices.length > 0}
+										<div class="settings__notices">
+											{#each notices as notice (notice.id)}
+												<Callout tone={notice.tone} title={t(`settings.notice.${notice.id}.title`)}
+													>{t(`settings.notice.${notice.id}.body`)}</Callout
+												>
+											{/each}
 										</div>
 									{/if}
-								</div>
+									<div class="settings__fields">
+										{@render rows(section, view.primary)}
+										{#if view.advanced.length > 0}
+											<div class="settings__more">
+												<Disclosure
+													boxed
+													title={t('settings.advanced')}
+													description={section.advanced ? t(section.advanced) : undefined}
+												>
+													{#snippet meta()}
+														{#if view.setHere > 0}
+															<Badge>{t('settings.setHere', { n: view.setHere })}</Badge>
+														{/if}
+													{/snippet}
+													{@render rows(section, view.advanced)}
+												</Disclosure>
+											</div>
+										{/if}
+									</div>
+								{/if}
 							</Card>
 						{/if}
 					{/each}

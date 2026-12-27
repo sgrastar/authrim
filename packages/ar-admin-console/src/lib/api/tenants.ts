@@ -256,15 +256,20 @@ export function httpTenants(): TenantsClient {
 		},
 		async copy(sourceTenantId, input, copy) {
 			const body = { ...tenantBody(input), copy };
-			return withStepUp(async (receipt) =>
-				tenantFromRow(
-					await readJson(await send(`${tenantUrl(sourceTenantId)}/clone`, 'POST', body, receipt))
-				)
+			return withStepUp(
+				async (receipt) =>
+					tenantFromRow(
+						await readJson(await send(`${tenantUrl(sourceTenantId)}/clone`, 'POST', body, receipt))
+					),
+				undefined,
+				{ tenantId: sourceTenantId }
 			);
 		},
 		async remove(tenantId) {
-			await withStepUp(async (receipt) =>
-				readJson(await send(tenantUrl(tenantId), 'DELETE', undefined, receipt))
+			await withStepUp(
+				async (receipt) => readJson(await send(tenantUrl(tenantId), 'DELETE', undefined, receipt)),
+				undefined,
+				{ tenantId }
 			);
 		},
 		async provisioning(tenantId, signal) {

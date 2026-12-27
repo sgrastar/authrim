@@ -879,6 +879,42 @@ it('creates an export with the canonical source and returns only waiting progres
     })
   );
 });
+it('needs step-up to create an export, bound to the operation and what it selects', async () => {
+  const env = { TENANT_BACKUP_WRAPPING_KEY: 'ab'.repeat(32), EXPORT_ARTIFACTS: {} };
+  const chosen = {
+    ...selection,
+    users: true,
+    logs: { audit: true, other: false, sensitive: false, period: 30 },
+  };
+  const send = (key: string) =>
+    request('exports', 'POST', JSON.stringify({ idempotencyKey: key, selection: chosen }), env);
+
+  stepUp.gate.mockResolvedValueOnce(stepUpRefusal());
+  const refused = await send('request');
+  expect(refused.status).toBe(403);
+  expect(await refused.json()).toEqual({ error: 'step_up_required' });
+  expect(state.audit).not.toHaveBeenCalled();
+  expect(state.create).not.toHaveBeenCalled();
+
+  expect((await send('request')).status).toBe(201);
+  expect((await send('other')).status).toBe(201);
+  const descriptors = (stepUp.gate.mock.calls as unknown[][]).map(
+    (call) => call[1] as { targetIds: string[]; approvalSummary: Record<string, string> }
+  );
+  expect(descriptors[1]).toEqual({
+    operation: 'tenant.backup.export',
+    targetTenantId: 'tenant-a',
+    targetIds: [expect.any(String)],
+    params: { selection: chosen },
+    approvalSummary: {
+      backup_id: descriptors[1].targetIds[0],
+      selection: 'settings, users, logs.audit (logs: 30 days)',
+    },
+  });
+  // The retry with the receipt is the same operation; another key is another one.
+  expect(descriptors[0]).toEqual(descriptors[1]);
+  expect(descriptors[2].targetIds).not.toEqual(descriptors[1].targetIds);
+});
 it('keeps an export that carries environment-wide SAML DR data to a global administrator', async () => {
   const env = {
     TENANT_BACKUP_WRAPPING_KEY: 'ab'.repeat(32),
@@ -934,6 +970,7 @@ it('rejects source injection, missing export permission and sensitive detail wit
     ).status
   ).toBe(403);
   expect(state.create).not.toHaveBeenCalled();
+  expect(stepUp.gate).not.toHaveBeenCalled();
 });
 
 it('starts only a current export source and propagates key or revision conflicts', async () => {

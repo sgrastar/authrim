@@ -224,19 +224,23 @@ export function httpCheckResources(tenantId: string): CheckResourcesClient {
 	const get = async (url: string, signal?: AbortSignal) =>
 		readJson(await adminFetch(url, { signal, tenantId }));
 	const write = (url: string, method: string, body?: unknown, lastCheck?: () => Promise<void>) =>
-		withStepUp(async (receipt) => {
-			await lastCheck?.();
-			return readJson(
-				await adminFetch(url, {
-					method,
-					tenantId,
-					headers: stepUpHeaders(receipt),
-					...(body === undefined
-						? {}
-						: { includeJsonContentType: true, body: JSON.stringify(body) })
-				})
-			);
-		});
+		withStepUp(
+			async (receipt) => {
+				await lastCheck?.();
+				return readJson(
+					await adminFetch(url, {
+						method,
+						tenantId,
+						headers: stepUpHeaders(receipt),
+						...(body === undefined
+							? {}
+							: { includeJsonContentType: true, body: JSON.stringify(body) })
+					})
+				);
+			},
+			undefined,
+			{ tenantId }
+		);
 	const typeUrl = (resourceType: string) => `${types}/${encodeURIComponent(resourceType)}`;
 	return {
 		async listTypes({ cursor, limit } = {}, signal) {

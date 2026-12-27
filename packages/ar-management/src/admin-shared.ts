@@ -265,6 +265,8 @@ export interface AdminAuditRowInput {
   metadata?: Record<string, unknown>;
   before?: Record<string, unknown>;
   after?: Record<string, unknown>;
+  /** The tenant the record belongs to, when it is not the request's. */
+  tenantId?: string;
   /** A caller-chosen event ID; a fresh one when omitted. */
   id?: string;
   /** The event time in epoch milliseconds; now when omitted. */
@@ -276,14 +278,15 @@ export type AdminAuditRow = AdminAuditLogCreateInput & { id: string; created_at:
 
 /**
  * Builds an admin audit row from the request: the actor, client address, request and session
- * correlation, and proxy metadata. The tenant is the given one; without it, the request's.
+ * correlation, and proxy metadata. The tenant is the given one (`options`, then `input`); without
+ * it, the request's.
  */
 export async function buildAdminAuditRow(
   c: Context<any, any, any>,
   input: AdminAuditRowInput,
   options: { tenantId?: string } = {}
 ): Promise<AdminAuditRow> {
-  const tenantId = options.tenantId ?? getTenantIdFromContext(c);
+  const tenantId = options.tenantId ?? input.tenantId ?? getTenantIdFromContext(c);
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const adminAuth = (c as any).get?.('adminAuth') as AdminAuthContext | undefined;
 

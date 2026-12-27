@@ -129,6 +129,7 @@ const GROUPS = '/api/admin/admin-groups';
 const IP = '/api/admin/ip-allowlist';
 const NOTICES = '/api/admin/notices';
 const ME = '/api/admin/me';
+const APPROVALS = '/api/admin/approvals';
 
 /**
  * M2 (administrators): M1 plus managing the administrators themselves. Every write below commits
@@ -141,6 +142,11 @@ const ME = '/api/admin/me';
  * - The admin IP allowlist.
  * - The caller's own passkeys and WebAuthn second factor, re-authentication, and step-up receipts
  *   (role grants and revocations need one).
+ * - Two-person approval (step-up L3): asking for it and withdrawing one's own request, and the
+ *   approvals list, detail, decision and cancellation. The decision and cancellation handlers
+ *   refuse a request of any other surface here (409 `approval_surface_unavailable`), going by the
+ *   `ADMIN_API_SURFACE` this module sets. Filing any other approval request, reminders, artifacts
+ *   and grants are not here.
  * - Resolving and dismissing console notices; onboarding marks.
  *
  * Not here, each for a named reason: invitations (creating one sends an e-mail), TOTP (its rate
@@ -175,6 +181,9 @@ const M2_ADMIN: AwsAdminApiProfile = {
     `POST ${ME}/reauth/second-factor/verify`,
     `GET ${ME}/step-up/requirements`,
     `POST ${ME}/step-up/receipts`,
+    `POST ${ME}/step-up/approvals`,
+    // Two-person approval
+    `GET ${APPROVALS}`,
   ]),
   patterns: [
     ...M1_SETTINGS.patterns,
@@ -218,6 +227,13 @@ const M2_ADMIN: AwsAdminApiProfile = {
     shapeExcept('PATCH', `${ME}/passkeys`, ['options', 'complete']),
     shapeExcept('DELETE', `${ME}/passkeys`, ['options', 'complete']),
     shapeExcept('DELETE', `${ME}/second-factors`, ['totp', 'webauthn']),
+    shape('GET', `${ME}/step-up/approvals/:request`),
+    shape('POST', `${ME}/step-up/approvals/:request/cancel`),
+    // Two-person approval (`preview` is registered beside `:request`, for POST only)
+    shapeExcept('GET', APPROVALS, ['preview']),
+    shape('POST', `${APPROVALS}/:request/steps/:step/approve`),
+    shape('POST', `${APPROVALS}/:request/steps/:step/deny`),
+    shape('POST', `${APPROVALS}/:request/cancel`),
     // Notices and onboarding
     shape('GET', `${NOTICES}/:id`),
     shape('POST', `${NOTICES}/:id/dismiss`),

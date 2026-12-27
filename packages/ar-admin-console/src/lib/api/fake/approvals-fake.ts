@@ -9,6 +9,7 @@ import {
 	APPROVALS_READ,
 	type ApprovalsClient
 } from '../approvals';
+import type { FakeStepUp } from './step-up-fake';
 
 type Row = Record<string, unknown>;
 
@@ -27,6 +28,8 @@ export interface FakeApprovalsOptions {
 	onsend?: (call: string, id: string, note?: string) => void;
 	/** Runs before a request is read again: someone else acts meanwhile. */
 	beforeReread?: (row: Row) => void;
+	/** The approver's own step-up, which the API asks before an L3 request is approved. */
+	stepUp?: FakeStepUp;
 }
 
 export const FAKE_ADMIN = 'adm_1';
@@ -87,6 +90,61 @@ export function approvalStepRow(over: Row = {}): Row {
 		expires_at: FAR,
 		...over
 	};
+}
+
+/**
+ * Another admin's L3 operation waiting for approval. `stepUp` in `over` changes the `step_up`
+ * block (`can_approve: false` with a `refusal_reason`: rank, scope, permission, second_factor).
+ */
+export function stepUpRow(n: number, over: Row = {}, stepUp: Row = {}): Row {
+	const row = approvalRow(n, {
+		target_subject_type: 'tenant_resource',
+		target_subject_id: 'acme',
+		request_surface: 'admin_step_up',
+		requested_action: 'client.trust.activate',
+		redaction_level: 'summary_only',
+		reason_code: 'admin_step_up_l3',
+		reason_note: 'The new portal goes live today',
+		policy_preset: 'admin_step_up_l3',
+		scope_json: {
+			version: 1,
+			surface: 'admin_step_up',
+			action: 'client.trust.activate',
+			tenant_id: 'acme',
+			resource_class: 'admin_step_up_operation',
+			resource_ids: ['b1946ac92492d2347c6235b4d2611184'],
+			attributes: { operation_hash: 'b1946ac92492d2347c6235b4d2611184' }
+		},
+		step_up: {
+			operation: 'client.trust.activate',
+			operator: { id: 'adm_3', email: 'sam@example.com' },
+			display: { client_id: 'portal', client_name: 'Customer portal' },
+			can_approve: true,
+			form_if_approved: 'escalation',
+			refusal_reason: null
+		},
+		...over
+	});
+	row.step_up = { ...(row.step_up as Row), ...standingOf(row), ...stepUp };
+	return row;
+}
+
+/** `status` and `use_before` of the `step_up` block, as the server would give them for the row. */
+function standingOf(row: Row): Row {
+	const used = (row.approvals as Row[]).some((step) => step.used_at);
+	const status = used
+		? 'used'
+		: row.status === 'pending' && (row.expires_at as number) <= Date.now()
+			? 'expired'
+			: row.status;
+	return { status, use_before: status === 'approved' || status === 'used' ? FAR : null };
+}
+
+/** The list says of an L3 request only where its approval stands. */
+function asListed(row: Row): Row {
+	if (!row.step_up) return row;
+	const { status, use_before } = row.step_up as Row;
+	return { ...row, step_up: { status, use_before } };
 }
 
 const grantRow = (id: string, over: Row = {}): Row => ({
@@ -196,7 +254,7 @@ export function fakeApprovals(options: FakeApprovalsOptions = {}): ApprovalsClie
 	const refuse = (error: string, message: string): never => {
 		throw new ConflictError(message, { error, error_description: message });
 	};
-	async function answer<T>(call: keyof ApprovalsClient, value: () => T): Promise<T> {
+	async function answer<T>(call: keyof ApprovalsClient, value: () => T | Promise<T>): Promise<T> {
 		if (options.hang?.includes(call)) return new Promise<T>(() => {});
 		const status = options.failOn?.[call];
 		if (status) throw new ApiError(status, 'refused', 'Refused');
@@ -226,6 +284,17 @@ export function fakeApprovals(options: FakeApprovalsOptions = {}): ApprovalsClie
 			refuse('approval_step_not_pending', 'Only pending approval steps can be decided.');
 		if ((row.expires_at as number) <= Date.now())
 			refuse('approval_request_expired', 'The approval request has expired.');
+		const stepUp = row.step_up as Row | undefined;
+		if (stepUp) {
+			if (row.requester_subject_id === adminId)
+				refuse('self_approval_not_allowed', 'Must be approved by a different admin operator.');
+			if (stepUp.can_approve === false) {
+				throw new ApiError(403, 'step_up_approver_not_eligible', 'Not eligible', {
+					error: 'step_up_approver_not_eligible',
+					reason: stepUp.refusal_reason
+				});
+			}
+		}
 		if (next === 'approved' && row.requester_subject_id === adminId)
 			refuse('self_approval_not_allowed', 'Must be approved by a different admin operator.');
 		if (next === 'approved' && step.subject_id && step.subject_id !== adminId)
@@ -235,12 +304,20 @@ export function fakeApprovals(options: FakeApprovalsOptions = {}): ApprovalsClie
 			status: next,
 			reason_note: note?.trim() || null,
 			decided_at: Date.now(),
-			...(next === 'approved' ? { subject_id: adminId } : {})
+			...(next === 'approved' ? { subject_id: adminId } : {}),
+			...(stepUp
+				? {
+						subject_id: adminId,
+						relation_type: stepUp.form_if_approved
+					}
+				: {})
 		});
 		const all = stepsOf(row).every((item) => item.status === 'approved');
 		row.status = next === 'denied' ? 'denied' : all ? 'approved' : 'partially_approved';
 		if (row.status !== 'partially_approved') row.decided_at = Date.now();
-		if (row.status === 'approved') {
+		if (stepUp) row.step_up = { ...stepUp, ...standingOf(row) };
+		// An L3 approval gives nobody access: it is used once by who asked.
+		if (row.status === 'approved' && !stepUp) {
 			grantsOf(row).push(
 				grantRow(`elg_new_${id}`, {
 					actor_subject_id: row.requester_subject_id,
@@ -255,7 +332,9 @@ export function fakeApprovals(options: FakeApprovalsOptions = {}): ApprovalsClie
 		list: (tenantId) =>
 			answer('list', () => {
 				if (tenantId === options.unreadableTenant) throw new ApiError(500, 'failed', 'Failed');
-				const requests = rows.filter((row) => row.tenant_id === tenantId).map(approvalFromRow);
+				const requests = rows
+					.filter((row) => row.tenant_id === tenantId)
+					.map((row) => approvalFromRow(asListed(row)));
 				return { requests, cut: requests.length >= APPROVALS_READ };
 			}),
 		get: (tenantId, id) =>
@@ -267,7 +346,13 @@ export function fakeApprovals(options: FakeApprovalsOptions = {}): ApprovalsClie
 				return approvalFromRow(structuredClone(row));
 			}),
 		approve: (tenantId, id, stepId, note) =>
-			answer('approve', () => decide(tenantId, id, stepId, 'approved', note)),
+			answer('approve', () => {
+				const act = async () => decide(tenantId, id, stepId, 'approved', note);
+				const stepUp = find(tenantId, id).step_up;
+				return stepUp && options.stepUp
+					? options.stepUp.run('admin_step_up.approval.decide', act)
+					: act();
+			}),
 		reject: (tenantId, id, stepId, note) =>
 			answer('reject', () => decide(tenantId, id, stepId, 'denied', note)),
 		cancel: (tenantId, id, note) =>
@@ -279,6 +364,7 @@ export function fakeApprovals(options: FakeApprovalsOptions = {}): ApprovalsClie
 					if (step.status === 'pending' || step.status === 'approved') step.status = 'cancelled';
 				}
 				endGrants(row);
+				if (row.step_up) row.step_up = { ...(row.step_up as Row), ...standingOf(row) };
 				return approvalFromRow(row);
 			}),
 		revokeGrant: (tenantId, id, grantId, note) =>

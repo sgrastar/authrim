@@ -45,6 +45,7 @@ import {
   requireDedicatedAdminDatabaseAdapter,
   resolveAdminWebAuthnBrowserOrigin,
   resolveEffectiveSettings,
+  adminSessionAuditDigest,
 } from '@authrim/ar-lib-core';
 import { writeAdminAuditLog } from '../../admin-shared';
 import { refuseAdminFreshAuth, requireAdminStepUp } from '../../admin-step-up-gate';
@@ -398,7 +399,7 @@ async function completeStepUp(c: AdminContext): Promise<Response> {
     await writeAdminAuditLog(c, {
       action: 'admin.second_factor.verified',
       resourceType: 'admin_session',
-      resourceId: auth.sessionId,
+      resourceId: await adminSessionAuditDigest(auth.sessionId),
       result: 'success',
       metadata: { second_factor_id: factor.id, kind: factor.kind },
     });

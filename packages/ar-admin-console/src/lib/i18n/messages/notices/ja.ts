@@ -186,5 +186,11 @@ export const jaNotices = {
 	'nt.dlv.status.sent': '送信済み',
 	'nt.dlv.status.failed': '送れていません（再試行します）',
 	'nt.dlv.status.dead_letter': '送れませんでした（再試行を終了）',
-	'nt.dlv.status.skipped': '送りません（設定による）'
+	'nt.dlv.status.skipped': '送りません（設定による）',
+	'notice.msg.step_up_approval_requested': '{operator} さんが「{operation}」の承認を申請しました',
+	'notice.msg.step_up_approval_completed':
+		'{approver} さんが {operator} さんの「{operation}」を承認しました（{form}）',
+	'notice.msg.step_up_approval_denied': '{approver} さんが「{operation}」の申請を却下しました',
+	'notice.msg.step_up_approval_fallback':
+		'承認できる管理者がいないため、{operator} さんの「{operation}」は 2 人承認なしで実行できます'
 } as const;

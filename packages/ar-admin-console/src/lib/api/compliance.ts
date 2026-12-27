@@ -326,12 +326,15 @@ export const httpCompliance: ComplianceClient = {
 	retention: (tenantId, signal) =>
 		request(tenantId, '/api/admin/data-retention/status', { signal }),
 	async setLookupRetention(tenantId, change) {
-		await withStepUp((receipt) =>
-			request(tenantId, '/api/admin/data-retention/categories/lookup_directory', {
-				method: 'PUT',
-				json: change,
-				receipt
-			})
+		await withStepUp(
+			(receipt) =>
+				request(tenantId, '/api/admin/data-retention/categories/lookup_directory', {
+					method: 'PUT',
+					json: change,
+					receipt
+				}),
+			undefined,
+			{ tenantId }
 		);
 	}
 };

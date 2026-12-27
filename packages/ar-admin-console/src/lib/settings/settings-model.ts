@@ -102,6 +102,16 @@ function applies(setting: PlacedSetting, meta: SettingMeta | undefined, values: 
 	return true;
 }
 
+/** Whether an `optional` section's settings are on the page without being asked for. */
+export function sectionWanted(section: SettingsSection, values: Values): boolean {
+	const optional = section.optional;
+	if (!optional) return true;
+	const map = values[fieldOf(optional.key)]?.v;
+	const named =
+		map !== null && typeof map === 'object' && Object.values(map).includes(optional.includes);
+	return named || section.settings.some(({ key }) => values[fieldOf(key)]?.here === true);
+}
+
 export interface SectionView {
 	section: SettingsSection;
 	primary: PlacedSetting[];

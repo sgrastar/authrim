@@ -288,19 +288,23 @@ export function httpPlugins(tenantId: string): PluginsClient {
 		body?: unknown,
 		lastCheck?: () => Promise<void>
 	) =>
-		withStepUp(async (receipt) => {
-			await lastCheck?.();
-			return readJson(
-				await adminFetch(address, {
-					method,
-					tenantId,
-					headers: stepUpHeaders(receipt),
-					...(body === undefined
-						? {}
-						: { includeJsonContentType: true, body: JSON.stringify(body) })
-				})
-			);
-		});
+		withStepUp(
+			async (receipt) => {
+				await lastCheck?.();
+				return readJson(
+					await adminFetch(address, {
+						method,
+						tenantId,
+						headers: stepUpHeaders(receipt),
+						...(body === undefined
+							? {}
+							: { includeJsonContentType: true, body: JSON.stringify(body) })
+					})
+				);
+			},
+			undefined,
+			{ tenantId }
+		);
 	return {
 		async list(signal) {
 			const body = await get(base, signal);

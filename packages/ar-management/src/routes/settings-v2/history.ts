@@ -22,6 +22,7 @@ import { runTenantBackupCoveredMutation } from '../../tenant-backup-writer';
 import type { Context } from 'hono';
 import type { Env, AdminAuthContext } from '@authrim/ar-lib-core';
 import { requireAdminStepUp } from '../../admin-step-up-gate';
+import { refuseUnsettledStepUpPolicy } from './step-up-settings';
 import { hasPlatformAuthorityForTenantEdit } from './settings-authorization';
 import {
   createAuthContextFromHono,
@@ -515,6 +516,8 @@ export async function rollbackSettings(c: SettingsContext) {
         // for the category that holds it, it is gated as relaxing the policy.
         const guardedOperation = ROLLBACK_STEP_UP_OPERATIONS[category];
         if (guardedOperation) {
+          const unsettled = await refuseUnsettledStepUpPolicy(c, tenantId);
+          if (unsettled) return unsettled;
           const refused = await requireAdminStepUp(c, {
             operation: guardedOperation,
             targetTenantId: tenantId,
@@ -523,6 +526,8 @@ export async function rollbackSettings(c: SettingsContext) {
               category,
               target_version: body.targetVersion,
             },
+            // What a second admin is shown when the tenant asks for one (L3).
+            approvalSummary: { category, target_version: body.targetVersion },
           });
           if (refused) return refused;
         }

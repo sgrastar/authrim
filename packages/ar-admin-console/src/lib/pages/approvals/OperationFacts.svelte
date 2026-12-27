@@ -10,6 +10,7 @@
 		surfaceName,
 		targetTypeName
 	} from './approvals-model';
+	import StepUpFacts from './StepUpFacts.svelte';
 
 	/**
 	 * What a request covers, as the API gives it: the same facts on the request's page and in the
@@ -40,47 +41,55 @@
 	</ul>
 {/snippet}
 
-<DetailList ruled>
-	<DetailItem label={t('apv.f.kind')}>{surfaceName(request.surface)}</DetailItem>
-	<DetailItem label={t('apv.f.action')}>
-		{actionName(request.action)}
-		{#if actionName(request.action) !== request.action}<code class="raw">{request.action}</code
-			>{/if}
-	</DetailItem>
-	<DetailItem label={t('sop.col.reason')}>{request.reason ?? t('apv.f.noReason')}</DetailItem>
-	{#if conditions}
-		<DetailItem label={t('apv.f.conditions')}>
-			{#if conditions.length > 0}
-				{@render codes(conditions)}
+{#if request.stepUp}
+	<StepUpFacts
+		detail={request.stepUp}
+		note={request.reason}
+		showForm={request.status === 'pending' && request.stepUp.canApprove}
+	/>
+{:else}
+	<DetailList ruled>
+		<DetailItem label={t('apv.f.kind')}>{surfaceName(request.surface)}</DetailItem>
+		<DetailItem label={t('apv.f.action')}>
+			{actionName(request.action)}
+			{#if actionName(request.action) !== request.action}<code class="raw">{request.action}</code
+				>{/if}
+		</DetailItem>
+		<DetailItem label={t('sop.col.reason')}>{request.reason ?? t('apv.f.noReason')}</DetailItem>
+		{#if conditions}
+			<DetailItem label={t('apv.f.conditions')}>
+				{#if conditions.length > 0}
+					{@render codes(conditions)}
+				{:else}
+					{t('apv.f.conditions.none')}
+				{/if}
+			</DetailItem>
+		{/if}
+		{#if counts}
+			{#each COUNTS as [key, label] (key)}
+				{#if key in counts}<DetailItem label={t(label)}>{accounts(counts[key])}</DetailItem>{/if}
+			{/each}
+		{/if}
+		<DetailItem label={t('apv.f.target')}>
+			{targetTypeName(request.targetType)} <code>{request.targetId}</code>
+		</DetailItem>
+		<DetailItem label={t('apv.f.resource')}><code>{request.resourceClass}</code></DetailItem>
+		<DetailItem label={t('apv.f.items')}>
+			{#if request.resourceIds.length > 0}
+				{@render codes(request.resourceIds)}
 			{:else}
-				{t('apv.f.conditions.none')}
+				{t('apv.f.items.none')}
 			{/if}
 		</DetailItem>
-	{/if}
-	{#if counts}
-		{#each COUNTS as [key, label] (key)}
-			{#if key in counts}<DetailItem label={t(label)}>{accounts(counts[key])}</DetailItem>{/if}
-		{/each}
-	{/if}
-	<DetailItem label={t('apv.f.target')}>
-		{targetTypeName(request.targetType)} <code>{request.targetId}</code>
-	</DetailItem>
-	<DetailItem label={t('apv.f.resource')}><code>{request.resourceClass}</code></DetailItem>
-	<DetailItem label={t('apv.f.items')}>
-		{#if request.resourceIds.length > 0}
-			{@render codes(request.resourceIds)}
-		{:else}
-			{t('apv.f.items.none')}
+		{#if request.detailClasses.length > 0}
+			<DetailItem label={t('apv.f.details')}>{@render codes(request.detailClasses)}</DetailItem>
 		{/if}
-	</DetailItem>
-	{#if request.detailClasses.length > 0}
-		<DetailItem label={t('apv.f.details')}>{@render codes(request.detailClasses)}</DetailItem>
-	{/if}
-	{#if request.dataset}
-		<DetailItem label={t('apv.f.dataset')}><code>{request.dataset}</code></DetailItem>
-	{/if}
-	<DetailItem label={t('apv.f.redaction')}>{redactionName(request.redaction)}</DetailItem>
-</DetailList>
+		{#if request.dataset}
+			<DetailItem label={t('apv.f.dataset')}><code>{request.dataset}</code></DetailItem>
+		{/if}
+		<DetailItem label={t('apv.f.redaction')}>{redactionName(request.redaction)}</DetailItem>
+	</DetailList>
+{/if}
 
 <style>
 	ul {
