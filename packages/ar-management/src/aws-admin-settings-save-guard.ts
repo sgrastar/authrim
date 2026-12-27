@@ -1,6 +1,6 @@
 /**
- * The refusal of a settings save, or of a change of a service flow, its assignment, a screen or an
- * app, that would stop a tenant's sign-in, where the deployment's
+ * The refusal of a settings save, or of a change of a service flow, its assignment, a screen, an
+ * app or an attribute mapping, that would stop a tenant's sign-in, where the deployment's
  * sign-in runtime serves only some settings: it answers 503 for a tenant whose settings ask for
  * more, and administrators sign in through it too. Only where the deployment composes the check
  * (`ADMIN_SETTINGS_SAVE_GUARD`, set by the AWS runtime's admin Env for the profiles that save
@@ -22,6 +22,7 @@ import type {
   SettingsWriteFence,
 } from '@authrim/ar-lib-core';
 import { ConflictError, SETTINGS_FENCE_MOVED, settingsParentScopes } from '@authrim/ar-lib-core';
+import { adminAuditCoCommitEnabled } from './admin-audited-mutation';
 import {
   adminDirectoryAuditCoCommitEnabled,
   adminDirectoryWriteDecided,
@@ -96,6 +97,30 @@ export async function judgeSignInChange(
     throw new Error('admin_sign_in_guard_misconfigured');
   const writeDecided = adminDirectoryWriteDecided;
   const answer = await guard({ tenantId, changes: changes(), writeDecided });
+  if (answer === null) return {};
+  if ('commitWith' in answer) return { fence: answer.commitWith };
+  return answer;
+}
+
+/**
+ * The same for a change of attribute mapping rows, which are in the Admin database as the fence is:
+ * it is passed to the change's own batch. `ownerTenantId` is the owner of the rows; the platform's
+ * are judged for every tenant.
+ */
+export async function judgeMappingChange(
+  env: Pick<Env, 'ADMIN_SIGN_IN_CHANGE_GUARD' | 'ADMIN_SETTINGS_AUDIT_CO_COMMIT'>,
+  ownerTenantId: string,
+  changes: readonly AdminSignInRowChange[]
+): Promise<{ refusal?: string; conflict?: true; fence?: SettingsWriteFence }> {
+  const guard = env.ADMIN_SIGN_IN_CHANGE_GUARD;
+  if (guard === undefined) return {};
+  // Without the co-commit the fence would be in no batch.
+  if (!adminAuditCoCommitEnabled(env)) throw new Error('admin_sign_in_guard_misconfigured');
+  const answer = await guard({
+    tenantId: ownerTenantId,
+    changes,
+    writeDecided: adminDirectoryWriteDecided,
+  });
   if (answer === null) return {};
   if ('commitWith' in answer) return { fence: answer.commitWith };
   return answer;

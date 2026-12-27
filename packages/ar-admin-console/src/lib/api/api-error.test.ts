@@ -3,6 +3,7 @@ import {
 	ConflictError,
 	ReleasePausedError,
 	errorFromResponse,
+	isDefiniteRefusal,
 	isUnexposedRouteError
 } from './api-error';
 
@@ -81,6 +82,31 @@ describe('errorFromResponse', () => {
 		expect(await respond(503, { error: 'ADMIN_MUTATION_PAUSED_FOR_RELEASE' })).not.toBeInstanceOf(
 			ReleasePausedError
 		);
+	});
+
+	it('tells a refusal that changed nothing from an answer that leaves the change open', async () => {
+		const paused = await respond(409, { error: 'ADMIN_MUTATION_PAUSED_FOR_RELEASE' });
+		const signedOut = await respond(401, { error: 'unauthorized' });
+		for (const refused of [
+			await respond(400, { error: 'invalid_request' }),
+			await respond(409, { error: 'conflict' }),
+			await respond(403, { error: 'forbidden' }),
+			signedOut,
+			paused
+		])
+			expect(isDefiniteRefusal(refused)).toBe(true);
+		for (const open of [
+			new TypeError('Failed to fetch'),
+			await respond(500, { error: 'outcome_unknown' }),
+			await respond(503, { error: 'CONTROL_PLANE_RELEASE_ROLLOUT_UNAVAILABLE' }),
+			await respond(409, { error: 'result_unknown' }),
+			await respond(425, { error: 'idempotency_in_progress' })
+		])
+			expect(isDefiniteRefusal(open)).toBe(false);
+		// After a try whose result was lost, being stopped on the way there settles nothing.
+		expect(isDefiniteRefusal(signedOut, true)).toBe(false);
+		expect(isDefiniteRefusal(paused, true)).toBe(false);
+		expect(isDefiniteRefusal(await respond(400, { error: 'invalid_request' }), true)).toBe(true);
 	});
 
 	it('distinguishes outer allowlist 404s from handler resource-missing 404s', async () => {

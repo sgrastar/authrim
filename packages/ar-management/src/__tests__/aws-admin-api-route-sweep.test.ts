@@ -237,8 +237,10 @@ describe('the AWS Admin API profiles against every registered route', () => {
   });
 
   // `m6_tenants` is `m5_users` plus tenant creation, the service flow and screen pages, consent
-  // statements, external identity providers, settings and profiles. Settings are saved by category name, so the sweep's stand-in category shows none.
-  it('reaches under m6_tenants the writes of m5_users plus tenant creation, service flow, screen, consent statement, external provider and profile writes', () => {
+  // statements, external identity providers, settings and profiles. Of the attribute mappings it
+  // saves the sets, a connection's incoming mapping and the test users, and reaches the POSTs that
+  // try one out. Settings are saved by category name, so the sweep's stand-in category shows none.
+  it('reaches under m6_tenants the writes of m5_users plus tenant creation, service flow, screen, consent statement, external provider, profile and attribute mapping writes, and trying a mapping out', () => {
     expect(
       reachable(writes, 'm6_tenants').filter(
         (entry) => !reachable(writes, 'm5_users').includes(entry)
@@ -249,6 +251,7 @@ describe('the AWS Admin API profiles against every registered route', () => {
       'DELETE /api/admin/consent-statements/sid-1/versions/vid-1',
       'DELETE /api/admin/consent-statements/sid-1/versions/vid-1/localizations/lang-1',
       'DELETE /api/admin/external-providers/id-1',
+      'DELETE /api/admin/identity-mapping/sets/id-1',
       'DELETE /api/admin/screens/id-1',
       'DELETE /api/admin/session-profiles/id-1',
       'PATCH /api/admin/flows/id-1',
@@ -261,6 +264,15 @@ describe('the AWS Admin API profiles against every registered route', () => {
       'POST /api/admin/external-providers/id-1/register',
       'POST /api/admin/flows',
       'POST /api/admin/flows/id-1/publish',
+      'POST /api/admin/identity-mapping/explain',
+      'POST /api/admin/identity-mapping/inbound/idp/id-1/preview',
+      'POST /api/admin/identity-mapping/inbound/op/id-1/preview',
+      'POST /api/admin/identity-mapping/preview-effective',
+      'POST /api/admin/identity-mapping/preview/csv',
+      'POST /api/admin/identity-mapping/preview/oidc',
+      'POST /api/admin/identity-mapping/preview/saml',
+      'POST /api/admin/identity-mapping/sets',
+      'POST /api/admin/identity-mapping/sets/id-1/preview-change',
       'POST /api/admin/screens',
       'POST /api/admin/session-profiles',
       'POST /api/admin/tenants',
@@ -272,6 +284,10 @@ describe('the AWS Admin API profiles against every registered route', () => {
       'PUT /api/admin/consent-statements/sid-1/versions/vid-1/localizations/lang-1',
       'PUT /api/admin/external-providers/id-1',
       'PUT /api/admin/flow-assignments',
+      'PUT /api/admin/identity-mapping/inbound/idp/id-1',
+      'PUT /api/admin/identity-mapping/inbound/op/id-1',
+      'PUT /api/admin/identity-mapping/sets/id-1',
+      'PUT /api/admin/identity-mapping/test-users',
       'PUT /api/admin/screens/id-1',
       'PUT /api/admin/session-profiles/id-1',
     ]);
@@ -323,7 +339,7 @@ describe('the AWS Admin API profiles against every registered route', () => {
     ]);
   });
 
-  it('reaches under m6_tenants the reads of m5_users plus tenants, service flows, screens, external providers, settings and what those pages choose from', () => {
+  it('reaches under m6_tenants the reads of m5_users plus tenants, service flows, screens, external providers, attribute mappings, settings and what those pages choose from', () => {
     const reads = registered(READS);
     const before = new Set(reachable(reads, 'm5_users'));
     expect(reachable(reads, 'm6_tenants').filter((entry) => !before.has(entry))).toEqual([
@@ -342,6 +358,25 @@ describe('the AWS Admin API profiles against every registered route', () => {
       'GET /api/admin/external-providers/id-1',
       'GET /api/admin/flow-assignments',
       'GET /api/admin/flows/id-1',
+      'GET /api/admin/identity-mapping/attribute-fields',
+      'GET /api/admin/identity-mapping/attribute-groups',
+      'GET /api/admin/identity-mapping/catalogs',
+      'GET /api/admin/identity-mapping/destination-profiles',
+      'GET /api/admin/identity-mapping/effective',
+      'GET /api/admin/identity-mapping/external-schemas',
+      'GET /api/admin/identity-mapping/failures',
+      'GET /api/admin/identity-mapping/history',
+      'GET /api/admin/identity-mapping/inbound/idp/id-1',
+      'GET /api/admin/identity-mapping/inbound/op/id-1',
+      'GET /api/admin/identity-mapping/protocol-schemas',
+      'GET /api/admin/identity-mapping/schema-readiness',
+      'GET /api/admin/identity-mapping/sets',
+      'GET /api/admin/identity-mapping/sets/compare',
+      'GET /api/admin/identity-mapping/sets/id-1',
+      'GET /api/admin/identity-mapping/source-profiles',
+      'GET /api/admin/identity-mapping/templates',
+      'GET /api/admin/identity-mapping/test-users',
+      'GET /api/admin/identity-mapping/usage',
       'GET /api/admin/screens',
       'GET /api/admin/screens/id-1',
       'GET /api/admin/screens/id-1/responses',

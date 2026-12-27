@@ -1039,8 +1039,74 @@ export const ADMIN_RUNTIME_PERMISSION_MANIFEST = {
       ],
     },
     {
+      // DELETE: a mapping set's save lets go of the lease it activated a version under, and a
+      // connection's of the hold on its mapping (releaseActivationLease and releaseBindingHold in
+      // identity-mapping-control-plane.ts). Taking either (INSERT ... ON CONFLICT DO UPDATE of
+      // lease_owner, lease_expires_at and updated_at), and counting the replacements of a tenant's
+      // test users (epoch_or_version, lease_owner, updated_at), uses the grants here and those of
+      // `users` and `administration`.
       table: 'admin_coordination_state',
+      tablePrivileges: ['DELETE'],
       updatableColumns: ['correlation_id', 'value_json', 'lease_expires_at', 'lease_owner'],
+    },
+    // Attribute mappings (IdentityMappingControlPlaneRepository in identity-mapping-control-plane.ts,
+    // as the set pages and a connection's incoming mapping call it).
+    {
+      // createFieldMappingSet; discardUncommittedFieldMappingSet and
+      // deleteFieldMappingSetEndingActivation;
+      // the name and description (setDetailsStatement), and what activating and deactivating a
+      // version set. Not granted: what no save changes (its key, its owner, is_template).
+      table: 'field_mapping_sets',
+      tablePrivileges: ['INSERT', 'DELETE'],
+      updatableColumns: [
+        'display_name',
+        'description',
+        'lifecycle_state',
+        'active_version_id',
+        'activations_json',
+        'revision',
+        'updated_at',
+      ],
+    },
+    {
+      // createFieldMappingVersion; the deletes of a set and discardUnusedFieldMappingVersion;
+      // publishing, compiling, activating and deactivating a version. Not granted: its content
+      // (authoring_graph_json, policies_json, field_mapping_hash), which is written once.
+      table: 'field_mapping_versions',
+      tablePrivileges: ['INSERT', 'DELETE'],
+      updatableColumns: [
+        'lifecycle_state',
+        'published_at',
+        'dependency_graphs_json',
+        'compiled_snapshots_json',
+        'catalog_version_id',
+        'compiled_snapshot_hash',
+        'compiled_snapshot_state',
+        'active_snapshot_id',
+        'updated_at',
+      ],
+    },
+    {
+      // createCatalog: the field catalog of a connection's incoming mapping, never changed after.
+      table: 'schema_catalogs',
+      tablePrivileges: ['INSERT'],
+    },
+    {
+      table: 'schema_catalog_versions',
+      tablePrivileges: ['INSERT'],
+    },
+    {
+      // The saved test users (identity-mapping-test-users.ts): the list is replaced as a DELETE
+      // and its INSERTs in one batch.
+      table: 'identity_mapping_reviews',
+      tablePrivileges: ['INSERT', 'DELETE'],
+    },
+    {
+      // The kept answers of the mapping saves (admin-replay-idempotency.ts): reserve (INSERT),
+      // claim again after a step-up (id), store the outcome, release or drop one that ran out.
+      table: 'admin_idempotency_records',
+      tablePrivileges: ['INSERT', 'DELETE'],
+      updatableColumns: ['id', 'status', 'response_ref', 'updated_at'],
     },
     {
       table: 'tenant_database_registry',
@@ -2067,8 +2133,11 @@ export const CORE_RUNTIME_PERMISSION_MANIFEST = {
     {
       // External providers created and deleted by an administrator (ar-bridge provider-store.ts);
       // the update is the `users` level's.
+      // `config_json`: the incoming mapping a SAML IdP connection is bound to
+      // (bindConnectionInboundMapping; an OIDC one's is in `provider_quirks`, the `users` level's).
       table: 'external_identity_providers',
       tablePrivileges: ['INSERT', 'DELETE'],
+      updatableColumns: ['config_json'],
     },
     {
       table: 'tenants',

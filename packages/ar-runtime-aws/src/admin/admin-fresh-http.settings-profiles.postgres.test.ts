@@ -1,10 +1,13 @@
-// The admin console's settings and profile saves on a fresh environment composed with the tenants
+// The admin console's settings and profile saves, and its attribute mapping reads, previews and
+// saves, on
+// a fresh environment composed with the tenants
 // profile (`m6_tenants`, `read_write`) on real PostgreSQL Admin, Core, Lookup and PII databases,
 // through the real handlers, as the real roles: the Admin runtime role at the `tenants` grant
 // profile and the Core, Lookup and PII writer roles (`<database>_admin_writer`) at the `tenants`
 // level, as the bootstrap grants them, with the real start-up grant checks. A right one of the
 // saves needs and the Admin runtime role lacks fails here; what is saved is the same as in
-// admin-fresh-http.settings-profiles.integration.test.ts. Control stays a SQLite stand-in.
+// admin-fresh-http.settings-profiles.integration.test.ts and
+// admin-fresh-http.identity-mapping.integration.test.ts. Control stays a SQLite stand-in.
 // Skipped without AUTHRIM_AWS_TEST_DATABASE_URL.
 import { randomUUID } from 'node:crypto';
 import { readFile, readdir } from 'node:fs/promises';
@@ -19,6 +22,8 @@ import {
 import { renderPortableMigrationSql } from '../../../ar-lib-core/src/migrations/sql-portability';
 import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import { memoryKms } from '../__tests__/fresh-tenant-fixture';
+import { testIdentityMappingPages } from '../__tests__/identity-mapping-pages';
+import { testIdentityMappingWrites } from '../__tests__/identity-mapping-writes';
 import { dropTestDatabase } from '../__tests__/postgres-test-database';
 import {
   ADMIN_ORIGIN,
@@ -37,6 +42,10 @@ import {
   adminPiiWriterGrantStatements,
   adminRuntimeGrantStatements,
 } from '../maintenance/database';
+import { createAwsKeyRuntimePorts } from '../keys/key-runtime-ports';
+import { createKeyStateStore } from '../keys/key-state-store';
+import { initializeSigningKeys } from '../keys/signing-key-seed';
+import { initializeTenantSecrets } from '../keys/tenant-secrets';
 import { freshInstallMigrationFiles } from '../migrations/fresh-install-files';
 import { createAwsStateStores } from '../storage/create-state-stores';
 import { createPostgresAuditRuntimePorts } from '../storage/postgres-audit';
@@ -115,6 +124,7 @@ function controlStandIn() {
     const opened: Array<DatabaseAdapter & { close(): Promise<void> }> = [];
     const store = generateAwsAdminAuditLogStore();
     const control = controlStandIn();
+    const kms = memoryKms();
     const allow = vi.fn(async () => ({
       allowed: true,
       remaining: 9,
@@ -196,7 +206,7 @@ function controlStandIn() {
               loginUiOrigin: 'https://login.id.example.test',
               tenantProvisioning: {
                 tokenFamilyId: 'TokenFamilyIdFixture00',
-                dataKeys: memoryKms().port,
+                dataKeys: kms.port,
               },
             }
           : {}),
@@ -389,6 +399,122 @@ function controlStandIn() {
         createTenant,
         completeTenant,
       }));
+    });
+
+    describe('attribute mappings', () => {
+      // As maintenance prepares the platform tenant's keys, and its creation another's.
+      async function prepareKeys(tenantId: string) {
+        const owner = { adapter: coreOwner, dataKeys: kms.port, tenantId };
+        await initializeSigningKeys({ ...owner, now: Date.now() });
+        await initializeTenantSecrets({ ...owner, now: Date.now() });
+      }
+      const tenantKeys = () =>
+        createAwsKeyRuntimePorts({
+          store: createKeyStateStore(coreOwner),
+          dataKeys: kms.port,
+          cacheTtlMs: 0,
+        });
+      beforeAll(() => prepareKeys('default'), 60_000);
+      testIdentityMappingPages('default', () => ({
+        app: served.app,
+        cookie,
+        admin: adminOwner,
+        core: coreOwner,
+        keys: tenantKeys(),
+      }));
+      describe('saves', () => {
+        testIdentityMappingWrites(() => ({
+          app: served.app,
+          cookie,
+          admin: adminOwner,
+          core: coreOwner,
+          commits: served.commits,
+          createTenant,
+          completeTenant: async (id) => {
+            await completeTenant(id);
+            await prepareKeys(id);
+          },
+          keys: tenantKeys(),
+          second: () => {
+            const { app, commits, admin } = runtime('m6_tenants');
+            return { app, commits, close: () => admin.close() };
+          },
+        }));
+      });
+
+      it('does not delete a set whose save, still open, it waited for', async () => {
+        const tenantId = 'maps';
+        const path = '/api/admin/identity-mapping/sets';
+        const send = (
+          app: typeof served.app,
+          target: string,
+          init: { method?: string; body?: Record<string, unknown> } = {}
+        ) =>
+          sendAdminRequest(app, target, {
+            cookie,
+            tenantId,
+            ...init,
+            ...(init.method ? { headers: { 'idempotency-key': randomUUID() } } : {}),
+          });
+        const { content } = (await send(served.app, `${path}/set-hashed-maps`)).body;
+        const body = { display_name: 'Waited for', enabled: false, content };
+        const created = await send(served.app, path, {
+          method: 'POST',
+          body: { ...body, field_mapping_key: `waited-${randomUUID()}` },
+        });
+        expect(created.status, JSON.stringify(created.body)).toBe(201);
+        const setId = created.body.id as string;
+
+        const second = runtime('m6_tenants');
+        // Has written the save's receipt ID and not committed: the save's batch, which writes its
+        // record last, waits for it with the set's row already changed.
+        const blocker = new Client({ connectionString: urlOf(names.admin) });
+        await blocker.connect();
+        const waiting = async (count: number) => {
+          for (let attempt = 0; attempt < 200; attempt += 1) {
+            const row = await adminOwner.queryOne<{ n: number | string }>(
+              `SELECT COUNT(*) AS n FROM pg_stat_activity
+                WHERE datname = ? AND wait_event_type = 'Lock'`,
+              [names.admin]
+            );
+            if (Number(row?.n) >= count) return;
+            await new Promise((resolveWait) => setTimeout(resolveWait, 25));
+          }
+          throw new Error('not_waiting');
+        };
+        try {
+          await blocker.query('BEGIN');
+          served.commits.before(
+            async (statements) => {
+              const receipt = statements.find(({ sql }) =>
+                sql.startsWith('INSERT INTO admin_audit_log')
+              );
+              await blocker.query(
+                `INSERT INTO admin_audit_log
+                   (id, tenant_id, event_kind, action, result, receipt_hmac, created_at)
+                 VALUES ($1, $2, 'receipt', 'audit.receipt', 'recorded', $3, 1)`,
+                [receipt?.params?.[0], tenantId, '0'.repeat(64)]
+              );
+            },
+            (statements) =>
+              statements.some(({ sql }) => sql.startsWith('INSERT INTO admin_audit_log'))
+          );
+          const saving = send(served.app, `${path}/${setId}`, { method: 'PUT', body });
+          await waiting(1);
+          // It reads the set as it was, with the version of the open save already stored.
+          const deleting = send(second.app, `${path}/${setId}`, { method: 'DELETE' });
+          await waiting(2);
+          await blocker.query('ROLLBACK');
+          const [saved, deleted] = await Promise.all([saving, deleting]);
+          expect(saved.status, JSON.stringify(saved.body)).toBe(200);
+          expect(deleted.status, JSON.stringify(deleted.body)).toBe(409);
+          const kept = await send(served.app, `${path}/${setId}`);
+          expect(kept.body.content_version).toBe(saved.body.content_version);
+        } finally {
+          await blocker.end();
+          await second.admin.close();
+        }
+      }, 60_000);
     });
 
     it('lets one of two creates at 49 profiles commit, over two connections', async () => {

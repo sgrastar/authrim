@@ -12,7 +12,10 @@
  * as an address), and are given back as they are: they are fixtures, not anyone's data. The audit
  * record of a save names how many test users and attributes there are, never a value.
  *
- * A PUT replaces the whole list in one batch, so the list is never half saved.
+ * A PUT replaces the whole list in one batch, so the list is never half saved. Where changes commit
+ * with their audit record (identity-mapping-audited-commit.ts), the record is in that batch. Two at
+ * once do not add up: the batch moves the tenant's count of replacements from what it was when the
+ * list was read, so only one of them is made and the other answers a conflict.
  */
 import type { Context } from 'hono';
 import {
@@ -23,9 +26,14 @@ import {
   type AdminAuthContext,
   type DatabaseAdapter,
   type Env,
+  type PreparedStatement,
 } from '@authrim/ar-lib-core';
 import { ATTRIBUTE_KEY_PATTERN } from './identity-mapping-control-plane';
-import { recordAdminOperationAudit } from './admin-operation-audit';
+import { recordAdminOperationAudit, type AdminOperationAuditInput } from './admin-operation-audit';
+import {
+  mappingChangeCommit,
+  type PreparedMappingChangeCommit,
+} from './identity-mapping-audited-commit';
 
 type TestUsersContext = Context<{ Bindings: Env; Variables: { adminAuth?: AdminAuthContext } }>;
 
@@ -87,6 +95,44 @@ function toTestUser(row: TestUserRow): TestUser {
     attributes,
     createdAt: Number(row.created_at),
     updatedAt: Number(row.updated_at),
+  };
+}
+
+/** The row that counts the replacements of a tenant's list, and who made the last. */
+const LIST_STATE_KEY = 'identity_mapping_test_users';
+
+async function readListRevision(
+  admin: DatabaseAdapter,
+  tenantId: string
+): Promise<{ revision: number; writer: string | null }> {
+  const row = await admin.queryOne<{ revision: number | string; writer: string | null }>(
+    `SELECT epoch_or_version AS revision, lease_owner AS writer FROM admin_coordination_state
+      WHERE scope_id = ? AND namespace = 'mapping_activation_lease' AND state_key = ?`,
+    [tenantId, LIST_STATE_KEY]
+  );
+  return { revision: Number(row?.revision ?? 0), writer: row?.writer ?? null };
+}
+
+/**
+ * Moves the count on from `expected` (0: there is no row yet), or fails the batch it starts: a
+ * count that is another becomes NULL, which the column refuses on every engine.
+ */
+function moveListRevision(
+  tenantId: string,
+  expected: number,
+  writer: string,
+  now: number
+): PreparedStatement {
+  return {
+    sql: `INSERT INTO admin_coordination_state (
+            scope_id, namespace, state_key, epoch_or_version, lease_owner, value_json, updated_at
+          ) VALUES (?, 'mapping_activation_lease', ?, 1, ?, '{}', ?)
+          ON CONFLICT (scope_id, namespace, state_key) DO UPDATE SET
+            epoch_or_version = CASE WHEN admin_coordination_state.epoch_or_version = ?
+              THEN admin_coordination_state.epoch_or_version + 1 ELSE NULL END,
+            lease_owner = excluded.lease_owner,
+            updated_at = excluded.updated_at`,
+    params: [tenantId, LIST_STATE_KEY, writer, now, expected],
   };
 }
 
@@ -329,9 +375,12 @@ export async function adminIdentityMappingTestUsersReplaceHandler(c: TestUsersCo
   const tenantId = getTenantIdFromContext(c);
   const admin = ensureAdminDatabaseAdapter(c.env, PARTITION);
   if (!admin) return unavailable(c);
+  let revision: number;
   let current: TestUser[];
   let allowedKeys: Set<string>;
   try {
+    // Before the list: a replacement made between the two is then one this save does not know of.
+    revision = (await readListRevision(admin, tenantId)).revision;
     [current, allowedKeys] = await Promise.all([
       listTestUsers(admin, tenantId),
       readTestUserAttributeKeys(admin, tenantId),
@@ -377,8 +426,25 @@ export async function adminIdentityMappingTestUsersReplaceHandler(c: TestUsersCo
       createdAt: existing.get(userId)?.createdAt ?? now,
     };
   });
+  const context = c as unknown as Parameters<typeof recordAdminOperationAudit>[0];
+  const record: AdminOperationAuditInput = {
+    action: 'identity_mapping.test_users.replaced',
+    resourceType: 'identity_mapping_test_users',
+    resourceId: tenantId,
+    metadata: {
+      test_user_count: saved.length,
+      attribute_count: saved.reduce((sum, user) => sum + Object.keys(user.attributes).length, 0),
+      removed_count: current.filter((user) => !saved.some((s) => s.userId === user.userId)).length,
+    },
+  };
+  // No sign-in is judged by a test user: the record is all the batch carries besides them.
+  const commit = mappingChangeCommit(context, tenantId, record);
+  let recorded: PreparedMappingChangeCommit | undefined;
+  const writer = crypto.randomUUID();
   try {
-    await admin.batch([
+    recorded = await commit?.prepare([]);
+    const statements = [
+      moveListRevision(tenantId, revision, writer, now),
       {
         sql: "DELETE FROM identity_mapping_reviews WHERE tenant_id = ? AND item_kind = 'test_fixture'",
         params: [tenantId],
@@ -397,7 +463,24 @@ export async function adminIdentityMappingTestUsersReplaceHandler(c: TestUsersCo
           now,
         ],
       })),
-    ]);
+      ...(recorded?.last ?? []),
+    ];
+    try {
+      await admin.batch(statements);
+    } catch (error) {
+      const after = await readListRevision(admin, tenantId);
+      if (after.revision === revision) throw error;
+      // Its own mark: the batch was made and only its answer was lost.
+      if (after.writer !== writer)
+        return c.json(
+          {
+            error: 'conflict',
+            error_description: 'The test users were changed while they were being saved',
+          },
+          409
+        );
+    }
+    await recorded?.confirm();
   } catch {
     log.error('The test users could not be saved');
     return c.json(
@@ -405,27 +488,12 @@ export async function adminIdentityMappingTestUsersReplaceHandler(c: TestUsersCo
       500
     );
   }
-  try {
-    await recordAdminOperationAudit(
-      c as unknown as Parameters<typeof recordAdminOperationAudit>[0],
-      {
-        action: 'identity_mapping.test_users.replaced',
-        resourceType: 'identity_mapping_test_users',
-        resourceId: tenantId,
-        metadata: {
-          test_user_count: saved.length,
-          attribute_count: saved.reduce(
-            (sum, user) => sum + Object.keys(user.attributes).length,
-            0
-          ),
-          removed_count: current.filter((user) => !saved.some((s) => s.userId === user.userId))
-            .length,
-        },
-      }
-    );
-  } catch {
-    log.warn('The audit record of a test users save could not be written');
-  }
+  if (!recorded)
+    try {
+      await recordAdminOperationAudit(context, record);
+    } catch {
+      log.warn('The audit record of a test users save could not be written');
+    }
   return c.json(
     describe(
       saved.map((user) => ({

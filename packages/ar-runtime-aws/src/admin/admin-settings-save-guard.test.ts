@@ -23,8 +23,10 @@ import {
   allowMappedEmail,
   loadMappingSeeds,
 } from '../__tests__/resource-server-mapping';
+import { createAwsKeyRuntimePorts } from '../keys/key-runtime-ports';
 import { createKeyStateStore } from '../keys/key-state-store';
 import { createKmsProbe } from '../keys/kms-probe';
+import { IDENTITY_MAPPING_READER_SELECT_COLUMNS } from '../tenant/identity-mapping-grant-columns';
 import {
   assertAwsFreshTenantReady,
   assertAwsTenantLoginFlowReady,
@@ -37,8 +39,9 @@ import {
 } from './admin-settings-save-guard';
 import {
   AWS_SIGN_IN_CORE_TABLES,
+  AWS_SIGN_IN_MAPPING_TABLES,
   SIGN_IN_COLUMNS,
-  coreAfterChanges,
+  databaseAfterChanges,
   signInChecksOf,
 } from './admin-sign-in-rows';
 
@@ -541,9 +544,15 @@ describe('a save that changes what the identity mapping check reads', () => {
     // Without the deployment's data keys the key state cannot be opened, so nothing can be told.
     expect(await guard()(change)).toBe(UNAVAILABLE);
     await databases.sealKeys();
-    expect(await guard({ dataKeys: databases.kms.port })(change)).toBe(MAPPING);
+    const keys = () =>
+      createAwsKeyRuntimePorts({
+        store: createKeyStateStore(databases.coreEndUser),
+        dataKeys: databases.kms.port,
+        cacheTtlMs: 0,
+      });
+    expect(await guard({ keys: keys() })(change)).toBe(MAPPING);
     databases.kms.state.failure = new Error('kms unreachable');
-    expect(await guard({ dataKeys: databases.kms.port })(change)).toBe(UNAVAILABLE);
+    expect(await guard({ keys: keys() })(change)).toBe(UNAVAILABLE);
   });
 });
 
@@ -736,6 +745,143 @@ describe('a change of the rows a tenant signs in with', () => {
   });
 });
 
+describe('a change of the mapping a tenant signs in with', () => {
+  const MAPPING = 'aws_tenant_identity_mapping_dependency_unavailable';
+  const DEFAULT_SET = 'identity_mapping.oidc_default_set_id';
+  const goesThrough = { commitWith: expect.anything() as unknown };
+  const ask = (
+    tenantId: string,
+    changes: AdminSignInRowChange[],
+    overrides: Partial<Parameters<typeof createAwsAdminSignInGuards>[0]> = {}
+  ) =>
+    createAwsAdminSignInGuards({
+      admin,
+      core,
+      dataPorts: freshTenantRuntime(databases).runtime.env.RUNTIME_DATA_PORTS,
+      issuerOrigin: ISSUER,
+      loginUiOrigin: LOGIN,
+      provisionsAccounts: true,
+      ...overrides,
+    }).change({ tenantId, changes, writeDecided: async () => true });
+  /** The set of `owner` out of use, as switching it off leaves it. */
+  const off = (owner: string, id: string): AdminSignInRowChange => ({
+    table: 'field_mapping_sets',
+    where: { tenant_id: owner, id: `set-${id}` },
+    set: { activations_json: '[]' },
+  });
+  const version = (owner: string, id: string, set: Record<string, string | null>) =>
+    ({
+      table: 'field_mapping_versions',
+      where: { tenant_id: owner, id: `ver-${id}` },
+      set,
+    }) satisfies AdminSignInRowChange;
+
+  async function addMapping(owner: string, id: string) {
+    const seeds = await loadMappingSeeds();
+    seeds.seedMapping(databases.adminDb, { owner, id, ...(owner === 'platform' && { scope: {} }) });
+    seeds.seedDestinationProfile(databases.adminDb, { owner, id: `profile-${id}` });
+  }
+
+  beforeEach(async () => {
+    await prepareSignIn();
+    await addMapping('default', 'chosen');
+    await addMapping('default', 'spare');
+    await store('identity-mapping', 'default', { [DEFAULT_SET]: 'set-chosen' });
+  });
+
+  it('is refused where the sign-in reads it, and goes through where it does not', async () => {
+    const changes: AdminSignInRowChange[] = [
+      off('default', 'chosen'),
+      { table: 'field_mapping_sets', where: { tenant_id: 'default' }, delete: true },
+      version('default', 'chosen', {
+        compiled_snapshots_json: '[]',
+        compiled_snapshot_state: 'retired',
+      }),
+      version('default', 'chosen', { authoring_graph_json: '{}' }),
+      {
+        table: 'field_mapping_versions',
+        where: { tenant_id: 'default', field_mapping_set_id: 'set-chosen' },
+        delete: true,
+      },
+    ];
+    for (const change of changes)
+      expect(await ask('default', [change]), JSON.stringify(change)).toEqual({ refusal: MAPPING });
+    expect(await ask('default', [off('default', 'spare')])).toEqual(goesThrough);
+    // Laid over only: the stored rows are what they were.
+    expect(await ask('default', [version('default', 'chosen', { version_label: 'v2' })])).toEqual(
+      goesThrough
+    );
+    // A tenant that cannot sign in may be changed in any way.
+    databases.coreDb.exec("UPDATE web_origin_registry SET is_active = 0 WHERE id = 'origin-1'");
+    for (const change of changes) expect(await ask('default', [change])).toEqual(goesThrough);
+  });
+
+  it('is judged for every tenant served when the platform owns it', async () => {
+    addTenant('acme');
+    await addMapping('platform', 'shared');
+    await store('identity-mapping', 'default', { [DEFAULT_SET]: 'set-shared' });
+    expect(await ask('platform', [off('platform', 'shared')])).toEqual({ refusal: MAPPING });
+    await store('identity-mapping', 'default', { [DEFAULT_SET]: 'none' });
+    expect(await ask('platform', [off('platform', 'shared')])).toEqual(goesThrough);
+    // Which tenants there are is asked for the platform's alone.
+    const unlisted = failing(core, (sql) => sql.includes('FROM tenants'));
+    expect(await ask('platform', [off('platform', 'shared')], { core: unlisted })).toEqual({
+      refusal: 'aws_admin_change_guard_unavailable',
+    });
+    expect(await ask('default', [off('default', 'spare')], { core: unlisted })).toEqual(
+      goesThrough
+    );
+  });
+
+  it('is refused when it cannot be judged, and asks nothing where no check reads it', async () => {
+    const refusal = 'aws_admin_change_guard_unavailable';
+    for (const table of ['field_mapping_sets', 'field_mapping_versions', 'mapping_profiles'])
+      expect(
+        await ask('default', [off('default', 'spare')], {
+          admin: failing(admin, (sql) => sql.includes(table)),
+        }),
+        table
+      ).toEqual({ refusal });
+    const silent = failing(admin, () => true);
+    const renamed: AdminSignInRowChange = {
+      table: 'field_mapping_sets',
+      where: { tenant_id: 'default', id: 'set-chosen' },
+      set: { display_name: 'Renamed' },
+    };
+    expect(await ask('default', [renamed], { admin: silent, core: silent })).toBeNull();
+  });
+
+  it('names every column the mapping reader has of the tables it changes, and served routes', () => {
+    expect(Object.keys(AWS_SIGN_IN_MAPPING_TABLES).sort()).toEqual(
+      Object.keys(IDENTITY_MAPPING_READER_SELECT_COLUMNS).sort()
+    );
+    for (const table of ['field_mapping_sets', 'field_mapping_versions'] as const) {
+      expect(Object.keys(SIGN_IN_COLUMNS[table]).sort()).toEqual([
+        ...IDENTITY_MAPPING_READER_SELECT_COLUMNS[table],
+      ]);
+      for (const column of Object.keys(SIGN_IN_COLUMNS[table]))
+        expect(
+          signInChecksOf({ table, where: { tenant_id: 'default' }, set: { [column]: null } }),
+          `${table}.${column}`
+        ).toEqual({ takesPart: true, loginFlow: false, mapping: true });
+    }
+    const served = (route: string) => {
+      const [method = '', path = ''] = route.split(' ');
+      return isAwsAdminApiRoute(method, path.replace(':id', 'some-id'), 'm6_tenants');
+    };
+    for (const [table, routes] of Object.entries(AWS_SIGN_IN_MAPPING_TABLES))
+      for (const route of routes) expect(served(route), `${table} ${route}`).toBe(true);
+    // These would change the others without asking.
+    for (const route of [
+      'POST /api/admin/identity-mapping/history/:id/restore',
+      'PUT /api/admin/identity-mapping/destination-profiles/:id',
+      'DELETE /api/admin/identity-mapping/destination-profiles/:id',
+      'POST /api/admin/identity-mapping/catalogs',
+    ])
+      expect(served(route), route).toBe(false);
+  });
+});
+
 describe('the documents judged', () => {
   /** Records the settings documents read over a connection, whoever reads them. */
   const recordingReads = (database: DatabaseAdapter, read: Set<string>) =>
@@ -847,7 +993,7 @@ describe('the documents judged', () => {
         .sort()
     );
     // A reader with those columns alone answers the checks: another column is an error there.
-    const narrow = coreAfterChanges(
+    const narrow = databaseAfterChanges(
       core,
       tables.map((table) => ({ table, where: where[table], set: {} }))
     );

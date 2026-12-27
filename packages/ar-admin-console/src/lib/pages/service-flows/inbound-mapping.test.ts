@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { InboundMappingState } from './inbound-mapping.svelte';
 import { inboundMappingFixture } from './inbound-mapping.fixture';
-import { ApiError } from '#lib/api/api-error.js';
+import { ApiError, ConflictError } from '#lib/api/api-error.js';
 
 describe('incoming connection Mapping node draft', () => {
 	it('saves and reopens the actual compiled incoming graph and evaluates its projection', async () => {
@@ -64,6 +64,55 @@ describe('incoming connection Mapping node draft', () => {
 		await shared.save();
 		expect(shared.phase).toBe('conflict');
 		expect(shared.form.value.mappings[0].steps[0].transform).toBe('trim');
+	});
+	it('tells why a save that would stop the sign-in was refused, and keeps the draft', async () => {
+		const fixture = inboundMappingFixture('op', true);
+		const shared = new InboundMappingState(fixture.client, 'op', 'synthetic-op');
+		await shared.load();
+		shared.form.value.mappings[0].steps.push({ id: 'trim', transform: 'trim', params: {} });
+		fixture.client.save = async () => {
+			throw new ApiError(400, 'invalid_request', 'aws_admin_change_would_stop_sign_in', {
+				error: 'invalid_request',
+				error_description: 'aws_admin_change_would_stop_sign_in',
+				reason: 'aws_admin_change_guard_unavailable'
+			});
+		};
+		await shared.save();
+		expect(shared.phase).toBe('ready');
+		expect(shared.refusal).toBe('signInStop.unchecked');
+		expect(shared.dirty).toBe(true);
+		await shared.evaluate('{}');
+		expect(shared.refusal).toBeNull();
+	});
+	it('asks again under a new key after a refusal, and under the same one while the result is open', async () => {
+		const fixture = inboundMappingFixture('op', true);
+		const shared = new InboundMappingState(fixture.client, 'op', 'synthetic-op');
+		await shared.load();
+		shared.form.value.mappings[0].steps.push({ id: 'trim', transform: 'trim', params: {} });
+		const save = fixture.client.save;
+		const answers: (Error | null)[] = [
+			new ApiError(400, 'invalid_request', 'aws_admin_change_would_stop_sign_in'),
+			new ApiError(500, 'outcome_unknown', ''),
+			new ConflictError('', { error: 'result_unknown' }),
+			new ApiError(401, 'unauthorized', ''),
+			new ConflictError('', { error: 'conflict' }),
+			null
+		];
+		const keys: string[] = [];
+		fixture.client.save = async (kind, id, body, key) => {
+			keys.push(key);
+			const answer = answers[keys.length - 1];
+			if (answer) throw answer;
+			return save(kind, id, body, key);
+		};
+		// The draft is not edited in between.
+		for (const _ of answers) await shared.save();
+		expect(shared.phase).toBe('saved');
+		const [refused, lost, unknown, signedOut, conflict, saved] = keys;
+		expect(lost).not.toBe(refused);
+		expect([unknown, signedOut, conflict]).toEqual([lost, lost, lost]);
+		expect(saved).not.toBe(lost);
+		expect(saved).not.toBe(refused);
 	});
 	it('keeps unsupported legacy graphs inspectable and refuses subject generators', async () => {
 		const fixture = inboundMappingFixture('op', true);

@@ -1,7 +1,8 @@
 /**
  * A change the Admin API refused because, after it, nobody could sign in to the tenant any more
  * (administrators included), and what to tell the admin about it. Some deployments check this
- * before they save settings, a profile's Default, a service flow, a screen or an app. They answer
+ * before they save settings, a profile's Default, a service flow, a screen, an app or an attribute
+ * mapping. They answer
  * 400 `invalid_request` with one of two descriptions, and the failed check as `reason`. Nothing
  * was saved.
  */
@@ -46,15 +47,15 @@ const REASONS: Readonly<Record<string, MessageKey>> = {
 
 /** The message for such a refusal (a general one for a reason not known here); null for any other error. */
 export function signInRefusalKey(error: unknown): MessageKey | null {
-	if (
-		!(error instanceof ApiError) ||
-		error.status !== 400 ||
-		error.code !== 'invalid_request' ||
-		!DESCRIPTIONS.includes(error.body.error_description)
-	) {
-		return null;
-	}
-	const { reason } = error.body;
+	return error instanceof ApiError && error.status === 400 && error.code === 'invalid_request'
+		? signInRefusalBodyKey(error.body)
+		: null;
+}
+
+/** The same for the body of the answer, where a client hands that on instead of an error. */
+export function signInRefusalBodyKey(body: Readonly<Record<string, unknown>>): MessageKey | null {
+	if (!DESCRIPTIONS.includes(body.error_description)) return null;
+	const { reason } = body;
 	return typeof reason === 'string' && Object.hasOwn(REASONS, reason)
 		? REASONS[reason]
 		: 'signInStop.general';

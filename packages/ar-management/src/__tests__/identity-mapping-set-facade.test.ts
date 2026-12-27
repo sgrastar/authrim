@@ -1608,7 +1608,6 @@ describe('a preview', () => {
 describe('a step that fails', () => {
   const steps: Array<[string, RegExp, number]> = [
     ['create_version', /INSERT INTO field_mapping_versions/, 500],
-    ['publish', /UPDATE field_mapping_versions\s+SET lifecycle_state = \?, published_at/, 500],
     ['compile', /SET dependency_graphs_json = \?/, 500],
     ['activate', /activations_json = \?/, 500],
   ];
@@ -1686,6 +1685,71 @@ describe('a step that fails', () => {
     // The same request works once the fault is gone.
     const again = await t.request(t.tenantAdmin, 'POST', SETS, t.body());
     expect(again.status).toBe(201);
+  });
+
+  /** The confirming batch and the clean-up after it: a request that ends before either. */
+  const ENDED = /revision = revision \+ 1|DELETE FROM field_mapping_versions/;
+
+  it.each([
+    ['stays off', false, false],
+    ['is switched off', true, false],
+    ['is switched on', false, true],
+  ])(
+    'and never gets to the last one leaves a set that %s as it was read before',
+    async (_name, before, after) => {
+      const t = await setup();
+      const created = await t.create({ enabled: before });
+      const path = `${SETS}/${created.id}`;
+      const was = await t.request(t.tenantAdmin, 'GET', path);
+      const payload = {
+        display_name: 'renamed',
+        enabled: after,
+        content: t.content({ rules: [emailRule(t.profile), nicknameRule(t.profile)] }),
+      };
+      t.faults.failOn = ENDED;
+      expect((await t.request(t.tenantAdmin, 'PUT', path, payload)).status).toBe(500);
+      t.faults.failOn = null;
+
+      // Its version is still there, and is not the set's.
+      expect(t.versionRows(created.id)).toHaveLength(2);
+      const read = await t.request(t.tenantAdmin, 'GET', path);
+      expect(read.json).toEqual(was.json);
+      expect(read.json.content_version).toBe(created.version_id);
+      const { json } = await t.request(t.tenantAdmin, 'GET', SETS);
+      expect(json.sets).toContainEqual(
+        expect.objectContaining({ id: created.id, content_version: created.version_id })
+      );
+
+      // It is in nobody's way: a save against what was read stands, and is what is read then.
+      const saved = await t.request(t.tenantAdmin, 'PUT', path, payload, {
+        headers: { 'If-Match': `"${created.version_id}"` },
+      });
+      expect(saved.status).toBe(200);
+      expect(saved.json).toMatchObject({
+        content_version: saved.json.version_id,
+        previous_content_version: created.version_id,
+      });
+      const removed = await t.request(t.tenantAdmin, 'DELETE', path);
+      expect(removed.status).toBe(200);
+      expect(t.versionRows(created.id)).toEqual([]);
+    }
+  );
+
+  it('and never gets to the last one of a creation leaves a set with no content', async () => {
+    const t = await setup();
+    t.faults.failOn = ENDED;
+    expect((await t.request(t.tenantAdmin, 'POST', SETS, t.body({ enabled: false }))).status).toBe(
+      500
+    );
+    t.faults.failOn = null;
+
+    const { json } = await t.request(t.tenantAdmin, 'GET', SETS);
+    const setId = String(json.sets.find((set) => set.owner === 'tenant')?.id);
+    const path = `${SETS}/${setId}`;
+    const read = await t.request(t.tenantAdmin, 'GET', path);
+    expect(read.json).toMatchObject({ content_version: 'none', content: null, enabled: false });
+    expect((await t.request(t.tenantAdmin, 'DELETE', path)).status).toBe(200);
+    expect(t.versionRows(setId)).toEqual([]);
   });
 
   it('at validate writes nothing and names the step', async () => {
@@ -2541,7 +2605,7 @@ describe('deleting a set', () => {
     // The caller read the set as switched off (and at the version it has now); it is on.
     await expect(
       t.repository.deleteFieldMappingSetEndingActivation(TENANT, created.id, {
-        expectedCurrentVersionId: created.version_id,
+        expectedRevision: 1,
         expectedActiveVersionId: null,
       })
     ).rejects.toMatchObject({ status: 409 });
@@ -3279,7 +3343,7 @@ describe('a version that another call has already put in use', () => {
       run: async () => {
         const version = t.db
           .prepare(
-            "SELECT id, json_extract(compiled_snapshots_json, '$[0].id') AS snapshot_id FROM field_mapping_versions WHERE field_mapping_set_id = ? AND lifecycle_state = 'published' ORDER BY rowid DESC LIMIT 1"
+            "SELECT id, json_extract(compiled_snapshots_json, '$[0].id') AS snapshot_id FROM field_mapping_versions WHERE field_mapping_set_id = ? AND lifecycle_state = 'unconfirmed' ORDER BY rowid DESC LIMIT 1"
           )
           .get(created.id) as { id: string; snapshot_id: string };
         await t.repository.activateFieldMappingVersion(TENANT, created.id, version.id, {
@@ -3318,7 +3382,7 @@ describe('a save that leaves the set off', () => {
         .run(TENANT, created.id, Date.now() + 60_000, Date.now() + 60_000);
       t.db
         .prepare(
-          "UPDATE field_mapping_sets SET display_name = 'Name by the other admin' WHERE id = ?"
+          "UPDATE field_mapping_sets SET display_name = 'Name by the other admin', revision = revision + 1 WHERE id = ?"
         )
         .run(created.id);
     };

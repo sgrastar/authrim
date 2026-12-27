@@ -1,5 +1,6 @@
 import type { IdentityMappingClient } from '#lib/api/identity-mapping.js';
 import type { MappingSetDetail } from '#lib/api/mapping-set.js';
+import { isUnexposedRouteError } from '#lib/api/api-error.js';
 import { copyValue } from '#lib/ui/save/draft.svelte.js';
 import { ConnectionMappingState } from '#lib/pages/service-flows/connection-mapping.svelte.js';
 
@@ -41,8 +42,8 @@ export class MappingSetEditorState extends ConnectionMappingState {
 			this.resources.protocol = this.protocol;
 			await super.load();
 			if (this.ready && this.id === 'new') this.create();
-		} catch {
-			this.phase = 'failed';
+		} catch (error) {
+			this.phase = isUnexposedRouteError(error) ? 'unavailable' : 'failed';
 		}
 	}
 	async changeProtocol(protocol: 'oidc' | 'saml') {

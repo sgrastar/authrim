@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import type { IdentityMappingClient, MappingSetSummary } from '#lib/api/identity-mapping.js';
-	import { ApiError } from '#lib/api/api-error.js';
+	import { ApiError, isUnexposedRouteError } from '#lib/api/api-error.js';
 	import { t } from '#lib/i18n/i18n.svelte.js';
 	import Card from '#lib/ui/patterns/Card.svelte';
 	import CellText from '#lib/ui/patterns/CellText.svelte';
@@ -27,14 +27,19 @@
 		onopen: (id: string) => void;
 	} = $props();
 	let rows = $state<MappingSetSummary[]>([]);
-	let phase = $state<'loading' | 'ready' | 'failed' | 'forbidden'>('loading');
+	let phase = $state<'loading' | 'ready' | 'failed' | 'forbidden' | 'unavailable'>('loading');
 	async function load() {
 		phase = 'loading';
 		try {
 			rows = (await client.sets(tenantId)).sets;
 			phase = 'ready';
 		} catch (error) {
-			phase = error instanceof ApiError && error.forbidden ? 'forbidden' : 'failed';
+			phase =
+				error instanceof ApiError && error.forbidden
+					? 'forbidden'
+					: isUnexposedRouteError(error)
+						? 'unavailable'
+						: 'failed';
 		}
 	}
 	onMount(() => void load());
@@ -54,13 +59,16 @@
 
 <Page>
 	<PageHeader title={t('nav.data.mappingSets')}>
-		{#snippet actions()}{#if canWrite}<Button variant="primary" icon="plus" href={hrefOf('new')}
-					>{t('ms.create')}</Button
+		{#snippet actions()}{#if canWrite && phase !== 'unavailable'}<Button
+					variant="primary"
+					icon="plus"
+					href={hrefOf('new')}>{t('ms.create')}</Button
 				>{/if}{/snippet}
 	</PageHeader>
 	<Card title={t('nav.data.mappingSets')} flush>
 		{#if phase === 'loading'}<LoadingState label={t('common.loading')} />
 		{:else if phase === 'forbidden'}<EmptyState icon="lock" title={t('access.none.title')} />
+		{:else if phase === 'unavailable'}<EmptyState icon="map" title={t('mc.unavailable')} />
 		{:else if phase === 'failed'}<EmptyState icon="warningCircle" title={t('mc.loadFailed')}>
 				{#snippet action()}<Button size="sm" onclick={load}>{t('common.retry')}</Button>{/snippet}
 			</EmptyState>

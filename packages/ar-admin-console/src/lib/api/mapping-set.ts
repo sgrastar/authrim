@@ -124,7 +124,7 @@ export interface ContentSummary {
 	conflict_rules: number;
 	released_claims: string[];
 }
-export type SaveStage = 'validate' | 'create_version' | 'publish' | 'compile' | 'activate';
+export type SaveStage = 'validate' | 'create_version' | 'compile' | 'activate';
 export interface MappingSavePreview {
 	preview: true;
 	id: string | null;
