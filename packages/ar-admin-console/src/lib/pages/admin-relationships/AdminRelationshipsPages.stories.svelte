@@ -19,7 +19,7 @@
 			docs: {
 				description: {
 					component:
-						'Platform → Administrators → Admin relationships (`/admin/platform/admins/relationships`, `/api/admin/admin-relationships` and `/api/admin/admin-rebac-definitions`): who among the administrators is related to which other administrator or thing they manage. The first tab lists the relationships, filtered by type, with "New relationship" and delete (a relationship cannot be changed); the second lists the types, where system types are read-only. Reading needs `admin:admin_roles:read`, changing `…:write`, deleting `…:delete` as well.'
+						'Admin relationships (`/api/admin/admin-relationships` and `/api/admin/admin-rebac-definitions`). Not in the navigation and without a route for now: nothing reads these when it decides what an administrator may do. Who among the administrators is related to which other administrator or thing they manage. The first tab lists the relationships, filtered by type, with "New relationship" and delete (a relationship cannot be changed); the second lists the types, where system types are read-only. Reading needs `admin:admin_roles:read`, changing `…:write`, deleting `…:delete` as well.'
 				}
 			}
 		}

@@ -2,9 +2,7 @@
 	import { untrack } from 'svelte';
 	import { ApiError } from '#lib/api/api-error.js';
 	import {
-		AGENT_ELEVATION_MODES,
 		AGENT_SETTING_LIMITS,
-		type AgentElevationMode,
 		type AgentSettingNumber,
 		type AgentSettings,
 		type ConsoleAgentsClient
@@ -16,7 +14,6 @@
 	import FieldRow from '#lib/ui/patterns/FieldRow.svelte';
 	import LoadingState from '#lib/ui/patterns/LoadingState.svelte';
 	import RowStack from '#lib/ui/patterns/RowStack.svelte';
-	import SelectRow from '#lib/ui/patterns/SelectRow.svelte';
 	import ToggleRow from '#lib/ui/patterns/ToggleRow.svelte';
 	import Button from '#lib/ui/primitives/Button.svelte';
 	import NumberField from '#lib/ui/primitives/NumberField.svelte';
@@ -48,9 +45,7 @@
 
 	const EMPTY: AgentSettingsDraft = {
 		enabled: false,
-		elevationMode: 'self_reauth',
 		maxTokenTtlSeconds: null,
-		elevationTtlSeconds: null,
 		requestRateLimitPerMinute: null,
 		sessionInitializationRateLimitPerMinute: null,
 		maxConcurrentSessions: null,
@@ -115,10 +110,6 @@
 		}
 		return t(`cag.set.${problem}`);
 	}
-
-	const modeOptions = $derived(
-		AGENT_ELEVATION_MODES.map((mode) => ({ value: mode, label: t(`cag.set.mode.${mode}`) }))
-	);
 </script>
 
 {#snippet number(name: AgentSettingNumber, unit: string)}
@@ -177,23 +168,6 @@
 				{@render number('maxConcurrentSessions', t('cag.unit.sessions'))}
 				{@render number('rateLimitPerMinute', t('cag.unit.perMinute'))}
 				{@render number('publicClientStandardRateLimitPerMinute', t('cag.unit.perMinute'))}
-			</RowStack>
-		</Card>
-		<Card title={t('cag.set.elevation')}>
-			<RowStack ruled>
-				<Callout tone="warning">{t('cag.set.elevation.unused')}</Callout>
-				<SelectRow
-					label={t('cag.set.elevationMode')}
-					info={t('cag.set.elevationMode.info')}
-					options={modeOptions}
-					disabled={!writable}
-					field="elevationMode"
-					bind:value={
-						() => form.value.elevationMode,
-						(next) => (form.value.elevationMode = next as AgentElevationMode)
-					}
-				/>
-				{@render number('elevationTtlSeconds', t('cag.unit.seconds'))}
 			</RowStack>
 		</Card>
 	</SaveScope>

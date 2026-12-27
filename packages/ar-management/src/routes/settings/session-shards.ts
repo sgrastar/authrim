@@ -49,8 +49,7 @@ export async function getSessionShards(c: Context<{ Bindings: Env }>) {
  * PUT /api/admin/settings/session-shards
  * Dynamically change session shard count (saved to KV)
  *
- * Note: Changing shard count affects routing of new sessions.
- * Existing sessions will continue to work as they use embedded routing info.
+ * Note: the value is stored only: nothing reads it to place sessions, the region shard settings do.
  *
  * Request body:
  * - shards: number (1-256)
@@ -79,6 +78,6 @@ export async function updateSessionShards(c: Context<{ Bindings: Env }>) {
   return c.json({
     success: true,
     shards,
-    note: 'Session shard count updated. Changes affect new sessions only.',
+    note: 'Session shard count stored. Nothing reads it to place sessions yet; the region shard settings decide where they go.',
   });
 }

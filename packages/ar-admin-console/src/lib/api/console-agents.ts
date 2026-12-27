@@ -74,7 +74,9 @@ export type AgentElevationMode = (typeof AGENT_ELEVATION_MODES)[number];
 export interface AgentSettings {
 	enabled: boolean;
 	maxTokenTtlSeconds: number;
+	/** Not shown on the page (nothing reads it yet); sent back as read. */
 	elevationMode: AgentElevationMode;
+	/** Not shown on the page (nothing reads it yet); sent back as read. */
 	elevationTtlSeconds: number;
 	requestRateLimitPerMinute: number;
 	sessionInitializationRateLimitPerMinute: number;
@@ -92,7 +94,6 @@ export interface AgentSettings {
 /** What the API accepts for each number (`agent-settings.ts`, `parseBody`). */
 export const AGENT_SETTING_LIMITS = {
 	maxTokenTtlSeconds: { min: 60, max: 900 },
-	elevationTtlSeconds: { min: 60, max: 300 },
 	requestRateLimitPerMinute: { min: 10, max: 10_000 },
 	sessionInitializationRateLimitPerMinute: { min: 1, max: 1_000 },
 	maxConcurrentSessions: { min: 1, max: 1_000 },
@@ -213,6 +214,7 @@ export function agentSettingsFrom(value: unknown): AgentSettings {
 		typeof row.enabled !== 'boolean' ||
 		typeof row.bulkCanaryProtected !== 'boolean' ||
 		mode === undefined ||
+		!isNumber(row.elevationTtlSeconds) ||
 		numbers.some((name) => !isNumber(row[name])) ||
 		!isStrings(row.highRiskPermissionsAdditional) ||
 		!isStrings(row.publicClientStandardToolIds)

@@ -6,7 +6,6 @@ import { hasPermission, type AdminAccess } from '#lib/access/access.js';
 import { ApiError, ReleasePausedError } from '#lib/api/api-error.js';
 import {
 	AGENT_SETTING_LIMITS,
-	type AgentElevationMode,
 	type AgentGrant,
 	type AgentSettingNumber,
 	type AgentSettings
@@ -86,7 +85,6 @@ export function actorName(names: ReadonlyMap<string, string>, actor: string): st
 /** The settings on the page; an emptied number field is `null`. */
 export type AgentSettingsDraft = {
 	enabled: boolean;
-	elevationMode: AgentElevationMode;
 } & Record<AgentSettingNumber, number | null>;
 
 const NUMBERS = Object.keys(AGENT_SETTING_LIMITS) as AgentSettingNumber[];
@@ -94,7 +92,6 @@ const NUMBERS = Object.keys(AGENT_SETTING_LIMITS) as AgentSettingNumber[];
 export function settingsDraft(settings: AgentSettings): AgentSettingsDraft {
 	return {
 		enabled: settings.enabled,
-		elevationMode: settings.elevationMode,
 		...(Object.fromEntries(NUMBERS.map((name) => [name, settings[name]])) as Record<
 			AgentSettingNumber,
 			number
