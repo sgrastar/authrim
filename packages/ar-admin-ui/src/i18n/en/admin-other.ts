@@ -413,6 +413,7 @@ const adminOther = {
 	admin_authentication_methods_default_label: 'Default',
 	admin_authentication_methods_default_profile_description:
 		'This profile contains the existing authentication method settings and is available in Flows as the Default profile.',
+	admin_admin_rebac_tenant: 'Tenant: {tenant:string}',
 	admin_authentication_methods_list_cache_notice:
 		'Changes may take up to 3 minutes to appear in Login UI.',
 	admin_authentication_methods_back_to_list: 'Back to profiles',

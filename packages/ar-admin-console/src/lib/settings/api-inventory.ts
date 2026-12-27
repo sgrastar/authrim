@@ -854,30 +854,6 @@ export const API_GROUPS: readonly ApiGroup[] = [
 		paths: [`${A}/admin-roles`, `${A}/admin-groups`]
 	},
 	{
-		id: 'admin-attributes',
-		name: 'Admin attributes',
-		kind: 'records',
-		page: 'outside',
-		paths: [`${A}/admin-attributes`],
-		note: 'No console page: nothing reads these when it decides what an administrator may do, so the pages were taken out of the navigation. The page components stay in `src/lib/pages`.'
-	},
-	{
-		id: 'admin-rebac',
-		name: 'Admin relationships',
-		kind: 'records',
-		page: 'outside',
-		paths: [`${A}/admin-rebac-definitions`, `${A}/admin-relationships`],
-		note: 'No console page: nothing reads these when it decides what an administrator may do, so the pages were taken out of the navigation. The page components stay in `src/lib/pages`.'
-	},
-	{
-		id: 'admin-policies',
-		name: 'Admin policies',
-		kind: 'records',
-		page: 'outside',
-		paths: [`${A}/admin-policies`, `${A}/admin-access-control`],
-		note: 'No console page: nothing reads these when it decides what an administrator may do, so the pages were taken out of the navigation. The page components stay in `src/lib/pages`.'
-	},
-	{
 		id: 'machine-access',
 		name: 'Machine access',
 		kind: 'records',

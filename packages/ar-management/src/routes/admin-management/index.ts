@@ -1,19 +1,14 @@
 /**
  * Admin Management Routes
  *
- * Routes for managing Admin users, roles, IP allowlist, audit logs,
- * and Admin-specific ABAC/ReBAC/Policies.
+ * Routes for managing Admin users, roles, IP allowlist and audit logs.
  * These endpoints operate on DB_ADMIN, separate from EndUser management.
  *
  * Endpoints:
- * - /api/admin/admin-access-control - Admin access control hub stats
  * - /api/admin/admins - Admin user management
  * - /api/admin/admin-roles - Admin role management
  * - /api/admin/ip-allowlist - IP restriction management
  * - /api/admin/admin-audit-log - Admin audit log viewing
- * - /api/admin/admin-attributes - Admin ABAC attribute management
- * - /api/admin/admin-relationships - Admin ReBAC relationship management
- * - /api/admin/admin-policies - Admin policy management
  * - /api/admin/storage-destinations - Storage destination management
  * - /api/admin/database-connections - Platform database connection management
  * - /api/admin/machine-access - Admin Machine Access management
@@ -30,9 +25,6 @@ import { adminRolesRouter } from './admin-roles';
 import { adminGroupsRouter } from './admin-groups';
 import { ipAllowlistRouter } from './ip-allowlist';
 import { adminAuditRouter } from './admin-audit';
-import { adminAbacRouter } from './admin-abac';
-import { adminRebacRouter } from './admin-rebac';
-import { adminPoliciesRouter } from './admin-policies';
 import { myPasskeysRouter } from './my-passkeys';
 import { myReauthRouter } from './my-reauth';
 import { myStepUpRouter } from './my-step-up';
@@ -52,7 +44,6 @@ import { sessionProfilesRouter } from './session-profiles';
 import { loginUILiteModeRouter } from './login-ui-lite-mode';
 import { myAgentConsentsRouter } from './my-agent-consents';
 import { myWalletCredentialsRouter } from './my-wallet-credentials';
-import { adminAccessControlRouter } from './admin-access-control';
 import { adminApprovalsRouter } from './admin-approvals';
 import { operationalLogsRouter } from './operational-logs';
 import { systemLogsRouter } from './system-logs';
@@ -97,7 +88,6 @@ adminManagementRouter.use('*', async (c, next) => {
 });
 
 // Mount sub-routers - Core Admin Management
-adminManagementRouter.route('/admin-access-control', adminAccessControlRouter);
 adminManagementRouter.route('/admins/:id/second-factors', adminSecondFactorsRouter);
 adminManagementRouter.route('/admins', adminUsersRouter);
 adminManagementRouter.route('/admin-invitations', adminInvitationsRouter);
@@ -153,22 +143,13 @@ adminManagementRouter.route('/platform/service-site', serviceSiteRouter);
 adminManagementRouter.route('/platform/control-plane', controlPlaneOperationsRouter);
 adminManagementRouter.route('/platform/last-resort-recovery', adminLastResortRecoveryRouter);
 
-// Mount sub-routers - Admin ABAC/ReBAC/Policies (these also have /admins/:userId subroutes)
-adminManagementRouter.route('/', adminAbacRouter);
-adminManagementRouter.route('/', adminRebacRouter);
-adminManagementRouter.route('/', adminPoliciesRouter);
-
 // Re-export individual routers for flexibility
-export { adminAccessControlRouter } from './admin-access-control';
 export { adminUsersRouter } from './admins';
 export { adminInvitationsRouter } from './admin-invitations';
 export { adminRolesRouter } from './admin-roles';
 export { adminGroupsRouter } from './admin-groups';
 export { ipAllowlistRouter } from './ip-allowlist';
 export { adminAuditRouter } from './admin-audit';
-export { adminAbacRouter } from './admin-abac';
-export { adminRebacRouter } from './admin-rebac';
-export { adminPoliciesRouter } from './admin-policies';
 export { myPasskeysRouter } from './my-passkeys';
 export { myReauthRouter } from './my-reauth';
 export { myStepUpRouter } from './my-step-up';

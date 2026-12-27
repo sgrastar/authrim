@@ -54,7 +54,6 @@ export const PHASE5_SQLITE_TABLE_GROUPS: readonly Phase5TableGroup[] = [
     module: 'authorization',
     tables: [
       'admin_ip_allowlist',
-      'admin_policies',
       'admin_roles',
       'agent_baseline_assignments',
       'agent_policy_definitions',

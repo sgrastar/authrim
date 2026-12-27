@@ -2,8 +2,7 @@ const adminAttributes = {
 	admin_attributes_head_title: 'Attribute-Based Access Control - Admin Dashboard - Authrim',
 	admin_attributes_info_title: 'End User ABAC',
 	admin_attributes_info_prefix: 'This page manages attributes for ',
-	admin_attributes_info_middle: '. For ',
-	admin_attributes_info_suffix: ' attribute management, visit ',
+	admin_attributes_info_middle: '.',
 	admin_attributes_title: 'Attribute-Based Access Control',
 	admin_attributes_description:
 		'Control access based on user attributes like subscription tier, location, or verified credentials.',

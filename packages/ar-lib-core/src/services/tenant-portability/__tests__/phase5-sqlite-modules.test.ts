@@ -10,8 +10,8 @@ import {
 describe('Phase 5 SQL settings registry', () => {
   it('adds every remaining Core/Admin settings table exactly once', () => {
     const cumulative = PHASE5_CUMULATIVE_SQLITE_DATASET_REGISTRATIONS;
-    expect(PHASE5_SQLITE_DATASET_REGISTRATIONS).toHaveLength(17);
-    expect(cumulative).toHaveLength(52);
+    expect(PHASE5_SQLITE_DATASET_REGISTRATIONS).toHaveLength(16);
+    expect(cumulative).toHaveLength(51);
     expect(new Set(cumulative.map(({ dataset }) => dataset.id)).size).toBe(cumulative.length);
 
     const partitionedSettingsTables = new Set([

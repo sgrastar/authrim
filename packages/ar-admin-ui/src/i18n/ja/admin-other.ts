@@ -416,6 +416,7 @@ const adminOther = {
 	admin_authentication_methods_default_label: 'デフォルト',
 	admin_authentication_methods_default_profile_description:
 		'既存の認証方式設定を含み、Flowから選択できるDefault profileとして扱います。',
+	admin_admin_rebac_tenant: 'Tenant: {tenant}',
 	admin_authentication_methods_list_cache_notice:
 		'変更がLogin UIに反映されるまで最大3分かかる場合があります。',
 	admin_authentication_methods_back_to_list: 'プロフィール一覧へ戻る',

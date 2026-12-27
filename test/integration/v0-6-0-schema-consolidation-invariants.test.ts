@@ -28,7 +28,7 @@ type SchemaFamily = 'core' | 'pii' | 'admin' | 'control' | 'lookup' | 'plugin_ru
 const EXPECTED_TABLE_COUNTS: Record<SchemaFamily, number> = {
   core: 80,
   pii: 11,
-  admin: 75,
+  admin: 72,
   control: 26,
   lookup: 7,
   plugin_runner: 11,
@@ -149,7 +149,7 @@ describe('v0.6.0 Schema Consolidation Step 5 Verification Invariants', () => {
   // 1. Trigger-Free Schema & Multi-Row Atomicity (トリガー廃止前後での更新処理の原子性維持)
   // ===========================================================================
   describe('1. Trigger-free schema topology & multi-row batch atomicity', () => {
-    it('enforces exact consolidated table/view counts and zero triggers across all 6 families (210 tables, 1 view, 0 triggers)', () => {
+    it('enforces exact consolidated table/view counts and zero triggers across all 6 families (207 tables, 1 view, 0 triggers)', () => {
       const families: SchemaFamily[] = [
         'core',
         'pii',
@@ -192,7 +192,7 @@ describe('v0.6.0 Schema Consolidation Step 5 Verification Invariants', () => {
         totalTriggers += triggers.length;
       }
 
-      expect(totalTables).toBe(210);
+      expect(totalTables).toBe(207);
       expect(totalViews).toBe(1);
       expect(totalTriggers).toBe(0);
     });

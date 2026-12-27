@@ -1273,7 +1273,7 @@ describe('assertCompleteDatasetCoverage', () => {
       dataset({ disposition: 'exclude' }, 1),
       dataset({ id: 'other.kv', store: 'kv' }, 1),
       dataset({ id: 'other.db', store: 'database' }, 1),
-      dataset({ id: 'admin.admin_policies', store: 'database' }, 1),
+      dataset({ id: 'admin.admin_roles', store: 'database' }, 1),
       dataset({ id: 'federation.saml_local_signing_state', store: 'database' }, 1),
       dataset({ id: 'core', store: 'database' }, 1),
       dataset({ id: 'xcore.users', store: 'database' }, 1),

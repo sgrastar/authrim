@@ -137,10 +137,7 @@
 		<div>
 			<h2>{$LL.admin_rebac_info_title()}</h2>
 			<p>
-				{$LL.admin_rebac_info_prefix()}<strong>End Users</strong
-				>{$LL.admin_rebac_info_middle()}<strong>Admin Operator</strong
-				>{$LL.admin_rebac_info_suffix()}
-				<a href="/admin/admin-rebac">Admin ReBAC</a>.
+				{$LL.admin_rebac_info_prefix()}<strong>End Users</strong>{$LL.admin_rebac_info_middle()}
 			</p>
 		</div>
 	</div>
@@ -360,12 +357,6 @@
 		color: var(--color-text-muted);
 		font-size: 0.875rem;
 		line-height: 1.55;
-	}
-
-	.info-callout a {
-		color: var(--color-accent);
-		font-weight: 700;
-		text-decoration: none;
 	}
 
 	.feature-toggle-panel {

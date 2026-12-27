@@ -27,7 +27,7 @@ describe('AWS SAML backup assembly coverage', () => {
     );
     expect(() =>
       assertCompleteDatasetCoverage({
-        backup: backup([{ ...unknownKv, id: 'admin.admin_policies', store: 'database' }]),
+        backup: backup([{ ...unknownKv, id: 'admin.admin_roles', store: 'database' }]),
       })
     ).toThrow('aws_runtime_assembly_invalid');
     expect(() =>

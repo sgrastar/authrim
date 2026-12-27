@@ -198,16 +198,7 @@ function adminTag(routePath) {
   }
   if (routePath.startsWith('/api/admin/admins')) return 'Admin Users';
   if (routePath.startsWith('/api/admin/admin-roles')) return 'Admin Roles';
-  if (routePath.startsWith('/api/admin/admin-attributes')) return 'Admin Attributes';
-  if (
-    routePath.startsWith('/api/admin/admin-rebac') ||
-    routePath.startsWith('/api/admin/admin-relationships')
-  ) {
-    return 'Admin ReBAC';
-  }
-  if (routePath.startsWith('/api/admin/admin-policies')) return 'Admin Policies';
   if (routePath.startsWith('/api/admin/admin-audit-log')) return 'Admin Audit';
-  if (routePath.startsWith('/api/admin/admin-access-control')) return 'Admin Access Control';
   if (routePath.startsWith('/api/admin/me/passkeys')) return 'Admin Passkeys';
   if (routePath.startsWith('/api/admin/ip-allowlist')) return 'Admin IP Allowlist';
   if (routePath.startsWith('/api/admin/approvals')) return 'Approvals';

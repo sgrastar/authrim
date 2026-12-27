@@ -102,7 +102,7 @@ const TABLE_GROUPS: Partial<
     `,
   },
   admin: {
-    // Consolidated v0.6.0 trigger-free Admin schema (75 tables + engine sentinels).
+    // Consolidated v0.6.0 trigger-free Admin schema (72 tables + engine sentinels).
     // Includes canonical route_status and quarantine denial state in value_json under
     // namespace='runtime_cache_generation'; other coordination namespaces are row-partitioned.
     tenant_state: 'admin_coordination_state',
@@ -110,7 +110,7 @@ const TABLE_GROUPS: Partial<
     admin: `
       admin_agent_grants admin_audit_log admin_event_outbox admin_group_members
       admin_group_role_grants admin_groups admin_idempotency_records admin_invitations
-      admin_jobs admin_relationships admin_role_assignments admin_user_attributes
+      admin_jobs admin_role_assignments
       admin_users agent_bulk_tenant_executions agent_execution_plans approval_requests
       logging_delivery_events logging_message_jobs logging_usage_aggregates
     `,
@@ -122,7 +122,7 @@ const TABLE_GROUPS: Partial<
     // retired from them: user data, never in a settings-only backup.
     users: 'log_iceberg_governance mapped_identifiers',
     settings: `
-      admin_config_history admin_destinations admin_ip_allowlist admin_policies admin_roles
+      admin_config_history admin_destinations admin_ip_allowlist admin_roles
       agent_baseline_assignments agent_policy_definitions agent_policy_versions
       federation_saml_runtime_entities federation_trust_sources
       field_mapping_sets field_mapping_versions identity_mapping_reviews
@@ -365,15 +365,6 @@ export const TENANT_DATASET_ROW_PARTITIONS: readonly TenantDatasetRowPartition[]
     values: [
       { value: 'agent.token_revocation', kind: 'admin' },
       { value: 'identity.projection', kind: 'rebuild' },
-    ],
-  },
-  {
-    family: 'admin',
-    table: 'admin_user_attributes',
-    column: 'record_kind',
-    values: [
-      { value: 'definition', kind: 'admin' },
-      { value: 'assignment', kind: 'admin' },
     ],
   },
   {

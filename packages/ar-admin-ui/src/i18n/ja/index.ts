@@ -27,11 +27,7 @@ import adminTenantDiscovery from './admin-tenant-discovery';
 import adminWebhooks from './admin-webhooks';
 import adminTenants from './admin-tenants';
 import adminAdmins from './admin-admins';
-import adminAdminAccessControl from './admin-admin-access-control';
 import adminAdminRbac from './admin-admin-rbac';
-import adminAdminAbac from './admin-admin-abac';
-import adminAdminRebac from './admin-admin-rebac';
-import adminAdminPolicies from './admin-admin-policies';
 import adminAdminAudit from './admin-admin-audit';
 import adminAdminLogging from './admin-admin-logging';
 import adminIpAllowlist from './admin-ip-allowlist';
@@ -86,11 +82,7 @@ const ja: Translation = {
 	...adminWebhooks,
 	...adminTenants,
 	...adminAdmins,
-	...adminAdminAccessControl,
 	...adminAdminRbac,
-	...adminAdminAbac,
-	...adminAdminRebac,
-	...adminAdminPolicies,
 	...adminAdminAudit,
 	...adminAdminLogging,
 	...adminIpAllowlist,

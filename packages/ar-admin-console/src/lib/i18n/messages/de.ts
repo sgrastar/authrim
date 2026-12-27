@@ -35,9 +35,6 @@ import { deConsoleAgents } from './console-agents/de';
 import { deDatabaseConnections } from './database-connections/de';
 import { dePlatformScale } from './platform-scale/de';
 import { dePlatformScaleOps } from './platform-scale-ops/de';
-import { deAdminPolicies } from './admin-policies/de';
-import { deAdminRelationships } from './admin-relationships/de';
-import { deAdminAttributes } from './admin-attributes/de';
 import { deEmailSettings } from './email-settings/de';
 import { deTenants } from './tenants/de';
 import { dePlatformAdmins } from './platform-admins/de';
@@ -112,9 +109,6 @@ export const de = {
 	...deDatabaseConnections,
 	...dePlatformScale,
 	...dePlatformScaleOps,
-	...deAdminPolicies,
-	...deAdminRelationships,
-	...deAdminAttributes,
 	...deEmailSettings,
 	...deTenants,
 	...dePlatformAdmins,
@@ -303,9 +297,6 @@ export const de = {
 	'nav.pa.users': 'Administratorbenutzer',
 	'nav.pa.roles': 'Administratorrollen',
 	'nav.pa.signIn': 'Anmeldung der Administratoren',
-	'nav.pa.attributes': 'Administratorattribute',
-	'nav.pa.relationships': 'Administratorbeziehungen',
-	'nav.pa.policies': 'Administratorrichtlinien',
 	'nav.pa.machine': 'Maschinenzugriff',
 	'nav.pa.agents': 'Konsolen-Agenten',
 	'nav.pi.releases': 'Steuerungsebene',

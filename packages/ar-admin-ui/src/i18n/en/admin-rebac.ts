@@ -2,8 +2,7 @@ const adminRebac = {
 	admin_rebac_head_title: 'Relationship-Based Access Control - Admin Dashboard - Authrim',
 	admin_rebac_info_title: 'End User ReBAC',
 	admin_rebac_info_prefix: 'This page manages relationships for ',
-	admin_rebac_info_middle: '. For ',
-	admin_rebac_info_suffix: ' relationship management, visit ',
+	admin_rebac_info_middle: '.',
 	admin_rebac_title: 'Relationship-Based Access Control',
 	admin_rebac_description:
 		'Manage relation definitions and relationship tuples using Zanzibar-style access control.',

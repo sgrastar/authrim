@@ -75,7 +75,6 @@ const adminShell = {
 	admin_nav_jobs: 'ジョブ',
 	admin_nav_approvals: '承認',
 	admin_nav_admin_users: '管理者ユーザー',
-	admin_nav_admin_access_control: '管理者アクセス制御',
 	admin_nav_machine_access: 'マシンアクセス',
 	admin_nav_ip_allowlist: 'IP許可リスト',
 	admin_nav_admin_logging: '管理者ログ',

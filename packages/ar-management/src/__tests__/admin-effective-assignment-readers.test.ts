@@ -62,7 +62,7 @@ const DIRECT_TABLE_READERS: Record<string, { why: string; globalOnly?: true; lin
   },
   'packages/ar-lib-core/src/services/tenant-portability/dataset-registry.ts': {
     why: 'backs up and restores the table itself',
-    lines: ['admin_jobs admin_relationships admin_role_assignments admin_user_attributes'],
+    lines: ['admin_jobs admin_role_assignments'],
   },
   'packages/ar-lib-core/src/services/tenant-portability/phase8-sqlite-foreign-keys.ts': {
     why: "the table's foreign keys for restore",
@@ -137,10 +137,6 @@ const DIRECT_TABLE_READERS: Record<string, { why: string; globalOnly?: true; lin
       'FROM admin_role_assignments ra',
       'JOIN admin_role_assignments ra ON ra.admin_user_id = u.id',
     ],
-  },
-  'packages/ar-management/src/routes/admin-management/admin-access-control.ts': {
-    why: 'counts own assignments for a statistic',
-    lines: ["'SELECT COUNT(*) as count FROM admin_role_assignments WHERE tenant_id = ?',"],
   },
   'packages/setup/src/core/cloudflare.ts': {
     why: "setup writes and repairs the first administrator's own assignment",

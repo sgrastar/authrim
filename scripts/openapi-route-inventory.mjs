@@ -185,33 +185,9 @@ const packageSpecs = [
       },
       { file: 'packages/ar-management/src/routes/admin-management/index.ts' },
       {
-        file: 'packages/ar-management/src/routes/admin-management/admin-access-control.ts',
-        receiverPrefixes: {
-          adminAccessControlRouter: '/api/admin/admin-access-control',
-        },
-      },
-      {
-        file: 'packages/ar-management/src/routes/admin-management/admin-abac.ts',
-        receiverPrefixes: {
-          adminAbacRouter: '/api/admin',
-        },
-      },
-      {
         file: 'packages/ar-management/src/routes/admin-management/admin-audit.ts',
         receiverPrefixes: {
           adminAuditRouter: '/api/admin/admin-audit-log',
-        },
-      },
-      {
-        file: 'packages/ar-management/src/routes/admin-management/admin-policies.ts',
-        receiverPrefixes: {
-          adminPoliciesRouter: '/api/admin',
-        },
-      },
-      {
-        file: 'packages/ar-management/src/routes/admin-management/admin-rebac.ts',
-        receiverPrefixes: {
-          adminRebacRouter: '/api/admin',
         },
       },
       {

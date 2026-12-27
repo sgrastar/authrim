@@ -34,9 +34,6 @@ import { jaConsoleAgents } from './console-agents/ja';
 import { jaDatabaseConnections } from './database-connections/ja';
 import { jaPlatformScale } from './platform-scale/ja';
 import { jaPlatformScaleOps } from './platform-scale-ops/ja';
-import { jaAdminPolicies } from './admin-policies/ja';
-import { jaAdminRelationships } from './admin-relationships/ja';
-import { jaAdminAttributes } from './admin-attributes/ja';
 import { jaEmailSettings } from './email-settings/ja';
 import { jaTenants } from './tenants/ja';
 import { jaPlatformAdmins } from './platform-admins/ja';
@@ -114,9 +111,6 @@ export const ja = {
 	...jaDatabaseConnections,
 	...jaPlatformScale,
 	...jaPlatformScaleOps,
-	...jaAdminPolicies,
-	...jaAdminRelationships,
-	...jaAdminAttributes,
 	...jaEmailSettings,
 	...jaTenants,
 	...jaPlatformAdmins,
@@ -304,9 +298,6 @@ export const ja = {
 	'nav.pa.users': '管理者ユーザー',
 	'nav.pa.roles': '管理者ロール',
 	'nav.pa.signIn': '管理者のログイン',
-	'nav.pa.attributes': '管理者属性',
-	'nav.pa.relationships': '管理者関係',
-	'nav.pa.policies': '管理者ポリシー',
 	'nav.pa.machine': 'マシン間アクセス',
 	'nav.pa.agents': 'コンソール操作エージェント',
 	'nav.pi.releases': 'コントロールプレーン',

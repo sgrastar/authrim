@@ -25,37 +25,39 @@ import {
  * (develop at the Admin `clients` profile). The `users` level must not change any of them: every
  * earlier profile keeps byte-identical grants and privilege lists. The Admin sets of `directory`
  * and `clients` were taken again since: they also write the fence of the judged writes.
+ * Every Admin set was taken again when the Admin ABAC / ReBAC / policy tables were dropped: only
+ * those three table names left the lists.
  */
 const BEFORE_USERS: Record<string, string> = {
-  'admin.read_only': '49f58430503ab772d415da4488ab7165e09f9e588b40bc5bed9625d6860ea7f0',
+  'admin.read_only': 'd8c12e8ca2dd741d28f9e5967dc7d6744ad667cf528fbcd6554142a39dee70e6',
   'core_writer.read_only': 'c16fda43482fdb9a96b676e3b135bed0127a67c01f2f53e3a77a3eb35b60bb44',
   'lookup_writer.read_only': 'd3cf4878bcaae0d24895edb6018332a87d24748a10a9d54dc5cc9a26053068a3',
-  'admin_privileges.read_only': '6328f838f85e2d9f2ad46fc9dfd1c9fc8722de88d65e99d56eb6e91a1ecabcc9',
-  'admin.read_write': '853fb02081c4b98ef998d83d06b8391c8f6b62901dd7d7fd08cfd9018881124c',
+  'admin_privileges.read_only': '41fdd87650f7d0ca3c675298c722872d5d3d2b686afe51ff1c04dee2d29e0da7',
+  'admin.read_write': '5c06d61e94733927b1f683c70d7ae6c49cee02ebce00bb6daa298ef9d57e2009',
   'core_writer.read_write': 'c16fda43482fdb9a96b676e3b135bed0127a67c01f2f53e3a77a3eb35b60bb44',
   'lookup_writer.read_write': 'd3cf4878bcaae0d24895edb6018332a87d24748a10a9d54dc5cc9a26053068a3',
-  'admin.setup': 'c735cb4b55f1c3912ff890bd65ae3070f1bfdb2abc7c39cb11760645f0f0bb59',
+  'admin.setup': 'b867f7ebfa80fc4c188267dc3bdee808a8f67a544829e888d97f83ee37aa107e',
   'core_writer.setup': 'c16fda43482fdb9a96b676e3b135bed0127a67c01f2f53e3a77a3eb35b60bb44',
   'lookup_writer.setup': 'd3cf4878bcaae0d24895edb6018332a87d24748a10a9d54dc5cc9a26053068a3',
-  'admin_privileges.setup': 'd162985a688ea3cbaea26d34e0184afc67cb29af6c001636e4ffeaba164e2f50',
-  'admin.settings': 'd45b648c92451234be3469424fa52d8cc56ce93b222ac57d77e441a9cb8d6931',
+  'admin_privileges.setup': '63106960f2c162c82f2b5dbf33cf7948eed7122fbd473cc74d505ee21693685b',
+  'admin.settings': '17dea749ceb3ea939e10bf1354ecff959dd6da0c3f95d4fa22ef814fe1806f84',
   'core_writer.settings': 'c16fda43482fdb9a96b676e3b135bed0127a67c01f2f53e3a77a3eb35b60bb44',
   'lookup_writer.settings': 'd3cf4878bcaae0d24895edb6018332a87d24748a10a9d54dc5cc9a26053068a3',
-  'admin_privileges.settings': '8f3e0d270589fe23da3223588c4f1cf0fc90b98a2f9240d5745dda8df484da4c',
-  'admin.administration': '8297b659897864f2a68262906e6c82babd1716a92f5cfb2abb2c666ab26ac9f6',
+  'admin_privileges.settings': 'cbf264ac753f2d3dde2335e23f84eb3c50b671941be8d389eec6fee02e0ca449',
+  'admin.administration': '551ab60ccc08cf0a1ba36be44602fa2f303921fa243854401eef5fe410f2712a',
   'core_writer.administration': 'c16fda43482fdb9a96b676e3b135bed0127a67c01f2f53e3a77a3eb35b60bb44',
   'lookup_writer.administration':
     'd3cf4878bcaae0d24895edb6018332a87d24748a10a9d54dc5cc9a26053068a3',
   'admin_privileges.administration':
-    '3a645bd1c9ae29b6bec6b1e7b91c259cea855fde6f9d8273a0a408fdf10ced78',
-  'admin.directory': 'b15130e298f13393304d01a469d4ad5608eee9fd42d6f0cad75170548901cc83',
+    '8bad877a6e3166023d42243d6a3292a8a37a77d7f084af8f25d0a564c63bd04d',
+  'admin.directory': '0b37c1e0a64161c20d1ba9451d3565d0367fedbd239b7c376f07a7816f5eec24',
   'core_writer.directory': 'c2b9974eb4fb5e22e0c850c41f9ba23d516560212eb778be1953ecc69ac9f38f',
   'lookup_writer.directory': 'd3cf4878bcaae0d24895edb6018332a87d24748a10a9d54dc5cc9a26053068a3',
-  'admin_privileges.directory': '801b80e7db12b0a886f6bdb571e35f1b2aff1103d7ee61e3e6192561bdf28efe',
-  'admin.clients': 'b15130e298f13393304d01a469d4ad5608eee9fd42d6f0cad75170548901cc83',
+  'admin_privileges.directory': '4f5296fd607a7385f33b43cead1f1ad7e1af2d6b74012ac7c272a5b2c41fb1c6',
+  'admin.clients': '0b37c1e0a64161c20d1ba9451d3565d0367fedbd239b7c376f07a7816f5eec24',
   'core_writer.clients': '36c2630ae916443824f8edc4fc325f39aa8a7091f16c2a8ac0e41ed3c99cbabb',
   'lookup_writer.clients': '8e2f39bdb3128ed6f0dcc99e8738692ca2cc45f405350443ffe08a8b6ed6703f',
-  'admin_privileges.clients': '801b80e7db12b0a886f6bdb571e35f1b2aff1103d7ee61e3e6192561bdf28efe',
+  'admin_privileges.clients': '4f5296fd607a7385f33b43cead1f1ad7e1af2d6b74012ac7c272a5b2c41fb1c6',
   core_reader: '910fa7da67dcb49ecda4c6a67798948f0a388bfe8e30f4586ba205d609853bc5',
   pii_reader: '13398795c59ed2b3050eb3dca5edd4dd8b8296ca44cdae3e3cb798f1244356a0',
   'core_writer_privileges.directory':

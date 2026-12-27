@@ -1,4 +1,4 @@
-// The admin-postgresql stream (migrations/admin/postgresql) on a real PostgreSQL: the 75 consolidated
+// The admin-postgresql stream (migrations/admin/postgresql) on a real PostgreSQL: the 72 consolidated
 // Admin tables and 1 view (0 triggers), their constraints, the view's direct and group-derived rows,
 // and a sign-in-shaped sequence through the shared Admin repositories.
 import { randomUUID } from 'node:crypto';
@@ -152,8 +152,8 @@ const NOW = 1_700_000_000_000;
     expect(raw).toEqual({ created_at: String(NOW), n: '1' });
   });
 
-  it('creates the 75 consolidated admin tables and 1 view with 0 triggers', async () => {
-    expect(TABLES).toHaveLength(75);
+  it('creates the 72 consolidated admin tables and 1 view with 0 triggers', async () => {
+    expect(TABLES).toHaveLength(72);
     const { rows } = await pool.query<{ table_name: string; table_type: string }>(
       `SELECT table_name, table_type FROM information_schema.tables WHERE table_schema = 'public'`
     );
