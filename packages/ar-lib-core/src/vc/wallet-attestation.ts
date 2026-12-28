@@ -168,7 +168,7 @@ export async function loadWalletAttestationAnchors(
     if ((await sha256Hex(der)) !== anchor.sha256.toLowerCase()) {
       throw new Error('attestation_anchor_hash_mismatch');
     }
-    const parsed = parseCertificate(der);
+    const parsed = parseCertificate(der, { allowLargerEcCurves: true });
     if (!parsed.isCA || !parsed.keyCertSign || parsed.hasExtendedKeyUsage) {
       throw new Error('attestation_anchor_not_a_ca');
     }
@@ -202,7 +202,7 @@ export async function validateAttestationChain(
   let certs: ParsedCertificate[];
   try {
     ders = x5c.map((entry) => base64ToBytes(entry));
-    certs = ders.map((der) => parseCertificate(der));
+    certs = ders.map((der) => parseCertificate(der, { allowLargerEcCurves: true }));
   } catch {
     return invalid;
   }
@@ -211,7 +211,7 @@ export async function validateAttestationChain(
     if (nowMs < cert.notBefore.getTime() || nowMs > cert.notAfter.getTime()) return invalid;
   }
   const leaf = certs[0];
-  if (leaf.isCA || !leaf.digitalSignature) return invalid;
+  if (leaf.isCA || !leaf.digitalSignature || leaf.publicKeyCurve !== 'P-256') return invalid;
   // An extended key usage anywhere in the chain limits what the certificates may be used for;
   // the profile read here has no use for it, so such a chain is not a wallet signing chain.
   if (certs.some((cert) => cert.hasExtendedKeyUsage)) return invalid;
@@ -224,6 +224,7 @@ export async function validateAttestationChain(
   for (let index = 0; index + 1 < certs.length; index += 1) {
     const issuer = certs[index + 1];
     if (!equalBytes(certs[index].issuerName, issuer.subjectName)) return invalid;
+    if (!signedWithIssuerCurveHash(certs[index], issuer)) return invalid;
     if (!(await verifyCertificateSignature(certs[index], issuer.publicPoint))) return invalid;
   }
   const last = certs[certs.length - 1];
@@ -239,12 +240,27 @@ export async function validateAttestationChain(
       (parsed.pathLength === undefined || certs.length - 1 <= parsed.pathLength) &&
       nowMs >= parsed.notBefore.getTime() &&
       nowMs <= parsed.notAfter.getTime() &&
+      signedWithIssuerCurveHash(last, parsed) &&
       (await verifyCertificateSignature(last, parsed.publicPoint))
     ) {
       return { ok: true, leaf, leafSha256, anchorSha256: anchor.sha256.toLowerCase() };
     }
   }
   return { ok: false, error: 'attestation_chain_untrusted' };
+}
+
+/**
+ * Whether `certificate` is signed with the hash that goes with its issuer's curve. A wallet chain
+ * is P-256 with SHA-256 or P-384 with SHA-384, the pairings a Wallet Provider signs with; the
+ * parser reads larger curves and other hashes too, and none of those is a wallet chain.
+ */
+function signedWithIssuerCurveHash(
+  certificate: ParsedCertificate,
+  issuer: ParsedCertificate
+): boolean {
+  const hash = certificate.signatureHash ?? 'SHA-256';
+  const curve = issuer.publicKeyCurve ?? 'P-256';
+  return (curve === 'P-256' && hash === 'SHA-256') || (curve === 'P-384' && hash === 'SHA-384');
 }
 
 function equalBytes(a: Bytes, b: Bytes): boolean {

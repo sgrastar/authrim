@@ -99,4 +99,12 @@ describe('secret signer', () => {
     // no pin configured: not usable at all
     expect(await sign(a.secret, undefined)).toMatchObject({ code: 'signer_not_configured' });
   });
+
+  it('signs with a P-256 leaf issued by a P-384 intermediate CA', async () => {
+    const side = await makeProviderSide('W-P384', { caCurve: 'P-384' });
+    const s = await signer(side.secret, NOW, side.anchor.sha256);
+    expect(
+      'jwt' in (await s.signWalletAttestation({ ...wallet, cnf: { jwk: { ...wallet.cnf.jwk } } }))
+    ).toBe(true);
+  });
 });

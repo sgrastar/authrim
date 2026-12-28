@@ -87,7 +87,10 @@ async function load(
   if (
     critical.some(([oid]) => oid !== OID.basicConstraints && oid !== OID.keyUsage) ||
     (intermediate.hasKeyUsage && !intermediate.keyCertSign) ||
-    !(await verifyCertificateSignature(leaf, intermediate, [{ curve: 'P-256', hash: 'SHA-256' }]))
+    !(await verifyCertificateSignature(leaf, intermediate, [
+      { curve: 'P-256', hash: 'SHA-256' },
+      { curve: 'P-384', hash: 'SHA-384' },
+    ]))
   ) {
     return bad('signer_chain_invalid');
   }

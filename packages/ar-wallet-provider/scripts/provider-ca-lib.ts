@@ -64,7 +64,7 @@ export function assertOutsideRepo(path: string): void {
 }
 
 /** The CA directory must be a real directory we own that nobody else can enter or change. */
-function assertPrivateDir(dir: string): void {
+export function assertPrivateDir(dir: string): void {
   const stat = lstatSync(dir);
   const uid = typeof process.getuid === 'function' ? process.getuid() : stat.uid;
   if (

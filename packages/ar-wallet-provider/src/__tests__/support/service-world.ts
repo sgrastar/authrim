@@ -25,26 +25,34 @@ export interface ProviderSide {
   anchor: WalletAttestationAnchor;
 }
 
-async function p256() {
-  const kp = await genPair('P-256');
+async function ecPair(curve: 'P-256' | 'P-384') {
+  const kp = await genPair(curve);
   return { priv: kp.privateKey, spki: await exportSpki(kp.publicKey) };
 }
 
 export async function makeProviderSide(
   name: string,
-  opts: { eku?: boolean; leafNotAfter?: number; leafNotBefore?: number; now?: number } = {}
+  opts: {
+    eku?: boolean;
+    leafNotAfter?: number;
+    leafNotBefore?: number;
+    now?: number;
+    caCurve?: 'P-256' | 'P-384';
+  } = {}
 ): Promise<ProviderSide> {
   const base = opts.now ?? NOW;
-  const root = await p256();
-  const inter = await p256();
-  const leaf = await p256();
+  const caCurve = opts.caCurve ?? 'P-256';
+  const caHash = caCurve === 'P-384' ? 'SHA-384' : 'SHA-256';
+  const root = await ecPair(caCurve);
+  const inter = await ecPair(caCurve);
+  const leaf = await ecPair('P-256');
   const interDer = await makeCert({
     subjectCn: name,
     issuerCn: 'Provider Root',
     subjectSpki: inter.spki,
     issuerKey: root.priv,
-    issuerCurve: 'P-256',
-    hash: 'SHA-256',
+    issuerCurve: caCurve,
+    hash: caHash,
     notBefore: base - 10 * DAY,
     notAfter: base + 700 * DAY,
     ca: true,
@@ -54,8 +62,8 @@ export async function makeProviderSide(
     issuerCn: name,
     subjectSpki: leaf.spki,
     issuerKey: inter.priv,
-    issuerCurve: 'P-256',
-    hash: 'SHA-256',
+    issuerCurve: caCurve,
+    hash: caHash,
     notBefore: opts.leafNotBefore ?? base - DAY,
     notAfter: opts.leafNotAfter ?? base + 30 * DAY,
     ca: false,
