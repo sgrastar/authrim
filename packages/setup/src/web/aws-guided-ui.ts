@@ -304,7 +304,8 @@ export function getAwsGuidedMarkup(): string {
             <p id="aws-admin-dns-text"></p>
             <button type="button" class="btn btn-ghost sm" id="btn-aws-issue-anyway" ${i18n('awsWeb.admin.issueAnyway')}</button>
           </div>
-          <div id="aws-admin-finishing" class="alert info hidden" role="status" aria-live="polite">
+          <div id="aws-admin-finishing" class="alert hidden" role="status" aria-live="polite">
+            <div class="a-keep-open" ${i18n('awsWeb.admin.keepOpen')}</div>
             <div class="a-head-row">
               <span class="inline-action-spinner" aria-hidden="true"></span>
               <div class="a-head" ${i18n('awsWeb.admin.finishingTitle')}</div>

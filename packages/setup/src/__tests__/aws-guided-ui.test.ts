@@ -1118,8 +1118,12 @@ describe('web wizard AWS path: build stages, log, summary and the first administ
     );
     expect(harness.get('aws-admin-finishing').classList.contains('hidden')).toBe(true);
     expect(harness.get('aws-final').classList.contains('hidden')).toBe(false);
-    expect(en['awsWeb.admin.finishing']).toMatch(/Do not close this window/u);
-    expect(ja['awsWeb.admin.finishing']).toMatch(/閉じないでください/u);
+    // The warning is a line of its own above the explanation, so it is not read past.
+    expect(en['awsWeb.admin.keepOpen']).toMatch(/Do not close this window/u);
+    expect(ja['awsWeb.admin.keepOpen']).toMatch(/閉じないでください/u);
+    expect(getAwsGuidedMarkup()).toMatch(
+      /id="aws-admin-finishing" class="alert hidden"[^>]*>\s*<div class="a-keep-open" data-i18n="awsWeb.admin.keepOpen"/u
+    );
   });
 
   it('never stops a build that is ending to issue the link; only the wait for an old link', () => {
