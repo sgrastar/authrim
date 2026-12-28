@@ -521,8 +521,9 @@ export const awsGuidedEn = {
     'The DNS record of {{host}} has not reached this computer yet, so the link would not open here. This can take up to about 15 minutes. The wizard keeps checking and issues the link as soon as the name resolves.',
   'awsWeb.admin.issueAnyway': 'Issue the link anyway',
   'awsWeb.admin.finishingTitle': 'Finishing the setup',
+  'awsWeb.admin.keepOpen': 'Do not close this window yet',
   'awsWeb.admin.finishing':
-    'The passkey is registered. The setup is now closing the link and enabling administrator access. This takes a few minutes; until then the console may answer with errors. Do not close this window.',
+    'The passkey is registered. The setup is now closing the link and enabling administrator access. This takes a few minutes; until then the console may answer with errors.',
   'awsWeb.blocked.adminPendingConflict':
     'The first administrator was already started with another e-mail address. Issue the link again with that address.',
   'awsWeb.blocked.adminClosed':
@@ -1080,8 +1081,9 @@ export const awsGuidedJa: Record<AwsGuidedKey, string> = {
     '{{host}} のDNSレコードが、まだこのコンピューターに届いていません。今リンクを開いても表示されません。届くまで最大15分ほどかかることがあります。このまま確認を続け、名前が引けるようになったらリンクを発行します。',
   'awsWeb.admin.issueAnyway': 'このままリンクを発行する',
   'awsWeb.admin.finishingTitle': 'セットアップの仕上げ中',
+  'awsWeb.admin.keepOpen': 'この画面は、まだ閉じないでください',
   'awsWeb.admin.finishing':
-    'パスキーが登録されました。いま、セットアップ用リンクを閉じて管理者の操作を有効にしています。数分かかり、その間はコンソールがエラーを返すことがあります。この画面は閉じないでください。',
+    'パスキーが登録されました。いま、セットアップ用リンクを閉じて管理者の操作を有効にしています。数分かかり、その間はコンソールがエラーを返すことがあります。',
   'awsWeb.blocked.adminPendingConflict':
     '最初の管理者の登録は、別のメールアドレスですでに始まっています。そのアドレスでリンクを発行し直してください。',
   'awsWeb.blocked.adminClosed':
