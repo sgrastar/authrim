@@ -5,7 +5,7 @@
  * Architecture (P-384 CA hierarchy -> short-lived P-256 ES256 leaf):
  *   - Root CA (10 years, P-384 / secp384r1): private key lives exclusively inside the HSM.
  *   - Intermediate CAs (5 years, P-384 / secp384r1): signed by the HSM Root CA (`wallet` and `key`).
- *   - Leaf signers (30-180 days, P-256 / prime256v1): signed by the P-384 Intermediate CA with
+ *   - Leaf signers (up to 30 days, P-256 / prime256v1): signed by the P-384 Intermediate CA with
  *     ECDSA-SHA384, uploaded to Cloudflare Worker secrets via `wrangler secret put`.
  *
  * Commands:
@@ -18,28 +18,33 @@
  *   tsx scripts/provider-ca-pkcs11.ts pins --dir <ca-dir>
  *
  *   tsx scripts/provider-ca-pkcs11.ts put-secret \
- *     --dir <ca-dir> --purpose wallet|key --env staging|production [--days 90]
+ *     --dir <ca-dir> --purpose wallet|key --env staging|production [--days 30]
  *
  *   tsx scripts/provider-ca-pkcs11.ts put-challenge-key --env staging|production
  *
  * Security notes:
  *   - `<ca-dir>` MUST be outside any git repository and mode 0700.
- *   - Pass the HSM User PIN via environment variable `HSM_PIN` (or interactive prompt via
- *     `pkcs11-tool`) so the PIN never appears in shell history or process arguments.
+ *   - Pass the HSM User PIN in the environment variable `HSM_PIN`, so the PIN never appears in
+ *     shell history or process arguments. Commands that sign with the card require it.
  *   - Private keys and signer secrets are never printed to stdout/stderr.
  */
 import { execFileSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { assertOutsideRepo, sha256Hex, writeSecretFile, type Purpose } from './provider-ca-lib';
+import {
+  assertOutsideRepo,
+  assertPrivateDir,
+  MAX_LEAF_DAYS,
+  sha256Hex,
+  writeSecretFile,
+  type Purpose,
+} from './provider-ca-lib';
 
 const PURPOSE_NAMES: Record<Purpose, string> = {
   wallet: 'Wallet Attestation CA',
   key: 'Key Attestation CA',
 };
-
-const MAX_HSM_LEAF_DAYS = 180;
 
 const out = (line: string): void => void process.stdout.write(`${line}\n`);
 
@@ -78,9 +83,13 @@ function openssl(args: string[], input?: Buffer | string): Buffer {
 
 function pkcs11Tool(modulePath: string, args: string[], input?: Buffer): Buffer {
   const fullArgs = ['--module', modulePath, ...args];
-  const pin = process.env.HSM_PIN;
-  if (pin !== undefined && fullArgs.includes('--login') && !fullArgs.includes('--pin')) {
-    fullArgs.push('--pin', pin);
+  // The tool reads the PIN from the environment itself: the value is never an argument, where
+  // other processes and a failed command's error message would show it.
+  // Without a PIN the tool would prompt on the streams that carry the digest in and the
+  // signature out, so a login is refused here instead.
+  if (fullArgs.includes('--login') && !fullArgs.includes('--pin')) {
+    if (!process.env.HSM_PIN) throw new Error('Set HSM_PIN to the HSM User PIN first');
+    fullArgs.push('--pin', 'env:HSM_PIN');
   }
   return execFileSync('pkcs11-tool', fullArgs, {
     input,
@@ -288,6 +297,7 @@ if (command === 'init-root-hsm') {
 
   assertOutsideRepo(dir);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
+  assertPrivateDir(dir);
   const rootPemPath = join(dir, 'root.pem');
   if (existsSync(rootPemPath)) throw new Error(`root.pem already exists in ${dir}`);
 
@@ -320,8 +330,10 @@ if (command === 'init-root-hsm') {
   const days = Number(flag('days') ?? '1825');
 
   assertOutsideRepo(dir);
+  assertPrivateDir(dir);
   const rootPemPath = join(dir, 'root.pem');
   if (!existsSync(rootPemPath)) throw new Error('Run init-root-hsm first');
+  if (!process.env.HSM_PIN) throw new Error('Set HSM_PIN to the HSM User PIN first');
 
   const rootSpkiDer = pkcs11Tool(modulePath, ['--read-object', '--type', 'pubkey', '--id', keyId]);
   const rootCn = `${org} Wallet Provider Root (${label})`;
@@ -329,8 +341,13 @@ if (command === 'init-root-hsm') {
   for (const purpose of ['wallet', 'key'] as const) {
     const interKeyPath = join(dir, `${purpose}-intermediate.key`);
     const interPemPath = join(dir, `${purpose}-intermediate.pem`);
+    // A purpose issued by an earlier run is kept, so a run that failed half way can be repeated.
+    if (existsSync(interKeyPath) && existsSync(interPemPath)) {
+      out(`${purpose}-intermediate already exists in ${dir}; kept`);
+      continue;
+    }
     if (existsSync(interKeyPath) || existsSync(interPemPath)) {
-      throw new Error(`${purpose}-intermediate already exists in ${dir}`);
+      throw new Error(`${purpose}-intermediate is incomplete in ${dir}; remove its files first`);
     }
     const interKeyPem = openssl([
       'genpkey',
@@ -340,6 +357,20 @@ if (command === 'init-root-hsm') {
       'ec_paramgen_curve:P-384',
     ]);
     writeSecretFile(interKeyPath, interKeyPem);
+    let interCertDer: Buffer;
+    try {
+      interCertDer = issueIntermediate(interKeyPath, interPemPath, purpose);
+    } catch (error) {
+      // Nothing of a failed issuance stays behind: the key was never certified.
+      rmSync(interKeyPath, { force: true });
+      rmSync(interPemPath, { force: true });
+      throw error;
+    }
+    out(`${purpose.toUpperCase()}_INTERMEDIATE_SHA256=${sha256Hex(interCertDer)}`);
+    out(`${purpose.toUpperCase()}_INTERMEDIATE_CERT=${interCertDer.toString('base64')}`);
+  }
+
+  function issueIntermediate(interKeyPath: string, interPemPath: string, purpose: Purpose): Buffer {
     const interSpkiDer = openssl(['pkey', '-in', interKeyPath, '-pubout', '-outform', 'DER']);
     const interCertDer = buildP384CaCertificate({
       subjectCn: `${org} ${PURPOSE_NAMES[purpose]} (${label})`,
@@ -354,15 +385,19 @@ if (command === 'init-root-hsm') {
     });
     writeSecretFile(interPemPath, derToPem('CERTIFICATE', interCertDer));
     openssl(['verify', '-CAfile', rootPemPath, interPemPath]);
-    out(`${purpose.toUpperCase()}_INTERMEDIATE_SHA256=${sha256Hex(interCertDer)}`);
+    return interCertDer;
   }
 } else if (command === 'pins') {
   const dir = resolve(need('dir'));
+  assertPrivateDir(dir);
   const rootDer = pemToDer(join(dir, 'root.pem'));
   out(`ROOT_SHA256=${sha256Hex(rootDer)}`);
   out(`WALLET_PROVIDER_ROOT_1=${rootDer.toString('base64')}`);
-  out(`WALLET_INTERMEDIATE_SHA256=${sha256Hex(pemToDer(join(dir, 'wallet-intermediate.pem')))}`);
-  out(`KEY_INTERMEDIATE_SHA256=${sha256Hex(pemToDer(join(dir, 'key-intermediate.pem')))}`);
+  for (const purpose of ['wallet', 'key'] as const) {
+    const interDer = pemToDer(join(dir, `${purpose}-intermediate.pem`));
+    out(`${purpose.toUpperCase()}_INTERMEDIATE_SHA256=${sha256Hex(interDer)}`);
+    out(`${purpose.toUpperCase()}_INTERMEDIATE_CERT=${interDer.toString('base64')}`);
+  }
 } else if (command === 'put-secret') {
   const dir = resolve(need('dir'));
   const purpose = need('purpose') as Purpose;
@@ -370,19 +405,30 @@ if (command === 'init-root-hsm') {
     throw new Error('--purpose must be wallet or key');
   }
   const env = need('env');
-  const days = Number(flag('days') ?? '90');
-  if (!Number.isInteger(days) || days < 1 || days > MAX_HSM_LEAF_DAYS) {
-    throw new Error(`--days must be 1..${MAX_HSM_LEAF_DAYS}`);
+  const days = Number(flag('days') ?? String(MAX_LEAF_DAYS));
+  if (!Number.isInteger(days) || days < 1 || days > MAX_LEAF_DAYS) {
+    throw new Error(`--days must be 1..${MAX_LEAF_DAYS}`);
   }
   const org = flag('org') ?? 'Authrim';
 
   assertOutsideRepo(dir);
+  assertPrivateDir(dir);
   const rootPemPath = join(dir, 'root.pem');
   const interKeyPath = join(dir, `${purpose}-intermediate.key`);
   const interPemPath = join(dir, `${purpose}-intermediate.pem`);
   if (!existsSync(interKeyPath) || !existsSync(interPemPath)) {
     throw new Error('Intermediate CA files not found; run issue-intermediates-hsm first');
   }
+
+  // The leaf is signed with the hash that goes with the intermediate's curve: the signer accepts
+  // P-256 with SHA-256 and P-384 with SHA-384, and no other pairing.
+  const interText = openssl(['x509', '-in', interPemPath, '-noout', '-text']).toString('utf8');
+  const leafSignatureHash = /ASN1 OID: secp384r1/.test(interText)
+    ? '-sha384'
+    : /ASN1 OID: prime256v1/.test(interText)
+      ? '-sha256'
+      : undefined;
+  if (!leafSignatureHash) throw new Error('The intermediate CA key must be P-256 or P-384');
 
   const work = join(dir, `.leaf-${randomBytes(4).toString('hex')}`);
   mkdirSync(work, { mode: 0o700 });
@@ -417,7 +463,7 @@ if (command === 'init-root-hsm') {
         interPemPath,
         '-CAkey',
         interKeyPath,
-        '-sha384',
+        leafSignatureHash,
         '-days',
         String(days),
         '-set_serial',
@@ -428,7 +474,7 @@ if (command === 'init-root-hsm') {
       csrPem
     );
     writeSecretFile(leafPemPath, leafCertPem);
-    // Verify full 3-tier chain (Root P-384 -> Intermediate P-384 -> Leaf P-256)
+    // Verify the full chain (root -> intermediate -> P-256 leaf)
     openssl(['verify', '-CAfile', rootPemPath, '-untrusted', interPemPath, leafPemPath]);
 
     const pkcs8Der = openssl([

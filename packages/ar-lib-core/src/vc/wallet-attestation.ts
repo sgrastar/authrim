@@ -224,6 +224,7 @@ export async function validateAttestationChain(
   for (let index = 0; index + 1 < certs.length; index += 1) {
     const issuer = certs[index + 1];
     if (!equalBytes(certs[index].issuerName, issuer.subjectName)) return invalid;
+    if (!signedWithIssuerCurveHash(certs[index], issuer)) return invalid;
     if (!(await verifyCertificateSignature(certs[index], issuer.publicPoint))) return invalid;
   }
   const last = certs[certs.length - 1];
@@ -239,12 +240,27 @@ export async function validateAttestationChain(
       (parsed.pathLength === undefined || certs.length - 1 <= parsed.pathLength) &&
       nowMs >= parsed.notBefore.getTime() &&
       nowMs <= parsed.notAfter.getTime() &&
+      signedWithIssuerCurveHash(last, parsed) &&
       (await verifyCertificateSignature(last, parsed.publicPoint))
     ) {
       return { ok: true, leaf, leafSha256, anchorSha256: anchor.sha256.toLowerCase() };
     }
   }
   return { ok: false, error: 'attestation_chain_untrusted' };
+}
+
+/**
+ * Whether `certificate` is signed with the hash that goes with its issuer's curve. A wallet chain
+ * is P-256 with SHA-256 or P-384 with SHA-384, the pairings a Wallet Provider signs with; the
+ * parser reads larger curves and other hashes too, and none of those is a wallet chain.
+ */
+function signedWithIssuerCurveHash(
+  certificate: ParsedCertificate,
+  issuer: ParsedCertificate
+): boolean {
+  const hash = certificate.signatureHash ?? 'SHA-256';
+  const curve = issuer.publicKeyCurve ?? 'P-256';
+  return (curve === 'P-256' && hash === 'SHA-256') || (curve === 'P-384' && hash === 'SHA-384');
 }
 
 function equalBytes(a: Bytes, b: Bytes): boolean {
