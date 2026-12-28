@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { onDestroy, onMount, untrack } from 'svelte';
-	import { ApiError } from '#lib/api/api-error.js';
+	import { ApiError, isDefiniteRefusal } from '#lib/api/api-error.js';
+	import { signInRefusalKey } from '#lib/api/sign-in-refusal.js';
 	import type { IdentityMappingClient } from '#lib/api/identity-mapping.js';
 	import type { MappingMutationOutcome } from '#lib/api/mapping-set.js';
 	import { t } from '#lib/i18n/i18n.svelte.js';
@@ -60,6 +61,7 @@
 	});
 	provideSaveScope({ original: (field) => editor.form.original(field) });
 	const saveErrorMessage = $derived.by(() => {
+		if (editor.writeRefusal) return t(editor.writeRefusal);
 		const error = editor.saveError;
 		if (!error) return '';
 		const classification =
@@ -234,7 +236,12 @@
 				await settleUnknownDelete(target.id);
 				return;
 			} else {
-				deleteBody = t('ms.deleteFailed');
+				// Refused for certain: the next confirm is a delete of its own, judged again.
+				if (isDefiniteRefusal(failure, attemptUnknown)) {
+					attempt = null;
+					attemptUnknown = false;
+				}
+				deleteBody = t(signInRefusalKey(failure) ?? 'ms.deleteFailed');
 			}
 			deleting = 'asking';
 		}
@@ -354,6 +361,7 @@
 	</PageHeader>
 	{#if id === 'new' && !canWrite}<EmptyState icon="lock" title={t('access.none.title')} />
 	{:else if editor.phase === 'loading'}<LoadingState label={t('common.loading')} />
+	{:else if editor.phase === 'unavailable'}<EmptyState icon="map" title={t('mc.unavailable')} />
 	{:else}
 		{#if editor.phase === 'failed'}<Callout tone="warning" live
 				>{saveErrorMessage || t('mc.actionFailed')}

@@ -25,8 +25,13 @@ import {
 	withProfileExamples
 } from './connection-mapping-fields.js';
 import { setChangePreviewOf } from './connection-mapping-preview.js';
-import { ApiError, isUnexposedRouteError, ReleasePausedError } from '#lib/api/api-error.js';
-import { signInRefusalKey } from '#lib/api/sign-in-refusal.js';
+import {
+	ApiError,
+	isDefiniteRefusal,
+	isUnexposedRouteError,
+	ReleasePausedError
+} from '#lib/api/api-error.js';
+import { signInRefusalBodyKey, signInRefusalKey } from '#lib/api/sign-in-refusal.js';
 import type { MessageKey } from '#lib/i18n/i18n.svelte.js';
 import type { DestinationProfilesClient } from '#lib/api/destination-profiles.js';
 
@@ -85,6 +90,8 @@ export class ConnectionMappingState {
 	stage = $state('');
 	/** A preparation/preview failure changed nothing; retain its reason alongside the draft. */
 	saveError = $state<{ kind: 'prepare' | 'preview'; description: string } | null>(null);
+	/** Why the write was refused, where that is known (nobody could sign in after it). */
+	writeRefusal = $state<MessageKey | null>(null);
 	newKey = $state('');
 	/** The output source picked before any mapping exists: a new mapping starts with it. */
 	chosenProfileId = $state('');
@@ -229,6 +236,7 @@ export class ConnectionMappingState {
 
 	async select(id: string) {
 		this.saveError = null;
+		this.writeRefusal = null;
 		this.chosenProfileId = '';
 		this.copied = false;
 		this.checkGeneration++;
@@ -407,6 +415,7 @@ export class ConnectionMappingState {
 			return;
 		}
 		this.saveError = null;
+		this.writeRefusal = null;
 		this.phase = 'saving';
 		let prepared = false;
 		try {
@@ -526,6 +535,7 @@ export class ConnectionMappingState {
 		const attempt = this.pending;
 		if (!attempt) return;
 		this.phase = 'saving';
+		this.writeRefusal = null;
 		try {
 			const { client, tenantId } = this.resources;
 			const result = attempt.setId
@@ -574,9 +584,19 @@ export class ConnectionMappingState {
 			} else {
 				if (result.kind === 'outcome_unknown') attempt.unknown = true;
 				this.phase = result.kind;
-				if (result.kind === 'stage_failed') this.stage = result.stage;
+				if (result.kind === 'stage_failed') {
+					this.stage = result.stage;
+					this.writeRefusal = signInRefusalBodyKey(result.body);
+				}
 			}
-		} catch {
+		} catch (error) {
+			if (isDefiniteRefusal(error, attempt.unknown)) {
+				// Nothing was changed and nothing waits: the next save is a request of its own.
+				this.writeRefusal = signInRefusalKey(error);
+				this.phase = 'failed';
+				this.pending = null;
+				return;
+			}
 			attempt.unknown = true;
 			this.phase = 'outcome_unknown';
 		}
@@ -594,6 +614,7 @@ export class ConnectionMappingState {
 			this.phase = 'saved';
 		} catch (error) {
 			this.bindingRefusal = signInRefusalKey(error);
+			if (isDefiniteRefusal(error)) this.bindingKey = '';
 			this.phase = 'binding_failed';
 		}
 	}

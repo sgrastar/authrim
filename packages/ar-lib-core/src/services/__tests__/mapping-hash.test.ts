@@ -260,4 +260,29 @@ describe('tenant mapping hash', () => {
       provisionMappingHashKey(f.env, 'tenant-a', [{ transforms: [{ operation: 'hash' }] }])
     ).rejects.toThrow('unavailable');
   });
+
+  it('asks the provisioner for the key only where there is no key manager', async () => {
+    const hash = [{ transforms: [{ operation: 'hash' }] }];
+    const ensureMappingHashKey = vi.fn(async () => undefined);
+    const ports = { MAPPING_HASH_KEY_PROVISIONER: { ensureMappingHashKey } };
+    const f = fixture();
+    await provisionMappingHashKey({ ...f.env, ...ports }, 'tenant-a', hash);
+    expect(f.provision).toHaveBeenCalledTimes(1);
+    expect(ensureMappingHashKey).not.toHaveBeenCalled();
+
+    await provisionMappingHashKey(ports, 'tenant-a', [{ transforms: [{ operation: 'trim' }] }]);
+    expect(ensureMappingHashKey).not.toHaveBeenCalled();
+    await provisionMappingHashKey(ports, 'tenant-a', hash);
+    expect(ensureMappingHashKey).toHaveBeenCalledWith({ tenantId: 'tenant-a' });
+    ensureMappingHashKey.mockRejectedValue(new Error('kms unreachable'));
+    await expect(provisionMappingHashKey(ports, 'tenant-a', hash)).rejects.toThrow(
+      'mapping_hash_key_unavailable'
+    );
+    await expect(provisionMappingHashKey(ports, '', hash)).rejects.toThrow(
+      'mapping_hash_key_unavailable'
+    );
+    await expect(provisionMappingHashKey({}, 'tenant-a', hash)).rejects.toThrow(
+      'mapping_hash_key_unavailable'
+    );
+  });
 });

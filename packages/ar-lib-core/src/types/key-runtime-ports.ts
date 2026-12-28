@@ -88,3 +88,16 @@ export interface KeyRuntimePorts {
   /** The tenant's secret named `secretRef`, or `null` when it does not exist. Never creates one. */
   getSecret(input: { tenantId: string; secretRef: string }): Promise<KeyRuntimeSecret | null>;
 }
+
+/**
+ * Makes the key a mapping's hash step uses, where tenant secrets are read through
+ * `KEY_RUNTIME_PORTS`. Apart from those ports because they never create anything: only the side
+ * that saves mappings holds this one. On Cloudflare it is absent and the KeyManager makes the key.
+ */
+export interface MappingHashKeyProvisioner {
+  /**
+   * Returns once the tenant has its key, making it when it has none. A key already there is never
+   * replaced. Throws when that cannot be made sure of.
+   */
+  ensureMappingHashKey(input: { tenantId: string }): Promise<void>;
+}

@@ -11,11 +11,17 @@
  * A save runs the control plane's own steps in order, and nothing in them is judged again here:
  * validation (the checks the version create and the compile make, plus the release safety check
  * the activation makes, which is run now so that nothing is saved that cannot be switched on),
- * a new version, its publication and compile, and the activation of that version in place of the
- * one in use (or, for `enabled: false`, the end of the activation). The switch is the control
- * plane's one transaction and it is the last step, so the version that was in use stays in use
- * until the new one is in place. When a step fails, the version this save created is removed (and
- * a set it created), and the answer says which step it was.
+ * a new version and its compile, and the activation of that version in place of the one in use (or,
+ * for `enabled: false`, its publication with the end of the activation). The switch is the control
+ * plane's one transaction and it is the last step, so the version that was in use stays in use, and
+ * a set that is off stays what it was, until the new one is in place: a version no such step has
+ * confirmed is not read as one of the set's. When a step fails, the version this save created is
+ * removed (and a set it created), and the answer says which step it was.
+ *
+ * Where changes commit with their audit record (identity-mapping-audited-commit.ts), the record is
+ * in the batch of that last step, which every save then has: a save that cannot be recorded has
+ * changed nothing that is in use, and what it built is removed. Elsewhere the record is written
+ * after the save.
  */
 import type { Context } from 'hono';
 import { loadSAMLNameIdProfile } from '@authrim/ar-saml/release-explain';
@@ -26,6 +32,7 @@ import {
   PLATFORM_MAPPING_TENANT_ID,
   BodyLimitExceededError,
   createLogger,
+  isResponseMarkedRetryable,
   isUniqueConstraintError,
   readRequestBytesWithLimit,
   type Env,
@@ -43,6 +50,7 @@ import {
   forbidden,
   hasPlatformOwnerScopeAuthority,
   IdentityMappingControlPlaneError,
+  CREATED_SET_REVISION,
   MappingSaveOutcomeUnknownError,
   notFound,
   refuseIfInUse,
@@ -74,7 +82,8 @@ import {
   mappingSetDestination,
   readableMappingSetDestination,
 } from './identity-mapping-set-destination';
-import { recordAdminOperationAudit } from './admin-operation-audit';
+import { recordAdminOperationAudit, type AdminOperationAuditInput } from './admin-operation-audit';
+import { mappingChangeCommit } from './identity-mapping-audited-commit';
 
 const log = createLogger().module('IDENTITY_MAPPING_SET_FACADE');
 
@@ -89,12 +98,7 @@ const SET_ID_MAX_LENGTH = 200;
 /** What a set that has no version is called in `content_version`. */
 const NO_CONTENT_VERSION = 'none';
 
-export type MappingSetSaveStage =
-  | 'validate'
-  | 'create_version'
-  | 'publish'
-  | 'compile'
-  | 'activate';
+export type MappingSetSaveStage = 'validate' | 'create_version' | 'compile' | 'activate';
 
 /**
  * Replay protection of the saves and deletes, in the Admin database (the answer holds the
@@ -443,6 +447,8 @@ interface SaveTarget {
   ownerTenantId: string;
   /** The set being replaced; null when the save creates it. */
   state: SetState | null;
+  /** When the request began: before `state` was read, and before anything that names the set was. */
+  decidedAt: number;
 }
 
 /** How many things name the set now (a set that is being created is named by nothing). */
@@ -531,6 +537,14 @@ async function runPreview(
   });
 }
 
+/** Tells the replay protection whether the request may have changed something. */
+function setSaveStarted(c: AdminContext, started: boolean): void {
+  (c as unknown as { set(key: string, value: unknown): void }).set(
+    MAPPING_SET_SAVE_STARTED,
+    started
+  );
+}
+
 async function writeSet(
   c: AdminContext,
   repository: IdentityMappingControlPlaneRepository,
@@ -540,8 +554,11 @@ async function writeSet(
   catalogVersionId: string,
   currentContent: MappingSetContent | null
 ) {
-  const { ownerTenantId } = target;
+  const { ownerTenantId, decidedAt } = target;
   const previous = target.state;
+  // Each committed save moves the revision, so a save of the set since `previous` was read fails
+  // this one's last write.
+  const expectedRevision = previous ? Number(previous.revision ?? 0) : CREATED_SET_REVISION;
   let setId = previous?.id ?? null;
   let createdSetId: string | null = null;
   let createdVersionId: string | null = null;
@@ -554,7 +571,7 @@ async function writeSet(
       ? {}
       : mappingSetActivationScope(destination);
 
-  (c as unknown as { set(key: string, value: unknown): void }).set(MAPPING_SET_SAVE_STARTED, true);
+  setSaveStarted(c, true);
   try {
     if (!previous) {
       const created = await repository.createFieldMappingSet(ownerTenantId, {
@@ -585,11 +602,8 @@ async function writeSet(
       ownerTenantId,
       targetSetId,
       toVersionInput(request.content, versionLabel, requestAuthorId(c)),
-      { versionId: createdVersionId }
+      { versionId: createdVersionId, unconfirmed: true }
     );
-
-    stage = 'publish';
-    await repository.publishFieldMappingVersion(ownerTenantId, targetSetId, version.id);
 
     stage = 'compile';
     const compiled = await repository.compileFieldMappingVersion(
@@ -600,12 +614,23 @@ async function writeSet(
     );
 
     stage = 'activate';
+    const commit = mappingChangeCommit(
+      c,
+      ownerTenantId,
+      saveAuditRecord({
+        setId: targetSetId,
+        ownerTenantId,
+        versionId: version.id,
+        enabled: request.enabled,
+        created: createdSetId !== null,
+        result: 'saved',
+        ruleCount: request.content.rules.length,
+      })
+    );
     if (previous) {
       // Someone else saved the set while this one was being built: theirs is not to be replaced
       // on the strength of a read that is no longer true.
-      const latest = await repository.findFieldMappingSetState(ownerTenantId, previous.id, {
-        excludingVersionId: version.id,
-      });
+      const latest = await repository.findFieldMappingSetState(ownerTenantId, previous.id);
       if (contentVersionOf(latest) !== contentVersionOf(previous)) {
         throw conflict('The Mapping Set was changed while it was being saved');
       }
@@ -645,7 +670,10 @@ async function writeSet(
           // The version in use that this save was decided against: checked again under the lock
           // and inside the switch itself.
           expectedActiveVersionId: previous?.active_version_id ?? null,
+          expectedRevision,
+          decidedAt,
           setDetails,
+          commit,
         }
       );
     } else if (previous?.active_version_id) {
@@ -660,15 +688,25 @@ async function writeSet(
         ownerTenantId,
         targetSetId,
         previous.active_version_id,
-        { requireActive: true, setDetails }
+        {
+          requireActive: true,
+          expectedRevision,
+          savedVersionId: version.id,
+          decidedAt,
+          setDetails,
+          commit,
+        }
       );
-    } else if (previous) {
+    } else {
       // The set stays off. It is confirmed by one batch that checks that nothing else was saved or
-      // switched on since this save looked (else this save does not stand), and writes the name.
+      // switched on since this save looked (else this save does not stand), publishes the version,
+      // and writes the name.
       await repository.confirmUnchangedOffSet(ownerTenantId, targetSetId, {
-        ownVersionId: version.id,
-        expectedCurrentVersionId: previous.current_version_id,
+        expectedRevision,
+        savedVersionId: version.id,
+        decidedAt,
         setDetails,
+        commit,
       });
     }
     return {
@@ -679,6 +717,7 @@ async function writeSet(
       created: createdSetId !== null,
       previousVersionId: previous?.current_version_id ?? null,
       referenceCount: references?.count ?? 0,
+      recorded: commit !== undefined,
     };
   } catch (error) {
     if (error instanceof MappingSaveOutcomeUnknownError) {
@@ -689,8 +728,12 @@ async function writeSet(
     let versionDiscarded = false;
     try {
       if (createdSetId) {
-        await repository.deleteFieldMappingSet(ownerTenantId, createdSetId);
-        versionDiscarded = createdVersionId !== null;
+        const discarded = await repository.discardUncommittedFieldMappingSet(
+          ownerTenantId,
+          createdSetId,
+          createdVersionId
+        );
+        versionDiscarded = discarded && createdVersionId !== null;
       } else {
         if (createdVersionId && setId) {
           versionDiscarded = await repository.discardUnusedFieldMappingVersion(
@@ -715,36 +758,39 @@ async function writeSet(
   }
 }
 
-async function recordSaveAudit(
-  c: AdminContext,
-  fields: {
-    setId: string | null;
-    ownerTenantId: string;
-    versionId: string | null;
-    enabled: boolean;
-    created: boolean;
-    result: 'saved' | 'failed';
-    stageFailed?: MappingSetSaveStage;
-    ruleCount: number;
-  }
-): Promise<void> {
+interface SaveAuditFields {
+  setId: string | null;
+  ownerTenantId: string;
+  versionId: string | null;
+  enabled: boolean;
+  created: boolean;
+  result: 'saved' | 'failed';
+  stageFailed?: MappingSetSaveStage;
+  ruleCount: number;
+}
+
+function saveAuditRecord(fields: SaveAuditFields): AdminOperationAuditInput {
+  return {
+    action: 'identity_mapping.set.saved',
+    resourceType: 'field_mapping_set',
+    resourceId: fields.setId ?? 'none',
+    metadata: {
+      set_id: fields.setId,
+      owner: ownerLabel(fields.ownerTenantId),
+      version_id: fields.versionId,
+      enabled: fields.enabled,
+      created: fields.created,
+      result: fields.result,
+      ...(fields.stageFailed ? { stage_failed: fields.stageFailed } : {}),
+      rule_count: fields.ruleCount,
+    },
+    severity: fields.result === 'saved' ? 'info' : 'warning',
+  };
+}
+
+async function recordSaveAudit(c: AdminContext, fields: SaveAuditFields): Promise<void> {
   try {
-    await recordAdminOperationAudit(c, {
-      action: 'identity_mapping.set.saved',
-      resourceType: 'field_mapping_set',
-      resourceId: fields.setId ?? 'none',
-      metadata: {
-        set_id: fields.setId,
-        owner: ownerLabel(fields.ownerTenantId),
-        version_id: fields.versionId,
-        enabled: fields.enabled,
-        created: fields.created,
-        result: fields.result,
-        ...(fields.stageFailed ? { stage_failed: fields.stageFailed } : {}),
-        rule_count: fields.ruleCount,
-      },
-      severity: fields.result === 'saved' ? 'info' : 'warning',
-    });
+    await recordAdminOperationAudit(c, saveAuditRecord(fields));
   } catch {
     log.warn('The audit record of a Mapping Set save could not be written');
   }
@@ -810,15 +856,16 @@ async function executeSave(
       catalogVersionId,
       current
     );
-    await recordSaveAudit(c, {
-      setId: saved.setId,
-      ownerTenantId,
-      versionId: saved.versionId,
-      enabled: request.enabled,
-      created: saved.created,
-      result: 'saved',
-      ruleCount,
-    });
+    if (!saved.recorded)
+      await recordSaveAudit(c, {
+        setId: saved.setId,
+        ownerTenantId,
+        versionId: saved.versionId,
+        enabled: request.enabled,
+        created: saved.created,
+        result: 'saved',
+        ruleCount,
+      });
     const after = await repository.findFieldMappingSetState(ownerTenantId, saved.setId);
     c.header('ETag', etag(contentVersionOf(after)));
     return c.json(
@@ -856,6 +903,9 @@ async function executeSave(
         }
       : errorBody(detail.cause);
     if (status === 500) log.error('A Mapping Set save failed', { stage: detail.stage });
+    // Refused for a reason that may be gone the next time, and nothing of the save is left: a
+    // repeat with the same key is judged again instead of being given this answer.
+    if (detail.versionDiscarded && isResponseMarkedRetryable(c)) setSaveStarted(c, false);
     return c.json(
       {
         ...body,
@@ -894,6 +944,7 @@ function previewRequested(c: Context): boolean {
 /** PUT /api/admin/identity-mapping/sets/{id}: replace the content of a set. */
 export async function adminIdentityMappingSetPutHandler(c: AdminContext) {
   try {
+    const decidedAt = Date.now();
     const setId = validSetId(c);
     const preview = previewRequested(c);
     const repository = createRepository(c);
@@ -914,7 +965,7 @@ export async function adminIdentityMappingSetPutHandler(c: AdminContext) {
     if (request.ownerScopeType !== null && request.ownerScopeType !== ownerLabel(ownerTenantId)) {
       throw badRequest('owner_scope_type cannot be changed');
     }
-    return await executeSave(c, repository, { ownerTenantId, state }, request, preview);
+    return await executeSave(c, repository, { ownerTenantId, state, decidedAt }, request, preview);
   } catch (error) {
     return controlPlaneErrorResponse(c, error);
   }
@@ -923,6 +974,7 @@ export async function adminIdentityMappingSetPutHandler(c: AdminContext) {
 /** POST /api/admin/identity-mapping/sets: create a set and save its content. */
 export async function adminIdentityMappingSetCreateHandler(c: AdminContext) {
   try {
+    const decidedAt = Date.now();
     const preview = previewRequested(c);
     const request = parseMappingSetSaveRequest(await readSaveBody(c));
     if (request.fieldMappingKey === null) throw badRequest('field_mapping_key is required');
@@ -936,7 +988,13 @@ export async function adminIdentityMappingSetCreateHandler(c: AdminContext) {
     if (await repository.fieldMappingKeyExists(ownerTenantId, request.fieldMappingKey)) {
       throw conflict('field_mapping_key already exists');
     }
-    return await executeSave(c, repository, { ownerTenantId, state: null }, request, preview);
+    return await executeSave(
+      c,
+      repository,
+      { ownerTenantId, state: null, decidedAt },
+      request,
+      preview
+    );
   } catch (error) {
     return controlPlaneErrorResponse(c, error);
   }
@@ -950,6 +1008,7 @@ export async function adminIdentityMappingSetCreateHandler(c: AdminContext) {
  */
 export async function adminIdentityMappingSetDeleteHandler(c: AdminContext) {
   try {
+    const decidedAt = Date.now();
     const setId = validSetId(c);
     const repository = createRepository(c);
     const ownerTenantId = await resolveFieldMappingSetOwner(
@@ -965,30 +1024,34 @@ export async function adminIdentityMappingSetDeleteHandler(c: AdminContext) {
     refuseIfInUse(
       await checkMappingSetUnreferenced(c, { setId, ownerTenantId, action: 'deleted' })
     );
-    (c as unknown as { set(key: string, value: unknown): void }).set(
-      MAPPING_SET_SAVE_STARTED,
-      true
-    );
+    setSaveStarted(c, true);
+    const record: AdminOperationAuditInput = {
+      action: 'identity_mapping.set.deleted',
+      resourceType: 'field_mapping_set',
+      resourceId: setId,
+      metadata: {
+        set_id: setId,
+        owner: ownerLabel(ownerTenantId),
+        was_enabled: state.active_version_id !== null,
+      },
+    };
+    const commit = mappingChangeCommit(c, ownerTenantId, record);
     const deleted = await repository.deleteFieldMappingSetEndingActivation(ownerTenantId, setId, {
-      expectedCurrentVersionId: state.current_version_id,
+      expectedRevision: Number(state.revision ?? 0),
       expectedActiveVersionId: state.active_version_id,
+      decidedAt,
+      commit,
     });
-    try {
-      await recordAdminOperationAudit(c, {
-        action: 'identity_mapping.set.deleted',
-        resourceType: 'field_mapping_set',
-        resourceId: setId,
-        metadata: {
-          set_id: setId,
-          owner: ownerLabel(ownerTenantId),
-          was_enabled: deleted.endedActiveVersionId !== null,
-        },
-      });
-    } catch {
-      log.warn('The audit record of a Mapping Set deletion could not be written');
-    }
+    if (!commit)
+      try {
+        await recordAdminOperationAudit(c, record);
+      } catch {
+        log.warn('The audit record of a Mapping Set deletion could not be written');
+      }
     return c.json({ id: deleted.id, owner: ownerLabel(ownerTenantId), deleted: true });
   } catch (error) {
+    // Refused before the batch, or the batch was undone: as for a save, a repeat is judged again.
+    if (isResponseMarkedRetryable(c)) setSaveStarted(c, false);
     return controlPlaneErrorResponse(c, error);
   }
 }

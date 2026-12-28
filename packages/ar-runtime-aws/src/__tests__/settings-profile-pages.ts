@@ -5,7 +5,7 @@
 import { randomUUID } from 'node:crypto';
 import { expect, it } from 'vitest';
 import { PlatformProfileRepository } from '@authrim/ar-lib-core';
-import type { DatabaseAdapter } from '@authrim/ar-lib-core/db/adapter';
+import type { DatabaseAdapter, PreparedStatement } from '@authrim/ar-lib-core/db/adapter';
 import { DatabaseSettingsCanonicalStore } from '@authrim/ar-lib-core/services/settings-canonical-store';
 import { generateVersion } from '@authrim/ar-lib-core/utils/settings-manager';
 import { addResourceServerMapping, allowMappedEmail } from './resource-server-mapping';
@@ -39,18 +39,22 @@ const stopsSignIn = (reason: string) => ({
  * before the next batch of a watched Admin adapter that moves a settings fence.
  */
 export function fencedCommits() {
-  let next: (() => Promise<void>) | null = null;
+  type Run = (statements: PreparedStatement[]) => Promise<void>;
+  const fenced = (statements: PreparedStatement[]) =>
+    /^UPDATE admin_coordination_state SET epoch/u.test(statements[0]?.sql ?? '');
+  let next: { run: Run; when: typeof fenced } | null = null;
   return {
-    before(run: () => Promise<void>): void {
-      next = run;
+    /** `when`: another batch than the next one that moves the fence. */
+    before(run: Run, when = fenced): void {
+      next = { run, when };
     },
     watch<T extends DatabaseAdapter>(adapter: T): T {
       const batch = adapter.batch.bind(adapter);
       adapter.batch = async (statements, options) => {
-        const run = next;
-        if (run && /^UPDATE admin_coordination_state SET epoch/u.test(statements[0]?.sql ?? '')) {
+        const waiting = next;
+        if (waiting?.when(statements)) {
           next = null;
-          await run();
+          await waiting.run(statements);
         }
         return batch(statements, options);
       };

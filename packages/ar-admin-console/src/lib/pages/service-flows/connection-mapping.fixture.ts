@@ -23,6 +23,7 @@ export type MappingScenario =
 	| 'impact'
 	| 'conflict'
 	| 'stage'
+	| 'refused'
 	| 'unknown'
 	| 'binding'
 	| 'readonly'
@@ -164,6 +165,16 @@ export function connectionMappingFixture(
 		requests.push(copyValue({ request, key, options }));
 		if (scenario === 'conflict') return { kind: 'conflict', status: 409, body: {} };
 		if (scenario === 'stage') return { kind: 'stage_failed', stage: 'activate', body: {} };
+		if (scenario === 'refused')
+			return {
+				kind: 'stage_failed',
+				stage: 'activate',
+				body: {
+					error: 'invalid_request',
+					error_description: 'aws_admin_change_would_stop_sign_in',
+					reason: 'aws_tenant_identity_mapping_dependency_unavailable'
+				}
+			};
 		if (scenario === 'unknown' && !failedOnce) {
 			failedOnce = true;
 			return { kind: 'outcome_unknown', idempotencyKey: key, body: {} };

@@ -349,6 +349,7 @@ const FLOWS = '/api/admin/flows';
 const SCREENS = '/api/admin/screens';
 const EXTERNAL_PROVIDERS = '/api/admin/external-providers';
 const CONSENT_STATEMENTS = '/api/admin/consent-statements';
+const IDENTITY_MAPPING = '/api/admin/identity-mapping';
 
 /** Static segments registered directly under `/api/admin/flows/`. */
 const FLOWS_STATIC = ['node-types', 'import'] as const;
@@ -407,6 +408,35 @@ const PROFILE_COLLECTIONS = [
 ] as const;
 /** Static segments registered directly under `/api/admin/platform/settings/`. */
 const PLATFORM_SETTINGS_STATIC = ['legacy-import'] as const;
+/** The attribute mapping reads under `/api/admin/identity-mapping/`, besides those with an ID. */
+const IDENTITY_MAPPING_READS = [
+  'sets',
+  'sets/compare',
+  'usage',
+  'effective',
+  'failures',
+  'test-users',
+  'history',
+  'catalogs',
+  'protocol-schemas',
+  'external-schemas',
+  'source-profiles',
+  'destination-profiles',
+  'attribute-groups',
+  'attribute-fields',
+  'templates',
+  'schema-readiness',
+] as const;
+/** What tries a mapping out there: a POST that saves nothing. */
+const IDENTITY_MAPPING_TRIALS = [
+  'explain',
+  'preview-effective',
+  'preview/csv',
+  'preview/saml',
+  'preview/oidc',
+] as const;
+/** Static segments registered directly under `/api/admin/identity-mapping/sets/`. */
+const IDENTITY_MAPPING_SETS_STATIC = ['compare'] as const;
 /** Static segments registered directly under `/api/admin/consent-statements/`. */
 const CONSENT_STATEMENTS_STATIC = ['usage', 'reference-audit'] as const;
 
@@ -440,6 +470,14 @@ const CONSENT_STATEMENTS_STATIC = ['usage', 'reference-audit'] as const;
  *   deployment as a client at the provider. Each change commits with its audit record. A
  *   deployment with no way out to providers lists none and refuses a change.
  * - What those pages choose from, read only: custom claims.
+ * - Attribute mappings: the sets (list, one, compared, create, save, delete), where they are used
+ *   and what applies, the catalogs, schemas, profiles, groups, fields and templates they are made
+ *   of (read only), failures, saved test users (read, replace), the change history, and a
+ *   connection's incoming mapping (read, save). Each write commits with its audit record. A set
+ *   that is put in use, taken out of use or deleted is refused as a change of a flow is when a
+ *   tenant could no longer sign in; a set the platform owns is judged for every tenant. The
+ *   previews and explanations are asked for with POST and save nothing. A hash that is tried out is
+ *   made with the tenant's own key; an identifier is not made for a test user, on any deployment.
  * - Settings: any category's read at the tenant, client and platform level. Saves (PATCH) by
  *   category name: TENANT_SETTINGS_SAVES, CLIENT_SETTINGS_SAVES, PLATFORM_SETTINGS_SAVES (and M1's
  *   `environment-banner`). A save and its audit record commit together. A save that would change a
@@ -464,6 +502,11 @@ const CONSENT_STATEMENTS_STATIC = ['usage', 'reference-audit'] as const;
  * not have or has not been checked with (`plugin`, `dcr`, `ciba`, `device-flow`, `log-storage`,
  * `dr-backup`, `tenant-backup`, `tenant-capabilities`, `cache`, `bulk-apply`, `identity-mapping`,
  * `tenant`, `client`, and with it `PATCH /api/admin/clients/:id/settings`, which saves `client`);
+ * restoring an attribute mapping from its history, every write of what a mapping is made of
+ * (catalogs, schemas, profiles, groups, fields, templates), source authority contracts, review
+ * tasks, operational notifications, entitlements, provisioning assignment rules and lifecycle
+ * signals (none has been checked on AWS); the list of scopes, whose read makes the standard scopes
+ * a tenant does not have yet and leaves no audit record of it (no served page reads it);
  * looking a provider's endpoints up before it is saved (`external-providers/discover-oidc`: it may
  * reach any host, and only a saved provider's own are allowed out);
  * settings history, comparison, rollback, bulk apply and the import of the older stores with its
@@ -498,6 +541,11 @@ const M6_TENANTS: AwsAdminApiProfile = {
     'POST /api/admin/authentication-method-profiles',
     'GET /api/admin/session-profiles',
     'POST /api/admin/session-profiles',
+    // Attribute mappings
+    `POST ${IDENTITY_MAPPING}/sets`,
+    `PUT ${IDENTITY_MAPPING}/test-users`,
+    ...IDENTITY_MAPPING_READS.map((name) => `GET ${IDENTITY_MAPPING}/${name}`),
+    ...IDENTITY_MAPPING_TRIALS.map((name) => `POST ${IDENTITY_MAPPING}/${name}`),
   ]),
   patterns: [
     ...M5_USERS.patterns,
@@ -552,6 +600,16 @@ const M6_TENANTS: AwsAdminApiProfile = {
     ...PROFILE_COLLECTIONS.flatMap((collection) =>
       ['GET', 'PUT', 'DELETE'].map((method) => shape(method, `${collection}/:id`))
     ),
+    // Attribute mappings (`compare` is registered beside `:id`)
+    ...['GET', 'PUT', 'DELETE'].map((method) =>
+      shapeExcept(method, `${IDENTITY_MAPPING}/sets`, IDENTITY_MAPPING_SETS_STATIC)
+    ),
+    shape('POST', `${IDENTITY_MAPPING}/sets/:id/preview-change`, IDENTITY_MAPPING_SETS_STATIC),
+    ...['op', 'idp'].flatMap((kind) => [
+      shape('GET', `${IDENTITY_MAPPING}/inbound/${kind}/:id`),
+      shape('PUT', `${IDENTITY_MAPPING}/inbound/${kind}/:id`),
+      shape('POST', `${IDENTITY_MAPPING}/inbound/${kind}/:id/preview`),
+    ]),
   ],
 };
 

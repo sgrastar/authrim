@@ -55,6 +55,7 @@ export const deMappingConsole: Record<keyof typeof jaMappingConsole, string> = {
 
 	'mc.loading': 'Wird geladen',
 	'mc.loadFailed': 'Konnte nicht geladen werden. Bitte versuchen Sie es erneut.',
+	'mc.unavailable': 'Die Mapping-Einstellungen sind in dieser Umgebung noch nicht verfügbar',
 	'mc.retry': 'Erneut laden',
 	'mc.cancel': 'Abbrechen',
 	'mc.actionFailed': 'Konnte nicht ausgeführt werden. Bitte versuchen Sie es erneut.',

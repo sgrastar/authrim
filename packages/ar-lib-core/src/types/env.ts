@@ -494,8 +494,13 @@ export type AdminSettingsSaveGuard = (
 
 type AdminSignInRowValues = Readonly<Record<string, string | number | null>>;
 
-/** The Core tables whose rows decide whether a tenant's sign-in can be served. */
+/**
+ * The tables whose rows decide whether a tenant's sign-in can be served: of the Core database, and
+ * of the Admin database those that say which attribute mapping is in use (`field_mapping_*`).
+ */
 export type AdminSignInTable =
+  | 'field_mapping_sets'
+  | 'field_mapping_versions'
   | 'flow_assignments'
   | 'flows'
   | 'flow_versions'
@@ -504,7 +509,7 @@ export type AdminSignInTable =
   | 'web_origin_registry';
 
 /**
- * One change a write makes to a Core table, in the values the columns store: a row added, or the
+ * One change a write makes to one of these tables, in the values the columns store: a row added, or the
  * rows whose columns equal `where` (null: IS NULL) set or deleted.
  */
 export type AdminSignInRowChange = { readonly table: AdminSignInTable } & (
@@ -514,11 +519,13 @@ export type AdminSignInRowChange = { readonly table: AdminSignInTable } & (
 );
 
 /**
- * Asked by the Admin API before a write of the Core database that may touch what a tenant signs in
- * with, with the changes it would make, in order. Answers as AdminSettingsSaveGuard does, except
- * that the fence must commit with the write's audit intent, naming it (`statementsNaming`), before
- * the write itself is made. It does for a change that can only bring a sign-in back, too, which is
- * not judged; null: the changes touch nothing a sign-in is judged by.
+ * Asked by the Admin API before a write that may touch what a tenant signs in with, with the
+ * changes it would make, in order. `tenantId` is the owner of the rows; a mapping the platform owns
+ * (`PLATFORM_MAPPING_TENANT_ID`) is judged for every tenant. Answers as AdminSettingsSaveGuard does,
+ * except that the fence of a write of the Core database must commit with the write's audit intent,
+ * naming it (`statementsNaming`), before the write itself is made; a write of the Admin database
+ * has the fence's `statements` in its own batch. It does for a change that can only bring a sign-in
+ * back, too, which is not judged; null: the changes touch nothing a sign-in is judged by.
  */
 export type AdminSignInChangeGuard = (input: {
   tenantId: string;
@@ -662,6 +669,8 @@ export interface Env extends LogIcebergSettingsEnv {
   VC_RUNTIME_PORTS?: VcRuntimePorts;
   /** Optional tenant key and secret reads for non-Worker runtimes (absent on Cloudflare). */
   KEY_RUNTIME_PORTS?: KeyRuntimePorts;
+  /** Optional maker of a tenant's mapping hash key for non-Worker runtimes (absent on Cloudflare). */
+  MAPPING_HASH_KEY_PROVISIONER?: import('./key-runtime-ports').MappingHashKeyProvisioner;
   /** Optional identity mapping reads for runtimes without DB_ADMIN (absent on Cloudflare). */
   IDENTITY_MAPPING_READ_PORTS?: import('./identity-mapping-ports').IdentityMappingReadPorts;
   /** Optional mapping failure counting for runtimes without DB_ADMIN (absent on Cloudflare). */
@@ -1078,8 +1087,8 @@ export interface Env extends LogIcebergSettingsEnv {
   ADMIN_SETTINGS_SAVE_GUARD?: AdminSettingsSaveGuard;
   /**
    * Deployment composition only (set beside ADMIN_SETTINGS_SAVE_GUARD, whose fence it shares):
-   * asked before a write of a service flow, its assignment, a screen or an app, refuses one that
-   * would stop a tenant's sign-in (AdminSignInChangeGuard). Unset (Cloudflare): no such refusal.
+   * asked before a write of a service flow, its assignment, a screen, an app or an attribute
+   * mapping, refuses one that would stop a tenant's sign-in (AdminSignInChangeGuard). Unset (Cloudflare): no such refusal.
    */
   ADMIN_SIGN_IN_CHANGE_GUARD?: AdminSignInChangeGuard;
   /**

@@ -1,15 +1,20 @@
 /**
- * The Core rows a tenant's sign-in rests on, as a write of the Admin API would leave them: a reader
- * that answers a readiness check's own statements as if the write had been made. The statement keeps
- * its text except for the name of a changed table, which becomes a common table expression with the
- * change laid over the stored rows, so the database evaluates the check's own conditions and
- * nothing of them is repeated here. Only SELECT rights are needed, and nothing is written.
+ * The rows a tenant's sign-in rests on, of the Core database and of the attribute mappings in the
+ * Admin database, as a write of the Admin API would leave them: a reader that answers a readiness
+ * check's own statements as if the write had been made. The statement keeps its text except for the
+ * name of a changed table, which becomes a common table expression with the change laid over the
+ * stored rows, so the database evaluates the check's own conditions and nothing of them is repeated
+ * here. Only SELECT rights are needed, and nothing is written.
  *
  * It refuses rather than reads past a change: an expression has only the columns of
  * `SIGN_IN_COLUMNS`, so a check that starts to read another column fails (and with it the
  * judgement) until the column is added here and to the writes that change it.
  */
-import type { AdminSignInRowChange, AdminSignInTable } from '@authrim/ar-lib-core';
+import {
+  PLATFORM_MAPPING_TENANT_ID,
+  type AdminSignInRowChange,
+  type AdminSignInTable,
+} from '@authrim/ar-lib-core';
 import type { DatabaseAdapter } from '@authrim/ar-lib-core/db/adapter';
 import { AWS_LOGIN_UI_CLIENT_ID } from '../tenant/tenant-readiness';
 import { LOGIN_SCREEN_REF } from '../ui/passkey-flow-profile';
@@ -73,7 +78,37 @@ export const SIGN_IN_COLUMNS: Readonly<
     handoff_allowed: 'BIGINT',
     is_active: 'BIGINT',
   },
+  // What the tenant runtime's mapping reader may read of them (identity-mapping-grant-columns.ts).
+  field_mapping_sets: {
+    id: 'TEXT',
+    tenant_id: 'TEXT',
+    is_template: 'BIGINT',
+    lifecycle_state: 'TEXT',
+    activations_json: 'TEXT',
+  },
+  field_mapping_versions: {
+    id: 'TEXT',
+    tenant_id: 'TEXT',
+    field_mapping_set_id: 'TEXT',
+    version_label: 'TEXT',
+    field_mapping_hash: 'TEXT',
+    compatibility_range: 'TEXT',
+    authoring_graph_json: 'TEXT',
+    compiled_snapshots_json: 'TEXT',
+    active_snapshot_id: 'TEXT',
+    catalog_version_id: 'TEXT',
+    compiled_snapshot_hash: 'TEXT',
+    compiled_snapshot_state: 'TEXT',
+  },
 };
+
+const MAPPING_ACTIVATION_ROUTES = [
+  'POST /api/admin/identity-mapping/sets',
+  'PUT /api/admin/identity-mapping/sets/:id',
+  'DELETE /api/admin/identity-mapping/sets/:id',
+  'PUT /api/admin/identity-mapping/inbound/op/:id',
+  'PUT /api/admin/identity-mapping/inbound/idp/:id',
+] as const;
 
 /**
  * Every Core table the readiness of a tenant reads, with the routes of the Admin API's widest
@@ -110,6 +145,22 @@ export const AWS_SIGN_IN_CORE_TABLES: Readonly<Record<string, readonly string[]>
   webhook_configs: [],
   // The tenant's key state (`key_manager_state`): no route writes rows of that namespace.
   core_coordination_state: [],
+};
+
+/**
+ * The same for the Admin tables the identity mapping check reads. A version that was never put in
+ * use is not read, so what builds one asks nothing (creating a set, a version, its publication and
+ * compile, removing it again), and neither does deleting a set that is off. The catalog versions a
+ * save or an incoming mapping makes are new rows that only such a version names. A sign-in's
+ * mapping starts to be read, or stops, with the activation these routes write.
+ */
+export const AWS_SIGN_IN_MAPPING_TABLES: Readonly<Record<string, readonly string[]>> = {
+  field_mapping_sets: MAPPING_ACTIVATION_ROUTES,
+  field_mapping_versions: MAPPING_ACTIVATION_ROUTES,
+  schema_catalog_versions: [],
+  mapping_profiles: [],
+  mapping_profile_versions: [],
+  mapped_identifiers: [],
 };
 
 /** The keys of the screens the sign-in step may be drawn with, the system's stand-in included. */
@@ -181,7 +232,23 @@ export function signInChecksOf(change: AdminSignInRowChange): {
       const read = written && loginClient;
       return { takesPart: read, loginFlow: read, mapping: false };
     }
+    case 'field_mapping_sets':
+    case 'field_mapping_versions':
+      // Which set a sign-in reads is the choice of the app, the tenant or the platform, and
+      // introspection's is found among all of the tenant's: any of them may be the one.
+      return { takesPart: written, loginFlow: false, mapping: written };
   }
+}
+
+/**
+ * Whether the rows are a mapping the platform owns, which the sign-in of every tenant may read: a
+ * tenant's own are read by no other.
+ */
+export function changesEveryTenant(change: AdminSignInRowChange): boolean {
+  if (change.table !== 'field_mapping_sets' && change.table !== 'field_mapping_versions')
+    return false;
+  const row: Row = 'insert' in change ? change.insert : change.where;
+  return row.tenant_id === undefined || row.tenant_id === PLATFORM_MAPPING_TENANT_ID;
 }
 
 interface Expression {
@@ -246,9 +313,9 @@ function lay(table: AdminSignInTable, changes: readonly AdminSignInRowChange[]):
   return { name: from, ctes, params };
 }
 
-/** Reads `core` as it would be after `changes`, made in their order. Reads only. */
-export function coreAfterChanges(
-  core: DatabaseAdapter,
+/** Reads `database` as it would be after `changes`, made in their order. Reads only. */
+export function databaseAfterChanges(
+  database: DatabaseAdapter,
   changes: readonly AdminSignInRowChange[]
 ): DatabaseAdapter {
   const byTable = new Map<AdminSignInTable, AdminSignInRowChange[]>();
@@ -277,8 +344,8 @@ export function coreAfterChanges(
     ];
   };
   const reader: Pick<DatabaseAdapter, 'query' | 'queryOne'> = {
-    query: async (sql, params, options) => core.query(...rewrite(sql, params), options),
-    queryOne: async (sql, params, options) => core.queryOne(...rewrite(sql, params), options),
+    query: async (sql, params, options) => database.query(...rewrite(sql, params), options),
+    queryOne: async (sql, params, options) => database.queryOne(...rewrite(sql, params), options),
   };
   // Whatever else a check might call is refused.
   return new Proxy(reader as DatabaseAdapter, {

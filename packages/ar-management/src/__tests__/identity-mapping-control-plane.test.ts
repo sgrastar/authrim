@@ -2353,7 +2353,7 @@ describe('IdentityMappingControlPlaneRepository policy activation', () => {
         (item) =>
           item.sql.includes('UPDATE field_mapping_versions') &&
           item.params[0] === 'active' &&
-          item.params[8] === 'policy_version_1'
+          item.params[9] === 'policy_version_1'
       )
     ).toBe(true);
   });

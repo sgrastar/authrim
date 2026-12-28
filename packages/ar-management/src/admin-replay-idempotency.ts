@@ -18,7 +18,7 @@
  * again could undo what another person has done since. Such a record is kept as `unknown` (a
  * repeat is a 409, `result_unknown`) until it runs out. A reservation is released only when it is
  * certain that nothing was changed: a refusal before the work, a preview, or a failure before the
- * first change.
+ * first change. A handler that has taken back all it had written says so by clearing `startedKey`.
  */
 import type { Context, MiddlewareHandler } from 'hono';
 import {

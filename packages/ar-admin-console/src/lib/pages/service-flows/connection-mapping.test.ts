@@ -1,4 +1,4 @@
-import { ReleasePausedError } from '#lib/api/api-error.js';
+import { ApiError, ReleasePausedError } from '#lib/api/api-error.js';
 import { describe, expect, it } from 'vitest';
 import { ConnectionMappingState } from './connection-mapping.svelte';
 import { connectionMappingFixture } from './connection-mapping.fixture';
@@ -143,6 +143,18 @@ describe('connection Mapping Set save and binding', () => {
 			expect(fixture.events).toEqual(['save']);
 		}
 	});
+	it('tells why a save that would stop the sign-in was refused, until the next try', async () => {
+		const fixture = connectionMappingFixture('refused');
+		const state = new ConnectionMappingState(fixture.resources);
+		await state.load();
+		state.form.value.name += ' updated';
+		await state.save();
+		expect(state.phase).toBe('stage_failed');
+		expect(state.writeRefusal).toBe('signInStop.mapping');
+		expect(state.form.dirty).toBe(true);
+		await state.select('set-portal');
+		expect(state.writeRefusal).toBeNull();
+	});
 	it('leaves the form open after a save refused for a release, and sends the next save anew', async () => {
 		const fixture = connectionMappingFixture();
 		const save = fixture.resources.client.saveSet;
@@ -203,6 +215,40 @@ describe('connection Mapping Set save and binding', () => {
 		await state.write();
 		expect(state.phase).toBe('saved');
 		expect(new Set(keys).size).toBe(1);
+	});
+	it('starts afresh after a refusal of the write, and binds under a new key after one of the binding', async () => {
+		const fixture = connectionMappingFixture();
+		const { bind, client } = fixture.resources;
+		const refusal = new ApiError(400, 'invalid_request', 'Refused');
+		const saves: string[] = [];
+		const binds: string[] = [];
+		const save = client.saveSet;
+		client.saveSet = async (...args) => {
+			saves.push(args[3].idempotencyKey);
+			if (saves.length === 1) throw refusal;
+			return save(...args);
+		};
+		fixture.resources.bind = async (set, key) => {
+			binds.push(key);
+			if (binds.length === 1) throw refusal;
+			if (binds.length === 2) throw new Error('Lost');
+			return bind(set, key);
+		};
+		const state = new ConnectionMappingState(fixture.resources);
+		await state.load();
+		state.form.value.name += ' updated';
+		await state.save();
+		expect(state.phase).toBe('failed');
+		expect(state.pending).toBeNull();
+		expect(state.form.dirty).toBe(true);
+		await state.save();
+		expect(new Set(saves).size).toBe(2);
+		expect(state.phase).toBe('binding_failed');
+		await state.retryBinding();
+		await state.retryBinding();
+		expect(state.phase).toBe('saved');
+		expect(binds[1]).not.toBe(binds[0]);
+		expect(binds[2]).toBe(binds[1]);
 	});
 	it('can inspect the server record after a lost save answer without announcing success or binding', async () => {
 		const fixture = connectionMappingFixture();

@@ -69,6 +69,88 @@ describe('the Admin tenants grant profile and writer level', () => {
     );
   });
 
+  it('lets the tenants profile alone save mappings, and never change what is written once', () => {
+    const tables = [
+      'admin_idempotency_records',
+      'field_mapping_sets',
+      'field_mapping_versions',
+      'identity_mapping_reviews',
+      'mapping_profile_versions',
+      'mapping_profiles',
+      'schema_catalog_versions',
+      'schema_catalogs',
+    ];
+    const held = (profile: Parameters<typeof runtimeRolePrivileges>[1]) =>
+      Object.fromEntries(
+        tables.map((table) => [
+          table,
+          runtimeRolePrivileges(ADMIN_RUNTIME_PERMISSION_MANIFEST, profile)
+            .filter((item) => item.table === table && item.privilege !== 'SELECT')
+            .map((item) => (item.column ? `${item.privilege} ${item.column}` : item.privilege))
+            .sort(),
+        ])
+      );
+    const nothing = Object.fromEntries(tables.map((table) => [table, []]));
+    expect(held('read_only')).toEqual(nothing);
+    expect(held('users')).toEqual(nothing);
+    expect(held('tenants')).toEqual({
+      admin_idempotency_records: [
+        'DELETE',
+        'INSERT',
+        'UPDATE id',
+        'UPDATE response_ref',
+        'UPDATE status',
+        'UPDATE updated_at',
+      ],
+      field_mapping_sets: [
+        'DELETE',
+        'INSERT',
+        'UPDATE activations_json',
+        'UPDATE active_version_id',
+        'UPDATE description',
+        'UPDATE display_name',
+        'UPDATE lifecycle_state',
+        'UPDATE revision',
+        'UPDATE updated_at',
+      ],
+      field_mapping_versions: [
+        'DELETE',
+        'INSERT',
+        'UPDATE active_snapshot_id',
+        'UPDATE catalog_version_id',
+        'UPDATE compiled_snapshot_hash',
+        'UPDATE compiled_snapshot_state',
+        'UPDATE compiled_snapshots_json',
+        'UPDATE dependency_graphs_json',
+        'UPDATE lifecycle_state',
+        'UPDATE published_at',
+        'UPDATE updated_at',
+      ],
+      identity_mapping_reviews: ['DELETE', 'INSERT'],
+      mapping_profile_versions: [],
+      mapping_profiles: [],
+      schema_catalog_versions: ['INSERT'],
+      schema_catalogs: ['INSERT'],
+    });
+  });
+
+  it('may take and let go of an activation lease, at the tenants profile only', () => {
+    const lease = (profile: 'users' | 'tenants') =>
+      runtimeRolePrivileges(ADMIN_RUNTIME_PERMISSION_MANIFEST, profile)
+        .filter((item) => item.table === 'admin_coordination_state')
+        .map((item) => (item.column ? `${item.privilege} ${item.column}` : item.privilege));
+    expect(lease('tenants')).toEqual(
+      expect.arrayContaining([
+        'INSERT',
+        'DELETE',
+        'UPDATE lease_owner',
+        'UPDATE lease_expires_at',
+        'UPDATE updated_at',
+      ])
+    );
+    expect(lease('users')).not.toContain('DELETE');
+  });
+
   it('extends the Core writer level with tenant creation, seeding and flow preset tables while preserving Lookup and PII writer sets', () => {
     const coreUsers = buildPostgresAdminDirectoryWriterGrantStatements(
       CORE_RUNTIME_PERMISSION_MANIFEST,
@@ -97,6 +179,8 @@ describe('the Admin tenants grant profile and writer level', () => {
         { table: 'flow_versions', privilege: 'INSERT' },
         { table: 'flow_assignments', privilege: 'INSERT' },
         { table: 'core_audit_events', privilege: 'INSERT' },
+        { table: 'external_identity_providers', privilege: 'UPDATE', column: 'config_json' },
+        { table: 'external_identity_providers', privilege: 'UPDATE', column: 'provider_quirks' },
       ])
     );
 

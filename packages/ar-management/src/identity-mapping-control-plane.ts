@@ -100,6 +100,7 @@ import {
   ROLE_TIER_BELOW_WILDCARD,
   SAML_FEDERATION_MAX_ENTITY_ID_LENGTH,
   SAML_FEDERATION_MAX_EXCLUDED_ENTITY_IDS,
+  type AdminSignInRowChange,
   type MembershipSource,
 } from '@authrim/ar-lib-core';
 import type {
@@ -156,6 +157,7 @@ import {
   type AccountSuspensionSignalService,
 } from './identity-mapping-lifecycle-signal';
 import { recordAdminOperationAudit } from './admin-operation-audit';
+import type { MappingChangeCommit } from './identity-mapping-audited-commit';
 
 export type AdminContext = Context<{ Bindings: Env }>;
 
@@ -163,6 +165,31 @@ type LifecycleState = 'draft' | 'published' | 'active' | 'scheduled' | 'retired'
 
 const IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
 const ACTIVATION_LEASE_TTL_MS = 60 * 1000;
+/** The revision of a set that no save of it has been committed to; each one moves it. */
+export const CREATED_SET_REVISION = 0;
+/**
+ * The state of a version whose save has not been confirmed. The batch that confirms the save takes
+ * the version out of it; one that a save left behind stays in it, and is not read as a version of
+ * the set. (A `draft` is a version that was kept as one, which an off set can be.)
+ */
+const UNCONFIRMED_VERSION = 'unconfirmed';
+const DISCARD_ATTEMPTS = 3;
+
+/**
+ * Kept beside a set while a connection in another database is being bound to it: nothing names the
+ * set until that is committed, so a change that would take it out of use has to be refused.
+ */
+export interface MappingBindingHold {
+  holderId: string;
+  /** Later than the binding can still be committed. Past it the hold counts for nothing. */
+  expiresAt: number;
+}
+
+const bindingHoldKey = (fieldMappingSetId: string) => `field_mapping:${fieldMappingSetId}:binding`;
+/** Another holder's hold on a set (`bindingHeldParams`). */
+const BINDING_HELD = `SELECT 1 AS held FROM admin_coordination_state h
+      WHERE h.scope_id = ? AND h.namespace = 'mapping_activation_lease' AND h.state_key = ?
+        AND h.lease_expires_at > ? AND COALESCE(h.lease_owner, '') <> ?`;
 const CSV_SOURCE_PROFILE_MAX_BYTES = 2 * 1024 * 1024;
 const CSV_SOURCE_PROFILE_MAX_BASE64_CHARS = Math.ceil(CSV_SOURCE_PROFILE_MAX_BYTES / 3) * 4 + 4;
 const CSV_SOURCE_PROFILE_MAX_ROWS = 1000;
@@ -1610,6 +1637,28 @@ export class IdentityMappingControlPlaneError extends Error {
   ) {
     super(message);
   }
+}
+
+/** A version taken out of use, as the statement that does it leaves the columns a sign-in reads. */
+function retiredVersionChange(
+  tenantId: string,
+  version: FieldMappingVersionRow,
+  snapshots: readonly StoredCompiledMappingSnapshot[]
+): AdminSignInRowChange {
+  const state = version.compiled_snapshot_state ?? null;
+  return {
+    table: 'field_mapping_versions',
+    where: {
+      tenant_id: tenantId,
+      field_mapping_set_id: version.field_mapping_set_id,
+      id: version.id,
+    },
+    set: {
+      compiled_snapshots_json: stableJson(snapshots),
+      active_snapshot_id: null,
+      compiled_snapshot_state: state === 'active' ? 'retired' : state,
+    },
+  };
 }
 
 function validateSAMLFederationProtocolPayload(payload: Record<string, unknown>): void {
@@ -4457,56 +4506,42 @@ export class IdentityMappingControlPlaneRepository {
   /**
    * Deletes a set that may be switched on, in one atomic batch: the set facade's DELETE, which asks
    * for no separate "switch it off" step. The batch starts with a check that the set is still as
-   * the caller read it (the version in use, else the latest saved: the content version of the
-   * facade); when someone saved or switched it since, the check fails, nothing is deleted, and the
-   * answer is a conflict. Everything that belongs to the set goes in the same batch (the
-   * activations, the snapshots, the versions and their rules), so a request that is repeated finds
-   * either all of it or none. What names the set from elsewhere is judged by the caller.
+   * the caller read it (its revision, which every committed save moves, and the version in use);
+   * when someone saved or switched it since, or a connection is being bound to it, the check fails,
+   * nothing is deleted, and the answer is a conflict. Everything that belongs to the set goes in
+   * the same batch (the activations, the snapshots, the versions and their rules), so a request
+   * that is repeated finds either all of it or none. What names the set from elsewhere is judged by
+   * the caller, after it read the revision.
    */
   async deleteFieldMappingSetEndingActivation(
     tenantId: string,
     fieldMappingSetId: string,
     input: {
-      /** The set's current version when the caller read it; null: it had none. */
-      expectedCurrentVersionId: string | null;
+      /** The set's revision when the caller read it. */
+      expectedRevision: number;
       /** The version in use when the caller read the set; null: it was switched off. */
       expectedActiveVersionId: string | null;
+      /** When the caller began, before it looked at what names the set. */
+      decidedAt?: number;
+      /** The caller's own hold on the set, which goes with it. */
+      bindingHolderId?: string;
+      commit?: MappingChangeCommit;
     }
   ): Promise<{ id: string; tenantId: string; deleted: true; endedActiveVersionId: string | null }> {
+    const decidedAt = input.decidedAt ?? this.now();
     const fieldMappingSet = await this.getFieldMappingSet(tenantId, fieldMappingSetId);
     if (!fieldMappingSet) {
       throw notFound('field mapping set not found');
     }
-    const currentVersion = `COALESCE(
-        (SELECT s.active_version_id FROM field_mapping_sets s
-          WHERE s.tenant_id = ? AND s.id = ? AND s.is_template = 0),
-        (SELECT lv.id FROM field_mapping_versions lv
-          WHERE lv.tenant_id = ? AND lv.field_mapping_set_id = ?
-          ORDER BY CASE WHEN lv.lifecycle_state = 'draft' THEN 1 ELSE 0 END ASC, lv.created_at DESC, lv.id DESC LIMIT 1),
-        '')`;
-    const currentParams = [tenantId, fieldMappingSetId, tenantId, fieldMappingSetId];
-    const switchedOnBefore = input.expectedActiveVersionId === null ? 0 : 1;
-    // The version alone does not tell a set that was switched on since from one that was not (the
-    // version in use and the latest saved can be the same one), so the check holds whether the
-    // set is switched on as well.
-    const isSwitchedOn = `CASE WHEN EXISTS(
-          SELECT 1 FROM field_mapping_sets s
-           WHERE s.tenant_id = ? AND s.id = ? AND s.is_template = 0 AND s.active_version_id IS NOT NULL
-        ) THEN 1 ELSE 0 END`;
-    const guard = {
-      sql: `SELECT CASE WHEN ${currentVersion} = ? AND ${isSwitchedOn} = ?
-              THEN 0 ELSE abs(-9223372036854775807 - 1) END AS deletion_check`,
-      params: [
-        ...currentParams,
-        input.expectedCurrentVersionId ?? '',
-        tenantId,
-        fieldMappingSetId,
-        switchedOnBefore,
-      ],
-    };
-    try {
-      await this.adapter.batch([
-        guard,
+    await this.applyCheckedBatch(
+      [
+        this.expectedActiveVersionGuard(
+          tenantId,
+          fieldMappingSetId,
+          input.expectedActiveVersionId,
+          input.expectedRevision,
+          { decidedAt, holderId: input.bindingHolderId }
+        ),
         {
           sql: `DELETE FROM field_mapping_versions WHERE tenant_id = ? AND field_mapping_set_id = ?`,
           params: [tenantId, fieldMappingSetId],
@@ -4515,32 +4550,101 @@ export class IdentityMappingControlPlaneRepository {
           sql: `DELETE FROM field_mapping_sets WHERE tenant_id = ? AND id = ? AND is_template = 0`,
           params: [tenantId, fieldMappingSetId],
         },
-      ]);
-    } catch (error) {
-      await this.settleFailedBatch(error, async () => {
-        const remaining = await this.adapter.queryOne<{
-          current: string;
-          present: number;
-          switched_on: number;
-        }>(
-          `SELECT ${currentVersion} AS current,
-                  (SELECT COUNT(*) FROM field_mapping_sets WHERE tenant_id = ? AND id = ? AND is_template = 0) AS present,
-                  ${isSwitchedOn} AS switched_on`,
-          [...currentParams, tenantId, fieldMappingSetId, tenantId, fieldMappingSetId]
-        );
-        if (!remaining || Number(remaining.present) === 0) return 'done';
-        return remaining.current !== (input.expectedCurrentVersionId ?? '') ||
-          Number(remaining.switched_on) !== switchedOnBefore
+        ...(input.bindingHolderId
+          ? [this.dropBindingHoldStatement(tenantId, fieldMappingSetId, input.bindingHolderId)]
+          : []),
+      ],
+      input.commit,
+      // A set that is off is one no sign-in reads.
+      input.expectedActiveVersionId === null
+        ? []
+        : [
+            {
+              table: 'field_mapping_versions',
+              where: { tenant_id: tenantId, field_mapping_set_id: fieldMappingSetId },
+              delete: true,
+            },
+            {
+              table: 'field_mapping_sets',
+              where: { tenant_id: tenantId, id: fieldMappingSetId, is_template: 0 },
+              delete: true,
+            },
+          ],
+      async () => {
+        const remaining = await this.getFieldMappingSet(tenantId, fieldMappingSetId);
+        if (!remaining) return 'done';
+        return (await this.setChangedSince(tenantId, remaining, {
+          expectedRevision: input.expectedRevision,
+          expectedActiveVersionId: input.expectedActiveVersionId,
+          decidedAt,
+          holderId: input.bindingHolderId,
+        }))
           ? 'conflict'
           : 'not_done';
-      });
-    }
+      }
+    );
     return {
       id: fieldMappingSetId,
       tenantId,
       deleted: true,
       endedActiveVersionId: input.expectedActiveVersionId,
     };
+  }
+
+  /**
+   * Removes a set whose own first save failed: only while no save of it was ever committed (its
+   * revision is still the one it was created with, and it was never put in use) and it has no
+   * version but `ownVersionId`. Otherwise it is somebody's by now, so it is left alone and the
+   * answer is false. One that is not there is already gone (true).
+   */
+  async discardUncommittedFieldMappingSet(
+    tenantId: string,
+    fieldMappingSetId: string,
+    ownVersionId: string | null
+  ): Promise<boolean> {
+    const untouched = async (): Promise<boolean | null> => {
+      const set = await this.getFieldMappingSet(tenantId, fieldMappingSetId);
+      if (!set) return null;
+      const others = await this.adapter.queryOne<{ id: string }>(
+        `SELECT id FROM field_mapping_versions
+          WHERE tenant_id = ? AND field_mapping_set_id = ? AND id <> ? LIMIT 1`,
+        [tenantId, fieldMappingSetId, ownVersionId ?? '']
+      );
+      return (
+        !others &&
+        Number(set.revision ?? 0) === CREATED_SET_REVISION &&
+        (set.active_version_id ?? null) === null
+      );
+    };
+    const initial = await untouched();
+    if (initial !== true) return initial === null;
+    try {
+      await this.adapter.batch([
+        // The revision tells whether another save was committed. A version of one that has not been
+        // committed yet is looked for as well; one stored after that look is of a save that then
+        // finds no set and fails.
+        this.fieldMappingSetCheck(tenantId, fieldMappingSetId, {
+          sql: `active_version_id IS NULL AND revision = ?
+                AND NOT EXISTS (SELECT 1 FROM field_mapping_versions v
+                      WHERE v.tenant_id = ? AND v.field_mapping_set_id = ? AND v.id <> ?)`,
+          params: [CREATED_SET_REVISION, tenantId, fieldMappingSetId, ownVersionId ?? ''],
+        }),
+        {
+          sql: `DELETE FROM field_mapping_versions
+                 WHERE tenant_id = ? AND field_mapping_set_id = ? AND id = ?`,
+          params: [tenantId, fieldMappingSetId, ownVersionId ?? ''],
+        },
+        {
+          sql: `DELETE FROM field_mapping_sets WHERE tenant_id = ? AND id = ? AND is_template = 0`,
+          params: [tenantId, fieldMappingSetId],
+        },
+      ]);
+    } catch (error) {
+      const after = await untouched();
+      if (after === true) throw error;
+      return after === null;
+    }
+    return true;
   }
 
   /**
@@ -4569,34 +4673,20 @@ export class IdentityMappingControlPlaneRepository {
   /**
    * Each set the caller can see (the tenant's own and the platform's) with the version in use:
    * the active activation's, else none. `current_version_id` is what the set is now: the version
-   * in use, else the latest one that was saved (a draft only when nothing else exists).
+   * in use, else the latest one that was saved (a draft only when nothing else exists). The version
+   * of a save that has not been confirmed is not one of them, also when that save never ends.
    */
   async listFieldMappingSetStates(tenantId: string) {
     return this.queryFieldMappingSetStates([tenantId, PLATFORM_MAPPING_TENANT_ID], null);
   }
 
-  /**
-   * One set with its state. `excludingVersionId` leaves a version out when the set's current
-   * version is worked out (the facade asks what the set was before the version it is building).
-   */
-  async findFieldMappingSetState(
-    ownerTenantId: string,
-    fieldMappingSetId: string,
-    options: { excludingVersionId?: string } = {}
-  ) {
-    const rows = await this.queryFieldMappingSetStates(
-      [ownerTenantId],
-      fieldMappingSetId,
-      options.excludingVersionId ?? null
-    );
+  /** One set with its state. */
+  async findFieldMappingSetState(ownerTenantId: string, fieldMappingSetId: string) {
+    const rows = await this.queryFieldMappingSetStates([ownerTenantId], fieldMappingSetId);
     return rows[0] ?? null;
   }
 
-  private async queryFieldMappingSetStates(
-    tenantIds: string[],
-    fieldMappingSetId: string | null,
-    excludingVersionId: string | null = null
-  ) {
+  private async queryFieldMappingSetStates(tenantIds: string[], fieldMappingSetId: string | null) {
     type SetStateRow = FieldMappingSetRow & {
       active_version_id: string | null;
       active_version_label: string | null;
@@ -4625,13 +4715,9 @@ export class IdentityMappingControlPlaneRepository {
       `SELECT id, tenant_id, field_mapping_set_id, version_label, lifecycle_state, created_at
          FROM field_mapping_versions
         WHERE tenant_id IN (${tenantIds.map(() => '?').join(', ')})
-          ${fieldMappingSetId ? 'AND field_mapping_set_id = ?' : ''}
-          ${excludingVersionId ? 'AND id <> ?' : ''}`,
-      [
-        ...tenantIds,
-        ...(fieldMappingSetId ? [fieldMappingSetId] : []),
-        ...(excludingVersionId ? [excludingVersionId] : []),
-      ]
+          AND lifecycle_state <> ?
+          ${fieldMappingSetId ? 'AND field_mapping_set_id = ?' : ''}`,
+      [...tenantIds, UNCONFIRMED_VERSION, ...(fieldMappingSetId ? [fieldMappingSetId] : [])]
     );
     const versionsBySet = new Map<string, typeof versions>();
     for (const version of versions) {
@@ -4701,7 +4787,8 @@ export class IdentityMappingControlPlaneRepository {
   ): Promise<void> {
     validateRequiredString(details.displayName, 'displayName');
     await this.adapter.execute(
-      `UPDATE field_mapping_sets SET display_name = ?, description = ?, updated_at = ?
+      `UPDATE field_mapping_sets
+          SET display_name = ?, description = ?, revision = revision + 1, updated_at = ?
         WHERE tenant_id = ? AND id = ? AND is_template = 0`,
       [details.displayName, details.description, this.now(), tenantId, fieldMappingSetId]
     );
@@ -4721,11 +4808,45 @@ export class IdentityMappingControlPlaneRepository {
     );
   }
 
+  private dropBindingHoldStatement(
+    tenantId: string,
+    fieldMappingSetId: string,
+    holderId: string
+  ): PreparedStatement {
+    return {
+      sql: `DELETE FROM admin_coordination_state
+             WHERE scope_id = ? AND namespace = 'mapping_activation_lease'
+               AND state_key = ? AND lease_owner = ?`,
+      params: [tenantId, bindingHoldKey(fieldMappingSetId), holderId],
+    };
+  }
+
+  /**
+   * Lets go of the hold a set was put in use with (`MappingBindingHold`), once it is known whether
+   * the connection was bound. The set's revision moves with it: a change of the set that looked for
+   * connections before this one was bound was decided on what is no longer true, and fails.
+   */
+  async releaseBindingHold(
+    tenantId: string,
+    fieldMappingSetId: string,
+    holderId: string
+  ): Promise<void> {
+    await this.adapter.batch([
+      {
+        sql: `UPDATE field_mapping_sets SET revision = revision + 1
+               WHERE tenant_id = ? AND id = ? AND is_template = 0`,
+        params: [tenantId, fieldMappingSetId],
+      },
+      this.dropBindingHoldStatement(tenantId, fieldMappingSetId, holderId),
+    ]);
+  }
+
   /**
    * Removes a version that was never put in use (the set facade, when a save fails after it
-   * created one). The removal is one atomic batch that starts with a check that nothing names the
-   * version (no activation, not active, no active snapshot): when someone put it in use after
-   * the caller looked, the check fails, the batch changes nothing, and the answer is false. A
+   * created one). The removal is one atomic batch that starts with a check that the set is as it
+   * was when nothing was found to name the version (no activation, not active, no active snapshot):
+   * putting it in use moves the set's revision, so the check then fails, the batch changes nothing,
+   * and the answer is false. A save of something else moves it as well: it is looked at again. A
    * version that is not there is already gone (true).
    */
   async discardUnusedFieldMappingVersion(
@@ -4758,46 +4879,35 @@ export class IdentityMappingControlPlaneRepository {
       };
     };
 
-    const initial = await isVersionInUse();
-    if (initial.missing) return true;
-    if (initial.inUse) return false;
-
-    try {
-      await this.adapter.batch([
-        {
-          // The batch is applied as one: a version that was put in use meanwhile fails it here.
-          sql: `SELECT CASE WHEN (
-                   COALESCE((SELECT active_version_id FROM field_mapping_sets
-                              WHERE tenant_id = ? AND id = ? AND is_template = 0), '') <> ?
-                   AND COALESCE((SELECT revision FROM field_mapping_sets
-                                  WHERE tenant_id = ? AND id = ? AND is_template = 0), 0) = ?
-                   AND (SELECT COUNT(*) FROM field_mapping_versions
-                         WHERE tenant_id = ? AND id = ?
-                           AND (lifecycle_state = 'active' OR COALESCE(compiled_snapshot_state, '') = 'active')) = 0
-                 ) THEN 0 ELSE abs(-9223372036854775807 - 1) END AS in_use_check`,
-          params: [
-            tenantId,
-            fieldMappingSetId,
-            fieldMappingVersionId,
-            tenantId,
-            fieldMappingSetId,
-            initial.revision,
-            tenantId,
-            fieldMappingVersionId,
-          ],
-        },
-        {
-          sql: `DELETE FROM field_mapping_versions
-                 WHERE tenant_id = ? AND field_mapping_set_id = ? AND id = ?`,
-          params: [tenantId, fieldMappingSetId, fieldMappingVersionId],
-        },
-      ]);
-    } catch (error) {
-      const after = await isVersionInUse();
-      if (!after.missing && after.inUse) return false;
-      throw error;
+    for (let attempt = 1; ; attempt += 1) {
+      const initial = await isVersionInUse();
+      if (initial.missing) return true;
+      if (initial.inUse) return false;
+      try {
+        await this.adapter.batch([
+          {
+            // The batch is applied as one: a version that was put in use meanwhile fails it here. A
+            // set that is gone has taken the version along: nothing is left to remove.
+            ...this.fieldMappingSetCheck(tenantId, fieldMappingSetId, {
+              sql: `COALESCE(active_version_id, '') <> ? AND revision = ?`,
+              params: [fieldMappingVersionId, initial.revision],
+            }),
+            expectedRowsAffected: undefined,
+          },
+          {
+            sql: `DELETE FROM field_mapping_versions
+                   WHERE tenant_id = ? AND field_mapping_set_id = ? AND id = ?`,
+            params: [tenantId, fieldMappingSetId, fieldMappingVersionId],
+          },
+        ]);
+        return true;
+      } catch (error) {
+        const after = await isVersionInUse();
+        if (after.missing) return true;
+        if (after.inUse) return false;
+        if (after.revision === initial.revision || attempt === DISCARD_ATTEMPTS) throw error;
+      }
     }
-    return true;
   }
 
   async listFieldMappingVersions(
@@ -5292,8 +5402,15 @@ export class IdentityMappingControlPlaneRepository {
     tenantId: string,
     fieldMappingSetId: string,
     input: CreateFieldMappingVersionRequest,
-    /** The ID of the version, when the caller must know it before the write (to clean up after). */
-    options: { versionId?: string } = {}
+    options: {
+      /** The ID, when the caller must know it before the write (to clean up after). */
+      versionId?: string;
+      /**
+       * Stores it as one that is not a version of the set yet: no read takes it for what the set
+       * is now until the batch that confirms the save publishes it or puts it in use.
+       */
+      unconfirmed?: boolean;
+    } = {}
   ) {
     validateRequiredString(fieldMappingSetId, 'fieldMappingSetId');
     await this.assertFieldMappingVersionShape(tenantId, input);
@@ -5317,6 +5434,7 @@ export class IdentityMappingControlPlaneRepository {
     }
     const now = this.now();
     const versionId = options.versionId ?? createId('field_mapping_version');
+    const lifecycleState = options.unconfirmed ? UNCONFIRMED_VERSION : 'draft';
     const fieldMappingHash = await hashStableJson({
       fieldMappingSetId,
       versionLabel: input.versionLabel,
@@ -5336,7 +5454,7 @@ export class IdentityMappingControlPlaneRepository {
           tenantId,
           fieldMappingSetId,
           input.versionLabel,
-          'draft',
+          lifecycleState,
           fieldMappingHash,
           input.compatibilityRange ?? null,
           input.authorId ?? null,
@@ -5354,7 +5472,7 @@ export class IdentityMappingControlPlaneRepository {
       tenantId,
       fieldMappingSetId,
       versionLabel: input.versionLabel,
-      lifecycleState: 'draft',
+      lifecycleState,
       fieldMappingHash,
       compatibilityRange: input.compatibilityRange ?? null,
     };
@@ -5624,33 +5742,115 @@ export class IdentityMappingControlPlaneRepository {
   }
 
   /**
-   * A statement that fails the batch it starts when the set's version in use is not the one the
-   * caller decided on (`null`: none in use). D1 does not stop a batch on an update that changed
-   * no row, so the check is a read whose value overflows when it does not hold (the same device
-   * as the machine access writes), which aborts the whole batch.
+   * A statement that fails the batch it starts unless `holds` is true of the set's row. D1 does not
+   * stop a batch on an update that changed no row, so the check writes the row's revision back to
+   * itself, or NULL where it does not hold, which the column refuses on every engine: the whole
+   * batch is undone. Being a write it also holds the row until the batch ends, so where writes run
+   * side by side the second one judges by what the first one left. That goes for the row's own
+   * columns only: where the statement had to wait, PostgreSQL still reads other tables as they were
+   * when it began. So what a change is decided on is compared by `revision`, which every committed
+   * change of the set moves, and a read of another table counts only for what moved the revision
+   * when it was written. A set that is gone fails the batch by its row count.
+   */
+  private fieldMappingSetCheck(
+    tenantId: string,
+    fieldMappingSetId: string,
+    holds: { sql: string; params: unknown[] }
+  ): PreparedStatement {
+    return {
+      sql: `UPDATE field_mapping_sets
+               SET revision = CASE WHEN ${holds.sql} THEN revision ELSE NULL END
+             WHERE tenant_id = ? AND id = ? AND is_template = 0`,
+      params: [...holds.params, tenantId, fieldMappingSetId],
+      expectedRowsAffected: 1,
+    };
+  }
+
+  /**
+   * The check that the set is as the caller decided on (its revision, and the version in use;
+   * `null`: none), and that no connection is being bound to it. A hold counts when it had not run
+   * out at `decidedAt`, which is before the caller looked for what names the set: one that had was
+   * of a binding that was settled by then, so that look saw it. A hold comes with the revision that
+   * put the set in use and goes with another, so who has the revision right also sees the hold.
    */
   private expectedActiveVersionGuard(
     tenantId: string,
     fieldMappingSetId: string,
     expectedVersionId: string | null,
-    expectedRevision?: number
-  ): { sql: string; params: unknown[] } {
-    return {
-      sql: `SELECT CASE WHEN COALESCE((
-                   SELECT active_version_id FROM field_mapping_sets
-                    WHERE tenant_id = ? AND id = ? AND is_template = 0
-                 ), '') = ?${
-                   expectedRevision !== undefined
-                     ? ` AND COALESCE((SELECT revision FROM field_mapping_sets WHERE tenant_id = ? AND id = ? AND is_template = 0), 0) = ?`
-                     : ''
-                 } THEN 0 ELSE abs(-9223372036854775807 - 1) END AS active_version_check`,
+    expectedRevision: number,
+    hold: { decidedAt: number; holderId?: string }
+  ): PreparedStatement {
+    return this.fieldMappingSetCheck(tenantId, fieldMappingSetId, {
+      sql: `COALESCE(active_version_id, '') = ? AND revision = ? AND NOT EXISTS (${BINDING_HELD})`,
       params: [
-        tenantId,
-        fieldMappingSetId,
         expectedVersionId ?? '',
-        ...(expectedRevision !== undefined ? [tenantId, fieldMappingSetId, expectedRevision] : []),
+        expectedRevision,
+        ...this.bindingHeldParams(tenantId, fieldMappingSetId, hold),
       ],
-    };
+    });
+  }
+
+  private bindingHeldParams(
+    tenantId: string,
+    fieldMappingSetId: string,
+    hold: { decidedAt: number; holderId?: string }
+  ): unknown[] {
+    return [tenantId, bindingHoldKey(fieldMappingSetId), hold.decidedAt, hold.holderId ?? ''];
+  }
+
+  /** After a failed batch: whether the check it started with is one that no longer holds. */
+  private async setChangedSince(
+    tenantId: string,
+    set: FieldMappingSetRow,
+    expected: {
+      expectedRevision: number;
+      expectedActiveVersionId: string | null;
+      decidedAt: number;
+      holderId?: string;
+    }
+  ): Promise<boolean> {
+    if (
+      Number(set.revision ?? 0) !== expected.expectedRevision ||
+      (set.active_version_id ?? null) !== expected.expectedActiveVersionId
+    )
+      return true;
+    const held = await this.adapter.queryOne<{ held: number }>(
+      BINDING_HELD,
+      this.bindingHeldParams(tenantId, set.id, expected)
+    );
+    return held !== null;
+  }
+
+  /**
+   * Applies a batch that starts with one of these checks. Where the change commits with its audit
+   * record (`commit`), the record is in the same batch, and so is the fence of the sign-ins when
+   * the change is one they are judged by: moved first, so that writes that take part queue there.
+   */
+  private async applyCheckedBatch(
+    statements: PreparedStatement[],
+    commit: MappingChangeCommit | undefined,
+    changes: readonly AdminSignInRowChange[],
+    check: () => Promise<'done' | 'conflict' | 'not_done'>
+  ): Promise<void> {
+    const prepared = await commit?.prepare(changes);
+    try {
+      if (prepared) {
+        await this.adapter.batch([...prepared.first, ...statements, ...prepared.last], {
+          retry: false,
+        });
+      } else {
+        await this.adapter.batch(statements);
+      }
+    } catch (error) {
+      if (await prepared?.overtaken(error))
+        throw conflict('Another change was saved at the same time; nothing was changed');
+      await this.settleFailedBatch(error, check);
+    }
+    try {
+      await prepared?.confirm();
+    } catch (error) {
+      throw new MappingSaveOutcomeUnknownError(error);
+    }
   }
 
   private async currentActiveVersionId(
@@ -5693,6 +5893,25 @@ export class IdentityMappingControlPlaneRepository {
   }
 
   /**
+   * The statement that makes the version of a save one of the set's, in the batch that confirms
+   * the save: from then on it is what a set that is off is now.
+   */
+  private publishStatement(
+    tenantId: string,
+    fieldMappingSetId: string,
+    fieldMappingVersionId: string,
+    now: number
+  ): PreparedStatement {
+    return {
+      sql: `UPDATE field_mapping_versions
+               SET lifecycle_state = ?, published_at = ?, updated_at = ?
+             WHERE tenant_id = ? AND field_mapping_set_id = ? AND id = ?`,
+      params: ['published', now, now, tenantId, fieldMappingSetId, fieldMappingVersionId],
+      expectedRowsAffected: 1,
+    };
+  }
+
+  /**
    * A batch the facade wrote guarded failed with an error. The error does not say whether the
    * batch was applied (a database can commit and lose the answer, and the D1 adapter then applies
    * the batch again, which this guard refuses), so the state is looked at: if the batch's own mark
@@ -5718,69 +5937,63 @@ export class IdentityMappingControlPlaneRepository {
 
   /**
    * The facade's last write for a set that stays off: a batch that checks that the set is still as
-   * the save found it (nothing in use, and the version that was the set's before this save's own
-   * is still the latest), and writes the name and description. Without the check a save that is
-   * overtaken by another would succeed and mix its name with the other's content.
+   * the save found it (its revision, and nothing in use), moves the revision, publishes the save's
+   * version, and writes the name and description. Without the check a save that is overtaken by another would succeed and mix its
+   * name with the other's content; without the move the other would not see that it was overtaken.
    */
   async confirmUnchangedOffSet(
     tenantId: string,
     fieldMappingSetId: string,
     input: {
-      /** The version this save created: not counted as the set's own. */
-      ownVersionId: string;
-      /** What the set was when the save looked (its current version before the save); null: none. */
-      expectedCurrentVersionId: string | null;
+      /** The set's revision when the save looked. */
+      expectedRevision: number;
+      /** The version the save made: what the set is from this batch on. */
+      savedVersionId: string;
+      decidedAt?: number;
       setDetails?: { displayName: string; description: string | null };
+      commit?: MappingChangeCommit;
     }
   ): Promise<void> {
     const now = this.now();
-    const latestOther = `COALESCE((
-        SELECT lv.id FROM field_mapping_versions lv
-         WHERE lv.tenant_id = ? AND lv.field_mapping_set_id = ? AND lv.id <> ?
-         ORDER BY CASE WHEN lv.lifecycle_state = 'draft' THEN 1 ELSE 0 END ASC, lv.created_at DESC, lv.id DESC LIMIT 1
-      ), '')`;
-    const activeCount = `CASE WHEN EXISTS(
-        SELECT 1 FROM field_mapping_sets s
-         WHERE s.tenant_id = ? AND s.id = ? AND s.is_template = 0 AND s.active_version_id IS NOT NULL
-      ) THEN 1 ELSE 0 END`;
-    const guard = {
-      sql: `SELECT CASE WHEN ${latestOther} = ? AND ${activeCount} = 0
-              THEN 0 ELSE abs(-9223372036854775807 - 1) END AS unchanged_check`,
-      params: [
-        tenantId,
-        fieldMappingSetId,
-        input.ownVersionId,
-        input.expectedCurrentVersionId ?? '',
-        tenantId,
-        fieldMappingSetId,
-      ],
+    const expected = {
+      expectedRevision: input.expectedRevision,
+      expectedActiveVersionId: null,
+      decidedAt: input.decidedAt ?? now,
     };
-    // The write is the set's own mark of the save: its update time is this save's.
-    const write = input.setDetails
-      ? this.setDetailsStatement(tenantId, fieldMappingSetId, input.setDetails, now)
-      : {
-          sql: 'UPDATE field_mapping_sets SET updated_at = ? WHERE tenant_id = ? AND id = ? AND is_template = 0',
+    await this.applyCheckedBatch(
+      [
+        this.expectedActiveVersionGuard(
+          tenantId,
+          fieldMappingSetId,
+          null,
+          input.expectedRevision,
+          expected
+        ),
+        {
+          sql: `UPDATE field_mapping_sets SET revision = revision + 1, updated_at = ?
+                 WHERE tenant_id = ? AND id = ? AND is_template = 0`,
           params: [now, tenantId, fieldMappingSetId],
-        };
-    try {
-      await this.adapter.batch([guard, write]);
-    } catch (error) {
-      await this.settleFailedBatch(error, async () => {
-        const set = await this.adapter.queryOne<{ updated_at: number }>(
-          'SELECT updated_at FROM field_mapping_sets WHERE tenant_id = ? AND id = ? AND is_template = 0',
-          [tenantId, fieldMappingSetId]
-        );
-        if (set?.updated_at === now) return 'done';
-        const state = await this.adapter.queryOne<{ latest: string; active: number }>(
-          `SELECT ${latestOther} AS latest, ${activeCount} AS active`,
-          [tenantId, fieldMappingSetId, input.ownVersionId, tenantId, fieldMappingSetId]
-        );
-        return state?.latest !== (input.expectedCurrentVersionId ?? '') ||
-          Number(state?.active ?? 0) > 0
-          ? 'conflict'
-          : 'not_done';
-      });
-    }
+        },
+        this.publishStatement(tenantId, fieldMappingSetId, input.savedVersionId, now),
+        ...(input.setDetails
+          ? [this.setDetailsStatement(tenantId, fieldMappingSetId, input.setDetails, now)]
+          : []),
+      ],
+      input.commit,
+      [],
+      async () => {
+        const set = await this.getFieldMappingSet(tenantId, fieldMappingSetId);
+        if (!set) return 'conflict';
+        // The next revision, at this save's time and with nothing in use: this save's own mark.
+        if (
+          Number(set.revision ?? 0) === input.expectedRevision + 1 &&
+          Number(set.updated_at) === now &&
+          (set.active_version_id ?? null) === null
+        )
+          return 'done';
+        return (await this.setChangedSince(tenantId, set, expected)) ? 'conflict' : 'not_done';
+      }
+    );
   }
 
   async activateFieldMappingVersion(
@@ -5795,9 +6008,18 @@ export class IdentityMappingControlPlaneRepository {
      */
     options: {
       expectedActiveVersionId?: string | null;
+      /** The set's revision that version was read with; only with `expectedActiveVersionId`. */
+      expectedRevision?: number;
+      /** When the caller began, before it looked at what names the set. */
+      decidedAt?: number;
       setDetails?: { displayName: string; description: string | null };
+      /** Commits the switch with its audit record; only with `expectedActiveVersionId`. */
+      commit?: MappingChangeCommit;
+      /** Keeps the set in use until a connection is bound to it; with `expectedActiveVersionId`. */
+      bindingHold?: MappingBindingHold;
     } = {}
   ) {
+    const decidedAt = options.decidedAt ?? this.now();
     validateRequiredString(input.snapshotId, 'snapshotId');
     let activationScope = input.activationScope;
     const sharedSamlFacadeScope =
@@ -5950,7 +6172,7 @@ export class IdentityMappingControlPlaneRepository {
         [tenantId, fieldMappingSetId]
       ),
     ]);
-    const currentRevision = Number(freshSet?.revision ?? 0);
+    const currentRevision = options.expectedRevision ?? Number(freshSet?.revision ?? 0);
     const activationId = createId('mapping_activation');
     const nextActivations: StoredFieldMappingActivation[] = [
       ...parseStoredJsonArray<StoredFieldMappingActivation>(freshSet?.activations_json).map(
@@ -6002,7 +6224,7 @@ export class IdentityMappingControlPlaneRepository {
           },
         ];
 
-    const otherVersionStatements = allVersions
+    const retiredVersions = allVersions
       .filter(
         (v) =>
           v.id !== fieldMappingVersionId &&
@@ -6012,32 +6234,33 @@ export class IdentityMappingControlPlaneRepository {
               (s) => s.lifecycle_state === 'active'
             ))
       )
-      .map((v) => {
-        const retiredSnapshots = parseStoredJsonArray<StoredCompiledMappingSnapshot>(
+      .map((v) => ({
+        version: v,
+        snapshots: parseStoredJsonArray<StoredCompiledMappingSnapshot>(
           v.compiled_snapshots_json
         ).map((s) =>
           s.lifecycle_state === 'active'
             ? { ...s, lifecycle_state: 'retired', activated_at: now }
             : s
-        );
-        return {
-          sql: `UPDATE field_mapping_versions
+        ),
+      }));
+    const otherVersionStatements = retiredVersions.map(({ version: v, snapshots }) => ({
+      sql: `UPDATE field_mapping_versions
                    SET lifecycle_state = ?,
                        compiled_snapshots_json = ?,
                        active_snapshot_id = NULL,
                        compiled_snapshot_state = CASE WHEN compiled_snapshot_state = 'active' THEN 'retired' ELSE compiled_snapshot_state END,
                        updated_at = ?
                  WHERE tenant_id = ? AND field_mapping_set_id = ? AND id = ?`,
-          params: [
-            v.lifecycle_state === 'active' ? 'published' : v.lifecycle_state,
-            stableJson(retiredSnapshots),
-            now,
-            tenantId,
-            fieldMappingSetId,
-            v.id,
-          ],
-        };
-      });
+      params: [
+        v.lifecycle_state === 'active' ? 'published' : v.lifecycle_state,
+        stableJson(snapshots),
+        now,
+        tenantId,
+        fieldMappingSetId,
+        v.id,
+      ],
+    }));
 
     const activationStatements = [
       ...otherVersionStatements,
@@ -6049,6 +6272,7 @@ export class IdentityMappingControlPlaneRepository {
                 catalog_version_id = ?,
                 compiled_snapshot_hash = ?,
                 compiled_snapshot_state = 'active',
+                published_at = COALESCE(published_at, ?),
                 updated_at = ?
           WHERE tenant_id = ? AND field_mapping_set_id = ? AND id = ?`,
         params: [
@@ -6057,6 +6281,7 @@ export class IdentityMappingControlPlaneRepository {
           input.snapshotId,
           snapshot.catalog_version_id,
           snapshot.snapshot_hash,
+          now,
           now,
           tenantId,
           fieldMappingSetId,
@@ -6084,35 +6309,78 @@ export class IdentityMappingControlPlaneRepository {
         ? [this.setDetailsStatement(tenantId, fieldMappingSetId, options.setDetails, now)]
         : []),
     ];
+    // What the statements above leave in the columns a sign-in reads the mapping from.
+    const activationChanges: AdminSignInRowChange[] = [
+      ...retiredVersions.map(({ version: v, snapshots }) =>
+        retiredVersionChange(tenantId, v, snapshots)
+      ),
+      {
+        table: 'field_mapping_versions',
+        where: {
+          tenant_id: tenantId,
+          field_mapping_set_id: fieldMappingSetId,
+          id: fieldMappingVersionId,
+        },
+        set: {
+          compiled_snapshots_json: stableJson(finalTargetSnapshots),
+          active_snapshot_id: input.snapshotId,
+          catalog_version_id: snapshot.catalog_version_id,
+          compiled_snapshot_hash: snapshot.snapshot_hash,
+          compiled_snapshot_state: 'active',
+        },
+      },
+      {
+        table: 'field_mapping_sets',
+        where: { tenant_id: tenantId, id: fieldMappingSetId, is_template: 0 },
+        set: { lifecycle_state: 'active', activations_json: stableJson(nextActivations) },
+      },
+    ];
     if (expectActive === undefined) {
       await this.adapter.batch(activationStatements);
     } else {
       // The check is part of the switch: a set that was switched by someone else between the look
       // above and this batch fails the batch, which then changes nothing.
-      try {
-        await this.adapter.batch([
+      await this.applyCheckedBatch(
+        [
           this.expectedActiveVersionGuard(
             tenantId,
             fieldMappingSetId,
             expectActive,
-            currentRevision
+            currentRevision,
+            { decidedAt }
           ),
           ...activationStatements,
-        ]);
-      } catch (error) {
-        await this.settleFailedBatch(error, async () => {
+          ...(options.bindingHold
+            ? [
+                this.leaseStatement(
+                  tenantId,
+                  bindingHoldKey(fieldMappingSetId),
+                  options.bindingHold.holderId,
+                  options.bindingHold.expiresAt,
+                  now
+                ),
+              ]
+            : []),
+        ],
+        options.commit,
+        activationChanges,
+        async () => {
           // This save's own activation is there: the batch was applied.
           const afterSet = await this.getFieldMappingSet(tenantId, fieldMappingSetId);
+          if (!afterSet) return 'conflict';
           const mine = parseStoredJsonArray<StoredFieldMappingActivation>(
-            afterSet?.activations_json
+            afterSet.activations_json
           ).some((item) => item.id === activationId);
           if (mine) return 'done';
-          return (await this.currentActiveVersionId(tenantId, fieldMappingSetId)) !==
-            expectActive || Number(afterSet?.revision ?? 0) !== currentRevision
+          return (await this.setChangedSince(tenantId, afterSet, {
+            expectedRevision: currentRevision,
+            expectedActiveVersionId: expectActive,
+            decidedAt,
+          }))
             ? 'conflict'
             : 'not_done';
-        });
-      }
+        }
+      );
     }
 
     return {
@@ -6133,14 +6401,23 @@ export class IdentityMappingControlPlaneRepository {
     fieldMappingVersionId: string,
     /**
      * What the set facade adds: the version in use must still be this one when the batch is
-     * applied (else nothing is changed and the answer is a conflict), and the name and description
-     * are confirmed by the same batch.
+     * applied (else nothing is changed and the answer is a conflict), and the version the save
+     * made, the name and the description are confirmed by the same batch.
      */
     options: {
       requireActive?: boolean;
+      /** The set's revision that version was read with; only with `requireActive`. */
+      expectedRevision?: number;
+      /** The version the save made: what the set is once it is off. */
+      savedVersionId?: string;
+      /** When the caller began, before it looked at what names the set. */
+      decidedAt?: number;
       setDetails?: { displayName: string; description: string | null };
+      /** Commits the change with its audit record; only with `requireActive`. */
+      commit?: MappingChangeCommit;
     } = {}
   ) {
+    const decidedAt = options.decidedAt ?? this.now();
     // The version must be one of this set: its snapshots are found by the version alone.
     const [setRow, version] = await Promise.all([
       this.getFieldMappingSet(tenantId, fieldMappingSetId),
@@ -6149,7 +6426,7 @@ export class IdentityMappingControlPlaneRepository {
     if (!version) {
       throw notFound('field mapping version not found');
     }
-    const currentRevision = Number(setRow?.revision ?? 0);
+    const currentRevision = options.expectedRevision ?? Number(setRow?.revision ?? 0);
     const activations = parseStoredJsonArray<StoredFieldMappingActivation>(
       setRow?.activations_json
     );
@@ -6214,23 +6491,38 @@ export class IdentityMappingControlPlaneRepository {
           fieldMappingSetId,
         ],
       },
+      ...(options.savedVersionId
+        ? [this.publishStatement(tenantId, fieldMappingSetId, options.savedVersionId, now)]
+        : []),
       ...(options.setDetails
         ? [this.setDetailsStatement(tenantId, fieldMappingSetId, options.setDetails, now)]
         : []),
     ];
     if (options.requireActive) {
-      try {
-        await this.adapter.batch([
+      await this.applyCheckedBatch(
+        [
           this.expectedActiveVersionGuard(
             tenantId,
             fieldMappingSetId,
             fieldMappingVersionId,
-            currentRevision
+            currentRevision,
+            { decidedAt }
           ),
           ...deactivationStatements,
-        ]);
-      } catch (error) {
-        await this.settleFailedBatch(error, async () => {
+        ],
+        options.commit,
+        [
+          retiredVersionChange(tenantId, version, retiredSnapshots),
+          {
+            table: 'field_mapping_sets',
+            where: { tenant_id: tenantId, id: fieldMappingSetId, is_template: 0 },
+            set: {
+              lifecycle_state: remainingActive ? 'active' : 'published',
+              activations_json: stableJson(nextActivations),
+            },
+          },
+        ],
+        async () => {
           // The activation that was in use is ended at this save's time: the batch was applied.
           const afterSet = await this.getFieldMappingSet(tenantId, fieldMappingSetId);
           if (activationToEnd) {
@@ -6238,15 +6530,19 @@ export class IdentityMappingControlPlaneRepository {
               afterSet?.activations_json
             ).find((item) => item.id === activationToEnd.id);
             if (ended?.lifecycle_state === 'retired' && ended.active_until === now) return 'done';
-          } else if (afterSet?.active_version_id === null && afterSet?.updated_at === now) {
+          } else if (afterSet?.active_version_id === null && Number(afterSet.updated_at) === now) {
             return 'done';
           }
-          return (await this.currentActiveVersionId(tenantId, fieldMappingSetId)) !==
-            fieldMappingVersionId || Number(afterSet?.revision ?? 0) !== currentRevision
+          return !afterSet ||
+            (await this.setChangedSince(tenantId, afterSet, {
+              expectedRevision: currentRevision,
+              expectedActiveVersionId: fieldMappingVersionId,
+              decidedAt,
+            }))
             ? 'conflict'
             : 'not_done';
-        });
-      }
+        }
+      );
     } else {
       await this.adapter.batch(deactivationStatements);
     }
@@ -10704,8 +11000,25 @@ export class IdentityMappingControlPlaneRepository {
     if (lease && lease.expires_at > now && lease.holder_id !== holderId) {
       throw conflict('field mapping set activation is already locked by another holder');
     }
-    await this.adapter.execute(
-      `INSERT INTO admin_coordination_state (
+    const { sql, params } = this.leaseStatement(
+      tenantId,
+      leaseKey,
+      holderId,
+      now + ACTIVATION_LEASE_TTL_MS,
+      now
+    );
+    await this.adapter.execute(sql, params);
+  }
+
+  private leaseStatement(
+    tenantId: string,
+    leaseKey: string,
+    holderId: string,
+    expiresAt: number,
+    now: number
+  ): { sql: string; params: unknown[] } {
+    return {
+      sql: `INSERT INTO admin_coordination_state (
         scope_id, namespace, state_key, epoch_or_version, lease_owner, lease_expires_at,
         value_json, updated_at
       ) VALUES (?, 'mapping_activation_lease', ?, 1, ?, ?, '{}', ?)
@@ -10713,8 +11026,8 @@ export class IdentityMappingControlPlaneRepository {
         lease_owner = excluded.lease_owner,
         lease_expires_at = excluded.lease_expires_at,
         updated_at = excluded.updated_at`,
-      [tenantId, leaseKey, holderId, now + ACTIVATION_LEASE_TTL_MS, now]
-    );
+      params: [tenantId, leaseKey, holderId, expiresAt, now],
+    };
   }
 }
 

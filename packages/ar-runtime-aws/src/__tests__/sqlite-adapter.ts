@@ -16,8 +16,9 @@ const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite') as {
   DatabaseSync: new (filename: string) => SQLiteDatabase;
 };
 
-export function openSqlite(): SQLiteDatabase {
-  return new DatabaseSync(':memory:');
+/** `filename`: for a database more than one connection opens. */
+export function openSqlite(filename = ':memory:'): SQLiteDatabase {
+  return new DatabaseSync(filename);
 }
 
 /** The log store's PostgreSQL clock (log-iceberg-lease.ts) and SQLite's, byte for byte. */

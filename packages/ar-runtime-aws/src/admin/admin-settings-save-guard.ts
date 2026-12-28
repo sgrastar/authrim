@@ -1,20 +1,20 @@
 /**
  * The admin Env's `ADMIN_SETTINGS_SAVE_GUARD` and `ADMIN_SIGN_IN_CHANGE_GUARD`: whether a settings
- * save, or a change of a service flow, its assignment, a screen or an app, would stop the sign-in
- * of a tenant this deployment serves. The tenant runtime answers 503 for a tenant whose settings ask
- * for what it cannot serve (assertAwsTenantSignInSettingsReady in tenant/tenant-readiness.ts) or
- * for claims its identity mappings cannot release (assertIdentityMappingDependenciesReady in
- * tenant/identity-mapping-readiness.ts), and administrators sign in through the same runtime, so
- * such a save could not be undone by them. The same goes for a Core row the runtime signs in with
- * (assertAwsTenantLoginFlowReady there: the tenant's login flow, its screen, the login client and
- * its origin) or an app's identity mapping.
+ * save, or a change of a service flow, its assignment, a screen, an app or an attribute mapping,
+ * would stop the sign-in of a tenant this deployment serves. The tenant runtime answers 503 for a
+ * tenant whose settings ask for what it cannot serve (assertAwsTenantSignInSettingsReady in
+ * tenant/tenant-readiness.ts) or for claims its identity mappings cannot release
+ * (assertIdentityMappingDependenciesReady in tenant/identity-mapping-readiness.ts), and
+ * administrators sign in through the same runtime, so such a save could not be undone by them. The
+ * same goes for a Core row the runtime signs in with (assertAwsTenantLoginFlowReady there: the
+ * tenant's login flow, its screen, the login client and its origin) or an app's identity mapping.
  *
  * Settings saves first. The same functions are asked here, over the canonical settings documents
  * with the save's own documents laid over them, with the origins and the account provisioning the
- * tenant runtime of this deployment has. The identity mapping check reads the apps, the mapping rows and the key
- * state it reads there, over the admin side's own connections to the same databases. No other
- * readiness check reads a settings document (and what the others find is not looked at when a save
- * is judged):
+ * tenant runtime of this deployment has. The identity mapping check reads the apps, the mapping
+ * rows and the key state it reads there, over the admin side's own connections to the same
+ * databases. No other readiness check reads a settings document (and what the others find is not
+ * looked at when a save is judged):
  *
  * - a tenant's save is judged for that tenant; a platform save for every tenant the runtime
  *   serves or is about to: `default`, and every tenant of the Core database that is `active` (the
@@ -49,10 +49,11 @@
  * stored rows with the change laid over them (admin-sign-in-rows.ts, which also lists the routes
  * that ask):
  *
- * - it is judged for the request's tenant alone. Another tenant's sign-in reads rows that are not
- *   its own in one place: the system screens of `default`, which only the reads of the screens
- *   change, as they bring the built-in ones up to date. That is one batch, in which the system
- *   screen that becomes an ordinary one comes with the template that takes its place;
+ * - it is judged for the request's tenant alone (but see the platform's mappings below). Another
+ *   tenant's sign-in reads rows that are not its own in one place: the system screens of `default`,
+ *   which only the reads of the screens change, as they bring the built-in ones up to date. That is
+ *   one batch, in which the system screen that becomes an ordinary one comes with the template that
+ *   takes its place;
  * - it is refused, or not, as a save is: `aws_admin_change_guard_unavailable` when it cannot be
  *   told. A change that cannot turn a check from passing to failing commits with the fence without
  *   being judged; one of nothing a check reads neither reads nor moves it.
@@ -70,6 +71,18 @@
  * writes that take part for the two minutes of ADMIN_DIRECTORY_INTENT_SETTLE_AFTER_MS, no longer.
  * Nobody moves the fence past an open write except the creation of a tenant, which leaves the name
  * in place.
+ *
+ * Attribute mappings. The mapping rows the check reads (AWS_SIGN_IN_MAPPING_TABLES in
+ * admin-sign-in-rows.ts, with the routes that ask) are in the Admin database, beside the fence and
+ * the audit records. So the batch that puts a mapping in use, takes it out of use or deletes it
+ * carries the fence and its audit record itself, and there is no intent and nothing left open
+ * between two commits; the write a fence may name stays named. A mapping is built from rows that no
+ * sign-in reads until it is put in use: those are stored first, asking nothing, and only the
+ * activation is laid over them. It is judged as another change is, by the identity mapping check:
+ *
+ * - a tenant's own mapping for that tenant, which alone can choose it;
+ * - a mapping the platform owns for every tenant a platform save is judged for, one by one: any of
+ *   them may choose it, or follow a platform setting that does.
  *
  * Creating a tenant moves the fence too (moveAwsSignInSettingsFence): once its row exists, before
  * its settings are written, and again just before it becomes active. A save judged before either
@@ -113,9 +126,6 @@ import {
   type OutsideWriteFence,
 } from '@authrim/ar-lib-core';
 import type { DatabaseAdapter } from '@authrim/ar-lib-core/db/adapter';
-import type { KeyStateDataKeyPort } from '@authrim/ar-lib-core/services/tenant-portability/key-manager-state-envelope';
-import { createAwsKeyRuntimePorts } from '../keys/key-runtime-ports';
-import { createKeyStateStore } from '../keys/key-state-store';
 import { keepSqlState, logRequestFailure } from '../logging/diagnostics';
 import { createAwsIdentityMappingReadPorts } from '../tenant/identity-mapping-ports';
 import {
@@ -131,7 +141,7 @@ import {
 } from '../tenant/tenant-readiness';
 import { createAwsAdminSettingsStore } from './admin-settings-store';
 import { PLATFORM_TENANT_ID } from './admin-setup-state';
-import { coreAfterChanges, signInChecksOf } from './admin-sign-in-rows';
+import { changesEveryTenant, databaseAfterChanges, signInChecksOf } from './admin-sign-in-rows';
 import { tenantSubdomainOriginOf } from './admin-tenant-provisioner';
 
 /** What stops a tenant's sign-in cannot be told: the settings or the tenants cannot be read. */
@@ -202,10 +212,10 @@ export interface AwsAdminSettingsSaveGuardInput {
   /** Whether that runtime can reach external identity providers; absent: it cannot. */
   reachesExternalProviders?: boolean;
   /**
-   * Opens the tenants' key state, for the imported salts a mapping uses. Without it a save whose
-   * judgement needs one is refused as one that cannot be told.
+   * Reads the tenants' key state with no cache, for the imported salts a mapping uses. Without it a
+   * save whose judgement needs one is refused as one that cannot be told.
    */
-  dataKeys?: KeyStateDataKeyPort;
+  keys?: Pick<KeyRuntimePorts, 'getSecret'>;
 }
 
 type DocumentReader = (key: string) => Promise<string | null>;
@@ -251,6 +261,8 @@ interface JudgedState {
   loginFlow: boolean;
   /** The Core rows both of those read. */
   core: DatabaseAdapter;
+  /** The mapping rows the identity mapping check reads. */
+  admin: DatabaseAdapter;
 }
 
 export interface AwsAdminSignInGuards {
@@ -270,13 +282,9 @@ export function createAwsAdminSignInGuards(
   input: AwsAdminSettingsSaveGuardInput
 ): AwsAdminSignInGuards {
   const stored = createAwsAdminSettingsStore(input.admin);
-  const keys: Pick<KeyRuntimePorts, 'getSecret'> = input.dataKeys
-    ? createAwsKeyRuntimePorts({
-        store: createKeyStateStore(input.core),
-        dataKeys: input.dataKeys,
-        cacheTtlMs: 0,
-      })
-    : { getSecret: () => Promise.reject(new Error(AWS_ADMIN_SETTINGS_GUARD_UNAVAILABLE)) };
+  const keys: Pick<KeyRuntimePorts, 'getSecret'> = input.keys ?? {
+    getSecret: () => Promise.reject(new Error(AWS_ADMIN_SETTINGS_GUARD_UNAVAILABLE)),
+  };
 
   /** The origins the tenant runtime serves a tenant at; undefined for one it never serves. */
   function originsOf(tenantId: string): AwsTenantOrigins | undefined {
@@ -289,7 +297,7 @@ export function createAwsAdminSignInGuards(
   /** The code of the first check asked that the tenant fails over `state`, or null. */
   async function failureOf(
     origins: AwsTenantOrigins,
-    { read, mapping, loginFlow, core }: JudgedState
+    { read, mapping, loginFlow, core, admin }: JudgedState
   ): Promise<string | null> {
     let invalidDocument = false;
     // Something could not be read, for another reason than its content.
@@ -340,7 +348,7 @@ export function createAwsAdminSignInGuards(
       }
     }
     if (!mapping) return null;
-    const mappingReaderDb = reportingFailures(input.admin, failed);
+    const mappingReaderDb = reportingFailures(admin, failed);
     try {
       await assertIdentityMappingDependenciesReady({
         env: {
@@ -403,21 +411,37 @@ export function createAwsAdminSignInGuards(
     const checks = changes.map(signInChecksOf);
     const loginFlow = checks.some((check) => check.loginFlow);
     const mapping = checks.some((check) => check.mapping);
-    const origins = originsOf(tenantId);
-    if (!origins || !checks.some((check) => check.takesPart)) return null;
+    const everyTenant = changes.some(changesEveryTenant);
+    if (!everyTenant && !originsOf(tenantId)) return null;
+    if (!checks.some((check) => check.takesPart)) return null;
     try {
       const fence = await openFence(writeDecided);
       if (!fence) return { conflict: true };
       // It can stop no sign-in, but it may bring one back: what others were judged with changes.
       if (!(loginFlow || mapping)) return { commitWith: fence };
       const read: DocumentReader = (key) => stored.get(key);
-      const core = coreAfterChanges(input.core, changes);
-      const after = await failureOf(origins, { read, mapping, loginFlow, core });
-      if (after === null) return { commitWith: fence };
-      const before = { read, mapping: true, loginFlow: true, core: input.core };
-      return (await failureOf(origins, before)) === null
-        ? { refusal: after }
-        : { commitWith: fence };
+      const changed = {
+        read,
+        mapping,
+        loginFlow,
+        core: databaseAfterChanges(input.core, changes),
+        admin: databaseAfterChanges(input.admin, changes),
+      };
+      const unchanged = {
+        read,
+        mapping: true,
+        loginFlow: true,
+        core: input.core,
+        admin: input.admin,
+      };
+      for await (const judgedTenant of everyTenant ? tenantsToJudge() : [tenantId]) {
+        const origins = originsOf(judgedTenant);
+        if (!origins) continue;
+        const after = await failureOf(origins, changed);
+        if (after !== null && (await failureOf(origins, unchanged)) === null)
+          return { refusal: after };
+      }
+      return { commitWith: fence };
     } catch (error) {
       return guardUnavailable(error, AWS_ADMIN_CHANGE_GUARD_UNAVAILABLE);
     }
@@ -453,7 +477,7 @@ export function createAwsAdminSignInGuards(
     const refusalFor = async (tenantId: string): Promise<string | null> => {
       const origins = originsOf(tenantId);
       if (!origins) return null;
-      const rows = { loginFlow: false, core: input.core };
+      const rows = { loginFlow: false, core: input.core, admin: input.admin };
       const saved = { ...rows, read: readCandidate, mapping: mappingChanged };
       const after = await failureOf(origins, saved);
       if (after === null) return null;
