@@ -198,16 +198,20 @@ describe('the AWS Admin API profiles against every registered route', () => {
   });
 
   // `m5_users` is `m4_clients` plus user create/update/lifecycle/delete, creation operation state,
-  // passkey enrolment links, ending a user's sign-ins and consents, the roles of a user, reading
-  // the end-user groups, roles and role rules, and the invitations of administrators and of a
-  // tenant's end users.
-  it('reaches under m5_users the writes of m4_clients plus user lifecycle, enrolment link, session, consent, role and invitation writes', () => {
+  // passkey enrolment links, ending a user's sign-ins and consents, the roles of a user, the
+  // end-user groups and roles, reading the role rules, and the invitations of administrators and of
+  // a tenant's end users.
+  it('reaches under m5_users the writes of m4_clients plus user lifecycle, enrolment link, session, consent, role, group and invitation writes', () => {
     expect(
       reachable(writes, 'm5_users').filter(
         (entry) => !reachable(writes, 'm4_clients').includes(entry)
       )
     ).toEqual([
       'DELETE /api/admin/admin-invitations/id-1',
+      'DELETE /api/admin/groups/id-1',
+      'DELETE /api/admin/groups/id-1/members/subjectId-1',
+      'DELETE /api/admin/groups/id-1/roles/roleId-1',
+      'DELETE /api/admin/roles/id-1',
       'DELETE /api/admin/tenants/id-1/invitations/inv_id-1',
       'DELETE /api/admin/users/id-1',
       'DELETE /api/admin/users/id-1/passkey-enrolment-links/current',
@@ -215,8 +219,13 @@ describe('the AWS Admin API profiles against every registered route', () => {
       'DELETE /api/admin/users/id-1/sessions',
       'DELETE /api/admin/users/userId-1/consents/clientId-1',
       'DELETE /api/admin/users/userId-1/refresh-tokens',
+      'PATCH /api/admin/roles/id-1',
       'POST /api/admin/admin-invitations',
       'POST /api/admin/admin-invitations/id-1/resend',
+      'POST /api/admin/groups',
+      'POST /api/admin/groups/id-1/members',
+      'POST /api/admin/groups/id-1/roles',
+      'POST /api/admin/roles',
       'POST /api/admin/tenants/id-1/invitations',
       'POST /api/admin/users',
       'POST /api/admin/users/id-1/activate',
@@ -225,6 +234,7 @@ describe('the AWS Admin API profiles against every registered route', () => {
       'POST /api/admin/users/id-1/roles',
       'POST /api/admin/users/id-1/suspend',
       'POST /api/admin/users/userId-1/consent-records/statementId-1/withdraw',
+      'PUT /api/admin/groups/id-1',
       'PUT /api/admin/users/id-1',
     ]);
     expect(reachable(writes, 'm5_users')).toEqual(

@@ -39,6 +39,15 @@ export interface UserRoleAssignmentsContext {
   adminEnv(): Env;
 }
 
+/** The role names a token issued to the user now carries, by the token endpoint's reader. */
+export async function tokenRolesOf(core: DatabaseAdapter, userId: string): Promise<string[]> {
+  const claims = await getAccessTokenRBACClaims({ metadata: core, account: core }, userId, {
+    tenantId: TENANT,
+    claimsConfig: 'roles',
+  });
+  return claims.authrim_roles ?? [];
+}
+
 export function testUserRoleAssignments(context: () => UserRoleAssignmentsContext): void {
   const seconds = () => Math.floor(Date.now() / 1000);
 
@@ -105,15 +114,7 @@ export function testUserRoleAssignments(context: () => UserRoleAssignmentsContex
   const remove = (userId: string, assignmentId: string) =>
     context().send(`/api/admin/users/${userId}/roles/${assignmentId}`, { method: 'DELETE' });
 
-  /** The role names a token issued to the user now carries, by the token endpoint's reader. */
-  async function tokenRoles(userId: string): Promise<string[]> {
-    const { core } = context();
-    const claims = await getAccessTokenRBACClaims({ metadata: core, account: core }, userId, {
-      tenantId: TENANT,
-      claimsConfig: 'roles',
-    });
-    return claims.authrim_roles ?? [];
-  }
+  const tokenRoles = (userId: string) => tokenRolesOf(context().core, userId);
 
   it('gives a user a role and takes it away, in the lists and in what a token carries', async () => {
     const userId = await context().createUser();

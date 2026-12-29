@@ -151,11 +151,18 @@ describe('the Admin API Core writer role at the users level', () => {
       `GRANT UPDATE ("slug", "name", "protocol", "provider_type", "enabled", "priority", "issuer", "client_id", "client_secret_encrypted", "authorization_endpoint", "token_endpoint", "userinfo_endpoint", "jwks_uri", "scopes", "token_endpoint_auth_method", "attribute_mapping", "auto_link_email", "jit_provisioning", "require_email_verified", "always_fetch_userinfo", "enable_sso", "provider_quirks", "icon_url", "icon_name", "button_color", "button_color_dark", "button_text", "use_request_object", "request_object_signing_alg", "private_key_jwk_encrypted", "public_key_jwk", "profile_update_fields", "updated_at") ON TABLE "external_identity_providers" TO "${CORE_WRITER}"`,
       `GRANT DELETE ON TABLE "role_assignments" TO "${CORE_WRITER}"`,
       `GRANT INSERT ("id", "tenant_id", "subject_id", "role_id", "scope_type", "scope_target", "assigned_by", "expires_at", "created_at", "updated_at") ON TABLE "role_assignments" TO "${CORE_WRITER}"`,
+      `GRANT INSERT, DELETE ON TABLE "roles" TO "${CORE_WRITER}"`,
+      `GRANT UPDATE ("description", "permissions_json", "grant_tier", "updated_at") ON TABLE "roles" TO "${CORE_WRITER}"`,
+      `GRANT INSERT, DELETE ON TABLE "groups" TO "${CORE_WRITER}"`,
+      `GRANT UPDATE ("display_name", "description", "parent_group_id", "lifecycle_state", "metadata_json", "updated_at") ON TABLE "groups" TO "${CORE_WRITER}"`,
+      `GRANT INSERT, DELETE ON TABLE "group_role_assignments" TO "${CORE_WRITER}"`,
+      `GRANT UPDATE ("expires_at", "assigned_by", "metadata_json", "updated_at") ON TABLE "group_role_assignments" TO "${CORE_WRITER}"`,
+      `GRANT DELETE ON TABLE "resource_permissions" TO "${CORE_WRITER}"`,
       `GRANT DELETE ON TABLE "group_memberships" TO "${CORE_WRITER}"`,
       `GRANT INSERT ("id", "tenant_id", "group_id", "subject_id", "assignment_source", "source_ref", "starts_at", "expires_at", "stale_after", "created_at", "updated_at") ON TABLE "group_memberships" TO "${CORE_WRITER}"`,
       `GRANT UPDATE ("lifecycle_state", "starts_at", "expires_at", "stale_after", "updated_at") ON TABLE "group_memberships" TO "${CORE_WRITER}"`,
       `GRANT INSERT, DELETE ON TABLE "dynamic_group_evaluations" TO "${CORE_WRITER}"`,
-      `GRANT UPDATE ("input_revision", "user_id", "result_json", "unknown_groups_json", "binding_ref", "publication_generation", "cursor_id", "status", "lease_token", "lease_until", "error_code", "updated_at") ON TABLE "dynamic_group_evaluations" TO "${CORE_WRITER}"`,
+      `GRANT UPDATE ("input_revision", "user_id", "result_json", "unknown_groups_json", "binding_ref", "publication_generation", "invalidation_pending", "cursor_id", "status", "lease_token", "lease_until", "error_code", "updated_at") ON TABLE "dynamic_group_evaluations" TO "${CORE_WRITER}"`,
       `GRANT INSERT, DELETE ON TABLE "passkeys" TO "${CORE_WRITER}"`,
       `GRANT UPDATE ("device_name", "counter", "last_used_at") ON TABLE "passkeys" TO "${CORE_WRITER}"`,
       `GRANT INSERT ON TABLE "protocol_release_consents" TO "${CORE_WRITER}"`,
@@ -174,6 +181,9 @@ describe('the Admin API Core writer role at the users level', () => {
     expect(writes).not.toMatch(/password_hash|"external_id"/u);
     expect(writes).not.toMatch(/(INSERT|UPDATE)[^\n]*ON TABLE "sessions"/u);
     expect(writes).not.toMatch(/DELETE[^\n]*"core_audit_events"/u);
+    // A resource permission is only removed, and the role rules are not written.
+    expect(writes).not.toMatch(/(INSERT|UPDATE)[^\n]*"resource_permissions"/u);
+    expect(writes).not.toMatch(/"role_assignment_rules"/u);
     // The enrolment link row is never deleted, and its namespace columns are never rewritten.
     expect(writes).not.toMatch(/DELETE[^\n]*"core_coordination_state"/u);
     expect(writes).not.toMatch(/"(scope_id|namespace|state_key)"/u);

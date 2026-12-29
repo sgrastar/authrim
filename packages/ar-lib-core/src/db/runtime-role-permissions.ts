@@ -1998,7 +1998,42 @@ export const CORE_RUNTIME_PERMISSION_MANIFEST = {
       ],
     },
     {
-      // INSERT ... ON CONFLICT DO UPDATE: the groups a first external sign-in joins.
+      // An end-user role an administrator creates (every column), changes or deletes
+      // (admin-rbac.ts). The grants of a deleted role go by the foreign key's own action. Its name,
+      // type and system mark are never rewritten.
+      table: 'roles',
+      tablePrivileges: ['INSERT', 'DELETE'],
+      updatableColumns: ['description', 'permissions_json', 'grant_tier', 'updated_at'],
+    },
+    {
+      // An end-user group an administrator creates (createGroup: every column), changes, moves or
+      // deletes (admin-groups.ts). Its key, kind and rule revision are never rewritten.
+      table: 'groups',
+      tablePrivileges: ['INSERT', 'DELETE'],
+      updatableColumns: [
+        'display_name',
+        'description',
+        'parent_group_id',
+        'lifecycle_state',
+        'metadata_json',
+        'updated_at',
+      ],
+    },
+    {
+      // A role given to a group (writeGroupRoleGrant: INSERT of every column, ON CONFLICT DO
+      // UPDATE) and taken away, or removed with the group.
+      table: 'group_role_assignments',
+      tablePrivileges: ['INSERT', 'DELETE'],
+      updatableColumns: ['expires_at', 'assigned_by', 'metadata_json', 'updated_at'],
+    },
+    {
+      // The permissions granted to a group, removed with it. No other write.
+      table: 'resource_permissions',
+      tablePrivileges: ['DELETE'],
+    },
+    {
+      // INSERT ... ON CONFLICT DO UPDATE: the groups a first external sign-in joins, and a member
+      // an administrator adds; UPDATE also revokes one. DELETE: the members of a deleted group too.
       table: 'group_memberships',
       tablePrivileges: ['DELETE'],
       insertableColumns: [
@@ -2024,7 +2059,8 @@ export const CORE_RUNTIME_PERMISSION_MANIFEST = {
       // and the boundary's settlement bumps it again (proven by the AWS PostgreSQL user-update
       // test). Widening this list changes the `users` grant digest: an environment initialised
       // with the older `users` manifest fails the grant readiness check until its grants are
-      // applied again.
+      // applied again. `invalidation_pending`: a member taken out of a group marks what the service
+      // groups derived from it stale (markDynamicMembershipsStale).
       table: 'dynamic_group_evaluations',
       tablePrivileges: ['INSERT', 'DELETE'],
       updatableColumns: [
@@ -2034,6 +2070,7 @@ export const CORE_RUNTIME_PERMISSION_MANIFEST = {
         'unknown_groups_json',
         'binding_ref',
         'publication_generation',
+        'invalidation_pending',
         'cursor_id',
         'status',
         'lease_token',

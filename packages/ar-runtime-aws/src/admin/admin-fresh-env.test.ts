@@ -587,6 +587,15 @@ describe('the Core writer grant check at the users level', () => {
     // A role an administrator gives a user
     ['role_assignments', 'INSERT', 'assigned_by'],
     ['role_assignments', 'INSERT', 'expires_at'],
+    // End-user roles and groups
+    ['roles', 'INSERT', undefined],
+    ['roles', 'UPDATE', 'grant_tier'],
+    ['groups', 'DELETE', undefined],
+    ['groups', 'UPDATE', 'parent_group_id'],
+    ['group_role_assignments', 'INSERT', undefined],
+    ['group_role_assignments', 'UPDATE', 'expires_at'],
+    ['resource_permissions', 'DELETE', undefined],
+    ['dynamic_group_evaluations', 'UPDATE', 'invalidation_pending'],
     // Ending a user's sign-ins
     ['sessions', 'DELETE', undefined],
   ] as const)('refuses a role without %s %s %s', async (table, privilege, column) => {
@@ -606,9 +615,11 @@ describe('the Core writer grant check at the users level', () => {
     ['identity_subjects', 'TRUNCATE', undefined],
     ['role_assignments', 'INSERT', 'granted_by'],
     ['role_assignments', 'UPDATE', 'expires_at'],
-    ['roles', 'INSERT', undefined],
-    ['groups', 'INSERT', undefined],
-    ['group_role_assignments', 'INSERT', undefined],
+    ['roles', 'UPDATE', 'name'],
+    ['groups', 'UPDATE', 'group_key'],
+    ['group_role_assignments', 'UPDATE', 'role_id'],
+    ['resource_permissions', 'INSERT', undefined],
+    ['role_assignment_rules', 'INSERT', undefined],
   ] as const)('refuses a role that also holds %s %s %s', async (table, privilege, column) => {
     const held = writerGrants(CORE_RUNTIME_PERMISSION_MANIFEST, 'users');
     held.add(key(table, privilege, column));

@@ -17,6 +17,7 @@ import {
   sendAdminRequest,
 } from '../__tests__/service-flow-screen-pages';
 import { openSqlite, sqliteAdapter } from '../__tests__/sqlite-adapter';
+import { testRoleAndGroupWrites } from '../__tests__/role-group-writes';
 import { testUserRoleAssignments, type UserAuditEvent } from '../__tests__/user-role-assignments';
 import { testInactiveUserViews } from '../__tests__/user-inactive-views';
 import { testEndingUserSignIns } from '../__tests__/user-sign-in-ends';
@@ -350,6 +351,13 @@ describe('what an administrator does to an existing user on a fresh environment'
     ['m6_tenants', served],
   ] as const)('roles and groups at %s', (_profile, { admin: composed, app }) => {
     testUserRoleAssignments(() => ({
+      send: (path, init) => sendAdminRequest(app, path, { cookie, ...init }),
+      createUser: () => seedUser(composed.env()),
+      core,
+      auditEvents,
+      adminEnv: () => composed.env(),
+    }));
+    testRoleAndGroupWrites(() => ({
       send: (path, init) => sendAdminRequest(app, path, { cookie, ...init }),
       createUser: () => seedUser(composed.env()),
       core,
