@@ -169,6 +169,8 @@ async function canManageOneGroupMembership(
   change: MembershipChange
 ) {
   const now = Math.floor(Date.now() / 1000);
+  // The NULLs are typed: PostgreSQL makes an untyped one of a SELECT DISTINCT text, which does not
+  // union with the BIGINT tier.
   const grants = await metadata.query<{
     kind: string;
     grant_tier: number | null;
@@ -183,12 +185,12 @@ async function canManageOneGroupMembership(
       JOIN roles r ON r.id=g.role_id AND r.tenant_id=g.tenant_id
       WHERE g.expires_at IS NULL OR g.expires_at>?
     UNION
-    SELECT DISTINCT 'resource_permission' AS kind, NULL AS grant_tier, NULL AS permissions_json FROM ancestors a
+    SELECT DISTINCT 'resource_permission' AS kind, CAST(NULL AS BIGINT) AS grant_tier, CAST(NULL AS TEXT) AS permissions_json FROM ancestors a
       JOIN resource_permissions p
         ON p.permission_kind='resource_permission' AND p.subject_type='group' AND p.subject_id=a.id AND p.tenant_id=?
       WHERE p.is_active=1 AND (p.expires_at IS NULL OR p.expires_at>?)
     UNION
-    SELECT DISTINCT 'relationship' AS kind, NULL AS grant_tier, NULL AS permissions_json FROM ancestors a
+    SELECT DISTINCT 'relationship' AS kind, CAST(NULL AS BIGINT) AS grant_tier, CAST(NULL AS TEXT) AS permissions_json FROM ancestors a
       JOIN relationships t
         ON t.from_type='group' AND t.from_relation='member' AND t.from_id=a.id AND t.tenant_id=?
       WHERE t.expires_at IS NULL OR t.expires_at>?`,

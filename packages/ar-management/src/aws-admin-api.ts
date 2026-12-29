@@ -315,10 +315,14 @@ const M4_CLIENTS: AwsAdminApiProfile = {
  *   `POST .../:statement/withdraw`: a user's agreements to consent statements.
  * - `POST /api/admin/users/:id/roles` and `DELETE .../:assignment`: give a user a role, and take one
  *   away. The tokens issued afterwards carry the change (no role cache is composed on AWS).
- * - `GET /api/admin/groups`, `GET /api/admin/groups/:id/members` and `.../roles`: the end-user
- *   groups, a group's members with their contacts, and the roles it gives.
- * - `GET /api/admin/roles/:id`, `.../assignments` and `.../group-assignments`: an end-user role, the
- *   users who hold it with their contacts, and the groups it is given to.
+ * - `GET`, `POST /api/admin/groups`, `PUT` and `DELETE /api/admin/groups/:id`: the end-user groups.
+ *   A service group's state, parent and existence follow its rules, which are not saved here.
+ * - `GET`, `POST /api/admin/groups/:id/members` and `DELETE .../:subject`; `GET`,
+ *   `POST /api/admin/groups/:id/roles` and `DELETE .../:role`: a group's members with their
+ *   contacts, and the roles it gives. The tokens issued afterwards carry the change.
+ * - `POST /api/admin/roles`, `GET`, `PATCH` and `DELETE /api/admin/roles/:id`, `GET .../assignments`
+ *   and `.../group-assignments`: an end-user role, the users who hold it with their contacts, and
+ *   the groups it is given to.
  * - `GET /api/admin/role-assignment-rules` and `GET .../:id`: the rules that give a role at sign-in.
  * - `GET`, `POST /api/admin/tenants/:id/invitations` and `DELETE .../:invitation`: invitations to
  *   sign up to a tenant. The list answers no token; the link is in the creating answer only.
@@ -329,8 +333,8 @@ const M4_CLIENTS: AwsAdminApiProfile = {
  * authentication, an update is also refused for an e-mail change and for a tenant with an active
  * custom claim schema other than the built-in profile rows (aws-admin-user-update-restrictions.ts).
  * A transition's `reason_detail` is not stored (awsLifecycleRequest). Not here: resume, anonymize,
- * PII-only erasure and every other user route; saving a group, its members or its roles, a role
- * definition, or a role assignment rule.
+ * PII-only erasure and every other user route; saving a role assignment rule or the service group
+ * rules.
  */
 const M5_USERS: AwsAdminApiProfile = {
   exact: new Set([
@@ -339,6 +343,8 @@ const M5_USERS: AwsAdminApiProfile = {
     'GET /api/admin/admin-invitations',
     'POST /api/admin/admin-invitations',
     'GET /api/admin/groups',
+    'POST /api/admin/groups',
+    'POST /api/admin/roles',
     'GET /api/admin/role-assignment-rules',
   ]),
   patterns: [
@@ -362,9 +368,17 @@ const M5_USERS: AwsAdminApiProfile = {
     shape('GET', '/api/admin/users/:id/consent-records/:statement/history', USERS_STATIC),
     shape('POST', '/api/admin/users/:id/consent-records/:statement/withdraw', USERS_STATIC),
     // End-user roles and groups, and the roles of a user
+    shape('PUT', '/api/admin/groups/:id'),
+    shape('DELETE', '/api/admin/groups/:id'),
     shape('GET', '/api/admin/groups/:id/members'),
+    shape('POST', '/api/admin/groups/:id/members'),
+    shape('DELETE', '/api/admin/groups/:id/members/:subject'),
     shape('GET', '/api/admin/groups/:id/roles'),
+    shape('POST', '/api/admin/groups/:id/roles'),
+    shape('DELETE', '/api/admin/groups/:id/roles/:role'),
     shape('GET', '/api/admin/roles/:id'),
+    shape('PATCH', '/api/admin/roles/:id'),
+    shape('DELETE', '/api/admin/roles/:id'),
     shape('GET', '/api/admin/roles/:id/assignments'),
     shape('GET', '/api/admin/roles/:id/group-assignments'),
     shape('GET', '/api/admin/role-assignment-rules/:id'),

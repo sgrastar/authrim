@@ -2,7 +2,8 @@
  * accountStoreHolding (and adminAccountCoreAdapter over it) on a runtime that sets the account
  * store port (ACCOUNT_STORES, AWS): the tenant's account Core stores come from the port, not the
  * Cloudflare registry, with the same tenant scoping, de-duplication and ambiguity refusal, over
- * real Core schemas (SQLite). Without the port the registry is read exactly as before.
+ * real Core schemas (SQLite). Without the port the registry is read exactly as before. The same of
+ * tenantRBACStores, whose stores the role and group writes use.
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type {
@@ -13,10 +14,14 @@ import type {
 } from '@authrim/ar-lib-core';
 import { openCoreStore } from './helpers/core-schema-sqlite';
 
-const mocks = vi.hoisted(() => ({
-  registry: vi.fn<(...args: unknown[]) => Promise<unknown>>(),
-  metadata: null as DatabaseAdapter | null,
-}));
+const mocks = vi.hoisted(() => {
+  const route: Record<string, unknown> = { allocationScope: 'shared_pool' };
+  return {
+    registry: vi.fn<(...args: unknown[]) => Promise<unknown>>(),
+    metadata: null as DatabaseAdapter | null,
+    route,
+  };
+});
 
 vi.mock('@authrim/ar-lib-core', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@authrim/ar-lib-core')>()),
@@ -25,11 +30,11 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => ({
   getTenantMetadataContextFromHono: () => ({
     tenantId: 'tenant-a',
     coreDb: mocks.metadata,
-    route: { allocationScope: 'shared_pool' },
+    route: mocks.route,
   }),
 }));
 
-import { accountStoreHolding } from '../rbac-account-stores';
+import { accountStoreHolding, tenantRBACStores } from '../rbac-account-stores';
 import { adminAccountCoreAdapter } from '../admin-account-storage';
 
 type Store = ReturnType<typeof openCoreStore>;
@@ -186,5 +191,53 @@ describe('accountStoreHolding without the port (Cloudflare)', () => {
       maxStores: 64,
       concurrency: 4,
     });
+  });
+});
+
+describe('tenantRBACStores of a routed tenant', () => {
+  const context = (env: Env) => ({ env }) as unknown as Parameters<typeof tenantRBACStores>[0];
+
+  beforeEach(() => {
+    mocks.registry.mockReset();
+    mocks.route = { allocationScope: 'shared_pool' };
+    mocks.metadata = openCoreStore().adapter;
+  });
+
+  it('takes the account stores from the port, for this tenant, and reads no registry', async () => {
+    const [one, two] = [openCoreStore(), openCoreStore()];
+    const { env, asked } = port(() => [
+      source('CORE_1', one.adapter),
+      source('CORE_2', two.adapter),
+      source('CORE_1', one.adapter),
+    ]);
+    const stores = await tenantRBACStores(context(env), 'tenant-a');
+    expect(stores.routed).toBe(true);
+    expect(stores.metadata).toBe(mocks.metadata);
+    // The port's own adapters: what they may write, these stores may.
+    expect(stores.accounts).toHaveLength(2);
+    expect(stores.accounts[0]).toBe(one.adapter);
+    expect(stores.accounts[1]).toBe(two.adapter);
+    expect(asked).toEqual([['tenant-a', 'tenant_core/users']]);
+    expect(mocks.registry).not.toHaveBeenCalled();
+  });
+
+  it('fails closed on a port answer without a store', async () => {
+    await expect(tenantRBACStores(context(port(() => []).env), 'tenant-a')).rejects.toThrow(
+      'rbac_account_stores_unavailable'
+    );
+  });
+
+  it('reads the registry without the port, the metadata database matched by its binding', async () => {
+    const other = openCoreStore();
+    mocks.route = { allocationScope: 'shared_pool', bindingRef: 'TDB_META' };
+    mocks.registry.mockResolvedValue([
+      { bindingRef: 'TDB_META', source: openCoreStore().adapter },
+      { bindingRef: 'TDB_USERS_1', source: other.adapter },
+    ]);
+    const stores = await tenantRBACStores(context({} as Env), 'tenant-a');
+    expect(mocks.registry).toHaveBeenCalledTimes(1);
+    expect(stores.accounts).toHaveLength(2);
+    expect(stores.accounts[0]).toBe(mocks.metadata);
+    expect(stores.accounts[1]).toBe(other.adapter);
   });
 });

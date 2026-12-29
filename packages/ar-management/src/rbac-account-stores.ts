@@ -32,8 +32,9 @@ export interface TenantRBACStores {
 
 /**
  * The tenant's RBAC databases. A routed tenant keeps each account, with its assignments and
- * memberships, in one of its user stores (up to tenantCoreStores' bound); otherwise they are in
- * the metadata database.
+ * memberships, in one of its user stores (up to tenantCoreStores' bound), found through the
+ * runtime's account store port when it sets one (not Cloudflare); otherwise they are in the
+ * metadata database.
  */
 export async function tenantRBACStores(
   c: Context<{ Bindings: Env }>,
@@ -43,6 +44,11 @@ export async function tenantRBACStores(
   const metadataContext = getTenantMetadataContextFromHono(c);
   if (!usesRoutedAccountStorage(metadataContext)) {
     return { metadata, accounts: [metadata], routed: false };
+  }
+  if (c.env.ACCOUNT_STORES) {
+    // No registry names the metadata database here, so no store is matched to it by binding.
+    const stores = await tenantAccountCoreStores(c.env, tenantId);
+    return { metadata, accounts: stores.map(({ adapter }) => adapter), routed: true };
   }
   const stores = await tenantCoreStores(c.env, tenantId, {
     accountsOfRoutedTenant: true,
