@@ -584,6 +584,9 @@ describe('the Core writer grant check at the users level', () => {
     // External sign-in
     ['external_idp_auth_states', 'INSERT', undefined],
     ['role_assignments', 'INSERT', 'role_id'],
+    // A role an administrator gives a user
+    ['role_assignments', 'INSERT', 'assigned_by'],
+    ['role_assignments', 'INSERT', 'expires_at'],
     // Ending a user's sign-ins
     ['sessions', 'DELETE', undefined],
   ] as const)('refuses a role without %s %s %s', async (table, privilege, column) => {
@@ -602,6 +605,10 @@ describe('the Core writer grant check at the users level', () => {
     ['core_audit_events', 'DELETE', undefined],
     ['identity_subjects', 'TRUNCATE', undefined],
     ['role_assignments', 'INSERT', 'granted_by'],
+    ['role_assignments', 'UPDATE', 'expires_at'],
+    ['roles', 'INSERT', undefined],
+    ['groups', 'INSERT', undefined],
+    ['group_role_assignments', 'INSERT', undefined],
   ] as const)('refuses a role that also holds %s %s %s', async (table, privilege, column) => {
     const held = writerGrants(CORE_RUNTIME_PERMISSION_MANIFEST, 'users');
     held.add(key(table, privilege, column));

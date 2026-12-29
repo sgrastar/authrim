@@ -150,7 +150,7 @@ describe('the Admin API Core writer role at the users level', () => {
       `GRANT UPDATE ("consumed_at", "original_auth_request") ON TABLE "external_idp_auth_states" TO "${CORE_WRITER}"`,
       `GRANT UPDATE ("slug", "name", "protocol", "provider_type", "enabled", "priority", "issuer", "client_id", "client_secret_encrypted", "authorization_endpoint", "token_endpoint", "userinfo_endpoint", "jwks_uri", "scopes", "token_endpoint_auth_method", "attribute_mapping", "auto_link_email", "jit_provisioning", "require_email_verified", "always_fetch_userinfo", "enable_sso", "provider_quirks", "icon_url", "icon_name", "button_color", "button_color_dark", "button_text", "use_request_object", "request_object_signing_alg", "private_key_jwk_encrypted", "public_key_jwk", "profile_update_fields", "updated_at") ON TABLE "external_identity_providers" TO "${CORE_WRITER}"`,
       `GRANT DELETE ON TABLE "role_assignments" TO "${CORE_WRITER}"`,
-      `GRANT INSERT ("id", "tenant_id", "subject_id", "role_id", "scope_type", "scope_target", "created_at", "updated_at") ON TABLE "role_assignments" TO "${CORE_WRITER}"`,
+      `GRANT INSERT ("id", "tenant_id", "subject_id", "role_id", "scope_type", "scope_target", "assigned_by", "expires_at", "created_at", "updated_at") ON TABLE "role_assignments" TO "${CORE_WRITER}"`,
       `GRANT DELETE ON TABLE "group_memberships" TO "${CORE_WRITER}"`,
       `GRANT INSERT ("id", "tenant_id", "group_id", "subject_id", "assignment_source", "source_ref", "starts_at", "expires_at", "stale_after", "created_at", "updated_at") ON TABLE "group_memberships" TO "${CORE_WRITER}"`,
       `GRANT UPDATE ("lifecycle_state", "starts_at", "expires_at", "stale_after", "updated_at") ON TABLE "group_memberships" TO "${CORE_WRITER}"`,

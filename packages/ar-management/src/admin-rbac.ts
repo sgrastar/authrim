@@ -69,7 +69,7 @@ import {
   type TenantRBACStores,
 } from './rbac-account-stores';
 import { dbInteger } from '@authrim/ar-lib-core/utils/db-row-values';
-import { isInactiveAccountRouteError } from './account-route-errors';
+import { isNonActiveAccountRefusal } from './account-route-errors';
 import { recordAdminOperationAudit } from './admin-operation-audit';
 
 /**
@@ -247,7 +247,7 @@ export async function subjectAccountForRevocation(
     if (!(await resolveSubjectAccount(c, subjectId))) return null;
     return createAdaptersFromContext(c).coreAdapter;
   } catch (error) {
-    if (!isInactiveAccountRouteError(error)) throw error;
+    if (!isNonActiveAccountRefusal(error)) throw error;
   }
   return accountStoreHolding(c.env, tenantId, subjectId);
 }
@@ -420,7 +420,8 @@ export async function adminRoleGetHandler(c: Context<{ Bindings: Env }>) {
   try {
     const tenantId = getTenantIdFromContext(c);
     const roleId = c.req.param('id')!;
-    const stores = await tenantRBACStores(c, tenantId);
+    const stores =
+      (await runtimeDirectoryRBACReadStores(c, tenantId)) ?? (await tenantRBACStores(c, tenantId));
     const coreAdapter = stores.metadata;
 
     const role = await coreAdapter.queryOne<Record<string, unknown>>(
@@ -717,6 +718,22 @@ export async function adminUserRoleAssignHandler(c: AdminContext) {
       return c.json({ error: 'user_not_found', error_description: 'The user was not found' }, 404);
     }
     if (c.env.REBAC_CACHE) await invalidateSubjectRBACCache(c.env.REBAC_CACHE, tenantId, userId);
+
+    // After the insert, as the removal records its own: who gave which role to whom, and its reach.
+    await recordAdminOperationAudit(c as unknown as Context<{ Bindings: Env }>, {
+      action: 'role_assignment.created',
+      resourceType: 'role_assignment',
+      resourceId: assignmentId,
+      metadata: {
+        user_id: userId,
+        role_id: role.id,
+        role_name: role.name,
+        scope: assignmentScope,
+        scope_target: assignmentScopeTarget,
+        expires_at: expiresAtSeconds,
+      },
+      endUser: { userId },
+    });
 
     return c.json(
       {
@@ -1371,7 +1388,8 @@ export async function adminRoleAssignmentsListHandler(c: Context<{ Bindings: Env
     const tenantId = getTenantIdFromContext(c);
     const roleId = c.req.param('id')!;
     const { page, limit, offset } = listPage(c);
-    const stores = await tenantRBACStores(c, tenantId);
+    const stores =
+      (await runtimeDirectoryRBACReadStores(c, tenantId)) ?? (await tenantRBACStores(c, tenantId));
 
     // Check if role exists
     const role = await findTenantRole(stores.metadata, tenantId, { id: roleId });

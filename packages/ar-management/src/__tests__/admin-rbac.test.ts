@@ -460,11 +460,58 @@ describe('admin-rbac schema alignment', () => {
     expect(res.status).toBe(status);
     if (status === 403) {
       expectNoRoleAssignmentWrite(coreAdapter);
+      expect(mocked.createAuditLogFromContext).not.toHaveBeenCalled();
       return;
     }
-    expect(roleAssignmentInsert(coreAdapter).params).toEqual(
-      expect.arrayContaining(['default', 'user-1', 'role-lower'])
-    );
+    const { params } = roleAssignmentInsert(coreAdapter);
+    expect(params).toEqual(expect.arrayContaining(['default', 'user-1', 'role-lower']));
+    // Recorded once, under the assignment's own ID, with the request that carries the actor.
+    expect(mocked.createAuditLogFromContext.mock.calls).toEqual([
+      [
+        c,
+        'role_assignment.created',
+        'role_assignment',
+        params?.[0],
+        {
+          user_id: 'user-1',
+          role_id: 'role-lower',
+          role_name: 'lower',
+          scope: 'global',
+          scope_target: '',
+          expires_at: null,
+        },
+      ],
+    ]);
+  });
+
+  it('does not report success for a role it gave but could not record', async () => {
+    const coreAdapter = createMockAdapter({
+      queryOne: (sql) =>
+        sql.includes('FROM roles WHERE tenant_id = ? AND id = ?')
+          ? { id: 'role-lower', grant_tier: 1, name: 'lower', is_assignable: 1 }
+          : null,
+    });
+    mocked.createAuthContextFromHono.mockReturnValue({ coreAdapter });
+    mocked.hasPIIDatabase.mockReturnValue(true);
+    mocked.createPIIContextFromHono.mockReturnValue({ defaultPiiAdapter: createMockAdapter() });
+    mocked.createAuditLogFromContext.mockRejectedValueOnce(new Error('audit_unavailable'));
+    const c = createMockContext({
+      params: { id: 'user-1' },
+      body: { role_id: 'role-lower' },
+    }) as unknown as Parameters<typeof adminUserRoleAssignHandler>[0];
+    c.set('adminAuth', {
+      userId: 'admin-1',
+      authMethod: 'session',
+      roles: ['admin'],
+      permissions: ['admin:roles:write'],
+      maxGrantTier: 2,
+    });
+
+    const res = await adminUserRoleAssignHandler(c);
+
+    expect(res.status).toBe(500);
+    await expect(res.json()).resolves.toMatchObject({ error: 'server_error' });
+    roleAssignmentInsert(coreAdapter);
   });
 
   it('answers 404 user_not_found when the user was deleted while the request ran (K3)', async () => {
@@ -497,6 +544,7 @@ describe('admin-rbac schema alignment', () => {
     await expect(res.json()).resolves.toMatchObject({ error: 'user_not_found' });
     roleAssignmentInsert(coreAdapter);
     expect(mocked.invalidateSubjectRBACCache).not.toHaveBeenCalled();
+    expect(mocked.createAuditLogFromContext).not.toHaveBeenCalled();
   });
 
   it.each([

@@ -391,7 +391,8 @@ export async function adminGroupsListHandler(c: GroupContext) {
   try {
     const tenantId = getTenantIdFromContext(c);
     const { page, limit, offset } = listPage(c);
-    const stores = await tenantRBACStores(c, tenantId);
+    const stores =
+      (await runtimeDirectoryRBACReadStores(c, tenantId)) ?? (await tenantRBACStores(c, tenantId));
     const where = ['tenant_id = ?'];
     const params: unknown[] = [tenantId];
     const q = c.req.query('q')?.trim();
@@ -975,7 +976,8 @@ export async function adminGroupMembersListHandler(c: GroupContext) {
     const tenantId = getTenantIdFromContext(c);
     const groupId = c.req.param('id')!;
     const { page, limit, offset } = listPage(c);
-    const stores = await tenantRBACStores(c, tenantId);
+    const stores =
+      (await runtimeDirectoryRBACReadStores(c, tenantId)) ?? (await tenantRBACStores(c, tenantId));
     if (!(await findGroup(stores.metadata, tenantId, groupId))) return notFound(c);
     const now = Math.floor(Date.now() / 1000);
     const { total, items } = await listGroupMembersPage(stores.accounts, tenantId, groupId, {
@@ -1169,7 +1171,8 @@ export async function adminGroupRolesListHandler(c: GroupContext) {
   try {
     const tenantId = getTenantIdFromContext(c);
     const groupId = c.req.param('id')!;
-    const metadata = (await tenantRBACStores(c, tenantId)).metadata;
+    const { metadata } =
+      (await runtimeDirectoryRBACReadStores(c, tenantId)) ?? (await tenantRBACStores(c, tenantId));
     if (!(await findGroup(metadata, tenantId, groupId))) return notFound(c);
     return c.json({ group_id: groupId, roles: await groupRoleRows(metadata, tenantId, groupId) });
   } catch (error) {

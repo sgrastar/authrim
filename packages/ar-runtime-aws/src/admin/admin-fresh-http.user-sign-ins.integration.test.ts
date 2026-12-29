@@ -1,7 +1,8 @@
-// Ending a user's sign-ins on a fresh environment composed with the tenants profile (`m6_tenants`,
-// mode `read_write`), end to end inside this runtime over SQLite stand-ins for its five databases
-// and in-memory ones for its transient state. The same requests run on PostgreSQL, with the real
-// state stores and roles, in admin-fresh-http.users.postgres.test.ts.
+// Ending a user's sign-ins, and the user's roles and groups, on a fresh environment composed with
+// the tenants profile (`m6_tenants`, mode `read_write`; the roles and groups with `m5_users` too),
+// end to end inside this runtime over SQLite stand-ins for its five databases and in-memory ones
+// for its transient state. The same requests run on PostgreSQL, with the real state stores and
+// roles, in admin-fresh-http.users.postgres.test.ts.
 import { resolve } from 'node:path';
 import { afterAll, beforeAll, describe, vi } from 'vitest';
 import type { Env } from '@authrim/ar-lib-core';
@@ -16,6 +17,7 @@ import {
   sendAdminRequest,
 } from '../__tests__/service-flow-screen-pages';
 import { openSqlite, sqliteAdapter } from '../__tests__/sqlite-adapter';
+import { testUserRoleAssignments, type UserAuditEvent } from '../__tests__/user-role-assignments';
 import { testEndingUserSignIns } from '../__tests__/user-sign-in-ends';
 import { createAuthRuntimePorts, type CreateAuthRuntimePortsInput } from '../auth-runtime';
 import { createAwsSamlRuntime } from '../http-runtime';
@@ -160,21 +162,24 @@ const authInput = {
   revocationCore: async () => core,
 } as unknown as CreateAuthRuntimePortsInput;
 const auth = createAuthRuntimePorts(authInput);
+/** What the end-user audit writer was given, as its table would hold it. */
+const auditEvents: UserAuditEvent[] = [];
 const audit = createPostgresAuditRuntimePorts(
   {
-    query: vi.fn(
-      async (_sql: string, values: unknown[]) =>
-        ({ rows: [{ id: values[1] }], rowCount: 1 }) as never
-    ),
+    query: vi.fn(async (_sql: string, values: unknown[]) => {
+      auditEvents.push(JSON.parse(String(values[4])) as UserAuditEvent);
+      return { rows: [{ id: values[1] }], rowCount: 1 } as never;
+    }),
   },
   '*'
 );
 const store = generateAwsAdminAuditLogStore();
 
-function runtime(profile: 'm0_setup' | 'm6_tenants') {
+function runtime(profile: 'm0_setup' | 'm5_users' | 'm6_tenants') {
+  const users = profile !== 'm0_setup';
   const tenants = profile === 'm6_tenants';
   const served = createAwsFreshAdminRuntime({
-    config: { profile, mode: tenants ? 'read_write' : 'read_only', origin: ADMIN_ORIGIN },
+    config: { profile, mode: users ? 'read_write' : 'read_only', origin: ADMIN_ORIGIN },
     environmentName: 'env-user-sign-ins-test',
     state,
     rateLimit: { check: allow },
@@ -184,7 +189,7 @@ function runtime(profile: 'm0_setup' | 'm6_tenants') {
     adminDatabaseUrl: 'postgresql://runtime@db/admin',
     adminCoreDatabaseUrl: 'postgresql://reader@db/core',
     adminPiiDatabaseUrl: 'postgresql://reader@db/pii',
-    ...(tenants
+    ...(users
       ? {
           adminCoreWriterDatabaseUrl: 'postgresql://writer@db/core',
           adminLookupWriterDatabaseUrl: 'postgresql://writer@db/lookup',
@@ -194,6 +199,10 @@ function runtime(profile: 'm0_setup' | 'm6_tenants') {
           tombstoneHmacKeyring: JSON.stringify({ current: 1, keys: { 1: 't'.repeat(32) } }),
           issuerOrigin: 'https://id.example.test',
           loginUiOrigin: 'https://login.id.example.test',
+        }
+      : {}),
+    ...(tenants
+      ? {
           tenantProvisioning: {
             tokenFamilyId: 'TokenFamilyIdFixture00',
             dataKeys: memoryKms().port,
@@ -251,6 +260,19 @@ async function seedUser(env: Env): Promise<string> {
     [accountId, userId, `subject:${userId}`, now, now]
   );
   await core.execute(
+    `INSERT INTO contact_points (id, subject_id, account_id, contact_type, value_storage_ref,
+       is_primary, created_at, updated_at)
+     VALUES (?, ?, ?, 'email', ?, 1, ?, ?)`,
+    [
+      `contact:${userId}`,
+      `subject:${userId}`,
+      accountId,
+      `canonical-sensitive://default/${userId}/email`,
+      now,
+      now,
+    ]
+  );
+  await core.execute(
     `INSERT INTO core_event_outbox (
        id, tenant_id, outbox_kind, topic, event_type, subject_type, subject_id,
        route_generation, route_schema_version, hmac_key_generation, payload_json, status,
@@ -291,7 +313,7 @@ async function seedUser(env: Env): Promise<string> {
   return userId;
 }
 
-describe("ending a user's sign-ins on a fresh environment at m6_tenants", () => {
+describe('what an administrator does to an existing user on a fresh environment', () => {
   const served = runtime('m6_tenants');
   let cookie = '';
 
@@ -300,8 +322,25 @@ describe("ending a user's sign-ins on a fresh environment at m6_tenants", () => 
     cookie = await enrolAndSignInFirstAdmin({ admin, setup: setup.app, target: served.app });
     await setup.admin.close();
   }, 60_000);
-  afterAll(() => served.admin.close());
+  const usersOnly = runtime('m5_users');
+  afterAll(async () => {
+    await usersOnly.admin.close();
+    await served.admin.close();
+  });
 
+  // Without the tenants profile there is no tenant runtime registry to find the stores through.
+  describe.each([
+    ['m5_users', usersOnly],
+    ['m6_tenants', served],
+  ] as const)('roles and groups at %s', (_profile, { admin: composed, app }) => {
+    testUserRoleAssignments(() => ({
+      send: (path, init) => sendAdminRequest(app, path, { cookie, ...init }),
+      createUser: () => seedUser(composed.env()),
+      core,
+      auditEvents,
+      adminEnv: () => composed.env(),
+    }));
+  });
   testEndingUserSignIns(
     () => ({
       send: (path, init) => sendAdminRequest(served.app, path, { cookie, ...init }),

@@ -15,7 +15,7 @@ import {
   type DatabaseSource,
   type Env,
 } from '@authrim/ar-lib-core';
-import { isInactiveAccountRouteError } from './account-route-errors';
+import { isNonActiveAccountRefusal } from './account-route-errors';
 import { tenantCoreStores } from './compliance/tenant-stores';
 import { CrossShardAccountExactSearchService } from './cross-shard-account-list';
 import { usesRoutedAccountStorage } from './tenant-routed-storage';
@@ -61,11 +61,11 @@ export async function tenantRBACStores(
 }
 
 /**
- * The stores of the read-only views that tally across the tenant's account stores (GET
- * /api/admin/roles, GET /api/admin/groups/:id), from a runtime-supplied account directory
+ * The stores of the read-only role and group views (GET under /api/admin/roles and
+ * /api/admin/groups), from a runtime-supplied account directory
  * (RuntimeDataPorts.accountDirectory) instead of the registry. Null when the runtime supplies none
  * or the tenant's accounts are not routed: the caller then takes tenantRBACStores, unchanged. Not
- * for writes: only those two views call it.
+ * for writes: only those views call it.
  */
 export async function runtimeDirectoryRBACReadStores(
   c: Context<{ Bindings: Env }>,
@@ -162,8 +162,11 @@ export type SubjectContacts = Map<string, { email: string | null; name: string |
 
 const CONTACT_CONCURRENCY = 4;
 
+/** The store a route names: the runtime's account store port when it sets one, else the binding. */
 function bindingSource(env: Env, bindingRef: string): DatabaseSource {
-  const source = (env as unknown as Record<string, unknown>)[bindingRef];
+  const source = env.ACCOUNT_STORES
+    ? env.ACCOUNT_STORES.byBindingRef(bindingRef)
+    : (env as unknown as Record<string, unknown>)[bindingRef];
   if (!isDatabaseSource(source)) throw new Error('rbac_contact_binding_unavailable');
   return source;
 }
@@ -222,7 +225,7 @@ export async function routedSubjectContacts(
       } catch (error) {
         // An assignment left by an account since deleted names no one.
         if (error instanceof Error && error.message === 'account_data_route_not_found') continue;
-        if (!isInactiveAccountRouteError(error)) throw error;
+        if (!isNonActiveAccountRefusal(error)) throw error;
         account = await inactiveAccountDatabases(env, tenantId, id);
       }
       if (!account) continue;

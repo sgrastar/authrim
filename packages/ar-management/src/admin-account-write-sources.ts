@@ -13,18 +13,9 @@ import {
   type Env,
   type ResolvedCustomClaimRuntimeSources,
 } from '@authrim/ar-lib-core';
-import { isInactiveAccountRouteError } from './account-route-errors';
+import { isNonActiveAccountRefusal } from './account-route-errors';
 import { accountStoreByBindingRef, accountStoreResolverFromEnv } from './account-store-resolver';
 import { CrossShardAccountExactSearchService } from './cross-shard-account-list';
-
-/** The ordinary route's refusal of an account that is not active, on either runtime. */
-function isNonActiveAccountRefusal(error: unknown): boolean {
-  return (
-    isInactiveAccountRouteError(error) ||
-    // A runtime's data ports (AWS) resolve active accounts only and refuse any other at Core.
-    (error instanceof Error && error.message === 'account_data_destination_account_inactive')
-  );
-}
 
 export type AdminAccountWriteSources = ResolvedCustomClaimRuntimeSources & {
   nonPiiDb: DatabaseSource;
