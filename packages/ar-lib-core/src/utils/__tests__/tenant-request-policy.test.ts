@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   classifyTenantRequestPath,
   extractTenantScopedPathTenantId,
+  isAdminHomeSessionPath,
 } from '../tenant-request-policy';
 
 describe('tenant request path classification', () => {
@@ -163,5 +164,73 @@ describe('tenant request path classification', () => {
     const path = '/api/admin/tenants/fapi2/placement-migrations/latest';
     expect(classifyTenantRequestPath(path)).toBe('tenant_scoped_admin');
     expect(extractTenantScopedPathTenantId(path)).toBe('fapi2');
+  });
+
+  describe('where the session of an administrator-own route is checked', () => {
+    const HOME = [
+      '/api/admin/me/session',
+      '/api/admin/me/api-surface',
+      '/api/admin/logout',
+      '/api/admin/me/reauth/passkey/options',
+      '/api/admin/me/reauth/second-factor/verify',
+      '/api/admin/me/step-up/receipts',
+      '/api/admin/me/step-up/approvals',
+      '/api/admin/me/step-up/approvals/apr_1',
+      '/api/admin/me/step-up/approvals/apr_1/cancel',
+      '/api/admin/me/second-factors',
+      '/api/admin/me/second-factors/webauthn/options',
+      '/api/admin/me/second-factors/totp/enroll/verify',
+      '/api/admin/me/second-factors/factor-1',
+      '/api/admin/me/second-factor-recovery',
+      '/api/admin/me/second-factor-recovery/complete',
+      '/api/admin/me/keyring/enroll',
+      '/api/admin/me/keyring/step-up/g1:apac:0:vp_x/response',
+      '/api/admin/me/passkeys',
+      '/api/admin/me/passkeys/passkey-1',
+      '/api/admin/me/wallet-credentials',
+      '/api/admin/me/wallet-credentials/haip-offer',
+      '/api/admin/me/wallet-credentials/refusals/capture',
+      '/api/admin/me/wallet-credentials/cred-1/revoke',
+      '/api/admin/me/notice-preferences',
+      `/api/admin/agent-login-handoffs/alh_${'a'.repeat(32)}/approve`,
+    ];
+    // Platform paths whose session is still checked under the tenant of the request.
+    const REQUEST = [
+      '/api/admin/auth/passkey/options',
+      '/api/admin/setup-token/verify',
+      '/api/admin/sessions/me',
+      '/api/admin/me/agent-consents',
+      '/api/admin/me/agent-consents/consent-1',
+    ];
+    // Adjacent routes: neither the administrator's own nor under the home tenant.
+    const TENANT = [
+      '/api/admin/me',
+      '/api/admin/me/onboarding',
+      '/api/admin/me/session/other',
+      '/api/admin/me/step-up/approvals/apr_1/approve',
+      '/api/admin/me/step-up/requirements',
+      '/api/admin/me/wallet-credentials/cred-1',
+      '/api/admin/me/keyring/other',
+      '/api/admin/logout/all',
+      '/api/admin/agent-login-handoffs/alh_short/approve',
+      '/api/admin/users',
+    ];
+
+    it.each(HOME)('%s: platform path, session under its home tenant', (path) => {
+      for (const candidate of [path, `${path}/`]) {
+        expect(isAdminHomeSessionPath(candidate)).toBe(true);
+        expect(classifyTenantRequestPath(candidate)).toBe('platform_admin');
+      }
+    });
+
+    it.each(REQUEST)('%s: platform path, session under the request tenant', (path) => {
+      expect(isAdminHomeSessionPath(path)).toBe(false);
+      expect(classifyTenantRequestPath(path)).toBe('platform_admin');
+    });
+
+    it.each(TENANT)('%s: tenant-scoped', (path) => {
+      expect(isAdminHomeSessionPath(path)).toBe(false);
+      expect(classifyTenantRequestPath(path)).toBe('tenant_scoped_admin');
+    });
   });
 });
