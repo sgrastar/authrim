@@ -1979,8 +1979,9 @@ export const CORE_RUNTIME_PERMISSION_MANIFEST = {
       updatableColumns: EXTERNAL_PROVIDER_UPDATE_COLUMNS,
     },
     {
-      // deleteAccountAuthorizationRows. INSERT: the role a first external sign-in gives (a rule's,
-      // the default, or its invitation's).
+      // deleteAccountAuthorizationRows, and a role an administrator takes from a user. INSERT: the
+      // role a first external sign-in gives (a rule's, the default, or its invitation's), and one
+      // an administrator gives, with who gave it and when it ends.
       table: 'role_assignments',
       tablePrivileges: ['DELETE'],
       insertableColumns: [
@@ -1990,6 +1991,8 @@ export const CORE_RUNTIME_PERMISSION_MANIFEST = {
         'role_id',
         'scope_type',
         'scope_target',
+        'assigned_by',
+        'expires_at',
         'created_at',
         'updated_at',
       ],

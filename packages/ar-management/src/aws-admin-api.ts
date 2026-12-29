@@ -313,6 +313,13 @@ const M4_CLIENTS: AwsAdminApiProfile = {
  *   withdrawing one also revokes the refresh tokens issued under it.
  * - `GET /api/admin/users/:id/consent-records`, `GET .../:statement/history` and
  *   `POST .../:statement/withdraw`: a user's agreements to consent statements.
+ * - `POST /api/admin/users/:id/roles` and `DELETE .../:assignment`: give a user a role, and take one
+ *   away. The tokens issued afterwards carry the change (no role cache is composed on AWS).
+ * - `GET /api/admin/groups`, `GET /api/admin/groups/:id/members` and `.../roles`: the end-user
+ *   groups, a group's members with their contacts, and the roles it gives.
+ * - `GET /api/admin/roles/:id`, `.../assignments` and `.../group-assignments`: an end-user role, the
+ *   users who hold it with their contacts, and the groups it is given to.
+ * - `GET /api/admin/role-assignment-rules` and `GET .../:id`: the rules that give a role at sign-in.
  * - `GET`, `POST /api/admin/tenants/:id/invitations` and `DELETE .../:invitation`: invitations to
  *   sign up to a tenant. The list answers no token; the link is in the creating answer only.
  *
@@ -322,7 +329,8 @@ const M4_CLIENTS: AwsAdminApiProfile = {
  * authentication, an update is also refused for an e-mail change and for a tenant with an active
  * custom claim schema other than the built-in profile rows (aws-admin-user-update-restrictions.ts).
  * A transition's `reason_detail` is not stored (awsLifecycleRequest). Not here: resume, anonymize,
- * PII-only erasure and every other user route.
+ * PII-only erasure and every other user route; saving a group, its members or its roles, a role
+ * definition, or a role assignment rule.
  */
 const M5_USERS: AwsAdminApiProfile = {
   exact: new Set([
@@ -330,6 +338,8 @@ const M5_USERS: AwsAdminApiProfile = {
     'POST /api/admin/users',
     'GET /api/admin/admin-invitations',
     'POST /api/admin/admin-invitations',
+    'GET /api/admin/groups',
+    'GET /api/admin/role-assignment-rules',
   ]),
   patterns: [
     ...M4_CLIENTS.patterns,
@@ -351,6 +361,15 @@ const M5_USERS: AwsAdminApiProfile = {
     shape('GET', '/api/admin/users/:id/consent-records', USERS_STATIC),
     shape('GET', '/api/admin/users/:id/consent-records/:statement/history', USERS_STATIC),
     shape('POST', '/api/admin/users/:id/consent-records/:statement/withdraw', USERS_STATIC),
+    // End-user roles and groups, and the roles of a user
+    shape('GET', '/api/admin/groups/:id/members'),
+    shape('GET', '/api/admin/groups/:id/roles'),
+    shape('GET', '/api/admin/roles/:id'),
+    shape('GET', '/api/admin/roles/:id/assignments'),
+    shape('GET', '/api/admin/roles/:id/group-assignments'),
+    shape('GET', '/api/admin/role-assignment-rules/:id'),
+    shape('POST', '/api/admin/users/:id/roles', USERS_STATIC),
+    shape('DELETE', '/api/admin/users/:id/roles/:assignment', USERS_STATIC),
     // Team administrator invitations
     shape('POST', '/api/admin/admin-invitations/:id/resend'),
     shape('DELETE', '/api/admin/admin-invitations/:id'),
