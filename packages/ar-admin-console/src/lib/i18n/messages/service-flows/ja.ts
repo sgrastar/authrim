@@ -139,6 +139,7 @@ export const jaServiceFlows = {
 	// The parts of a connection's flow (and the wizard's steps).
 	'sf.part.where': '追加するもの',
 	'sf.part.kind': '種類',
+	'sf.part.socialProvider': 'プロバイダー',
 	'sf.part.rp-app': 'アプリの情報',
 	'sf.part.rp-redirect': 'リダイレクト URI',
 	'sf.part.rp-signin': 'サインイン方法',
@@ -279,6 +280,10 @@ export const jaServiceFlows = {
 	'sf.wizard.finish': '設定に進む',
 	'sf.wizard.whereLabel': '何を追加しますか？',
 	'sf.wizard.kindLabel': 'どの種類ですか？',
+	'sf.wizard.socialProviderLabel': 'どのプロバイダーですか？',
+	'sf.wizard.socialWhere.label': '利用者がソーシャルアカウントでサインインする',
+	'sf.wizard.socialWhere.desc':
+		'Google、GitHub、Apple など。用意された設定から、クライアント ID とシークレットだけで追加します。',
 	'sf.wizard.out.label': 'アプリやサービスが Authrim でサインインする',
 	'sf.wizard.out.desc':
 		'Authrim が IdP（OpenID Connect では OP）になります。アプリやサービスは、利用者をここに送ってサインインさせます。',
@@ -562,7 +567,6 @@ export const jaServiceFlows = {
 	'sf.protocol.federation': 'SAML フェデレーション',
 	'sf.protocol.social': 'ソーシャル（{name}）',
 	'sf.blurb.opOauth2': '利用者がサインインに使うプロバイダー（OAuth 2.0）',
-	'sf.wizard.social': 'ソーシャルプロバイダーを追加（Google、GitHub、Apple など）',
 	'sf.oauth.claims': '受け取る項目',
 	'sf.oauth.claims.desc':
 		'プロバイダーのユーザー情報の応答で、どの項目を使うかを決めます。入れ子は data.id のように点でつなぎます。空欄なら、薄く表示された名前の項目をそのまま使います。',

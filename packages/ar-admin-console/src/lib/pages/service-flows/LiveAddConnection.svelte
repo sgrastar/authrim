@@ -15,6 +15,7 @@
 		oncancel,
 		ondone,
 		prefillMetadataUrl,
+		startSocial = false,
 		onnavigate = goto
 	}: {
 		resources: ConnectionCreationResources;
@@ -23,6 +24,8 @@
 		oncancel?: () => void;
 		ondone?: () => void;
 		prefillMetadataUrl?: string;
+		/** Open at the choice of a social provider. */
+		startSocial?: boolean;
 		onnavigate?: (path: string) => void | Promise<void>;
 	} = $props();
 </script>
@@ -33,6 +36,7 @@
 	{oncancel}
 	{ondone}
 	{prefillMetadataUrl}
+	{startSocial}
 	live={{
 		kinds: kinds.filter(
 			(kind) =>

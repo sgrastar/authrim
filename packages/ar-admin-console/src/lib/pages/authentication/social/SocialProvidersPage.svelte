@@ -22,14 +22,13 @@
 	import Toggle from '#lib/ui/primitives/Toggle.svelte';
 	import Page from '#lib/ui/templates/Page.svelte';
 	import { toast } from '#lib/ui/toast/toast.svelte.js';
-	import AddSocialProviderDialog from './AddSocialProviderDialog.svelte';
 	import { addressOf, callbackUri, hostOf, isSocial, socialKind } from './social-model';
 
 	/**
 	 * Authentication → Social connections: an entrance to the tenant's consumer sign-in providers.
 	 * They are upstream providers of service flows, shown here when they are social ones, and are
-	 * edited there: a row, and a provider just added, open their service flow (`onopen`). The
-	 * account creation settings that apply to every external provider follow the list.
+	 * edited there: a row opens its service flow (`onopen`), and one is added in "Add service flow"
+	 * (`onadd`). The account creation settings that apply to every external provider follow the list.
 	 */
 	interface Props {
 		client: ExternalProvidersClient;
@@ -40,6 +39,8 @@
 		canWrite: boolean;
 		canDelete: boolean;
 		serviceFlowsHref: string;
+		/** Starts "Add service flow" at the choice of a social provider. */
+		onadd: () => void;
 		/** Opens the provider's service flow. */
 		onopen: (id: string) => void;
 		/** Who is looking, for the settings; the signed-in admin unless given (Storybook). */
@@ -55,6 +56,7 @@
 		canWrite,
 		canDelete,
 		serviceFlowsHref,
+		onadd,
 		onopen,
 		access
 	}: Props = $props();
@@ -62,7 +64,6 @@
 	let providers = $state<ExternalProvider[]>([]);
 	let issuer = $state('');
 	let phase = $state<'loading' | 'ready' | 'forbidden' | 'failed'>('loading');
-	let adding = $state(false);
 	let removing = $state<ExternalProvider | null>(null);
 	/** A change is on its way: the list takes no other one meanwhile. */
 	let busy = $state(false);
@@ -93,7 +94,6 @@
 	});
 
 	const rows = $derived(providers.filter(isSocial));
-	const taken = $derived(providers.flatMap((provider) => [provider.id, provider.slug]));
 	const redirectOf = (provider: ExternalProvider) =>
 		callbackUri(issuer, provider.slug || provider.id);
 
@@ -191,8 +191,7 @@
 	<PageHeader title={t('nav.auth.social')}>
 		{#snippet actions()}
 			{#if canWrite && phase === 'ready'}
-				<Button variant="primary" icon="plus" onclick={() => (adding = true)}>{t('soc.add')}</Button
-				>
+				<Button variant="primary" icon="plus" onclick={onadd}>{t('soc.add')}</Button>
 			{/if}
 		{/snippet}
 	</PageHeader>
@@ -238,19 +237,6 @@
 	/>
 </Page>
 
-<AddSocialProviderDialog
-	open={adding}
-	{client}
-	{taken}
-	{issuer}
-	{serviceFlowsHref}
-	oncancel={() => (adding = false)}
-	onadded={(provider) => {
-		adding = false;
-		toast.success(t('soc.toast.added', { name: provider.name }));
-		onopen(provider.id);
-	}}
-/>
 <ConfirmDialog
 	open={removing !== null}
 	tone="danger"

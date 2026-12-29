@@ -137,6 +137,7 @@ export const enServiceFlows: Record<keyof typeof jaServiceFlows, string> = {
 		'Identifiers that require account material are not generated for test users. The real sign-in evaluates them after consent.',
 	'sf.part.where': 'What to add',
 	'sf.part.kind': 'Kind',
+	'sf.part.socialProvider': 'Provider',
 	'sf.part.rp-app': 'App details',
 	'sf.part.rp-redirect': 'Redirect URIs',
 	'sf.part.rp-signin': 'Sign-in method',
@@ -275,6 +276,10 @@ export const enServiceFlows: Record<keyof typeof jaServiceFlows, string> = {
 	'sf.wizard.finish': 'Continue to settings',
 	'sf.wizard.whereLabel': 'What do you want to add?',
 	'sf.wizard.kindLabel': 'Which kind?',
+	'sf.wizard.socialProviderLabel': 'Which provider?',
+	'sf.wizard.socialWhere.label': 'People sign in with a social account',
+	'sf.wizard.socialWhere.desc':
+		'Google, GitHub, Apple and others. Added from a ready-made template: only the client ID and secret are needed.',
 	'sf.wizard.out.label': 'Let an app or service sign in through Authrim',
 	'sf.wizard.out.desc':
 		'Authrim is the identity provider (IdP, or OP for OpenID Connect). An app or a service sends its people here to sign in.',
@@ -544,7 +549,6 @@ export const enServiceFlows: Record<keyof typeof jaServiceFlows, string> = {
 	'sf.protocol.federation': 'SAML federation',
 	'sf.protocol.social': 'Social ({name})',
 	'sf.blurb.opOauth2': 'A provider people sign in through (OAuth 2.0)',
-	'sf.wizard.social': 'Add a social provider (Google, GitHub, Apple and others)',
 	'sf.oauth.claims': 'Values taken',
 	'sf.oauth.claims.desc':
 		'Which fields of the provider’s user info answer to use. Join nested names with a dot, as in data.id. Left empty, the field with the name shown in grey is used.',

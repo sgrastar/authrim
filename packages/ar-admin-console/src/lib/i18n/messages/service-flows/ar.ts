@@ -130,6 +130,7 @@ export const arServiceFlows: Record<keyof typeof jaServiceFlows, string> = {
 		'لا تُنشأ معرّفات تحتاج إلى بيانات الحساب للمستخدمين الاختباريين. تُقيّم عند تسجيل الدخول الفعلي بعد الموافقة.',
 	'sf.part.where': 'ما الذي تريد إضافته؟',
 	'sf.part.kind': 'النوع',
+	'sf.part.socialProvider': 'الموفّر',
 	'sf.part.rp-app': 'تفاصيل التطبيق',
 	'sf.part.rp-redirect': 'عناوين URI لإعادة التوجيه',
 	'sf.part.rp-signin': 'طريقة تسجيل الدخول',
@@ -266,6 +267,10 @@ export const arServiceFlows: Record<keyof typeof jaServiceFlows, string> = {
 	'sf.wizard.finish': 'المتابعة إلى الإعدادات',
 	'sf.wizard.whereLabel': 'ماذا تريد أن تضيف؟',
 	'sf.wizard.kindLabel': 'أي نوع؟',
+	'sf.wizard.socialProviderLabel': 'أي موفّر؟',
+	'sf.wizard.socialWhere.label': 'يسجّل الأشخاص الدخول بحساب اجتماعي',
+	'sf.wizard.socialWhere.desc':
+		'Google و GitHub و Apple وغيرها. يُضاف من قالب جاهز: يلزم معرّف العميل والسر فقط.',
 	'sf.wizard.out.label': 'السماح لتطبيق أو خدمة بتسجيل الدخول من خلال Authrim',
 	'sf.wizard.out.desc':
 		'Authrim هو موفر الهوية (IdP أو OP لـ OpenID Connect). يرسل التطبيق أو الخدمة الأشخاص التابعين لهم هنا لتسجيل الدخول.',
@@ -530,7 +535,6 @@ export const arServiceFlows: Record<keyof typeof jaServiceFlows, string> = {
 	'sf.protocol.federation': 'اتحاد SAML',
 	'sf.protocol.social': 'اجتماعي ({name})',
 	'sf.blurb.opOauth2': 'مزوّد يُستخدم لتسجيل الدخول (OAuth 2.0)',
-	'sf.wizard.social': 'إضافة مزوّد اجتماعي (Google وGitHub وApple وغيرها)',
 	'sf.oauth.claims': 'القيم المأخوذة',
 	'sf.oauth.claims.desc':
 		'حقول استجابة معلومات المستخدم التي تُستخدم من المزوّد. افصل الأسماء المتداخلة بنقطة مثل data.id. إذا تُرك الحقل فارغًا، يُستخدم الحقل ذو الاسم الظاهر باللون الرمادي.',
