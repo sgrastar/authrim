@@ -719,6 +719,22 @@ export async function adminUserRoleAssignHandler(c: AdminContext) {
     }
     if (c.env.REBAC_CACHE) await invalidateSubjectRBACCache(c.env.REBAC_CACHE, tenantId, userId);
 
+    // After the insert, as the removal records its own: who gave which role to whom, and its reach.
+    await recordAdminOperationAudit(c as unknown as Context<{ Bindings: Env }>, {
+      action: 'role_assignment.created',
+      resourceType: 'role_assignment',
+      resourceId: assignmentId,
+      metadata: {
+        user_id: userId,
+        role_id: role.id,
+        role_name: role.name,
+        scope: assignmentScope,
+        scope_target: assignmentScopeTarget,
+        expires_at: expiresAtSeconds,
+      },
+      endUser: { userId },
+    });
+
     return c.json(
       {
         success: true,

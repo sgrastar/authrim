@@ -4,11 +4,24 @@
 // then puts in a token. Its own SQL runs on both engines. Not a test file itself.
 import { randomUUID } from 'node:crypto';
 import { expect, it } from 'vitest';
-import { getAccessTokenRBACClaims } from '@authrim/ar-lib-core';
+import { getAccessTokenRBACClaims, type Env } from '@authrim/ar-lib-core';
 import type { DatabaseAdapter } from '@authrim/ar-lib-core/db/adapter';
+import { loadAdminAuditDetail } from '../../../ar-management/src/admin-shared';
 
 const TENANT = 'default';
 const OTHER_TENANT = 'other-tenant';
+
+const FIRST_ADMIN = 'first-admin';
+
+/** An entry of the end-user audit log, as the runtime's audit writer stores it. */
+export interface UserAuditEvent {
+  tenantId: string;
+  userId: string;
+  action: string;
+  resource: string;
+  resourceId: string;
+  metadata: Record<string, unknown>;
+}
 
 export interface UserRoleAssignmentsContext {
   /** Sends a request as the signed-in administrator. */
@@ -20,6 +33,10 @@ export interface UserRoleAssignmentsContext {
   createUser(): Promise<string>;
   /** The Core database as its owner. */
   core: DatabaseAdapter;
+  /** Every entry given to the end-user audit writer so far. */
+  auditEvents: readonly UserAuditEvent[];
+  /** The Admin API's own Env, to read an admin audit record's metadata (its list leaves it out). */
+  adminEnv(): Env;
 }
 
 export function testUserRoleAssignments(context: () => UserRoleAssignmentsContext): void {
@@ -143,6 +160,59 @@ export function testUserRoleAssignments(context: () => UserRoleAssignmentsContex
     });
     expect(await tokenRoles(userId)).not.toContain(given.name);
     expect((await remove(userId, id)).status).toBe(404);
+  });
+
+  it('records who gave a role and who took it away', async () => {
+    const userId = await context().createUser();
+    const given = await role();
+    const id = await assign(userId, { role_id: given.id });
+    expect((await remove(userId, id)).status).toBe(200);
+    const reach = {
+      role_id: given.id,
+      role_name: given.name,
+      scope: 'global',
+      scope_target: '',
+      expires_at: null,
+    };
+
+    // The admin audit log, as the audit page lists it, and the metadata its encrypted store holds.
+    const { items } = await ok('/api/admin/admin-audit-log?limit=100');
+    const records = (items as Array<Record<string, unknown>>).filter(
+      (item) => item.resource_id === id
+    );
+    expect(records).toEqual([
+      expect.objectContaining({
+        action: 'role_assignment.created',
+        resource_type: 'role_assignment',
+        admin_user_id: FIRST_ADMIN,
+        result: 'success',
+      }),
+    ]);
+    const detail = await loadAdminAuditDetail(
+      { env: context().adminEnv() } as Parameters<typeof loadAdminAuditDetail>[0],
+      TENANT,
+      String(records[0]?.id)
+    );
+    expect(detail?.metadata).toMatchObject({ ...reach, user_id: userId });
+
+    // The end-user log: the user's own history says an administrator gave the role, not which. The
+    // removal is recorded here alone, under the administrator. The writer drops user IDs from the
+    // metadata.
+    expect(context().auditEvents.filter((event) => event.resourceId === id)).toEqual([
+      expect.objectContaining({
+        tenantId: TENANT,
+        userId,
+        action: 'role_assignment.created',
+        resource: 'role_assignment',
+        metadata: { ...reach, actor_type: 'admin', result: 'success' },
+      }),
+      expect.objectContaining({
+        tenantId: TENANT,
+        userId: FIRST_ADMIN,
+        action: 'role_assignment.removed',
+        resource: 'role_assignment',
+      }),
+    ]);
   });
 
   it('lists a suspended holder with its contact and takes the role from it', async () => {

@@ -17,7 +17,7 @@ import {
   sendAdminRequest,
 } from '../__tests__/service-flow-screen-pages';
 import { openSqlite, sqliteAdapter } from '../__tests__/sqlite-adapter';
-import { testUserRoleAssignments } from '../__tests__/user-role-assignments';
+import { testUserRoleAssignments, type UserAuditEvent } from '../__tests__/user-role-assignments';
 import { testEndingUserSignIns } from '../__tests__/user-sign-in-ends';
 import { createAuthRuntimePorts, type CreateAuthRuntimePortsInput } from '../auth-runtime';
 import { createAwsSamlRuntime } from '../http-runtime';
@@ -162,12 +162,14 @@ const authInput = {
   revocationCore: async () => core,
 } as unknown as CreateAuthRuntimePortsInput;
 const auth = createAuthRuntimePorts(authInput);
+/** What the end-user audit writer was given, as its table would hold it. */
+const auditEvents: UserAuditEvent[] = [];
 const audit = createPostgresAuditRuntimePorts(
   {
-    query: vi.fn(
-      async (_sql: string, values: unknown[]) =>
-        ({ rows: [{ id: values[1] }], rowCount: 1 }) as never
-    ),
+    query: vi.fn(async (_sql: string, values: unknown[]) => {
+      auditEvents.push(JSON.parse(String(values[4])) as UserAuditEvent);
+      return { rows: [{ id: values[1] }], rowCount: 1 } as never;
+    }),
   },
   '*'
 );
@@ -335,6 +337,8 @@ describe('what an administrator does to an existing user on a fresh environment'
       send: (path, init) => sendAdminRequest(app, path, { cookie, ...init }),
       createUser: () => seedUser(composed.env()),
       core,
+      auditEvents,
+      adminEnv: () => composed.env(),
     }));
   });
   testEndingUserSignIns(

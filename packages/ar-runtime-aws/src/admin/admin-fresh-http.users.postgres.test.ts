@@ -23,7 +23,7 @@ import type { DatabaseAdapter, DatabaseSource } from '@authrim/ar-lib-core';
 import { renderPortableMigrationSql } from '../../../ar-lib-core/src/migrations/sql-portability';
 import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import { createSoftwarePasskey } from '../__tests__/software-passkey';
-import { testUserRoleAssignments } from '../__tests__/user-role-assignments';
+import { testUserRoleAssignments, type UserAuditEvent } from '../__tests__/user-role-assignments';
 import { testEndingUserSignIns } from '../__tests__/user-sign-in-ends';
 import { openSqlite, sqliteAdapter } from '../__tests__/sqlite-adapter';
 import { dropTestDatabase } from '../__tests__/postgres-test-database';
@@ -165,12 +165,14 @@ interface Fault {
       remaining: 9,
       resetAt: Date.now() / 1000 + 60,
     }));
+    /** What the end-user audit writer was given, as its table would hold it. */
+    const auditEvents: UserAuditEvent[] = [];
     const audit = createPostgresAuditRuntimePorts(
       {
-        query: vi.fn(
-          async (_sql: string, values: unknown[]) =>
-            ({ rows: [{ id: values[1] }], rowCount: 1 }) as never
-        ),
+        query: vi.fn(async (_sql: string, values: unknown[]) => {
+          auditEvents.push(JSON.parse(String(values[4])) as UserAuditEvent);
+          return { rows: [{ id: values[1] }], rowCount: 1 } as never;
+        }),
       },
       ['default']
     );
@@ -856,6 +858,8 @@ interface Fault {
         send: (path, init) => send(path, init),
         createUser,
         core: owner,
+        auditEvents,
+        adminEnv: () => users.admin.env(),
       }));
       testEndingUserSignIns(
         () => ({
