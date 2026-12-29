@@ -302,10 +302,13 @@ describe("ending a user's sign-ins on a fresh environment at m6_tenants", () => 
   }, 60_000);
   afterAll(() => served.admin.close());
 
-  testEndingUserSignIns(() => ({
-    send: (path, init) => sendAdminRequest(served.app, path, { cookie, ...init }),
-    createUser: () => seedUser(served.admin.env()),
-    core,
-    auth,
-  }));
+  testEndingUserSignIns(
+    () => ({
+      send: (path, init) => sendAdminRequest(served.app, path, { cookie, ...init }),
+      createUser: () => seedUser(served.admin.env()),
+      core,
+      auth,
+    }),
+    { createdUsersHaveState: false }
+  );
 });

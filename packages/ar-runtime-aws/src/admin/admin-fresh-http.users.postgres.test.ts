@@ -845,16 +845,19 @@ interface Fault {
         owner = createAwsAdminDatabaseAdapter(urlOf(names.core));
         opened.push(owner);
       });
-      testEndingUserSignIns(() => ({
-        send: (path, init) => send(path, init),
-        async createUser() {
-          const created = await create(`signed-in-${randomUUID()}@example.test`);
-          expect(created.status, JSON.stringify(created.body)).toBe(201);
-          return userIdOf(created);
-        },
-        core: owner,
-        auth: authPorts(),
-      }));
+      testEndingUserSignIns(
+        () => ({
+          send: (path, init) => send(path, init),
+          async createUser() {
+            const created = await create(`signed-in-${randomUUID()}@example.test`);
+            expect(created.status, JSON.stringify(created.body)).toBe(201);
+            return userIdOf(created);
+          },
+          core: owner,
+          auth: authPorts(),
+        }),
+        { createdUsersHaveState: true }
+      );
     });
 
     it('reads a creation operation, and refuses one it does not know', async () => {
