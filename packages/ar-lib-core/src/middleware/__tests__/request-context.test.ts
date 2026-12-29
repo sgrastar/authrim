@@ -972,6 +972,33 @@ describe('requestContextMiddleware – tenant existence check', () => {
       expect(runtimeMocks.resolveTenantMetadata).not.toHaveBeenCalled();
     });
 
+    // An Agent consent is kept under the tenant the Agent acts on, so the administrator's own
+    // list of consents runs in the selected tenant like any other tenant route.
+    it.each([
+      ['GET', '/api/admin/me/agent-consents'],
+      ['DELETE', '/api/admin/me/agent-consents/consent-id'],
+    ])('asks %s %s for the selected tenant', async (method, path) => {
+      const env: TestEnv = {
+        BASE_DOMAIN,
+        DEFAULT_TENANT_ID: 'default',
+        DB: createMockDB({ tenantRow: null }),
+        AUTHRIM_CONFIG: createMockKV({ cachedValue: null }),
+      };
+      const request = makeRequest('admin.pages.dev', path);
+
+      const res = await buildApp(env).request(
+        new Request(request.url, { method, headers: request.headers }),
+        undefined,
+        env
+      );
+
+      expect(res.status).toBe(400);
+      await expect(res.json()).resolves.toMatchObject({
+        error: 'invalid_request',
+        error_description: 'X-Tenant-Id header is required',
+      });
+    });
+
     it('allows platform admin requests without X-Tenant-Id', async () => {
       const db = createMockDB({ tenantRow: null });
       const kv = createMockKV({ cachedValue: null });

@@ -38,7 +38,8 @@ const ADMIN_INVITATION_ENROLLMENT_PATH =
  * the request context (which tenant a request runs in, and whether `X-Tenant-Id` is asked for)
  * and Admin authentication (which tenant the session is checked against) read, so a route cannot
  * be in one and missing from the other. Each pattern is exact: an adjacent route stays
- * tenant-scoped.
+ * tenant-scoped. `/api/admin/me/agent-consents` is not here on purpose: an Agent consent is kept
+ * under the tenant the Agent acts on, so the administrator reads and withdraws it in that tenant.
  *
  * `session` says where Admin authentication looks for the session:
  * - `home`: under the tenant the session lives in, whatever tenant is selected. For what is kept
@@ -89,9 +90,6 @@ const ADMIN_OWN_PATHS: ReadonlyArray<{ pattern: RegExp; session: 'home' | 'reque
   },
   // Each admin's notice email choices.
   { pattern: /^\/api\/admin\/me\/notice-preferences\/?$/, session: 'home' },
-  // Ownership comes from the Admin identity, but the consents read are those of the request's
-  // tenant.
-  { pattern: /^\/api\/admin\/me\/agent-consents(?:\/[^/]+)?\/?$/, session: 'request' },
   // The central Admin UI cannot send a tenant header before it has resolved the opaque handoff.
   // The approval handler derives and validates the target tenant from DB_ADMIN. Exact, so
   // malformed or adjacent Agent routes remain tenant-scoped.

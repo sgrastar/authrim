@@ -8438,10 +8438,13 @@ paths:
       operationId: listMyAdminAgentConsents
       summary: List Agent delegation and OAuth client consent records for the current Admin.
       description: >-
-        Uses the authenticated Admin identity without requiring a selected tenant runtime snapshot.
+        The records are those of the selected tenant (`X-Tenant-Id`): an Agent consent is kept under
+        the tenant the Agent acts on.
       security:
         - adminBearer: []
         - adminSessionCookie: []
+      parameters:
+        - $ref: '#/components/parameters/TenantIdHeader'
       responses:
         '200':
           description: Current Admin's Agent consent records.
@@ -8496,11 +8499,12 @@ paths:
         Delegation withdrawal suspends the Grant. OAuth client withdrawal leaves the Grant active
         and revokes only that client consent and token families. Both paths synchronously commit an
         outbox record and audit evidence.
-        Uses the authenticated Admin identity without requiring a selected tenant runtime snapshot.
+        The record is looked up in the selected tenant (`X-Tenant-Id`).
       security:
         - adminBearer: []
         - adminSessionCookie: []
       parameters:
+        - $ref: '#/components/parameters/TenantIdHeader'
         - name: id
           in: path
           required: true
