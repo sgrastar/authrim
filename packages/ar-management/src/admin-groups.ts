@@ -42,7 +42,7 @@ import {
   writeGroupRoleGrant,
   type DatabaseAdapter,
 } from '@authrim/ar-lib-core';
-import { isInactiveAccountRouteError } from './account-route-errors';
+import { isNonActiveAccountRefusal } from './account-route-errors';
 import { recordAdminOperationAudit } from './admin-operation-audit';
 import {
   createAdaptersFromContext,
@@ -291,7 +291,7 @@ async function subjectAccountOrRefusal(
   try {
     return { found: await resolveSubjectAccount(c, subjectId), inactive: false };
   } catch (error) {
-    if (isInactiveAccountRouteError(error)) return { found: false, inactive: true };
+    if (isNonActiveAccountRefusal(error)) return { found: false, inactive: true };
     throw error;
   }
 }

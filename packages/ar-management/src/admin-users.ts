@@ -126,7 +126,7 @@ import {
 } from './account-deletion-http';
 import { eraseAccountIdentifierValues } from './account-identifier-erasure';
 import { findActiveAccountLegalHold } from './account-legal-hold-guard';
-import { isInactiveAccountRouteError } from './account-route-errors';
+import { isNonActiveAccountRefusal } from './account-route-errors';
 import { resolveAdminAccountWriteSources } from './admin-account-write-sources';
 import {
   ADMIN_USER_PII_FIELDS,
@@ -1255,7 +1255,7 @@ export async function adminUserGetHandler(c: Context<{ Bindings: Env }>) {
       try {
         await resolveAccountDataContextFromHono(c, userId);
       } catch (error) {
-        if (!isInactiveAccountRouteError(error)) throw error;
+        if (!isNonActiveAccountRefusal(error)) throw error;
         return await adminRestrictedUserDetail(c, tenantId, userId);
       }
     }
