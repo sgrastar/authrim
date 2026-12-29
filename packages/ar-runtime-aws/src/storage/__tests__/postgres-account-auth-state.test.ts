@@ -56,6 +56,17 @@ class FakePostgres implements PostgresQueryClient {
       rows = [{ lifecycle: existing?.lifecycle ?? null, counter }];
     } else if (action === 'adopt-core-lifecycle') {
       rows = this.adoptRows.shift() ?? [];
+    } else if (action === 'revoke-all') {
+      if (existing) {
+        existing.revoked_after_ms = String(
+          Math.max(
+            Number(existing.revoked_after_ms ?? 0) + 2,
+            Number(existing.last_login_at_ms ?? 0) + 1,
+            values[3] as number
+          )
+        );
+        rows = [{ revoked_after_ms: existing.revoked_after_ms }];
+      }
     } else {
       throw new Error(`Unexpected SQL action: ${action}`);
     }
@@ -135,6 +146,74 @@ describe('PostgresAccountAuthStateStore', () => {
     const sql = db.statements.find((statement) => statement.includes(':advance-passkey-counter'));
     expect(sql).toMatch(/SELECT lifecycle[\s\S]*FOR UPDATE/);
     expect(sql).toMatch(/ON CONFLICT[\s\S]*EXCLUDED.counter > GREATEST/);
+  });
+
+  describe('ending every sign-in', () => {
+    const ids = [tenantId, userId, accountId] as const;
+    const key = `${tenantId}\u0000${userId}`;
+    const seeded = (state: Partial<State> = {}) => {
+      const db = new FakePostgres();
+      db.accountStates.set(key, {
+        lifecycle: 'active',
+        lifecycle_version_ms: '1000',
+        lifecycle_operation_id: 'op',
+        revoked_after_ms: null,
+        last_login_at_ms: null,
+        ...state,
+      });
+      return { db, store: new PostgresAccountAuthStateStore(db) };
+    };
+
+    it.each([
+      ['the instant asked for', null, '4000', 5_000],
+      ['one past the highest bound handed out', null, '9000', 9_001],
+      ['two past the previous epoch', '9000', '8000', 9_002],
+    ])('moves the epoch to %s', async (_rule, revoked, lastLogin, expected) => {
+      const { db, store } = seeded({ revoked_after_ms: revoked, last_login_at_ms: lastLogin });
+      expect(await store.revokeAllRpc(...ids, 5_000)).toEqual({ revokedAfterMs: expected });
+      expect((await store.getAccountStateRpc(...ids)).revokedAfterMs).toBe(expected);
+      expect(db.values[0]).toEqual([...ids, 5_000]);
+    });
+
+    it('states the rule in one conditional UPDATE, whatever the lifecycle and without a lock', async () => {
+      const { db, store } = seeded({ lifecycle: 'suspended' });
+      await store.revokeAllRpc(...ids, 5_000);
+      expect(db.statements).toHaveLength(1);
+      const sql = db.statements[0];
+      expect(sql).toContain('COALESCE(current.revoked_after_ms, 0) + 2,');
+      expect(sql).toContain('COALESCE(current.last_login_at_ms, 0) + 1,');
+      expect(sql).not.toMatch(/lifecycle|INSERT|FOR UPDATE|SERIALIZABLE/u);
+      expect((await store.getAccountStateRpc(...ids)).lifecycle).toBe('suspended');
+    });
+
+    it('gives two revocations of one instant two epochs', async () => {
+      const { store } = seeded();
+      const epochs = await Promise.all([
+        store.revokeAllRpc(...ids, 5_000),
+        store.revokeAllRpc(...ids, 5_000),
+      ]);
+      expect(new Set(epochs.map((epoch) => epoch?.revokedAfterMs)).size).toBe(2);
+    });
+
+    it('writes nothing for an account without a row, and says so', async () => {
+      const db = new FakePostgres();
+      const store = new PostgresAccountAuthStateStore(db);
+      expect(await store.revokeAllRpc(...ids, 5_000)).toBeNull();
+      expect(db.accountStates.size).toBe(0);
+    });
+
+    it('refuses an answer below the instant asked for, another account and an invalid instant', async () => {
+      const store = new PostgresAccountAuthStateStore({
+        query: async () => ({ rows: [{ revoked_after_ms: '4999' }] as never[], rowCount: 1 }),
+      });
+      await expect(store.revokeAllRpc(...ids, 5_000)).rejects.toThrow('session_revocation_invalid');
+      await expect(store.revokeAllRpc(tenantId, userId, 'account:other', 5_000)).rejects.toThrow(
+        'session_revocation_identity_invalid'
+      );
+      await expect(store.revokeAllRpc(...ids, 0)).rejects.toThrow(
+        'session_revocation_timestamp_invalid'
+      );
+    });
   });
 
   describe('adopting Core', () => {

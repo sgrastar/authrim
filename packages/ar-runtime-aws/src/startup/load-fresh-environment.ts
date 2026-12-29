@@ -313,8 +313,13 @@ export async function loadAwsFreshEnvironment(
         replayGuard: stores.replayGuard,
         // Ending a user's sessions from the console reads which apps each session signed in to.
         ...(stores.sessionClients ? { sessionClients: stores.sessionClients } : {}),
+        // Revoking a user's refresh tokens from the console, alone or with a consent.
+        ...(stores.refreshFamilies ? { refreshTokens: stores.refreshFamilies } : {}),
         // The platform admin runtime serves no end-user accounts: no Core lifecycle to read.
         lifecycleCore: null,
+        // Ending the sign-ins of a user without an authentication state yet: the admin side's own
+        // Core connection, open by the time a request asks.
+        revocationCore: async () => admin.env().DB,
       }),
       audit: createPostgresAuditRuntimePorts(stateDb, multiTenant ? '*' : [PLATFORM_TENANT_ID], {
         checkDrainedReceipt: true,

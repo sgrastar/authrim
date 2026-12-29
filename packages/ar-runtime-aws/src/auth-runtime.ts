@@ -20,7 +20,11 @@ import type {
 } from '@authrim/ar-lib-core/durable-objects/SessionStore';
 import type { UserSessionIndexEntry } from '@authrim/ar-lib-core/durable-objects/SessionRevocationStore';
 import type { RegionKey } from '@authrim/ar-lib-core/utils/region-sharding';
-import type { DatabaseSource } from '@authrim/ar-lib-core';
+import {
+  ensureDatabaseAdapter,
+  findCanonicalAccountAuthenticationState,
+  type DatabaseSource,
+} from '@authrim/ar-lib-core';
 import {
   admitByAccountLifecycle,
   createCoreAccountLifecycleGateReader,
@@ -75,6 +79,13 @@ export interface CreateAuthRuntimePortsInput {
   lifecycleCore:
     | ((tenantId: string, accountId: string) => Promise<DatabaseSource | 'not_found'>)
     | null;
+  /**
+   * The account's Core database for ending every sign-in of an account that has no authentication
+   * state yet: its state is created from Core first, so that the epoch is kept. Defaults to
+   * `lifecycleCore`; given on its own by the platform admin runtime, which judges no end-user
+   * session but ends them.
+   */
+  revocationCore?: (tenantId: string, accountId: string) => Promise<DatabaseSource | 'not_found'>;
   /** Stored only in the opaque session ID; The state store does not shard by this label. */
   sessionRegion?: RegionKey;
   /** Revoked token JWT IDs; without it token revocation is refused by name. */
@@ -296,6 +307,62 @@ function refreshTokensPort(port: RefreshTokenFamiliesPort): RefreshTokenFamilies
     },
     pruneExpired: (input) => port.pruneExpired(input),
   };
+}
+
+/**
+ * Moves the account's revocation epoch and answers it. An account that never signed in may have no
+ * state row while a grant is outstanding (an external sign-in without SSO issues its code at the
+ * bound of an absent epoch), so the row is then created from Core, as a code redemption does, and
+ * the epoch moved on it. Rows are never removed: whoever creates it first (this call, a sign-in or
+ * a redemption), the second move finds it, and success is answered only with the epoch stored.
+ */
+async function revokeAllSignIns(
+  input: Pick<
+    CreateAuthRuntimePortsInput,
+    'accountAuthentication' | 'lifecycleCore' | 'revocationCore'
+  >,
+  account: { tenantId: string; userId: string; accountId: string },
+  revokedAfterMs: number
+): Promise<{ revokedAfterMs: number }> {
+  const store = input.accountAuthentication;
+  const { tenantId, userId, accountId } = account;
+  const move = async () =>
+    (await store.revokeAllRpc?.(tenantId, userId, accountId, revokedAfterMs)) ?? null;
+  const moved = await move();
+  if (moved) return moved;
+
+  const resolveCore = input.revocationCore ?? input.lifecycleCore;
+  if (!resolveCore) throw new Error('auth_runtime_revocation_core_required');
+  const source = await resolveCore(tenantId, accountId);
+  const core =
+    source === 'not_found'
+      ? null
+      : await findCanonicalAccountAuthenticationState(
+          ensureDatabaseAdapter(source, 'account-revocation'),
+          tenantId,
+          userId
+        );
+  // No such account in Core: no grant of it is redeemable, and there is no lifecycle to record.
+  if (!core) return { revokedAfterMs };
+  let adoptError: unknown;
+  try {
+    await store.adoptCoreLifecycleRpc(
+      tenantId,
+      userId,
+      accountId,
+      core.lifecycle,
+      core.lifecycleVersionMs ?? core.sourceVersionMs,
+      core.lifecycleOperationId ?? null,
+      Date.now()
+    );
+  } catch (error) {
+    // A concurrent writer may have created the row in a state Core's snapshot cannot replace (a
+    // deletion): the epoch moves on that row all the same.
+    adoptError = error;
+  }
+  const settled = await move();
+  if (settled) return settled;
+  throw new Error('account_auth_state_uninitialized', { cause: adoptError });
 }
 
 /**
@@ -560,6 +627,40 @@ export function createAuthRuntimePorts(input: CreateAuthRuntimePortsInput): Auth
                     accountId
                   );
                   return reserveGrantBound(tenantId, userId, accountId, provenAtMs);
+                },
+              }
+            : {}),
+          // Offered only when the state store can move the epoch on request. Every session, code,
+          // refresh family and token of the account that carries a bound is refused from then on.
+          ...(input.accountAuthentication.revokeAllRpc
+            ? {
+                async revokeAllEndingSessionsRpc(
+                  requestTenantId: string,
+                  requestUserId: string,
+                  accountId: string,
+                  revokedAfterMs: number,
+                  nowMs: number
+                ) {
+                  assertAccountIdentity(
+                    tenantId,
+                    userId,
+                    requestTenantId,
+                    requestUserId,
+                    accountId
+                  );
+                  if (!Number.isSafeInteger(nowMs) || nowMs < 1) {
+                    throw new Error('session_list_timestamp_invalid');
+                  }
+                  const revoked = await revokeAllSignIns(
+                    input,
+                    { tenantId, userId, accountId },
+                    revokedAfterMs
+                  );
+                  // The caller tells the apps of each session listed here that it ended. Nothing
+                  // on AWS delivers that to an app (the Admin API has no signing key for a logout
+                  // token and no task runs the delivery), so none is listed: a listed session
+                  // would be recorded as announced and never be.
+                  return { revokedAfterMs: revoked.revokedAfterMs, endedSessions: [] };
                 },
               }
             : {}),

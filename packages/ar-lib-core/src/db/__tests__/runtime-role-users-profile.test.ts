@@ -126,6 +126,7 @@ describe('the Admin API Core writer role at the users level', () => {
   it('is the clients grant set plus the user create, update, lifecycle, delete, self-service and enrolment link writes', () => {
     expect(users.slice(0, clients.length)).toEqual(clients);
     expect(users.slice(clients.length)).toEqual([
+      `GRANT DELETE ON TABLE "sessions" TO "${CORE_WRITER}"`,
       `GRANT INSERT ON TABLE "identity_onboarding_operations" TO "${CORE_WRITER}"`,
       `GRANT UPDATE ("status", "publication_json", "last_error_code", "completed_at", "updated_at") ON TABLE "identity_onboarding_operations" TO "${CORE_WRITER}"`,
       `GRANT INSERT ON TABLE "identity_subjects" TO "${CORE_WRITER}"`,
@@ -169,8 +170,9 @@ describe('the Admin API Core writer role at the users level', () => {
     ]);
     const writes = users.slice(clients.length).join('\n');
     expect(writes).not.toMatch(FORBIDDEN);
-    // Never the password or external id, never a session write, never a Core audit DELETE.
-    expect(writes).not.toMatch(/password_hash|"external_id"|"sessions"/u);
+    // Never the password or external id, no session write but the DELETE, never a Core audit DELETE.
+    expect(writes).not.toMatch(/password_hash|"external_id"/u);
+    expect(writes).not.toMatch(/(INSERT|UPDATE)[^\n]*ON TABLE "sessions"/u);
     expect(writes).not.toMatch(/DELETE[^\n]*"core_audit_events"/u);
     // The enrolment link row is never deleted, and its namespace columns are never rewritten.
     expect(writes).not.toMatch(/DELETE[^\n]*"core_coordination_state"/u);
