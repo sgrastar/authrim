@@ -202,6 +202,42 @@
 	{#snippet template(args)}{@render frame(args)}{/snippet}
 </Story>
 
+<!-- A social provider is chosen by name; nothing is asked before one is. -->
+<Story
+	name="Social: which provider"
+	args={{ startSocial: true }}
+	play={async ({ canvasElement }) => {
+		const canvas = within(canvasElement);
+		await expect(await canvas.findAllByRole('radio')).toHaveLength(8);
+		await expect(button(canvas, t('wizard.next'))).toBeDisabled();
+		await expect(canvasElement.querySelectorAll('.step')).toHaveLength(3);
+	}}
+>
+	{#snippet template(args)}{@render frame(args)}{/snippet}
+</Story>
+
+<!-- Its details are asked in the rows of any provider; Apple signs with a key and has no secret. -->
+<Story
+	name="Social: the provider’s details"
+	args={{ startSocial: true }}
+	play={async ({ canvasElement }) => {
+		const canvas = within(canvasElement);
+		await userEvent.click(await canvas.findByRole('radio', { name: 'Apple' }));
+		await userEvent.click(button(canvas, t('wizard.next')));
+		await expect(canvasElement.querySelector('.wizard__context')).toHaveTextContent('Apple');
+		// The step comes in with a transition.
+		await waitFor(() =>
+			expect(
+				canvas.getByRole('textbox', { name: new RegExp(`^${t('soc.f.teamId')}`) })
+			).toBeVisible()
+		);
+		await expect(canvas.queryByLabelText(new RegExp(`^${t('sf.in.clientSecret')}`))).toBeNull();
+		await expect(button(canvas, t('sf.wizard.finish'))).toBeDisabled();
+	}}
+>
+	{#snippet template(args)}{@render frame(args)}{/snippet}
+</Story>
+
 <Story
 	name="IdP: the provider’s details"
 	args={{ prefill: 'idp', step: 2 }}

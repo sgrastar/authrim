@@ -22,8 +22,6 @@ export const deSocial: Record<keyof typeof jaSocial, string> = {
 	'soc.empty': 'Noch keine sozialen Anbieter',
 	'soc.noAccess': 'Sie haben keinen Zugriff auf diese Seite',
 	'soc.loadFailed': 'Laden fehlgeschlagen',
-	'soc.toast.added':
-		'{name} hinzugefügt. Registrieren Sie die Redirect-URI und aktivieren Sie den Anbieter dann.',
 	'soc.toast.enabled': '{name} aktiviert',
 	'soc.toast.disabled': '{name} deaktiviert',
 	'soc.toast.deleted': '{name} gelöscht',
@@ -32,12 +30,7 @@ export const deSocial: Record<keyof typeof jaSocial, string> = {
 		'Ein anderer Administrator hat den Eintrag geändert. Prüfen Sie die neu geladenen Werte.',
 	'soc.error.forbidden':
 		'Nicht erlaubt. Ihnen fehlt die Berechtigung, oder die Plattform hat externe Anbieter deaktiviert.',
-	'soc.new.title': 'Anbieter hinzufügen',
-	'soc.new.submit': 'Hinzufügen',
-	'soc.f.template': 'Anbieter',
 	'soc.f.template.oauth2': 'Andere (OAuth 2.0)',
-	'soc.f.template.oidc': 'Andere (OpenID Connect)',
-	'soc.new.oidc': 'Andere OpenID-Connect-Anbieter fügen Sie unter Dienstabläufe hinzu.',
 	'soc.f.name': 'Name',
 	'soc.f.slug': 'Name in der URL',
 	'soc.f.slug.hint': 'Kleinbuchstaben, Ziffern und Bindestriche. Teil der Redirect-URI.',

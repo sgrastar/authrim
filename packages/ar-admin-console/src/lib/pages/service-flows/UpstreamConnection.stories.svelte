@@ -895,34 +895,32 @@
 	}}
 />
 
-<!-- "Add service flow" opens the same templates as the social connections page, then the provider's service flow. -->
+<!-- A social provider is the first answer of "Add service flow": which one, its details in the rows of any provider, then its service flow. -->
 <Story
 	name="Wizard adds a social provider from its template and opens it"
 	args={{ resources: socialWizard.resources, onnavigate: socialNavigate }}
-	play={async ({ canvas, canvasElement, userEvent }) => {
-		await userEvent.click(canvas.getByRole('radio', { name: starts(t('sf.wizard.in.label')) }));
-		await userEvent.click(canvas.getByRole('button', { name: t('wizard.next') }));
-		await userEvent.click(canvas.getByRole('button', { name: t('sf.wizard.social') }));
-		const dialog = within(
-			await within(canvasElement.ownerDocument.body).findByRole('dialog', {
-				name: t('soc.new.title')
-			})
+	play={async ({ canvas, userEvent }) => {
+		await userEvent.click(
+			canvas.getByRole('radio', { name: starts(t('sf.wizard.socialWhere.label')) })
 		);
+		await userEvent.click(canvas.getByRole('button', { name: t('wizard.next') }));
+		await userEvent.click(await canvas.findByRole('radio', { name: 'Google' }));
+		await userEvent.click(canvas.getByRole('button', { name: t('wizard.next') }));
 		// "google" is taken, so the name in the address is not suggested again.
-		await expect(dialog.getByRole('textbox', { name: starts(t('soc.f.slug')) })).toHaveValue(
+		await expect(canvas.getByRole('textbox', { name: starts(t('soc.f.slug')) })).toHaveValue(
 			'google-2'
 		);
-		// Other OpenID Connect providers are the choice right behind the dialog.
-		await expect(dialog.queryByRole('option', { name: t('soc.f.template.oidc') })).toBeNull();
+		const save = canvas.getByRole('button', { name: t('sf.create.save') });
+		await expect(save).toBeDisabled();
 		await userEvent.type(
-			dialog.getByRole('textbox', { name: starts(t('soc.f.clientId')) }),
+			canvas.getByRole('textbox', { name: starts(t('sf.row.clientId')) }),
 			'client-1'
 		);
 		await userEvent.type(
-			dialog.getByLabelText(starts(t('soc.f.secret')), { selector: 'input' }),
+			canvas.getByLabelText(starts(t('sf.in.clientSecret')), { selector: 'input' }),
 			'demo-secret'
 		);
-		await userEvent.click(dialog.getByRole('button', { name: t('soc.new.submit') }));
+		await userEvent.click(save);
 		await waitFor(() =>
 			expect(socialNavigate).toHaveBeenCalledWith('/admin/applications/all/op/new-1')
 		);

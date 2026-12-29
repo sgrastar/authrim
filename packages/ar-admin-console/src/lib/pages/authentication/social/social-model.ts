@@ -91,8 +91,18 @@ export type TemplateId =
 	| 'linkedin'
 	| 'facebook'
 	| 'twitter'
-	| 'oauth2'
-	| 'oidc';
+	| 'oauth2';
+/** In the order they are offered; the generic one last. */
+export const SOCIAL_TEMPLATE_IDS: readonly TemplateId[] = [
+	'google',
+	'microsoft',
+	'github',
+	'apple',
+	'linkedin',
+	'facebook',
+	'twitter',
+	'oauth2'
+];
 
 interface Template {
 	protocol: ProviderProtocol;
@@ -100,7 +110,7 @@ interface Template {
 	name: string;
 }
 /** The addresses of each are the server's (its `template`); only these are suggested here. */
-export const TEMPLATES: Record<Exclude<TemplateId, 'oidc'>, Template> = {
+export const TEMPLATES: Record<TemplateId, Template> = {
 	google: { protocol: 'oidc', scopes: 'openid email profile', name: 'Google' },
 	microsoft: { protocol: 'oidc', scopes: 'openid email profile', name: 'Microsoft' },
 	github: { protocol: 'oauth2', scopes: 'read:user user:email', name: 'GitHub' },
@@ -110,6 +120,9 @@ export const TEMPLATES: Record<Exclude<TemplateId, 'oidc'>, Template> = {
 	twitter: { protocol: 'oauth2', scopes: 'users.read tweet.read offline.access', name: 'X' },
 	oauth2: { protocol: 'oauth2', scopes: '', name: '' }
 };
+
+/** The provider's own name; empty for the generic one, which has none. */
+export const templateName = (template: TemplateId): string => TEMPLATES[template].name;
 
 export interface NewProvider {
 	template: TemplateId;
@@ -143,14 +156,14 @@ export function freeSlug(wanted: string, taken: readonly string[]): string {
 }
 
 export function emptyProvider(template: TemplateId, taken: readonly string[]): NewProvider {
-	const known = template === 'oidc' ? null : TEMPLATES[template];
+	const known = TEMPLATES[template];
 	return {
 		template,
-		name: known?.name ?? '',
-		slug: template === 'oauth2' || template === 'oidc' ? '' : freeSlug(template, taken),
+		name: known.name,
+		slug: template === 'oauth2' ? '' : freeSlug(template, taken),
 		clientId: '',
 		clientSecret: '',
-		scopes: known?.scopes ?? '',
+		scopes: known.scopes,
 		directory: 'common',
 		teamId: '',
 		keyId: '',
@@ -203,7 +216,6 @@ export function newProviderProblems(form: NewProvider, taken: readonly string[])
 
 /** Created turned off: the callback address has to be registered at the provider first. */
 export function createInput(form: NewProvider): ExternalProviderCreate {
-	if (form.template === 'oidc') throw new Error('OpenID Connect providers are added elsewhere');
 	const input: ExternalProviderCreate = {
 		provider_type: TEMPLATES[form.template].protocol,
 		name: form.name.trim(),

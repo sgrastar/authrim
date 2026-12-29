@@ -142,6 +142,7 @@ export const deServiceFlows: Record<keyof typeof jaServiceFlows, string> = {
 		'Kennungen, die Kontomaterial benötigen, werden für Testbenutzer nicht erzeugt. Die Anmeldung wertet sie nach der Einwilligung aus.',
 	'sf.part.where': 'Was hinzugefügt werden soll',
 	'sf.part.kind': 'Art',
+	'sf.part.socialProvider': 'Anbieter',
 	'sf.part.rp-app': 'App-Details',
 	'sf.part.rp-redirect': 'Weiterleitungs-URIs',
 	'sf.part.rp-signin': 'Anmeldemethode',
@@ -283,6 +284,10 @@ export const deServiceFlows: Record<keyof typeof jaServiceFlows, string> = {
 	'sf.wizard.finish': 'Weiter zu den Einstellungen',
 	'sf.wizard.whereLabel': 'Was möchten Sie hinzufügen?',
 	'sf.wizard.kindLabel': 'Welche Art?',
+	'sf.wizard.socialProviderLabel': 'Welcher Anbieter?',
+	'sf.wizard.socialWhere.label': 'Personen melden sich mit einem Social-Media-Konto an',
+	'sf.wizard.socialWhere.desc':
+		'Google, GitHub, Apple und andere. Wird aus einer fertigen Vorlage hinzugefügt: Nur Client-ID und Secret sind nötig.',
 	'sf.wizard.out.label': 'Eine App oder einen Dienst über Authrim anmelden lassen',
 	'sf.wizard.out.desc':
 		'Authrim ist der Identitätsanbieter (IdP, bei OpenID Connect der OP). Eine App oder ein Dienst schickt seine Personen zur Anmeldung hierher.',
@@ -567,7 +572,6 @@ export const deServiceFlows: Record<keyof typeof jaServiceFlows, string> = {
 	'sf.protocol.federation': 'SAML-Föderation',
 	'sf.protocol.social': 'Sozial ({name})',
 	'sf.blurb.opOauth2': 'Ein Anbieter, über den sich Personen anmelden (OAuth 2.0)',
-	'sf.wizard.social': 'Sozialen Anbieter hinzufügen (Google, GitHub, Apple und weitere)',
 	'sf.oauth.claims': 'Übernommene Werte',
 	'sf.oauth.claims.desc':
 		'Welche Felder der Userinfo-Antwort des Anbieters verwendet werden. Verschachtelte Namen mit Punkt verbinden, z. B. data.id. Bleibt ein Feld leer, wird das Feld mit dem grau angezeigten Namen verwendet.',

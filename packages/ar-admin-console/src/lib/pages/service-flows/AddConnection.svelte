@@ -63,14 +63,22 @@
 	import RpSteps from './RpSteps.svelte';
 	import SpSteps from './SpSteps.svelte';
 	import OurDetails from './OurDetails.svelte';
-	import AddSocialProviderDialog from '#lib/pages/authentication/social/AddSocialProviderDialog.svelte';
+	import {
+		createInput,
+		emptyProvider,
+		newProviderProblems,
+		templateName,
+		type NewProvider
+	} from '#lib/pages/authentication/social/social-model.js';
+	import SocialSteps from './SocialSteps.svelte';
 
 	/**
 	 * "Add service flow": the one place a new app, service or provider, or a sign-up or sign-in
 	 * flow, starts. It first asks what to add (a connection one way or the other, or how people
 	 * sign up and in), then which kind, then only what that kind cannot start without (a sign-up
 	 * or sign-in flow: its name and where it is used). "Continue to settings" ends the wizard and opens the connection's service
-	 * flow. Without `live`, connections remain local prototype state. `live` restricts the
+	 * flow. A social provider is its own first answer: which one, then what its template needs.
+	 * Without `live`, connections remain local prototype state. `live` restricts the
 	 * available protocols and saves through the supplied Admin API callback.
 	 *
 	 * For a story or the mock app to open part-way, `prefill` fills the answers of a kind
@@ -92,6 +100,8 @@
 		prefillMetadataUrl?: string;
 		/** A sign-up, sign-in or sync flow to open with. */
 		prefillAccount?: FlowId;
+		/** Open at the choice of a social provider (from the social connections page). */
+		startSocial?: boolean;
 		filled?: 'wizard' | 'complete';
 		step?: number;
 		review?: boolean;
@@ -110,6 +120,7 @@
 		prefill,
 		prefillMetadataUrl,
 		prefillAccount,
+		startSocial = false,
 		filled = 'wizard',
 		step = 0,
 		review = false,
@@ -164,16 +175,23 @@
 		untrack(() =>
 			accountOnly
 				? 'account'
-				: prefillAccount
-					? isSyncFlow(prefillAccount)
-						? 'sync'
-						: 'account'
-					: answers.direction
+				: startSocial && (!live || live.social)
+					? 'social'
+					: prefillAccount
+						? isSyncFlow(prefillAccount)
+							? 'sync'
+							: 'account'
+						: answers.direction
 		)
 	);
 	/** The answer is a flow defined by a table (sign-up, sign-in, CSV, SCIM), not a connection. */
 	const forAccount = $derived(where === 'account' || where === 'sync');
-	let current = $state(untrack(() => (accountOnly ? Math.max(0, step - 1) : step)));
+	const forSocial = $derived(where === 'social');
+	let current = $state(
+		untrack(() =>
+			accountOnly ? Math.max(0, step - 1) : where === 'social' ? Math.max(1, step) : step
+		)
+	);
 	let reviewing = $state(untrack(() => !live && review));
 	let serviceName = $state('');
 	let pending = $state(false);
@@ -218,27 +236,85 @@
 		}
 	}
 
-	/** Adding a social provider: what its form is checked and shown with, once it was read. */
-	let social = $state<{ taken: string[]; issuer: string } | null>(null);
-	let openingSocial = $state(false);
-	async function openSocial() {
-		if (!live?.social || openingSocial) return;
+	/**
+	 * Adding a social provider: the one chosen, and what its form is checked and shown with (the
+	 * slugs in use and the tenant's issuer), read when that is what is being added.
+	 */
+	let socialForm = $state<NewProvider | null>(null);
+	let socialContext = $state<{ taken: string[]; issuer: string } | null>(null);
+	let readingSocial = false;
+	async function readSocial() {
+		if (socialContext || readingSocial) return;
+		if (!live) {
+			socialContext = { taken: [], issuer: 'https://id.example.com' };
+			return;
+		}
+		if (!live.social) return;
 		const { client, issuer } = live.social;
-		openingSocial = true;
+		readingSocial = true;
 		// Neither is needed to add one: the server still refuses what it cannot take.
 		const [providers, own] = await Promise.all([
 			client.list().catch(() => []),
 			issuer().catch(() => null)
 		]);
-		social = {
+		socialContext = {
 			taken: providers.flatMap((provider) => [provider.id, provider.slug]),
 			issuer: own ?? ''
 		};
-		openingSocial = false;
+		readingSocial = false;
+	}
+	$effect(() => {
+		if (!forSocial) return;
+		// Social providers stopped being offered here (the list found them unavailable): back to
+		// the first question, which no longer has that answer.
+		if (live && !live.social)
+			untrack(() => {
+				where = '';
+				current = 0;
+			});
+		else void untrack(readSocial);
+	});
+	const socialReady = $derived(
+		!!socialForm &&
+			!!socialContext &&
+			Object.keys(newProviderProblems(socialForm, socialContext.taken)).length === 0
+	);
+
+	async function finishSocial() {
+		if (!socialForm) return;
+		const social = live?.social;
+		if (live && !social) return;
+		if (!live || !social) {
+			// The prototype has no provider to save: it opens a sample provider's service flow.
+			answers = sampleAnswers('op', 'complete');
+			answers.op.name = socialForm.name.trim();
+			where = 'in';
+			reviewing = true;
+			return;
+		}
+		pending = true;
+		failure = '';
+		try {
+			const { id } = await social.client.create(createInput($state.snapshot(socialForm)));
+			created = { kind: 'op', id };
+		} catch (error) {
+			// Never echo an API error: it could contain a credential that was sent.
+			failure = t(
+				error instanceof StepUpCancelledError
+					? 'settings.stepUpCancelled'
+					: error instanceof ApiError && error.forbidden
+						? 'soc.error.forbidden'
+						: 'soc.error.change'
+			);
+		} finally {
+			pending = false;
+		}
+		if (created) await navigateCreated();
 	}
 
 	async function finish() {
 		if (pending || created) return;
+		if (forSocial) return finishSocial();
 		if (!live || forAccount) {
 			if (answers.kind === 'idp') settingsFromImport(answers.settings, answers.idp.importMode);
 			reviewing = true;
@@ -272,28 +348,43 @@
 			? accountWizardSteps(account.flow).slice(1)
 			: forAccount
 				? accountWizardSteps(account.flow)
-				: live && answers.kind === 'rp'
-					? ['where', 'kind', 'rp-app', 'rp-redirect', 'rp-signin'].map((id) => ({
+				: forSocial
+					? ['where', 'social-provider', 'social-details'].map((id) => ({
 							id,
 							label: labelOf(id)
 						}))
-					: live && answers.kind === 'sp'
-						? ['where', 'kind', 'sp-import'].map((id) => ({ id, label: labelOf(id) }))
-						: live && answers.kind === 'op'
-							? ['where', 'kind', 'op-details'].map((id) => ({ id, label: labelOf(id) }))
-							: stepsFor(answers)
+					: live && answers.kind === 'rp'
+						? ['where', 'kind', 'rp-app', 'rp-redirect', 'rp-signin'].map((id) => ({
+								id,
+								label: labelOf(id)
+							}))
+						: live && answers.kind === 'sp'
+							? ['where', 'kind', 'sp-import'].map((id) => ({ id, label: labelOf(id) }))
+							: live && answers.kind === 'op'
+								? ['where', 'kind', 'op-details'].map((id) => ({ id, label: labelOf(id) }))
+								: stepsFor(answers)
 	);
 	/** Both questions are answered, so the rest of the steps are known. */
 	const chosen = $derived(
 		forAccount
 			? account.flow !== ''
-			: !!answers.direction && !!answers.kind && KINDS_OF[answers.direction].includes(answers.kind)
+			: forSocial
+				? true
+				: !!answers.direction &&
+					!!answers.kind &&
+					KINDS_OF[answers.direction].includes(answers.kind)
 	);
 	/** Nothing has been entered yet: leaving costs nothing. */
 	const pristine = $derived(
 		accountOnly
 			? account.flow === '' && Object.keys(account.form.values).length === 0
-			: !forAccount && (live ? JSON.stringify(answers) === initialAnswers : isPristine(answers))
+			: !forAccount &&
+					// What was entered for another kind before this one was chosen is still kept.
+					account.flow === '' &&
+					(live ? JSON.stringify(answers) === initialAnswers : isPristine(answers)) &&
+					(!socialForm ||
+						JSON.stringify(socialForm) ===
+							JSON.stringify(emptyProvider(socialForm.template, socialContext?.taken ?? [])))
 	);
 
 	let asking = $state(false);
@@ -322,6 +413,11 @@
 
 	/** A kind that does not go with the new first answer is dropped. */
 	function chooseWhere(value: string) {
+		if (value === 'social') {
+			answers.direction = '';
+			answers.kind = '';
+			return;
+		}
 		if (value === 'account' || value === 'sync') {
 			answers.direction = '';
 			answers.kind = '';
@@ -338,9 +434,12 @@
 	}
 
 	function canNext(id: string): boolean {
+		if (id === 'social-provider') return !!socialForm && !!socialContext;
+		if (id === 'social-details') return socialReady && (!live || !!live.social);
 		if (id === 'where')
 			return live
 				? (allowAccountFlows && where === 'account') ||
+						(where === 'social' && !!live.social) ||
 						((where === 'out' || where === 'in') &&
 							live.kinds.some((kind) => KINDS_OF[where === 'in' ? 'in' : 'out'].includes(kind)))
 				: where !== '';
@@ -379,6 +478,11 @@
 			value: 'in',
 			label: t('sf.wizard.in.label'),
 			description: t('sf.wizard.in.desc')
+		},
+		{
+			value: 'social',
+			label: t('sf.wizard.socialWhere.label'),
+			description: t('sf.wizard.socialWhere.desc')
 		},
 		{
 			value: 'account',
@@ -489,10 +593,16 @@
 		context={chosen && current >= (accountOnly ? 1 : 2)
 			? forAccount && account.flow
 				? t(FLOWS[account.flow].title)
-				: kindProtocol(answers.kind as ConnectionKind)
+				: forSocial
+					? socialForm
+						? templateName(socialForm.template) || t('soc.f.template.oauth2')
+						: undefined
+					: kindProtocol(answers.kind as ConnectionKind)
 			: undefined}
 		final={chosen ? undefined : false}
-		finishLabel={t(live && !forAccount ? 'sf.create.save' : 'sf.wizard.finish')}
+		finishLabel={t(
+			live && !forAccount && (!forSocial || live.social) ? 'sf.create.save' : 'sf.wizard.finish'
+		)}
 		onfinish={finish}
 		oncancel={oncancel ? cancel : undefined}
 	>
@@ -508,6 +618,7 @@
 						? directions.filter(
 								(option) =>
 									(allowAccountFlows && option.value === 'account') ||
+									(option.value === 'social' && !!live.social) ||
 									(option.value === 'out' &&
 										live.kinds.some((kind) => KINDS_OF.out.includes(kind))) ||
 									(option.value === 'in' && live.kinds.some((kind) => KINDS_OF.in.includes(kind)))
@@ -535,13 +646,8 @@
 						.filter((kind) => (live ? live.kinds.includes(kind) : kind !== 'federation'))
 						.map((kind) => kinds[kind])}
 				/>
-				{#if live?.social && answers.direction === 'in'}
-					<div>
-						<Button variant="secondary" icon="plus" loading={openingSocial} onclick={openSocial}
-							>{t('sf.wizard.social')}</Button
-						>
-					</div>
-				{/if}
+			{:else if stepInfo.id.startsWith('social-')}
+				<SocialSteps step={stepInfo.id} bind:form={socialForm} context={socialContext} />
 			{:else if stepInfo.id.startsWith('federation-')}
 				<FederationSteps
 					step={stepInfo.id}
@@ -596,22 +702,6 @@
 			{/if}
 		{/snippet}
 	</Wizard>
-{/if}
-
-<!-- Only with the button that opens it: closed, its fields would still be on the page. -->
-{#if live?.social && stepId === 'kind' && !created}
-	<AddSocialProviderDialog
-		open={social !== null}
-		client={live.social.client}
-		taken={social?.taken ?? []}
-		issuer={social?.issuer ?? ''}
-		onadded={({ id }) => {
-			social = null;
-			created = { kind: 'op', id };
-			void navigateCreated();
-		}}
-		oncancel={() => (social = null)}
-	/>
 {/if}
 
 <ConfirmDialog

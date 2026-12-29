@@ -31,6 +31,7 @@
 			{canWrite}
 			{canDelete}
 			serviceFlowsHref="/admin/applications/all"
+			onadd={() => goto('/admin/applications/all?add=social')}
 			onopen={(id) => goto(connectionPath({ kind: 'op', id }))}
 		/>
 	{/key}

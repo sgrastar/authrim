@@ -297,6 +297,8 @@ const LABELS: Record<string, MessageKey> = {
 	'idp-attrs': 'sf.part.attrsTaken',
 	'idp-link': 'sf.part.link',
 	'idp-test': 'sf.part.test',
+	'social-provider': 'sf.part.socialProvider',
+	'social-details': 'sf.part.providerDetails',
 	'federation-source': 'sf.part.federation-source',
 	'mapping-schemas': 'sf.part.mapping-schemas',
 	'mapping-sets': 'sf.part.mapping-sets',

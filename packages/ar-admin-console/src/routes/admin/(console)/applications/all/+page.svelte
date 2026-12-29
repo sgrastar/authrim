@@ -1,4 +1,7 @@
 <script lang="ts">
+	import { onMount } from 'svelte';
+	import { goto } from '$app/navigation';
+	import { page } from '$app/state';
 	import { hasPermission, isCapabilityDisabled } from '#lib/access/access.js';
 	import { adminAccess } from '#lib/access/admin-access.svelte.js';
 	import { httpAuthenticationMethodProfiles } from '#lib/api/authentication-method-profiles.js';
@@ -84,6 +87,16 @@
 			return limit;
 		}
 	});
+
+	// From social connections: "Add service flow" opens at the choice of a social provider. The
+	// address is put back, so that a reload or another tenant shows the list.
+	let startSocial = $state(page.url.searchParams.get('add') === 'social');
+	onMount(() => {
+		if (!startSocial) return;
+		// Used once: the page below has opened with it.
+		startSocial = false;
+		void goto(page.url.pathname, { replaceState: true });
+	});
 </script>
 
 <svelte:head>
@@ -91,5 +104,5 @@
 </svelte:head>
 
 {#key tenantScope.tenantId}
-	<AccountServiceFlowsPage showConnections />
+	<AccountServiceFlowsPage showConnections {startSocial} />
 {/key}

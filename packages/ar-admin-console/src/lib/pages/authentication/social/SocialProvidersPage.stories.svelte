@@ -1,6 +1,6 @@
 <script module lang="ts">
 	import { defineMeta } from '@storybook/sveltekit';
-	import { expect, fn, waitFor, within } from 'storybook/test';
+	import { expect, fn, waitFor } from 'storybook/test';
 	import { adminAccess } from '#lib/access/admin-access.svelte.js';
 	import { createFakeSettings } from '#lib/api/fake/settings-fake.js';
 	import { createFakeExternalProviders } from '#lib/api/fake/external-providers-fake.js';
@@ -17,13 +17,14 @@
 			docs: {
 				description: {
 					component:
-						'Authentication → Social connections: an entrance to the consumer providers people sign in with. They are upstream providers of service flows, listed here when they are social ones (a known brand, or OAuth 2.0); a row, and a provider just added, open their service flow, where they are edited. The account creation settings shared by every external provider follow the list (`SOCIAL` in `settings/placement.ts`).'
+						'Authentication → Social connections: an entrance to the consumer providers people sign in with. They are upstream providers of service flows, listed here when they are social ones (a known brand, or OAuth 2.0); a row opens its service flow, where it is edited, and one is added in "Add service flow". The account creation settings shared by every external provider follow the list (`SOCIAL` in `settings/placement.ts`).'
 				}
 			}
 		}
 	});
 
 	const onopen = fn();
+	const onadd = fn();
 	const settings = () => createFakeSettings({ access: () => adminAccess.current });
 	const props = {
 		info: createFakeTenantInfo(),
@@ -32,6 +33,7 @@
 		canWrite: true,
 		canDelete: true,
 		serviceFlowsHref: '/admin/applications/all',
+		onadd,
 		onopen
 	};
 </script>
@@ -61,26 +63,12 @@
 	{/snippet}
 </Story>
 
-<!-- A provider just added opens in its service flow. -->
+<!-- Adding one starts "Add service flow" at the choice of a social provider. -->
 <Story
 	name="Add a provider"
-	play={async ({ canvas, canvasElement, userEvent }) => {
+	play={async ({ canvas, userEvent }) => {
 		await userEvent.click(await canvas.findByRole('button', { name: t('soc.add') }));
-		const dialog = within(
-			await within(canvasElement.ownerDocument.body).findByRole('dialog', {
-				name: t('soc.new.title')
-			})
-		);
-		await userEvent.type(
-			dialog.getByRole('textbox', { name: new RegExp(`^${t('soc.f.clientId')}`) }),
-			'client-1'
-		);
-		await userEvent.type(
-			dialog.getByLabelText(new RegExp(`^${t('soc.f.secret')}`), { selector: 'input' }),
-			'demo-secret'
-		);
-		await userEvent.click(dialog.getByRole('button', { name: t('soc.new.submit') }));
-		await waitFor(() => expect(onopen).toHaveBeenLastCalledWith('new-1'));
+		await expect(onadd).toHaveBeenCalled();
 	}}
 >
 	{#snippet template()}

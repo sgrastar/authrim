@@ -26,7 +26,7 @@
 	} from './account-flow-model';
 	import { socialKind } from '#lib/pages/authentication/social/social-model.js';
 	import LeaveGuard from './LeaveGuard.svelte';
-	import { onMount } from 'svelte';
+	import { onMount, untrack } from 'svelte';
 	import { goto } from '$app/navigation';
 	import type { ExternalProvider } from '#lib/api/external-providers.js';
 	import type { FederationSource } from '#lib/api/federation-sources.js';
@@ -56,7 +56,14 @@
 		readLoginFlowEditor
 	} from './login-flow-mapping';
 
-	let { showConnections = false }: { showConnections?: boolean } = $props();
+	let {
+		showConnections = false,
+		startSocial = false
+	}: {
+		showConnections?: boolean;
+		/** Open "Add service flow" at the choice of a social provider (from social connections). */
+		startSocial?: boolean;
+	} = $props();
 	type ConnectionKind = 'rp' | 'sp' | 'op' | 'idp' | 'federation';
 	const isRouteUnexposed = isUnexposedRouteError;
 	let clients = $state<ClientOption[]>([]);
@@ -373,10 +380,13 @@
 	}
 
 	let opened = $state<AccountFlowId | null>(null);
-	let adding = $state(false);
+	// Where it opens is decided once; leaving the wizard shows the list.
+	let adding = $state(untrack(() => startSocial));
+	let socialStart = $state(untrack(() => startSocial));
 	let dirty = $state(false);
 	function leaveWizard() {
 		adding = false;
+		socialStart = false;
 		dirty = false;
 	}
 	let protecting = $state(false);
@@ -435,6 +445,7 @@
 					canCreate: (kind) => !unexposedKinds.includes(kind) && creation.canCreate(kind)
 				}}
 				allowAccountFlows={phase !== 'unavailable'}
+				startSocial={socialStart}
 				bind:dirty
 				oncancel={leaveWizard}
 				ondone={leaveWizard}
