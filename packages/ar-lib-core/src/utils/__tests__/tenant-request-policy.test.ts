@@ -31,8 +31,6 @@ describe('tenant request path classification', () => {
     '/api/admin/me/passkeys/options',
     '/api/admin/me/passkeys/complete',
     '/api/admin/me/passkeys/credential-id',
-    '/api/admin/me/agent-consents',
-    '/api/admin/me/agent-consents/consent-id',
     '/api/admin/me/reauth/passkey/options',
     '/api/admin/me/reauth/passkey/verify',
     '/api/admin/me/step-up/receipts',
@@ -199,13 +197,14 @@ describe('tenant request path classification', () => {
       '/api/admin/auth/passkey/options',
       '/api/admin/setup-token/verify',
       '/api/admin/sessions/me',
-      '/api/admin/me/agent-consents',
-      '/api/admin/me/agent-consents/consent-1',
     ];
     // Adjacent routes: neither the administrator's own nor under the home tenant.
     const TENANT = [
       '/api/admin/me',
       '/api/admin/me/onboarding',
+      // An Agent consent is kept under the tenant the Agent acts on.
+      '/api/admin/me/agent-consents',
+      '/api/admin/me/agent-consents/consent-1',
       '/api/admin/me/session/other',
       '/api/admin/me/step-up/approvals/apr_1/approve',
       '/api/admin/me/step-up/requirements',
