@@ -252,6 +252,47 @@ export class PostgresAccountAuthStateStore {
   }
 
   /**
+   * Ends everything the account signed in to so far: moves the revocation epoch past every bound
+   * handed out (`max(revokedAfterMs + 2, last_login_at_ms + 1, revokedAfterMs asked for)`, the
+   * shared nextRevocationEpoch rule) and answers the new epoch. The lifecycle is left as it is and
+   * does not matter: the sessions of a suspended account are ended too.
+   *
+   * One UPDATE is the compare-and-swap, as in reserveGrantBoundRpc: a concurrent writer of the row
+   * makes PostgreSQL recompute the SET against the committed row, so two revocations get two
+   * epochs and neither moves it back.
+   *
+   * Null when the account has no row: nothing was revoked. An epoch cannot be kept without a
+   * lifecycle, which only Core decides, and such an account may still have a grant outstanding (a
+   * code issued at the bound of an absent epoch), so the caller creates the row from Core
+   * (adoptCoreLifecycleRpc) and asks again.
+   */
+  async revokeAllRpc(
+    tenantId: string,
+    userId: string,
+    accountId: string,
+    revokedAfterMs: number
+  ): Promise<{ revokedAfterMs: number } | null> {
+    assertIdentity(tenantId, userId, accountId);
+    assertPositiveTimestamp(revokedAfterMs, 'session_revocation');
+    const result = await this.db.query<{ revoked_after_ms: string | number | null }>(
+      `/* aws-account-auth:revoke-all */
+       UPDATE ${STATE_TABLE} AS current
+          SET revoked_after_ms = GREATEST(
+                COALESCE(current.revoked_after_ms, 0) + 2,
+                COALESCE(current.last_login_at_ms, 0) + 1,
+                $4::bigint)
+        WHERE current.tenant_id = $1 AND current.user_id = $2 AND current.account_id = $3
+        RETURNING current.revoked_after_ms`,
+      [tenantId, userId, accountId, revokedAfterMs]
+    );
+    const row = result.rows[0];
+    if (!row) return null;
+    const epoch = nullableMs(row.revoked_after_ms);
+    if (epoch === null || epoch < revokedAfterMs) throw new Error('session_revocation_invalid');
+    return { revokedAfterMs: epoch };
+  }
+
+  /**
    * A single SQL statement locks the account row and conditionally upserts the
    * credential counter. A missing/inactive account never creates a counter.
    * The source credential counter is a floor if replication lagged behind it.

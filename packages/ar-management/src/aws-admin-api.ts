@@ -305,6 +305,14 @@ const M4_CLIENTS: AwsAdminApiProfile = {
  * - `POST /api/admin/users/:id/passkey-enrolment-links`, `GET` and `DELETE` on `.../current`: a
  *   passkey enrolment link for an existing user. The issuing answer carries the link, so it is
  *   forwarded as it is, never through a wrapper that stores or logs a response body.
+ * - `DELETE /api/admin/users/:id/sessions`: end every session of a user. The apps the user signed
+ *   in to are not notified: this deployment delivers no logout notification.
+ * - `DELETE /api/admin/users/:id/refresh-tokens`: revoke a user's refresh tokens, of one client
+ *   with `?clientId=`.
+ * - `GET /api/admin/users/:id/consents`, `DELETE .../:client`: a user's consents to clients;
+ *   withdrawing one also revokes the refresh tokens issued under it.
+ * - `GET /api/admin/users/:id/consent-records`, `GET .../:statement/history` and
+ *   `POST .../:statement/withdraw`: a user's agreements to consent statements.
  * - `GET`, `POST /api/admin/tenants/:id/invitations` and `DELETE .../:invitation`: invitations to
  *   sign up to a tenant. The list answers no token; the link is in the creating answer only.
  *
@@ -335,6 +343,14 @@ const M5_USERS: AwsAdminApiProfile = {
     shape('POST', '/api/admin/users/:id/passkey-enrolment-links', USERS_STATIC),
     shape('GET', '/api/admin/users/:id/passkey-enrolment-links/current', USERS_STATIC),
     shape('DELETE', '/api/admin/users/:id/passkey-enrolment-links/current', USERS_STATIC),
+    // Ending a user's sign-ins, and the user's consents
+    shape('DELETE', '/api/admin/users/:id/sessions', USERS_STATIC),
+    shape('DELETE', '/api/admin/users/:id/refresh-tokens', USERS_STATIC),
+    shape('GET', '/api/admin/users/:id/consents', USERS_STATIC),
+    shape('DELETE', '/api/admin/users/:id/consents/:client', USERS_STATIC),
+    shape('GET', '/api/admin/users/:id/consent-records', USERS_STATIC),
+    shape('GET', '/api/admin/users/:id/consent-records/:statement/history', USERS_STATIC),
+    shape('POST', '/api/admin/users/:id/consent-records/:statement/withdraw', USERS_STATIC),
     // Team administrator invitations
     shape('POST', '/api/admin/admin-invitations/:id/resend'),
     shape('DELETE', '/api/admin/admin-invitations/:id'),

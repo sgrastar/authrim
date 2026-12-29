@@ -1813,7 +1813,7 @@ export const CORE_RUNTIME_PERMISSION_MANIFEST = {
   // deleting one (the deletion runner's Core steps, the removal rows, the routing and lifecycle
   // outbox). The idempotency and audit marker rows are the directory level's. Not granted:
   // `identity_accounts.password_hash` and `external_id` (the admin create never sets them),
-  // DELETE of `sessions` and `passkeys` (an anonymising deletion only), `core_audit_events`.
+  // INSERT or UPDATE of `sessions`, DELETE of `core_audit_events`.
   // Nor what only a create carrying custom claim fields runs, which is refused at the AWS ingress
   // (C4): persistCustomClaimWrite returns before any statement when the validation holds no value
   // and no key to delete; with one it runs the group-input boundary (beginGroupInputBoundary:
@@ -1821,6 +1821,12 @@ export const CORE_RUNTIME_PERMISSION_MANIFEST = {
   // ON CONFLICT) and, for a non-PII field, mutateUserCustomFields
   // (`identity_accounts.version` UPDATE with `custom_fields_json`).
   adminUserWriterExceptions: [
+    {
+      // Ending a user's sign-ins (adminUserRevokeAllSessionsHandler), once the revocation epoch has
+      // moved: `DELETE FROM sessions WHERE tenant_id = ? AND user_id = ?`. No other write.
+      table: 'sessions',
+      tablePrivileges: ['DELETE'],
+    },
     {
       // AccountCreationOperationRepository: acquire (INSERT), publication saved, outcome,
       // resume and abandon.

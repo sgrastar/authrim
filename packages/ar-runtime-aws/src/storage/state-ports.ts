@@ -214,6 +214,17 @@ export interface AccountAuthStateStore {
     accountId: string,
     provenAtMs: number
   ): Promise<{ v: 1; boundAtMs: number }>;
+  /**
+   * End every sign-in of the account so far: move the revocation epoch past every bound handed
+   * out, whatever the lifecycle, and answer it; null, with nothing revoked, when the account has
+   * no state yet. A store without it cannot end a user's sessions on request.
+   */
+  revokeAllRpc?(
+    tenantId: string,
+    userId: string,
+    accountId: string,
+    revokedAfterMs: number
+  ): Promise<{ revokedAfterMs: number } | null>;
   deleteCredentialStateRpc?(
     tenantId: string,
     userId: string,

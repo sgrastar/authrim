@@ -9,7 +9,8 @@
 // request's directory deadline (202, attempted once, the handler not held; a re-send completes);
 // two creates with one key at once and two creates of one address at once, each side on its own
 // Admin, Core, Lookup and PII connections; a delete (the account deleted, its Lookup rows retired,
-// its PII neutralised, the identifier then free); the writer connections' statement bound; and the
+// its PII neutralised, the identifier then free); ending a user's sessions, refresh tokens and
+// consents (user-sign-in-ends.ts), over the real state stores; the writer connections' statement bound; and the
 // profile below answering 404 on the user write routes. Control stays a SQLite stand-in.
 // Skipped without AUTHRIM_AWS_TEST_DATABASE_URL.
 import { randomUUID } from 'node:crypto';
@@ -17,10 +18,11 @@ import { readFile, readdir } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { Client, Pool } from 'pg';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import type { DatabaseAdapter } from '@authrim/ar-lib-core';
+import type { DatabaseAdapter, DatabaseSource } from '@authrim/ar-lib-core';
 import { renderPortableMigrationSql } from '../../../ar-lib-core/src/migrations/sql-portability';
 import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import { createSoftwarePasskey } from '../__tests__/software-passkey';
+import { testEndingUserSignIns } from '../__tests__/user-sign-in-ends';
 import { openSqlite, sqliteAdapter } from '../__tests__/sqlite-adapter';
 import { dropTestDatabase } from '../__tests__/postgres-test-database';
 import { createAuthRuntimePorts } from '../auth-runtime';
@@ -296,7 +298,7 @@ interface Fault {
         max: 2,
         options: '-c search_path=aws_state',
       });
-      for (const file of ['schema.sql', 'account-auth-schema.sql'])
+      for (const file of ['schema.sql', 'account-auth-schema.sql', 'refresh-family-schema.sql'])
         await statePool.query(
           await readFile(new URL(`../storage/${file}`, import.meta.url), 'utf8')
         );
@@ -326,6 +328,18 @@ interface Fault {
       }
     });
 
+    const authPorts = (revocationCore?: () => Promise<DatabaseSource>) =>
+      createAuthRuntimePorts({
+        state: stores.state,
+        accountAuthentication: stores.accountAuthentication,
+        authorizationCodes: stores.authorizationCodes,
+        rateLimit: { check: allow },
+        replayGuard: stores.replayGuard,
+        ...(stores.refreshFamilies ? { refreshTokens: stores.refreshFamilies } : {}),
+        lifecycleCore: null,
+        ...(revocationCore ? { revocationCore } : {}),
+      });
+
     function runtime(
       profile: 'm0_setup' | 'm4_clients' | 'm5_users',
       adminUrl: string = URLS.admin
@@ -339,14 +353,8 @@ interface Fault {
         environmentName: 'env-pg',
         state: stores.state,
         rateLimit: { check: allow },
-        auth: createAuthRuntimePorts({
-          state: stores.state,
-          accountAuthentication: stores.accountAuthentication,
-          authorizationCodes: stores.authorizationCodes,
-          rateLimit: { check: allow },
-          replayGuard: stores.replayGuard,
-          lifecycleCore: null,
-        }),
+        // As the environment loader composes it: the admin side's own Core writer connection.
+        auth: authPorts(async () => admin.env().DB),
         audit,
         lookupReadKeys: [LOOKUP_KEY],
         adminDatabaseUrl: adminUrl,
@@ -830,6 +838,27 @@ interface Fault {
       });
       expect(await listed(email)).toBe(1);
     }, 60_000);
+
+    describe("ending a user's sign-ins", () => {
+      let owner: ReturnType<typeof createAwsAdminDatabaseAdapter>;
+      beforeAll(() => {
+        owner = createAwsAdminDatabaseAdapter(urlOf(names.core));
+        opened.push(owner);
+      });
+      testEndingUserSignIns(
+        () => ({
+          send: (path, init) => send(path, init),
+          async createUser() {
+            const created = await create(`signed-in-${randomUUID()}@example.test`);
+            expect(created.status, JSON.stringify(created.body)).toBe(201);
+            return userIdOf(created);
+          },
+          core: owner,
+          auth: authPorts(),
+        }),
+        { createdUsersHaveState: true }
+      );
+    });
 
     it('reads a creation operation, and refuses one it does not know', async () => {
       const unknown = await send('/api/admin/users/operations/account-create-unknown');

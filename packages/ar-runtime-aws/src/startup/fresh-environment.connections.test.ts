@@ -7,6 +7,10 @@ const h = vi.hoisted(() => ({
   connected: [] as string[],
   pools: [] as Array<{ connectionString: string; max: number; idleTimeoutMillis?: number }>,
   poolListeners: 0,
+  /** What ran on the state pool, with its values. */
+  stateQueries: [] as Array<{ sql: string; params: unknown[] }>,
+  /** Whether the state database holds the user's authentication state. */
+  accountState: false,
   /** Role a statement ran as, by statement. */
   ranAs: [] as Array<{ url: string; sql: string }>,
 }));
@@ -34,6 +38,22 @@ vi.mock('pg', async (importOriginal) => {
     async query(sql: string, params: unknown[] = []) {
       h.ranAs.push({ url: this.url, sql });
       await tick();
+      if (sql.includes('AS account_metadata_json'))
+        return {
+          rows: [
+            {
+              user_id: 'user-1',
+              account_type: 'user',
+              account_lifecycle_state: 'active',
+              subject_lifecycle_state: 'active',
+              directory_publication_state: 'active',
+              account_updated_at: 1_700_000_000_000,
+              subject_updated_at: 1_700_000_000_000,
+              account_metadata_json: null,
+            },
+          ],
+          rowCount: 1,
+        };
       const id = sql.startsWith('SELECT id FROM') ? params[0] : 'x';
       return { rows: [{ id }], rowCount: 1 };
     }
@@ -52,10 +72,29 @@ vi.mock('pg', async (importOriginal) => {
       if (event === 'error') h.poolListeners += 1;
       return this;
     }
-    async query() {
+    async query(sql: string, params: unknown[] = []) {
+      h.stateQueries.push({ sql, params });
       // The one connection of the pool; it stays open between statements.
       if (!h.open.has(this)) track(this, this.url);
       await tick();
+      if (sql.includes('aws-account-auth:adopt-core-lifecycle')) {
+        h.accountState = true;
+        return {
+          rows: [
+            {
+              lifecycle: params[3],
+              lifecycle_version_ms: params[4],
+              lifecycle_operation_id: 'core-follow',
+              revoked_after_ms: null,
+              last_login_at_ms: null,
+            },
+          ],
+          rowCount: 1,
+        };
+      }
+      if (sql.includes('aws-account-auth:revoke-all'))
+        return { rows: h.accountState ? [{ revoked_after_ms: params[3] }] : [], rowCount: null };
+      if (sql.includes('AS revoked')) return { rows: [{ revoked: '2' }], rowCount: 1 };
       const { AWS_RUNTIME_SCHEMA_REQUIRED_COLUMNS: columns } =
         await import('../import/aws-schema-bootstrap');
       return {
@@ -96,6 +135,10 @@ import {
   type LoadAwsFreshEnvironmentInput,
 } from './load-fresh-environment';
 import { AWS_RUNTIME_STAGE } from '../stage';
+import {
+  recordUserSessionRevocationEndingSessions,
+  revokeUserRefreshTokenFamilies,
+} from '@authrim/ar-lib-core';
 
 const ISSUER = 'https://id.example.test';
 const LOGIN = 'https://login.example.test';
@@ -170,7 +213,8 @@ const grants = {
 beforeEach(() => {
   h.open.clear();
   h.peak = 0;
-  for (const list of [h.connected, h.pools, h.ranAs, adapters]) list.length = 0;
+  h.accountState = false;
+  for (const list of [h.connected, h.pools, h.ranAs, h.stateQueries, adapters]) list.length = 0;
   h.poolListeners = 0;
 });
 
@@ -216,6 +260,49 @@ describe('connections of one serving instance', () => {
       },
     ]);
     expect(h.poolListeners).toBe(1);
+    await loaded.close();
+  });
+});
+
+describe('the state the Admin API revokes a user over', () => {
+  it('creates a missing sign-in state from Core, over the Core writer already open', async () => {
+    const loaded = await loadAwsFreshEnvironment(input(), grants);
+    const env = loaded.platformAdmin.admin.env();
+    const opened = adapters.length;
+    h.stateQueries.length = 0;
+    h.ranAs.length = 0;
+    await recordUserSessionRevocationEndingSessions(env, 'default', 'user-1', 1_800_000_000_000);
+    expect(h.stateQueries.map(({ sql }) => /aws-account-auth:([a-z-]+)/u.exec(sql)?.[1])).toEqual([
+      'revoke-all',
+      'adopt-core-lifecycle',
+      'revoke-all',
+    ]);
+    expect(h.stateQueries[1]?.params.slice(3)).toEqual(['active', 1_700_000_000_000, null]);
+    const read = h.ranAs.filter(({ sql }) => sql.includes('FROM identity_accounts'));
+    expect(read.map((item) => item.url)).toEqual([url('core_writer')]);
+    expect(adapters).toHaveLength(opened);
+    await loaded.close();
+  });
+
+  it("revokes the refresh families in the tenants' own store, not in the Core index", async () => {
+    const loaded = await loadAwsFreshEnvironment(input(), grants);
+    const env = loaded.platformAdmin.admin.env();
+    expect(env.AUTH_RUNTIME_PORTS?.refreshTokens).toBeDefined();
+    h.stateQueries.length = 0;
+    h.ranAs.length = 0;
+    await expect(
+      revokeUserRefreshTokenFamilies(env, env.DB, {
+        tenantId: 'default',
+        userId: 'user-1',
+        clientId: 'client-1',
+        reason: 'user_wide_revocation',
+      })
+    ).resolves.toEqual({ familyCount: 2, instanceCount: 2 });
+    const [update] = h.stateQueries;
+    expect(update?.sql).toMatch(/UPDATE authrim_aws_\w+[\s\S]*SET revoked_at_ms/u);
+    expect(update?.params.slice(0, 3)).toEqual(['default', 'user-1', 'user_wide_revocation']);
+    expect(update?.params.at(-1)).toBe('client-1');
+    expect(h.ranAs).toEqual([]);
     await loaded.close();
   });
 });

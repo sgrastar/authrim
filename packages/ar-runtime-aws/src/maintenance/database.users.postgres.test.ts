@@ -3,7 +3,7 @@
 // as the bootstrap grants them at `users`. Checked here: every granted table and column exists (a
 // grant on a missing column fails), each role passes its start-up grant check in the real
 // catalogue, the rights a role must not hold are refused by the server (TRUNCATE, DDL, the
-// password and external id, sessions and passkeys, the Core audit trail, DELETE of a PII record,
+// password and external id, a session's INSERT and UPDATE, a passkey's public key, the Core audit trail, DELETE of a PII record,
 // migration_metadata, the Lookup tables outside the writer's read list), and no trigger exists on
 // a table the user writes touch. The Core and PII steps of the admin user create are run as the
 // two writer roles through the functions the create handler calls, with no custom claim field
@@ -244,18 +244,21 @@ async function migrate(url: string, family: Family) {
     });
   });
 
-  it('keeps the Core writer off the password, sessions, passkey public keys and the Core audit trail', async () => {
+  it('keeps the Core writer off the password, session writes, passkey public keys and the Core audit trail', async () => {
     await as('core', async (client) => {
       await client.query(
         "UPDATE identity_accounts SET directory_publication_state = directory_publication_state WHERE id = 'none'"
       );
       await client.query("DELETE FROM passkeys WHERE id = 'none'");
+      await client.query("DELETE FROM sessions WHERE tenant_id = 'none' AND user_id = 'none'");
       for (const sql of [
         "UPDATE identity_accounts SET password_hash = password_hash WHERE id = 'none'",
         "UPDATE identity_accounts SET external_id = external_id WHERE id = 'none'",
         "UPDATE passkeys SET public_key = public_key WHERE id = 'none'",
         "DELETE FROM identity_accounts WHERE id = 'none'",
-        "DELETE FROM sessions WHERE id = 'none'",
+        "UPDATE sessions SET expires_at = expires_at WHERE id = 'none'",
+        "INSERT INTO sessions (id) VALUES ('none')",
+        'TRUNCATE sessions',
         "DELETE FROM core_audit_events WHERE id = 'none'",
         'TRUNCATE passkeys',
         'TRUNCATE identity_subjects',

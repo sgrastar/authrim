@@ -198,8 +198,9 @@ describe('the AWS Admin API profiles against every registered route', () => {
   });
 
   // `m5_users` is `m4_clients` plus user create/update/lifecycle/delete, creation operation state,
-  // passkey enrolment links, and the invitations of administrators and of a tenant's end users.
-  it('reaches under m5_users the writes of m4_clients plus user lifecycle, enrolment link and invitation writes', () => {
+  // passkey enrolment links, ending a user's sign-ins and consents, and the invitations of
+  // administrators and of a tenant's end users.
+  it('reaches under m5_users the writes of m4_clients plus user lifecycle, enrolment link, session, consent and invitation writes', () => {
     expect(
       reachable(writes, 'm5_users').filter(
         (entry) => !reachable(writes, 'm4_clients').includes(entry)
@@ -209,6 +210,9 @@ describe('the AWS Admin API profiles against every registered route', () => {
       'DELETE /api/admin/tenants/id-1/invitations/inv_id-1',
       'DELETE /api/admin/users/id-1',
       'DELETE /api/admin/users/id-1/passkey-enrolment-links/current',
+      'DELETE /api/admin/users/id-1/sessions',
+      'DELETE /api/admin/users/userId-1/consents/clientId-1',
+      'DELETE /api/admin/users/userId-1/refresh-tokens',
       'POST /api/admin/admin-invitations',
       'POST /api/admin/admin-invitations/id-1/resend',
       'POST /api/admin/tenants/id-1/invitations',
@@ -217,6 +221,7 @@ describe('the AWS Admin API profiles against every registered route', () => {
       'POST /api/admin/users/id-1/lock',
       'POST /api/admin/users/id-1/passkey-enrolment-links',
       'POST /api/admin/users/id-1/suspend',
+      'POST /api/admin/users/userId-1/consent-records/statementId-1/withdraw',
       'PUT /api/admin/users/id-1',
     ]);
     expect(reachable(writes, 'm5_users')).toEqual(
@@ -224,7 +229,7 @@ describe('the AWS Admin API profiles against every registered route', () => {
     );
   });
 
-  it('reaches under m5_users the reads of m4_clients plus invitations, a creation operation and an enrolment link', () => {
+  it('reaches under m5_users the reads of m4_clients plus invitations, a creation operation, an enrolment link and consents', () => {
     const reads = registered(READS);
     const before = new Set(reachable(reads, 'm4_clients'));
     expect(reachable(reads, 'm5_users').filter((entry) => !before.has(entry))).toEqual([
@@ -232,6 +237,9 @@ describe('the AWS Admin API profiles against every registered route', () => {
       'GET /api/admin/tenants/id-1/invitations',
       'GET /api/admin/users/id-1/passkey-enrolment-links/current',
       'GET /api/admin/users/operations/operationId-1',
+      'GET /api/admin/users/userId-1/consent-records',
+      'GET /api/admin/users/userId-1/consent-records/statementId-1/history',
+      'GET /api/admin/users/userId-1/consents',
     ]);
     expect(reachable(reads, 'm5_users')).toEqual(expect.arrayContaining([...before]));
   });
