@@ -1,8 +1,8 @@
-// Ending a user's sign-ins, and the user's roles and groups, on a fresh environment composed with
-// the tenants profile (`m6_tenants`, mode `read_write`; the roles and groups with `m5_users` too),
-// end to end inside this runtime over SQLite stand-ins for its five databases and in-memory ones
-// for its transient state. The same requests run on PostgreSQL, with the real state stores and
-// roles, in admin-fresh-http.users.postgres.test.ts.
+// Ending a user's sign-ins, the user's roles and groups, and the views of a suspended or locked
+// user, on a fresh environment composed with the tenants profile (`m6_tenants`, mode `read_write`;
+// all but the sign-ins with `m5_users` too), end to end inside this runtime over SQLite stand-ins
+// for its five databases and in-memory ones for its transient state. The same requests run on
+// PostgreSQL, with the real state stores and roles, in admin-fresh-http.users.postgres.test.ts.
 import { resolve } from 'node:path';
 import { afterAll, beforeAll, describe, vi } from 'vitest';
 import type { Env } from '@authrim/ar-lib-core';
@@ -18,6 +18,7 @@ import {
 } from '../__tests__/service-flow-screen-pages';
 import { openSqlite, sqliteAdapter } from '../__tests__/sqlite-adapter';
 import { testUserRoleAssignments, type UserAuditEvent } from '../__tests__/user-role-assignments';
+import { testInactiveUserViews } from '../__tests__/user-inactive-views';
 import { testEndingUserSignIns } from '../__tests__/user-sign-in-ends';
 import { createAuthRuntimePorts, type CreateAuthRuntimePortsInput } from '../auth-runtime';
 import { createAwsSamlRuntime } from '../http-runtime';
@@ -118,8 +119,23 @@ const authInput = {
       _account: string,
       lifecycle: string
     ) => {
-      const changed = !accounts.has(userId);
-      if (changed) accounts.set(userId, { lifecycle, revokedAfterMs: null, lastLoginAtMs: 0 });
+      // As the PostgreSQL store: a different lifecycle replaces the stored one, and a denying one
+      // moves the revocation epoch past every bound handed out (the shared nextRevocationEpoch).
+      const current = accounts.get(userId);
+      const changed = current?.lifecycle !== lifecycle;
+      if (changed)
+        accounts.set(userId, {
+          lifecycle,
+          revokedAfterMs:
+            lifecycle === 'active'
+              ? (current?.revokedAfterMs ?? null)
+              : Math.max(
+                  (current?.revokedAfterMs ?? 0) + 2,
+                  (current?.lastLoginAtMs ?? 0) + 1,
+                  Date.now()
+                ),
+          lastLoginAtMs: current?.lastLoginAtMs ?? 0,
+        });
       return { state: accounts.get(userId), endedSessions: [], changed };
     },
     revokeAllRpc: async (_tenantId: string, userId: string, _account: string, at: number) => {
@@ -339,6 +355,10 @@ describe('what an administrator does to an existing user on a fresh environment'
       core,
       auditEvents,
       adminEnv: () => composed.env(),
+    }));
+    testInactiveUserViews(() => ({
+      send: (path, init) => sendAdminRequest(app, path, { cookie, ...init }),
+      createUser: () => seedUser(composed.env()),
     }));
   });
   testEndingUserSignIns(
