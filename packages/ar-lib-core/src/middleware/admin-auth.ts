@@ -39,6 +39,7 @@ import {
 } from '../repositories/admin/admin-machine-grant';
 import {
   classifyTenantRequestPath,
+  isAdminHomeSessionPath,
   resolveAdminPathTargetTenant,
 } from '../utils/tenant-request-policy';
 import {
@@ -852,41 +853,6 @@ function resolveAdminRequestTenantId(c: Context<{ Bindings: Env }>): string | nu
   return c.env.BASE_DOMAIN ? null : getDefaultTenantId(c.env);
 }
 
-function isPlatformAdminSessionPath(path: string): boolean {
-  return (
-    path === '/api/admin/me/session' ||
-    path === '/api/admin/me/session/' ||
-    // Read beside the session, before a tenant is chosen.
-    path === '/api/admin/me/api-surface' ||
-    path === '/api/admin/me/api-surface/' ||
-    // Logout revokes the current session in its home tenant, regardless of tenant selection.
-    path === '/api/admin/logout' ||
-    path === '/api/admin/logout/' ||
-    // Re-authentication records on the session row, and step-up requirements, receipts and
-    // second-factor enrollment challenges are kept, under the session's own tenant.
-    /^\/api\/admin\/me\/reauth\/(?:passkey|second-factor)\/(?:options|verify)\/?$/u.test(path) ||
-    /^\/api\/admin\/me\/step-up\/receipts\/?$/u.test(path) ||
-    // A request for another admin's approval (L3) belongs to the admin who filed it; the tenant it
-    // acts on comes from the stored step-up requirement or request, not from the selection.
-    /^\/api\/admin\/me\/step-up\/approvals(?:\/[^/]+(?:\/cancel)?)?\/?$/u.test(path) ||
-    /^\/api\/admin\/me\/second-factors(?:\/webauthn\/(?:options|verify)|\/totp\/(?:enroll(?:\/verify)?|verify)|\/[^/]+)?\/?$/u.test(
-      path
-    ) ||
-    /^\/api\/admin\/me\/second-factor-recovery(?:\/(?:complete|cancel))?\/?$/u.test(path) ||
-    // Keyring as a second factor or for recovery: the same admin-own routes, under the session's tenant.
-    /^\/api\/admin\/me\/keyring\/(?:step-up|enroll)(?:\/[^/]+(?:\/response)?)?\/?$/u.test(path) ||
-    // The admin's own passkeys and administrator credentials (wallet): kept under the session's tenant.
-    /^\/api\/admin\/me\/passkeys(?:\/[^/]+)?\/?$/u.test(path) ||
-    // The record of wallets the home tenant refused is read there too (settings permission).
-    /^\/api\/admin\/me\/wallet-credentials(?:\/(?:offers(?:\/[^/]+)?|haip-offer|refusals(?:\/capture)?|[^/]+\/revoke))?\/?$/u.test(
-      path
-    ) ||
-    // Each admin's notice email choices, under the session's own tenant.
-    /^\/api\/admin\/me\/notice-preferences\/?$/u.test(path) ||
-    /^\/api\/admin\/agent-login-handoffs\/alh_[A-Za-z0-9_-]{32}\/approve\/?$/u.test(path)
-  );
-}
-
 /**
  * Refuses an all-tenants machine token on a tenant the platform excludes from that scope
  * (`machine_access.all_scope_excluded_tenants`), unless the principal and credential name the
@@ -1087,7 +1053,7 @@ export function adminAuthMiddleware(options: AdminAuthOptions = {}) {
       existingAuthContext && typeof existingAuthContext === 'object'
         ? (existingAuthContext as AdminAuthContext)
         : null;
-    const effectivePlane = isPlatformAdminSessionPath(c.req.path) ? 'platform' : plane;
+    const effectivePlane = isAdminHomeSessionPath(c.req.path) ? 'platform' : plane;
     const authHeader = c.req.header('Authorization');
     const bearerToken = authHeader?.startsWith('Bearer ') ? authHeader.slice(7) : undefined;
     const requiresBffTransportAuth = isAdminUiBffTransportRequest(c);
