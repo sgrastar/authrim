@@ -6,9 +6,6 @@ export const arSchemaSetting: Record<keyof typeof jaSchemaSetting, string> = {
 	'ss.add': 'إضافة سمة',
 	'ss.presetOpen': 'إضافة من إعداد مسبق',
 	'ss.loadFailed': 'تعذر تحميل مخطط السمة.',
-	'ss.flagOff.title': 'لم يتم إصدار قيم السمات المخصصة بعد',
-	'ss.flagOff.body':
-		'تم إيقاف ميزة "مخططات السمات المخصصة". يمكن تعريف السمات وتخزين قيمها، ولكن يتم استبعادها من الرموز والاستبطان.',
 	'ss.errorBanner':
 		'تحتوي سمة (سمات) {count} على عملية فاشلة. افتح العناصر التي تم وضع علامة "فشل" عليها في القائمة وحاول مرة أخرى.',
 	'ss.stats.total': 'السمات',

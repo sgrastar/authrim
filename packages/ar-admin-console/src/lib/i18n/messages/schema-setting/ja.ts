@@ -6,9 +6,6 @@ export const jaSchemaSetting = {
 	'ss.add': '属性を追加',
 	'ss.presetOpen': 'プリセットから追加',
 	'ss.loadFailed': '属性スキーマを読み込めませんでした。',
-	'ss.flagOff.title': 'カスタム属性の値は、まだトークンに出ません',
-	'ss.flagOff.body':
-		'機能「カスタム属性のスキーマ」が無効です。属性の定義と値の保存はできますが、トークンとイントロスペクションには出ません。',
 	'ss.errorBanner':
 		'操作に失敗した属性が {count} 件あります。一覧で「失敗」の属性を開いて、再試行してください。',
 	'ss.stats.total': '属性',

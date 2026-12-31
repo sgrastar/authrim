@@ -1,6 +1,5 @@
 <script lang="ts">
 	import { httpSchemaSetting } from '#lib/api/schema-setting.js';
-	import { httpSettings } from '#lib/api/settings.js';
 	import { tenantScope } from '#lib/auth/tenant-scope.svelte.js';
 	import { t } from '#lib/i18n/i18n.svelte.js';
 	import SchemaSetting from '#lib/pages/schema-setting/SchemaSetting.svelte';
@@ -12,10 +11,6 @@
 
 {#if tenantScope.tenantId}
 	{#key tenantScope.tenantId}
-		<SchemaSetting
-			client={httpSchemaSetting}
-			settings={httpSettings}
-			tenantId={tenantScope.tenantId}
-		/>
+		<SchemaSetting client={httpSchemaSetting} tenantId={tenantScope.tenantId} />
 	{/key}
 {/if}
