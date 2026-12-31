@@ -285,15 +285,13 @@ export const deServiceFlows: Record<keyof typeof jaServiceFlows, string> = {
 	'sf.wizard.whereLabel': 'Was möchten Sie hinzufügen?',
 	'sf.wizard.kindLabel': 'Welche Art?',
 	'sf.wizard.socialProviderLabel': 'Welcher Anbieter?',
-	'sf.wizard.socialWhere.label': 'Personen melden sich mit einem Social-Media-Konto an',
+	'sf.wizard.socialWhere.label': 'Mit einem Social-Media-Konto anmelden',
 	'sf.wizard.socialWhere.desc':
-		'Google, GitHub, Apple und andere. Wird aus einer fertigen Vorlage hinzugefügt: Nur Client-ID und Secret sind nötig.',
-	'sf.wizard.out.label': 'Eine App oder einen Dienst über Authrim anmelden lassen',
-	'sf.wizard.out.desc':
-		'Authrim ist der Identitätsanbieter (IdP, bei OpenID Connect der OP). Eine App oder ein Dienst schickt seine Personen zur Anmeldung hierher.',
-	'sf.wizard.in.label': 'Personen über einen anderen Anbieter anmelden lassen',
-	'sf.wizard.in.desc':
-		'Authrim ist die Relying Party (RP, bei SAML der SP). Personen melden sich bei einem Anbieter wie einem Firmenverzeichnis an, und Authrim vertraut dem Ergebnis.',
+		'Personen melden sich mit einem Konto von Google, GitHub, Apple oder ähnlichen an.',
+	'sf.wizard.out.label': 'Mit Authrim anmelden',
+	'sf.wizard.out.desc': 'Authrim ist der OP (bei SAML der IdP).',
+	'sf.wizard.in.label': 'Mit einem anderen Anbieter anmelden',
+	'sf.wizard.in.desc': 'Authrim ist die RP (bei SAML der SP).',
 	'sf.wizard.kind.rp.label': 'Eine App, die OpenID Connect verwendet',
 	'sf.wizard.kind.rp.desc':
 		'Eine Web-App, Single-Page-App oder native App. Sie erhält eine Client-ID und schickt Personen zur Anmeldung zu Authrim.',

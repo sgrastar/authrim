@@ -268,15 +268,12 @@ export const arServiceFlows: Record<keyof typeof jaServiceFlows, string> = {
 	'sf.wizard.whereLabel': 'ماذا تريد أن تضيف؟',
 	'sf.wizard.kindLabel': 'أي نوع؟',
 	'sf.wizard.socialProviderLabel': 'أي موفّر؟',
-	'sf.wizard.socialWhere.label': 'يسجّل الأشخاص الدخول بحساب اجتماعي',
-	'sf.wizard.socialWhere.desc':
-		'Google و GitHub و Apple وغيرها. يُضاف من قالب جاهز: يلزم معرّف العميل والسر فقط.',
-	'sf.wizard.out.label': 'السماح لتطبيق أو خدمة بتسجيل الدخول من خلال Authrim',
-	'sf.wizard.out.desc':
-		'Authrim هو موفر الهوية (IdP أو OP لـ OpenID Connect). يرسل التطبيق أو الخدمة الأشخاص التابعين لهم هنا لتسجيل الدخول.',
-	'sf.wizard.in.label': 'السماح للأشخاص بتسجيل الدخول من خلال مزود آخر',
-	'sf.wizard.in.desc':
-		'Authrim هو الطرف المعتمد (RP أو SP لـ SAML). يقوم الأشخاص بتسجيل الدخول باستخدام موفر مثل دليل الشركة، ويثق Authrim في النتيجة.',
+	'sf.wizard.socialWhere.label': 'تسجيل الدخول بحساب اجتماعي',
+	'sf.wizard.socialWhere.desc': 'يسجّل الأشخاص الدخول بحساب Google أو GitHub أو Apple أو ما شابه.',
+	'sf.wizard.out.label': 'تسجيل الدخول عبر Authrim',
+	'sf.wizard.out.desc': 'يكون Authrim هو OP (وفي SAML هو IdP).',
+	'sf.wizard.in.label': 'تسجيل الدخول عبر مزود آخر',
+	'sf.wizard.in.desc': 'يكون Authrim هو RP (وفي SAML هو SP).',
 	'sf.wizard.kind.rp.label': 'تطبيق يستخدم OpenID Connect',
 	'sf.wizard.kind.rp.desc':
 		'تطبيق ويب أو صفحة واحدة أو تطبيق أصلي. يحصل على معرف العميل ويرسل الأشخاص إلى Authrim لتسجيل الدخول.',

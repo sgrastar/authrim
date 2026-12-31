@@ -12,6 +12,11 @@
 		disabled?: boolean;
 		/** Takes a whole row of the grid (a choice that stands apart from the others). */
 		wide?: boolean;
+		/**
+		 * Choices of one kind share a group. Where the group changes, a rule is drawn and the
+		 * next card starts a new row. Give it to every option or to none.
+		 */
+		group?: string;
 	}
 </script>
 
@@ -56,10 +61,13 @@
 
 <fieldset class="cards" {disabled}>
 	<legend class="cards__label" class:sr-only={hideLabel}>{label}</legend>
-	<div class="cards__grid" style:--cards-columns={columns}>
-		{#each options as option (option.value)}
+	<div class="cards__grid" class:is-three={columns === 3} style:--cards-columns={columns}>
+		{#each options as option, index (option.value)}
+			{@const starts = index > 0 && option.group !== options[index - 1].group}
+			{#if starts}<span class="cards__rule" aria-hidden="true"></span>{/if}
 			<label
 				class="card"
+				class:is-first={starts}
 				class:is-selected={value === option.value}
 				class:is-off={option.disabled}
 				class:is-wide={option.wide}
@@ -96,6 +104,7 @@
 
 <style>
 	.cards {
+		container: choice-cards / inline-size;
 		min-width: 0;
 		margin: 0;
 		padding: 0;
@@ -116,8 +125,25 @@
 		gap: var(--space-grid);
 	}
 
+	/* By the room the cards have, not the window: beside a wizard's steps three in a row get
+	   too narrow for a name long before the window is small. */
+	@container choice-cards (max-width: 660px) {
+		.cards__grid.is-three {
+			grid-template-columns: repeat(2, minmax(0, 1fr));
+		}
+	}
+
+	@container choice-cards (max-width: 420px) {
+		.cards__grid,
+		.cards__grid.is-three {
+			grid-template-columns: minmax(0, 1fr);
+		}
+	}
+
+	/* A small window is one column whatever the room: after the rules above, to win over them. */
 	@media (max-width: 640px) {
-		.cards__grid {
+		.cards__grid,
+		.cards__grid.is-three {
 			grid-template-columns: minmax(0, 1fr);
 		}
 	}
@@ -133,6 +159,16 @@
 		background: var(--bg-card);
 		color: var(--text-primary);
 		cursor: pointer;
+	}
+
+	/* Between two groups of choices: a rule across the grid, then a new row. */
+	.cards__rule {
+		grid-column: 1 / -1;
+		border-block-start: 1px dashed var(--border);
+	}
+
+	.card.is-first {
+		grid-column-start: 1;
 	}
 
 	.card.is-wide {
@@ -177,6 +213,12 @@
 		flex-direction: column;
 		gap: 4px;
 		min-width: 0;
+	}
+
+	/* A name alone sits level with its icon; with a sentence under it, the two start together. */
+	.card__icon + .card__body {
+		justify-content: center;
+		min-height: var(--control-h);
 	}
 
 	.card__name {

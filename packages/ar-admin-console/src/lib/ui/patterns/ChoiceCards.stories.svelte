@@ -96,3 +96,86 @@
 		]
 	}}
 />
+
+<!-- Choices of different kinds in one question: a rule between the groups, and each group starts its own row. -->
+<Story
+	name="In groups"
+	args={{
+		label: 'What do you want to add?',
+		columns: 2,
+		options: [
+			{
+				value: 'out',
+				group: 'authrim',
+				label: 'Sign in with Authrim',
+				description: 'Authrim is the OP (the IdP in SAML).'
+			},
+			{
+				value: 'in',
+				group: 'provider',
+				label: 'Sign in with another provider',
+				description: 'Authrim is the RP (the SP in SAML).'
+			},
+			{
+				value: 'social',
+				group: 'provider',
+				label: 'Sign in with a social account',
+				description: 'People sign in with a Google, GitHub, Apple or similar account.'
+			},
+			{
+				value: 'account',
+				group: 'account',
+				label: 'Sign-up and sign-in',
+				description: 'What runs when people create an account or sign in.'
+			}
+		]
+	}}
+	play={async ({ canvasElement }) => {
+		const canvas = within(canvasElement);
+		// The groups are for the eye only: the arrow keys still cross them as one radio group.
+		await userEvent.click(canvas.getByRole('radio', { name: /^Sign in with Authrim/ }));
+		await userEvent.keyboard('{ArrowDown}');
+		await expect(
+			canvas.getByRole('radio', { name: /^Sign in with another provider/ })
+		).toBeChecked();
+	}}
+/>
+
+<!-- The columns follow the room the cards have: three in a row become two, then one, so a name never runs under the mark. -->
+<Story
+	name="Three in a narrow place"
+	args={{
+		label: 'Which provider?',
+		columns: 3,
+		options: [
+			{ value: 'google', label: 'Google', icon: 'googleLogo' },
+			{ value: 'microsoft', label: 'Microsoft', icon: 'microsoftLogo' },
+			{ value: 'github', label: 'GitHub', icon: 'githubLogo' }
+		]
+	}}
+	play={async ({ canvasElement }) => {
+		const box = (value: string) =>
+			canvasElement
+				.querySelector(`input[value="${value}"]`)!
+				.closest('label')!
+				.getBoundingClientRect();
+		// Two fit side by side in 560px; the third starts the next row.
+		await expect(Math.abs(box('google').top - box('microsoft').top)).toBeLessThan(2);
+		await expect(box('github').top).toBeGreaterThan(box('google').bottom);
+		// And the letters themselves stay clear of the mark's place (the name's box shrinks
+		// even when its text does not, so the text is what is measured).
+		for (const value of ['google', 'microsoft', 'github']) {
+			const card = canvasElement.querySelector(`input[value="${value}"]`)!.closest('label')!;
+			const range = document.createRange();
+			range.selectNodeContents(card.querySelector('.card__name')!);
+			const mark = card.querySelector('.card__mark')!.getBoundingClientRect();
+			const text = range.getBoundingClientRect();
+			// Either side of the mark, so the check holds right-to-left too.
+			await expect(text.right <= mark.left || text.left >= mark.right).toBe(true);
+		}
+	}}
+>
+	{#snippet template(args)}
+		<div style="max-width:560px"><ChoiceCards {...args} /></div>
+	{/snippet}
+</Story>
