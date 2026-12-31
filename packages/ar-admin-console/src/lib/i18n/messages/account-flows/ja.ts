@@ -30,8 +30,7 @@ export const jaAccountFlows = {
 	'af.scope.default-ui': '標準のログイン画面',
 	'af.scope.other-ui': '別のログイン画面（独自 UI を含む）',
 	'af.wizard.account.label': '利用者の登録・ログイン',
-	'af.wizard.account.desc':
-		'Authrim 自身で、利用者がアカウントを作り、ログインするときの処理です。',
+	'af.wizard.account.desc': '利用者がアカウントを作り、ログインするときの処理です。',
 	'af.wizard.kind.registration.label': '新規登録',
 	'af.wizard.kind.registration.desc': '利用者が自分でアカウントを作る流れです。',
 	'af.wizard.kind.login.label': 'ログイン',

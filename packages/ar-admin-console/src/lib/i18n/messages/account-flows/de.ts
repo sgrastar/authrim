@@ -31,8 +31,7 @@ export const deAccountFlows: Record<keyof typeof jaAccountFlows, string> = {
 	'af.scope.default-ui': 'Die Standard-Anmeldeseite',
 	'af.scope.other-ui': 'Eine separate Anmeldeseite (einschließlich Ihrer eigenen Oberfläche)',
 	'af.wizard.account.label': 'Registrierung und Anmeldung',
-	'af.wizard.account.desc':
-		'Was Authrim selbst ausführt, wenn Personen ein Konto anlegen oder sich anmelden.',
+	'af.wizard.account.desc': 'Was abläuft, wenn Personen ein Konto anlegen oder sich anmelden.',
 	'af.wizard.kind.registration.label': 'Registrierung',
 	'af.wizard.kind.registration.desc': 'Der Ablauf, in dem eine Person ihr eigenes Konto anlegt.',
 	'af.wizard.kind.login.label': 'Anmeldung',

@@ -29,8 +29,7 @@ export const arAccountFlows: Record<keyof typeof jaAccountFlows, string> = {
 	'af.scope.default-ui': 'شاشة تسجيل الدخول القياسية',
 	'af.scope.other-ui': 'شاشة تسجيل دخول منفصلة (بما في ذلك واجهة المستخدم الخاصة بك)',
 	'af.wizard.account.label': 'إنشاء الحساب وتسجيل الدخول',
-	'af.wizard.account.desc':
-		'ما يتم تشغيله بواسطة Authrim نفسه عندما يقوم الأشخاص بإنشاء حساب أو تسجيل الدخول.',
+	'af.wizard.account.desc': 'ما يُنفَّذ عندما ينشئ الأشخاص حسابًا أو يسجّلون الدخول.',
 	'af.wizard.kind.registration.label': 'إنشاء حساب',
 	'af.wizard.kind.registration.desc': 'التدفق الذي يقوم فيه الشخص بإنشاء حسابه الخاص.',
 	'af.wizard.kind.login.label': 'تسجيل الدخول',

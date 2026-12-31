@@ -29,7 +29,7 @@ export const enAccountFlows: Record<keyof typeof jaAccountFlows, string> = {
 	'af.scope.default-ui': 'The standard login screen',
 	'af.scope.other-ui': 'A separate login screen (including your own UI)',
 	'af.wizard.account.label': 'Sign-up and sign-in',
-	'af.wizard.account.desc': 'What Authrim itself runs when people create an account or sign in.',
+	'af.wizard.account.desc': 'What runs when people create an account or sign in.',
 	'af.wizard.kind.registration.label': 'Sign-up',
 	'af.wizard.kind.registration.desc': 'The flow where a person creates their own account.',
 	'af.wizard.kind.login.label': 'Sign-in',

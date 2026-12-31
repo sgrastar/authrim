@@ -281,15 +281,12 @@ export const jaServiceFlows = {
 	'sf.wizard.whereLabel': '何を追加しますか？',
 	'sf.wizard.kindLabel': 'どの種類ですか？',
 	'sf.wizard.socialProviderLabel': 'どのプロバイダーですか？',
-	'sf.wizard.socialWhere.label': '利用者がソーシャルアカウントでサインインする',
-	'sf.wizard.socialWhere.desc':
-		'Google、GitHub、Apple など。用意された設定から、クライアント ID とシークレットだけで追加します。',
-	'sf.wizard.out.label': 'アプリやサービスが Authrim でサインインする',
-	'sf.wizard.out.desc':
-		'Authrim が IdP（OpenID Connect では OP）になります。アプリやサービスは、利用者をここに送ってサインインさせます。',
-	'sf.wizard.in.label': '利用者が別のプロバイダーでサインインする',
-	'sf.wizard.in.desc':
-		'Authrim が RP（SAML では SP）になります。利用者は社内ディレクトリなどのプロバイダーでサインインし、Authrim はその結果を信頼します。',
+	'sf.wizard.socialWhere.label': 'ソーシャルアカウントでサインイン',
+	'sf.wizard.socialWhere.desc': 'Google、GitHub、Apple などのアカウントでサインインします。',
+	'sf.wizard.out.label': 'Authrim でサインイン',
+	'sf.wizard.out.desc': 'Authrim が OP（SAML では IdP）になります。',
+	'sf.wizard.in.label': '別のプロバイダーでサインイン',
+	'sf.wizard.in.desc': 'Authrim が RP（SAML では SP）になります。',
 	'sf.wizard.kind.rp.label': 'OpenID Connect を使うアプリ',
 	'sf.wizard.kind.rp.desc':
 		'Web、シングルページ、ネイティブのアプリ。クライアント ID を受け取り、利用者を Authrim に送ってサインインさせます。',

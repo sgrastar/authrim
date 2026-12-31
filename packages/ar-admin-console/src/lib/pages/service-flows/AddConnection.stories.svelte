@@ -41,8 +41,8 @@
 		);
 	}
 
-	const OUT = /^Let an app or service sign in through Authrim/;
-	const IN = /^Let people sign in through another provider/;
+	const OUT = /^Sign in with Authrim/;
+	const IN = /^Sign in with another provider/;
 
 	/** The two questions, then the kind. */
 	async function begin(canvas: ReturnType<typeof within>, way: RegExp, kind: RegExp) {
@@ -83,12 +83,17 @@
 	args={{ oncancel: fn() }}
 	play={async ({ canvasElement }) => {
 		const canvas = within(canvasElement);
-		// The two ways sit side by side, not one above the other.
-		const [first, second] = ['out', 'in'].map((v) =>
+		// Three groups, each on a row of its own: Authrim signs in for others, others sign in
+		// for Authrim (two of them, side by side), and what Authrim runs itself.
+		const [out, into, social, account] = ['out', 'in', 'social', 'account'].map((v) =>
 			canvasElement.querySelector(`input[value="${v}"]`)!.closest('label')!.getBoundingClientRect()
 		);
-		await expect(Math.abs(first.top - second.top)).toBeLessThan(2);
-		await expect(second.left).toBeGreaterThan(first.right - 1);
+		await expect(into.top).toBeGreaterThan(out.bottom);
+		await expect(Math.abs(into.top - social.top)).toBeLessThan(2);
+		await expect(social.left).toBeGreaterThan(into.right - 1);
+		await expect(account.top).toBeGreaterThan(into.bottom);
+		await expect(Math.abs(account.left - out.left)).toBeLessThan(2);
+		await expect(canvasElement.querySelectorAll('.cards__rule')).toHaveLength(2);
 		await expect(button(canvas, t('wizard.next'))).toBeDisabled();
 		// Nothing is being set up yet, so nothing is named above the step count.
 		await expect(canvasElement.querySelector('.wizard__context')).toBeNull();
@@ -587,7 +592,7 @@
 		await expect(canvas.getAllByText('追加するもの').length).toBeGreaterThan(0);
 		await expect(canvas.getAllByText('種類').length).toBeGreaterThan(0);
 		await expect(canvas.getByText('種類を選ぶと、残りの手順が表示されます。')).toBeInTheDocument();
-		await choose(canvas, /^アプリやサービスが Authrim でサインインする/);
+		await choose(canvas, /^Authrim でサインイン/);
 		await next(canvas);
 		await choose(canvas, /^OpenID Connect を使うアプリ/);
 		// The kind's own steps appear, in Japanese too.

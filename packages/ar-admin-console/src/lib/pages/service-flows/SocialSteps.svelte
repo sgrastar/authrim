@@ -9,6 +9,7 @@
 		type NewProvider,
 		type TemplateId
 	} from '#lib/pages/authentication/social/social-model.js';
+	import type { IconName } from '#lib/ui/icons/icons.js';
 	import ChoiceCards from '#lib/ui/patterns/ChoiceCards.svelte';
 	import Disclosure from '#lib/ui/patterns/Disclosure.svelte';
 	import FieldRow from '#lib/ui/patterns/FieldRow.svelte';
@@ -34,10 +35,22 @@
 
 	let { step, form = $bindable(), context }: Props = $props();
 
+	/** Each provider's own mark; the generic one gets the plug of any other connection. */
+	const ICONS: Record<TemplateId, IconName> = {
+		google: 'googleLogo',
+		microsoft: 'microsoftLogo',
+		github: 'githubLogo',
+		apple: 'appleLogo',
+		linkedin: 'linkedinLogo',
+		facebook: 'facebookLogo',
+		twitter: 'xLogo',
+		oauth2: 'plug'
+	};
 	const options = $derived(
 		SOCIAL_TEMPLATE_IDS.map((id) => ({
 			value: id,
-			label: templateName(id) || t('soc.f.template.oauth2')
+			label: templateName(id) || t('soc.f.template.oauth2'),
+			icon: ICONS[id]
 		}))
 	);
 	/** Another provider chosen starts its form again: what one asks, another does not. */

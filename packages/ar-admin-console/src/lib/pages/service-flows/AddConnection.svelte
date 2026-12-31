@@ -468,29 +468,36 @@
 	}
 
 	// Built when shown, so a change of language reaches the cards too.
+	// Three kinds of thing, each set off from the next: Authrim signs people in for others,
+	// others sign people in for Authrim, and what Authrim runs itself.
 	const directions = $derived([
 		{
 			value: 'out',
+			group: 'authrim',
 			label: t('sf.wizard.out.label'),
 			description: t('sf.wizard.out.desc')
 		},
 		{
 			value: 'in',
+			group: 'provider',
 			label: t('sf.wizard.in.label'),
 			description: t('sf.wizard.in.desc')
 		},
 		{
 			value: 'social',
+			group: 'provider',
 			label: t('sf.wizard.socialWhere.label'),
 			description: t('sf.wizard.socialWhere.desc')
 		},
 		{
 			value: 'account',
+			group: 'account',
 			label: t('af.wizard.account.label'),
 			description: t('af.wizard.account.desc')
 		},
 		{
 			value: 'sync',
+			group: 'account',
 			label: t('af.wizard.sync.label'),
 			description: t('af.wizard.sync.desc')
 		}

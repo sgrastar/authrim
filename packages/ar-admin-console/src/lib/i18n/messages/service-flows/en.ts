@@ -277,15 +277,12 @@ export const enServiceFlows: Record<keyof typeof jaServiceFlows, string> = {
 	'sf.wizard.whereLabel': 'What do you want to add?',
 	'sf.wizard.kindLabel': 'Which kind?',
 	'sf.wizard.socialProviderLabel': 'Which provider?',
-	'sf.wizard.socialWhere.label': 'People sign in with a social account',
-	'sf.wizard.socialWhere.desc':
-		'Google, GitHub, Apple and others. Added from a ready-made template: only the client ID and secret are needed.',
-	'sf.wizard.out.label': 'Let an app or service sign in through Authrim',
-	'sf.wizard.out.desc':
-		'Authrim is the identity provider (IdP, or OP for OpenID Connect). An app or a service sends its people here to sign in.',
-	'sf.wizard.in.label': 'Let people sign in through another provider',
-	'sf.wizard.in.desc':
-		'Authrim is the relying party (RP, or SP for SAML). People sign in with a provider such as a company directory, and Authrim trusts the result.',
+	'sf.wizard.socialWhere.label': 'Sign in with a social account',
+	'sf.wizard.socialWhere.desc': 'People sign in with a Google, GitHub, Apple or similar account.',
+	'sf.wizard.out.label': 'Sign in with Authrim',
+	'sf.wizard.out.desc': 'Authrim is the OP (the IdP in SAML).',
+	'sf.wizard.in.label': 'Sign in with another provider',
+	'sf.wizard.in.desc': 'Authrim is the RP (the SP in SAML).',
 	'sf.wizard.kind.rp.label': 'An app that uses OpenID Connect',
 	'sf.wizard.kind.rp.desc':
 		'A web, single-page or native app. It gets a client ID and sends people to Authrim to sign in.',
