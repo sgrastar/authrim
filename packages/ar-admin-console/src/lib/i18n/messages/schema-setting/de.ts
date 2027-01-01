@@ -67,7 +67,6 @@ export const deSchemaSetting: Record<keyof typeof jaSchemaSetting, string> = {
 	'ss.field.activeHint':
 		'Wenn ausgeschaltet, bleiben die Werte erhalten, werden aber nicht mehr in Token freigegeben und nicht mehr zur Prüfung von Werten verwendet. Anders als beim Löschen lässt sich das wieder einschalten.',
 	'ss.field.searchable': 'Durchsuchbar',
-	'ss.field.exportable': 'In Exporte aufnehmen',
 	'ss.key.empty': 'Geben Sie einen Schlüssel ein.',
 	'ss.key.pattern':
 		'Beginnen Sie mit einem Kleinbuchstaben und verwenden Sie nur Kleinbuchstaben, Ziffern und _ (bis zu 64 Zeichen).',

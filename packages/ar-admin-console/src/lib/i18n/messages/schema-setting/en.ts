@@ -65,7 +65,6 @@ export const enSchemaSetting: Record<keyof typeof jaSchemaSetting, string> = {
 	'ss.field.activeHint':
 		'When off, the values are kept but are no longer released in tokens or used to check values. Unlike deleting, it can be turned back on.',
 	'ss.field.searchable': 'Searchable',
-	'ss.field.exportable': 'Include in exports',
 	'ss.key.empty': 'Enter a key.',
 	'ss.key.pattern':
 		'Start with a lower-case letter and use only lower-case letters, digits and _ (up to 64 characters).',

@@ -30,7 +30,6 @@ export interface EditForm {
 	description: string;
 	rules: RulesForm;
 	isSearchable: boolean;
-	isExportable: boolean;
 }
 
 export function formOf(schema: Schema): EditForm {
@@ -42,8 +41,7 @@ export function formOf(schema: Schema): EditForm {
 		isActive: schema.isActive,
 		description: schema.description ?? '',
 		rules: formFromRules(schema.validation),
-		isSearchable: schema.isSearchable,
-		isExportable: schema.isExportable
+		isSearchable: schema.isSearchable
 	};
 }
 
@@ -93,6 +91,5 @@ export function changeOf(schema: Schema, form: EditForm): SchemaChange {
 	if (!untouched && (!sameRules(rules, schema.validation) || typeChanged))
 		change.validation = rules;
 	if (form.isSearchable !== schema.isSearchable) change.isSearchable = form.isSearchable;
-	if (form.isExportable !== schema.isExportable) change.isExportable = form.isExportable;
 	return change;
 }

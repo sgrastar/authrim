@@ -177,13 +177,6 @@
 				field="isSearchable"
 				disabled={frozen}
 			/>
-			<CheckRow
-				label={t('ss.field.exportable')}
-				text={t('ss.field.exportable')}
-				bind:checked={draft.value.isExportable}
-				field="isExportable"
-				disabled={frozen}
-			/>
 		</RowStack>
 	</Card>
 </SaveScope>

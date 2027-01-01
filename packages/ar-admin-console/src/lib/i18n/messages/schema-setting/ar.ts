@@ -66,7 +66,6 @@ export const arSchemaSetting: Record<keyof typeof jaSchemaSetting, string> = {
 	'ss.field.activeHint':
 		'عند التعطيل، تُحتفظ القيم، لكنها لا تُضمّن في الرموز ولا تُستخدم للتحقق من القيم. ويمكن إعادة التفعيل لاحقًا، بخلاف الحذف.',
 	'ss.field.searchable': 'قابلة للبحث',
-	'ss.field.exportable': 'تضمينها في الصادرات',
 	'ss.key.empty': 'أدخل مفتاحًا.',
 	'ss.key.pattern': 'ابدأ بحرف صغير واستخدم فقط الأحرف الصغيرة والأرقام و_ (حتى 64 حرفًا).',
 	'ss.key.reserved': '"{key}" هو اسم محجوز (OIDC وغيرها) ولا يمكن استخدامه.',

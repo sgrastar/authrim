@@ -66,7 +66,6 @@ export const jaSchemaSetting = {
 	'ss.field.activeHint':
 		'無効にすると、値は残りますが、トークンへの出力や検証には使われません。削除と違い、あとで戻せます。',
 	'ss.field.searchable': '検索できる',
-	'ss.field.exportable': '書き出しに含める',
 	'ss.key.empty': 'キーを入力してください。',
 	'ss.key.pattern': '英小文字で始まり、英小文字・数字・_ だけの 64 文字以内にしてください。',
 	'ss.key.reserved': '「{key}」は OIDC などの予約済みの名前なので使えません。',
