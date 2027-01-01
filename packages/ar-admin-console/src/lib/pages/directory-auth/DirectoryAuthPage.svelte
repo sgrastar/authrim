@@ -25,6 +25,7 @@
 	import SaveScope from '#lib/ui/save/SaveScope.svelte';
 	import Page from '#lib/ui/templates/Page.svelte';
 	import { toast } from '#lib/ui/toast/toast.svelte.js';
+	import Link from '#lib/ui/primitives/Link.svelte';
 	import {
 		behaviourOf,
 		directoryAuthAccess,
@@ -133,6 +134,9 @@
 			)
 		};
 	}
+
+	/** Where the connector software is published. */
+	const WORDWARDEN_URL = 'https://github.com/authrim/authrim-wordwarden';
 </script>
 
 <Page>
@@ -149,6 +153,10 @@
 	{:else if phase === 'loading' || !config}
 		<LoadingState label={t('common.loading')} />
 	{:else}
+		{@const [before, after] = t('da.requires').split('{product}')}
+		<Callout tone="info">
+			{before}<Link href={WORDWARDEN_URL} newTab>Authrim Wordwarden</Link>{after}
+		</Callout>
 		{#if !may.write}
 			<Callout icon="eye" title={t('settings.readOnly.title')}
 				>{t('settings.readOnly.body')}</Callout

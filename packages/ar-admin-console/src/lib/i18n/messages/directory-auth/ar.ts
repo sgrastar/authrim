@@ -2,6 +2,7 @@ import type { jaDirectoryAuth } from './ja';
 
 export const arDirectoryAuth: Record<keyof typeof jaDirectoryAuth, string> = {
 	'da.failed': 'تعذّر تحميل إعدادات الدليل',
+	'da.requires': 'تتطلب هذه الميزة {product}.',
 	'da.capabilityOff':
 		'أوقفت المنصة موصلات الدليل للمستأجرين. يمكنك إيقاف تسجيل الدخول عبر الدليل وتغيير الموصل الافتراضي وإزالة الموصلات، لكن لا يمكنك إضافتها أو تعديلها.',
 	'da.reload': 'إعادة التحميل',
