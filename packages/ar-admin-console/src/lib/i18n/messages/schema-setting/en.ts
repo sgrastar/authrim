@@ -5,9 +5,6 @@ export const enSchemaSetting: Record<keyof typeof jaSchemaSetting, string> = {
 	'ss.add': 'Add attribute',
 	'ss.presetOpen': 'Add from a preset',
 	'ss.loadFailed': 'Could not load the attribute schema.',
-	'ss.flagOff.title': 'Custom attribute values are not released yet',
-	'ss.flagOff.body':
-		'The feature “custom attribute schemas” is off. Attributes can be defined and their values stored, but they are left out of tokens and introspection.',
 	'ss.errorBanner':
 		'{count} attribute(s) have a failed operation. Open the ones marked “Failed” in the list and try again.',
 	'ss.stats.total': 'Attributes',

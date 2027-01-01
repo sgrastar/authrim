@@ -8,7 +8,6 @@
 	import type { AdminAccess } from '#lib/access/access.js';
 	import { persona } from '#lib/access/personas.js';
 	import { createFakeSchemaSetting } from '#lib/api/fake/schema-setting-fake.js';
-	import { createFakeSettings } from '#lib/api/fake/settings-fake.js';
 	import { t } from '#lib/i18n/i18n.svelte.js';
 	import SchemaSetting from './SchemaSetting.svelte';
 
@@ -69,39 +68,12 @@
 		await canvas.findByRole('columnheader', { name: new RegExp(t('ss.col.origin')) });
 		await seen(canvas, t('common.required'));
 		await seen(canvas, t('ss.required.no'));
-		// The feature that releases own attributes is off: said above the list.
-		await canvas.findByText(t('ss.flagOff.title'));
 		// One operation failed: said above the list too.
 		await canvas.findByText(t('ss.errorBanner', { count: 1 }));
 	}}
 >
 	{#snippet template()}
-		<SchemaSetting
-			client={createFakeSchemaSetting()}
-			settings={createFakeSettings()}
-			tenantId={TENANT}
-			access={EDITOR}
-		/>
-	{/snippet}
-</Story>
-
-<Story
-	name="Feature on"
-	play={async ({ canvasElement }) => {
-		const canvas = within(canvasElement);
-		await seen(canvas, 'employee_id');
-		await waitFor(() => expect(canvas.queryByText(t('ss.flagOff.title'))).toBeNull());
-	}}
->
-	{#snippet template()}
-		<SchemaSetting
-			client={createFakeSchemaSetting()}
-			settings={createFakeSettings({
-				stored: { 'tenant:acme': { 'feature.enable_custom_claim_schemas': true } }
-			})}
-			tenantId={TENANT}
-			access={EDITOR}
-		/>
+		<SchemaSetting client={createFakeSchemaSetting()} tenantId={TENANT} access={EDITOR} />
 	{/snippet}
 </Story>
 

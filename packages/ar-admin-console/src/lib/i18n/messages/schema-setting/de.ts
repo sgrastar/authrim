@@ -6,9 +6,6 @@ export const deSchemaSetting: Record<keyof typeof jaSchemaSetting, string> = {
 	'ss.add': 'Attribut hinzufügen',
 	'ss.presetOpen': 'Aus einer Vorlage hinzufügen',
 	'ss.loadFailed': 'Das Attributschema konnte nicht geladen werden.',
-	'ss.flagOff.title': 'Eigene Attributwerte sind noch nicht freigegeben',
-	'ss.flagOff.body':
-		'Die Funktion „Eigene Attributschemas“ ist ausgeschaltet. Attribute können definiert und ihre Werte gespeichert werden, sie werden aber nicht in Token und Introspection aufgenommen.',
 	'ss.errorBanner':
 		'Bei {count} Attribut(en) ist ein Vorgang fehlgeschlagen. Öffnen Sie die in der Liste mit „Fehlgeschlagen“ markierten Attribute und versuchen Sie es erneut.',
 	'ss.stats.total': 'Attribute',

@@ -1,5 +1,4 @@
 <script lang="ts">
-	import type { Snippet } from 'svelte';
 	import { i18n, t } from '#lib/i18n/i18n.svelte.js';
 	import {
 		failureOf,
@@ -46,11 +45,9 @@
 		/** May add and change attributes (the settings write permission). */
 		canWrite?: boolean;
 		onopen: (id: string) => void;
-		/** Shown above the list (the feature is off, so values are stored but not released). */
-		notice?: Snippet;
 	}
 
-	let { client, tenantId, canWrite = false, onopen, notice }: Props = $props();
+	let { client, tenantId, canWrite = false, onopen }: Props = $props();
 
 	/** Rows on a page. The API gives 100 at most at once, so a page is put together from several. */
 	const PAGE_SIZE = 250;
@@ -215,8 +212,6 @@
 			{/if}
 		{/snippet}
 	</PageHeader>
-
-	{@render notice?.()}
 
 	{#if stats && stats.errorCount > 0}
 		<Callout tone="warning">{t('ss.errorBanner', { count: stats.errorCount })}</Callout>
