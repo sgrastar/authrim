@@ -72,6 +72,10 @@
 		await expect(await toggle(canvas)).toBeChecked();
 		await canvas.findByText('https://wordwarden.example.com');
 		await canvas.findByText('hanako@example.com');
+		// What the feature needs is said first, with the product's page opening in a new tab.
+		const product = await canvas.findByRole('link', { name: /Authrim Wordwarden/ });
+		await expect(product).toHaveAttribute('href', 'https://github.com/authrim/authrim-wordwarden');
+		await expect(product).toHaveAttribute('target', '_blank');
 	}}
 >
 	{#snippet template()}{@render page()}{/snippet}

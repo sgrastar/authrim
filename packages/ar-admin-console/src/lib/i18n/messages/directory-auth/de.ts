@@ -2,6 +2,7 @@ import type { jaDirectoryAuth } from './ja';
 
 export const deDirectoryAuth: Record<keyof typeof jaDirectoryAuth, string> = {
 	'da.failed': 'Die Verzeichniseinstellungen konnten nicht geladen werden',
+	'da.requires': 'Für diese Funktion wird {product} benötigt.',
 	'da.capabilityOff':
 		'Die Plattform hat Verzeichnis-Connectors für Mandanten deaktiviert. Sie können die Verzeichnisanmeldung ausschalten, den Standard-Connector ändern und Connectors entfernen, aber keine hinzufügen oder bearbeiten.',
 	'da.reload': 'Neu laden',

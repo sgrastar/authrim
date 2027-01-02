@@ -2,6 +2,7 @@ import type { jaDirectoryAuth } from './ja';
 
 export const enDirectoryAuth: Record<keyof typeof jaDirectoryAuth, string> = {
 	'da.failed': 'The directory settings could not be loaded',
+	'da.requires': 'This feature needs {product}.',
 	'da.capabilityOff':
 		'The platform has turned directory connectors off for tenants. You can turn directory sign-in off, change the default connector and remove connectors, but not add or edit them.',
 	'da.reload': 'Reload',
