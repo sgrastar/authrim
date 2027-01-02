@@ -15,6 +15,7 @@
 import type { Context } from 'hono';
 import {
   getLogger,
+  type Env,
   type RoleAssignmentRule,
   type RoleAssignmentRuleRow,
   type RoleAssignmentRuleInput,
@@ -28,6 +29,7 @@ import {
   getEmailDomainHashSecret,
   roleScopeTargetError,
 } from '@authrim/ar-lib-core';
+import { recordAdminOperationAudit } from '../../admin-operation-audit';
 import { resolveSettingsCoreAdapter, resolveSettingsTenantId } from './tenant-resolver';
 import {
   actionGroupIds,
@@ -146,6 +148,106 @@ function ruleScopeErrors(
     });
   }
   return errors;
+}
+
+/** The fields of a rule an update may change, as the API names them, with their columns. */
+const CHANGEABLE_FIELDS = {
+  name: 'name',
+  description: 'description',
+  role_id: 'role_id',
+  scope_type: 'scope_type',
+  scope_target: 'scope_target',
+  condition: 'conditions_json',
+  actions: 'actions_json',
+  priority: 'priority',
+  is_active: 'is_active',
+  stop_processing: 'stop_processing',
+  valid_from: 'valid_from',
+  valid_until: 'valid_until',
+} as const satisfies Partial<Record<keyof RoleAssignmentRule, keyof RoleAssignmentRuleRow>>;
+
+/** Whether two values of a column are the same; a number may be read as a string. */
+function sameValue(before: string | number | null, after: string | number | null): boolean {
+  if (before === null || after === null) return before === after;
+  return String(before) === String(after);
+}
+
+/**
+ * The names of the fields whose value differs between two states of a rule. The columns are
+ * compared: a rule whose stored JSON cannot be read can still be repaired by an update.
+ */
+function changedFields(before: RoleAssignmentRuleRow, after: RoleAssignmentRuleRow): string[] {
+  return Object.entries(CHANGEABLE_FIELDS)
+    .filter(([, column]) => !sameValue(before[column] ?? null, after[column] ?? null))
+    .map(([field]) => field);
+}
+
+/** What a rule gave, and where, before an update: only the parts that changed. */
+function previousTarget(
+  before: RoleAssignmentRuleRow,
+  after: RoleAssignmentRuleRow
+): Record<string, string> {
+  return {
+    ...(before.role_id !== after.role_id && { previous_role_id: before.role_id }),
+    ...(before.scope_type !== after.scope_type && { previous_scope_type: before.scope_type }),
+    ...(before.scope_target !== after.scope_target && {
+      previous_scope_target: before.scope_target,
+    }),
+  };
+}
+
+/**
+ * Records a change of a rule in the admin audit log. The condition, the actions and the description
+ * are left out: a condition may compare any claim of a person (`idp_claim`) with a value, and an
+ * attribute an action sets, or a description, is free text. An update names them when they changed.
+ */
+async function recordRuleAudit(
+  c: Context,
+  action: 'created' | 'updated' | 'deleted',
+  rule: Pick<
+    RoleAssignmentRule,
+    'id' | 'name' | 'role_id' | 'scope_type' | 'scope_target' | 'priority' | 'is_active'
+  >,
+  details: Record<string, unknown> = {}
+): Promise<void> {
+  await recordAdminOperationAudit(c, {
+    action: `role_assignment_rule.${action}`,
+    resourceType: 'role_assignment_rule',
+    resourceId: rule.id,
+    metadata: {
+      name: rule.name,
+      role_id: rule.role_id,
+      scope_type: rule.scope_type,
+      scope_target: rule.scope_target,
+      priority: Number(rule.priority),
+      is_active: rule.is_active,
+      ...details,
+    },
+  });
+}
+
+/**
+ * The hash sign-in compares an `email_domain_hash` condition with, for an address that is tried
+ * out. Undefined when there is no secret to hash with.
+ */
+async function emailDomainHashOf(
+  c: Context,
+  tenantId: string,
+  email: string | undefined
+): Promise<string | undefined> {
+  if (!email || !email.includes('@')) return undefined;
+  const env = c.env as Env;
+  if (env.EMAIL_DOMAIN_HASH_SECRETS) {
+    // A failed read is thrown: without the hash the rule would be shown not to match.
+    const secret = await env.EMAIL_DOMAIN_HASH_SECRETS.getEmailDomainHashSecret({ tenantId });
+    return secret === null ? undefined : generateEmailDomainHash(email, secret);
+  }
+  try {
+    return await generateEmailDomainHash(email, await getEmailDomainHashSecret(env));
+  } catch {
+    // If no secret configured, skip hash generation
+    return undefined;
+  }
 }
 
 // =============================================================================
@@ -267,6 +369,8 @@ export async function createRoleAssignmentRule(c: Context) {
       created_at: now,
       updated_at: now,
     };
+
+    await recordRuleAudit(c, 'created', rule);
 
     return c.json(rule, 201);
   } catch (error) {
@@ -552,7 +656,13 @@ export async function updateRoleAssignmentRule(c: Context) {
       updated_at: now,
     };
 
-    return c.json(rowToRule(saved));
+    const rule = rowToRule(saved);
+    await recordRuleAudit(c, 'updated', rule, {
+      changed_fields: changedFields(existing, saved),
+      ...previousTarget(existing, saved),
+    });
+
+    return c.json(rule);
   } catch (error) {
     log.error('Update error', {}, error as Error);
     return c.json(
@@ -580,21 +690,32 @@ export async function deleteRoleAssignmentRule(c: Context) {
   const coreAdapter = resolveSettingsCoreAdapter(c);
 
   try {
+    // Read first: the audit record says which rule it was.
+    const existing = await coreAdapter.queryOne<RoleAssignmentRuleRow>(
+      `SELECT * FROM role_assignment_rules WHERE id = ? AND tenant_id = ? AND ${RBAC_RULES}`,
+      [id, tenantId]
+    );
+    if (!existing) {
+      return c.json({ error: 'not_found', error_description: `Rule ${id} not found` }, 404);
+    }
+
+    if (expected !== undefined && expected !== Number(existing.updated_at)) {
+      return c.json(VERSION_CONFLICT, 409);
+    }
+
+    // Only the rule as it was read (its updated_at) is deleted, so the record describes it.
     const result = await coreAdapter.execute(
-      `DELETE FROM role_assignment_rules WHERE id = ? AND tenant_id = ? AND ${RBAC_RULES}${
-        expected === undefined ? '' : ' AND updated_at = ?'
-      }`,
-      expected === undefined ? [id, tenantId] : [id, tenantId, expected]
+      `DELETE FROM role_assignment_rules
+        WHERE id = ? AND tenant_id = ? AND ${RBAC_RULES} AND updated_at = ?`,
+      [id, tenantId, existing.updated_at]
     );
 
     if (result.rowsAffected === 0) {
-      if (expected !== undefined) {
-        const still = await coreAdapter.queryOne<{ id: string }>(
-          `SELECT id FROM role_assignment_rules WHERE id = ? AND tenant_id = ? AND ${RBAC_RULES}`,
-          [id, tenantId]
-        );
-        if (still) return c.json(VERSION_CONFLICT, 409);
-      }
+      const still = await coreAdapter.queryOne<{ id: string }>(
+        `SELECT id FROM role_assignment_rules WHERE id = ? AND tenant_id = ? AND ${RBAC_RULES}`,
+        [id, tenantId]
+      );
+      if (still) return c.json(VERSION_CONFLICT, 409);
       return c.json(
         {
           error: 'not_found',
@@ -612,6 +733,12 @@ export async function deleteRoleAssignmentRule(c: Context) {
         // Ignore cache invalidation errors
       }
     }
+
+    // From the row: a rule whose stored JSON cannot be read can still be deleted.
+    await recordRuleAudit(c, 'deleted', {
+      ...existing,
+      is_active: Number(existing.is_active) === 1,
+    });
 
     return c.json({ success: true });
   } catch (error) {
@@ -665,16 +792,7 @@ export async function testRoleAssignmentRule(c: Context) {
 
     const rule = rowToRule(row);
 
-    // Generate email_domain_hash if email provided
-    let emailDomainHash: string | undefined;
-    if (body.context.email && body.context.email.includes('@')) {
-      try {
-        const secret = await getEmailDomainHashSecret(c.env);
-        emailDomainHash = await generateEmailDomainHash(body.context.email, secret);
-      } catch {
-        // If no secret configured, skip hash generation
-      }
-    }
+    const emailDomainHash = await emailDomainHashOf(c, tenantId, body.context.email);
 
     // Build evaluation context
     const evalContext: RuleEvaluationContext = {
@@ -720,16 +838,7 @@ export async function evaluateRoleAssignmentRules(c: Context) {
   }>();
 
   try {
-    // Generate email_domain_hash if email provided
-    let emailDomainHash: string | undefined;
-    if (body.context.email && body.context.email.includes('@')) {
-      try {
-        const secret = await getEmailDomainHashSecret(c.env);
-        emailDomainHash = await generateEmailDomainHash(body.context.email, secret);
-      } catch {
-        // If no secret configured, skip hash generation
-      }
-    }
+    const emailDomainHash = await emailDomainHashOf(c, tenantId, body.context.email);
 
     // Build evaluation context
     const evalContext: RuleEvaluationContext = {

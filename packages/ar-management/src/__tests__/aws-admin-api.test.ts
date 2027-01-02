@@ -442,6 +442,9 @@ describe('AWS Admin API M5 (users) surface', () => {
     ['GET', '/api/admin/roles/role_end_user/assignments'],
     ['GET', '/api/admin/roles/role_end_user/group-assignments'],
     ['GET', '/api/admin/role-assignment-rules'],
+    ['POST', '/api/admin/role-assignment-rules'],
+    ['PUT', '/api/admin/role-assignment-rules/rar_1'],
+    ['DELETE', '/api/admin/role-assignment-rules/rar_1'],
     ['GET', '/api/admin/role-assignment-rules/rar_1'],
     ['GET', '/api/admin/admin-invitations'],
     ['POST', '/api/admin/admin-invitations'],
@@ -492,9 +495,10 @@ describe('AWS Admin API M5 (users) surface', () => {
     ['DELETE', '/api/admin/roles'],
     ['POST', '/api/admin/roles/role-1/assignments'],
     ['GET', '/api/admin/roles/role%2D1'],
-    ['POST', '/api/admin/role-assignment-rules'],
-    ['PUT', '/api/admin/role-assignment-rules/rar_1'],
-    ['DELETE', '/api/admin/role-assignment-rules/rar_1'],
+    ['PATCH', '/api/admin/role-assignment-rules/rar_1'],
+    ['DELETE', '/api/admin/role-assignment-rules'],
+    ['PUT', '/api/admin/role-assignment-rules/rar%5F1'],
+    // Trying a rule out needs the tenant's key: m6_tenants.
     ['POST', '/api/admin/role-assignment-rules/evaluate'],
     ['POST', '/api/admin/role-assignment-rules/rar_1/test'],
     ['GET', '/api/admin/service-groups'],
@@ -770,6 +774,24 @@ describe('AWS Admin API M6 tenant creation and provisioning surface', () => {
       accountDirectoryEnv: directoryEnv,
     });
     expect(worker.fetch).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('AWS Admin API M6 role assignment rule trials', () => {
+  it.each([
+    ['POST', '/api/admin/role-assignment-rules/evaluate'],
+    ['POST', '/api/admin/role-assignment-rules/rar_1/test'],
+  ])('reaches %s %s under m6_tenants only', (method, path) => {
+    expect(isAwsAdminApiRoute(method, path, 'm6_tenants')).toBe(true);
+    expect(isAwsAdminApiRoute(method, path, 'm5_users')).toBe(false);
+  });
+
+  it.each([
+    ['POST', '/api/admin/role-assignment-rules/evaluate/test'],
+    ['POST', '/api/admin/role-assignment-rules/rar_1'],
+    ['GET', '/api/admin/role-assignment-rules/rar_1/test'],
+  ])('refuses %s %s under m6_tenants', (method, path) => {
+    expect(isAwsAdminApiRoute(method, path, 'm6_tenants')).toBe(false);
   });
 });
 

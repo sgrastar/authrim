@@ -244,7 +244,7 @@ async function migrate(url: string, family: Family) {
     });
   });
 
-  it('keeps the Core writer off the password, session writes, passkey public keys, role and group names and the Core audit trail', async () => {
+  it('keeps the Core writer off the password, session writes, passkey public keys, role and group names, the kind of a role rule and the Core audit trail', async () => {
     await as('core', async (client) => {
       await client.query(
         "UPDATE identity_accounts SET directory_publication_state = directory_publication_state WHERE id = 'none'"
@@ -253,12 +253,16 @@ async function migrate(url: string, family: Family) {
       await client.query("DELETE FROM sessions WHERE tenant_id = 'none' AND user_id = 'none'");
       await client.query("DELETE FROM roles WHERE id = 'none'");
       await client.query("DELETE FROM resource_permissions WHERE id = 'none'");
+      await client.query("DELETE FROM role_assignment_rules WHERE id = 'none'");
+      await client.query(
+        "UPDATE role_assignment_rules SET conditions_json = conditions_json WHERE id = 'none'"
+      );
       for (const sql of [
         "UPDATE roles SET name = name WHERE id = 'none'",
         'UPDATE "groups" SET group_key = group_key WHERE id = \'none\'',
         "UPDATE group_role_assignments SET role_id = role_id WHERE id = 'none'",
         "UPDATE resource_permissions SET is_active = is_active WHERE id = 'none'",
-        "DELETE FROM role_assignment_rules WHERE id = 'none'",
+        "UPDATE role_assignment_rules SET rule_kind = rule_kind WHERE id = 'none'",
         "UPDATE identity_accounts SET password_hash = password_hash WHERE id = 'none'",
         "UPDATE identity_accounts SET external_id = external_id WHERE id = 'none'",
         "UPDATE passkeys SET public_key = public_key WHERE id = 'none'",

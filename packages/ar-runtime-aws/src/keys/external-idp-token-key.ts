@@ -4,7 +4,11 @@
  * memory and in the form it expects (64 hexadecimal characters).
  */
 import { createHmac } from 'node:crypto';
-import type { DatabaseAdapter, KeyRuntimePorts } from '@authrim/ar-lib-core';
+import type {
+  DatabaseAdapter,
+  EmailDomainHashSecrets,
+  KeyRuntimePorts,
+} from '@authrim/ar-lib-core';
 import type { KeyStateDataKeyPort } from '@authrim/ar-lib-core/services/tenant-portability/key-manager-state-envelope';
 import { createAwsKeyRuntimePorts } from './key-runtime-ports';
 import { createKeyStateStore, KeyStateConflictError } from './key-state-store';
@@ -39,6 +43,21 @@ export async function readExternalIdpTokenKey(
     secretRef: externalIdpTokenKeySecretRef(tenantId),
   });
   return hexKey(secret?.active.value);
+}
+
+/**
+ * The same secret by tenant, for the Admin API, which serves every tenant from one Env: a role rule
+ * that is tried out there hashes as the tenant's sign-in does.
+ */
+export function createAwsEmailDomainHashSecrets(
+  keys: Pick<KeyRuntimePorts, 'getSecret'>
+): EmailDomainHashSecrets {
+  return {
+    async getEmailDomainHashSecret({ tenantId }) {
+      const key = await readExternalIdpTokenKey(keys, tenantId);
+      return key ? emailDomainHashSecretOf(key) : null;
+    },
+  };
 }
 
 /**

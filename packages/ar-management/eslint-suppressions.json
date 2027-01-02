@@ -4093,7 +4093,7 @@
   },
   "src/routes/settings/role-assignment-rules.ts": {
     "@typescript-eslint/no-unsafe-argument": {
-      "count": 10
+      "count": 9
     },
     "@typescript-eslint/no-unsafe-call": {
       "count": 3

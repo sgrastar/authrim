@@ -12,7 +12,7 @@
 // its PII neutralised, the identifier then free); ending a user's sessions, refresh tokens and
 // consents (user-sign-in-ends.ts), over the real state stores; the end-user groups and roles read, and
 // a role given to a user and taken away (user-role-assignments.ts); end-user roles and groups made,
-// changed and deleted (role-group-writes.ts); the views of a suspended or locked user (user-inactive-views.ts); the writer connections' statement bound; and the
+// changed and deleted (role-group-writes.ts), and role assignment rules (role-rule-writes.ts); the views of a suspended or locked user (user-inactive-views.ts); the writer connections' statement bound; and the
 // profile below answering 404 on the user write routes. Control stays a SQLite stand-in.
 // Skipped without AUTHRIM_AWS_TEST_DATABASE_URL.
 import { randomUUID } from 'node:crypto';
@@ -25,6 +25,7 @@ import { renderPortableMigrationSql } from '../../../ar-lib-core/src/migrations/
 import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import { createSoftwarePasskey } from '../__tests__/software-passkey';
 import { testRoleAndGroupWrites } from '../__tests__/role-group-writes';
+import { testRoleRuleWrites } from '../__tests__/role-rule-writes';
 import { testUserRoleAssignments, type UserAuditEvent } from '../__tests__/user-role-assignments';
 import { testInactiveUserViews } from '../__tests__/user-inactive-views';
 import { testEndingUserSignIns } from '../__tests__/user-sign-in-ends';
@@ -871,6 +872,16 @@ interface Fault {
         auditEvents,
         adminEnv: () => users.admin.env(),
       }));
+      testRoleRuleWrites(
+        () => ({
+          send: (path, init) => send(path, init),
+          createUser,
+          core: owner,
+          auditEvents,
+          adminEnv: () => users.admin.env(),
+        }),
+        { triesRulesOut: false }
+      );
       testInactiveUserViews(() => ({
         send: (path, init) => send(path, init),
         createUser,

@@ -323,7 +323,10 @@ const M4_CLIENTS: AwsAdminApiProfile = {
  * - `POST /api/admin/roles`, `GET`, `PATCH` and `DELETE /api/admin/roles/:id`, `GET .../assignments`
  *   and `.../group-assignments`: an end-user role, the users who hold it with their contacts, and
  *   the groups it is given to.
- * - `GET /api/admin/role-assignment-rules` and `GET .../:id`: the rules that give a role at sign-in.
+ * - `GET`, `POST /api/admin/role-assignment-rules`, `GET`, `PUT` and `DELETE .../:id`: the rules that
+ *   give a role at a first external sign-in, which reads them each time (no rule cache is composed
+ *   on AWS). Each write is recorded in the admin audit log. Trying a rule out needs the tenant's
+ *   key, which this profile does not have (M6).
  * - `GET`, `POST /api/admin/tenants/:id/invitations` and `DELETE .../:invitation`: invitations to
  *   sign up to a tenant. The list answers no token; the link is in the creating answer only.
  *
@@ -333,8 +336,7 @@ const M4_CLIENTS: AwsAdminApiProfile = {
  * authentication, an update is also refused for an e-mail change and for a tenant with an active
  * custom claim schema other than the built-in profile rows (aws-admin-user-update-restrictions.ts).
  * A transition's `reason_detail` is not stored (awsLifecycleRequest). Not here: resume, anonymize,
- * PII-only erasure and every other user route; saving a role assignment rule or the service group
- * rules.
+ * PII-only erasure and every other user route; saving the service group rules.
  */
 const M5_USERS: AwsAdminApiProfile = {
   exact: new Set([
@@ -346,6 +348,7 @@ const M5_USERS: AwsAdminApiProfile = {
     'POST /api/admin/groups',
     'POST /api/admin/roles',
     'GET /api/admin/role-assignment-rules',
+    'POST /api/admin/role-assignment-rules',
   ]),
   patterns: [
     ...M4_CLIENTS.patterns,
@@ -382,6 +385,8 @@ const M5_USERS: AwsAdminApiProfile = {
     shape('GET', '/api/admin/roles/:id/assignments'),
     shape('GET', '/api/admin/roles/:id/group-assignments'),
     shape('GET', '/api/admin/role-assignment-rules/:id'),
+    shape('PUT', '/api/admin/role-assignment-rules/:id'),
+    shape('DELETE', '/api/admin/role-assignment-rules/:id'),
     shape('POST', '/api/admin/users/:id/roles', USERS_STATIC),
     shape('DELETE', '/api/admin/users/:id/roles/:assignment', USERS_STATIC),
     // Team administrator invitations
@@ -518,6 +523,9 @@ const CONSENT_STATEMENTS_STATIC = ['usage', 'reference-audit'] as const;
  * - External identity providers: list, create, read, update, delete, and registering this
  *   deployment as a client at the provider. Each change commits with its audit record. A
  *   deployment with no way out to providers lists none and refuses a change.
+ * - `POST /api/admin/role-assignment-rules/evaluate` and `.../:id/test`: what the role assignment
+ *   rules give a person. They save nothing, and hash the domain of an address with the tenant's own
+ *   key, as its sign-in does.
  * - What those pages choose from, read only: custom claims.
  * - Attribute mappings: the sets (list, one, compared, create, save, delete), where they are used
  *   and what applies, the catalogs, schemas, profiles, groups, fields and templates they are made
@@ -581,6 +589,8 @@ const M6_TENANTS: AwsAdminApiProfile = {
     // External identity providers
     `GET ${EXTERNAL_PROVIDERS}`,
     `POST ${EXTERNAL_PROVIDERS}`,
+    // Trying the role assignment rules out
+    'POST /api/admin/role-assignment-rules/evaluate',
     // What the pages choose from
     'GET /api/admin/custom-claims',
     // Settings
@@ -634,6 +644,8 @@ const M6_TENANTS: AwsAdminApiProfile = {
       shapeExcept(method, EXTERNAL_PROVIDERS, ['discover-oidc'])
     ),
     shape('POST', `${EXTERNAL_PROVIDERS}/:id/register`, ['discover-oidc']),
+    // Trying a role assignment rule out (`evaluate` is registered beside `:id`)
+    shape('POST', '/api/admin/role-assignment-rules/:id/test', ['evaluate']),
     // Settings
     shape('GET', '/api/admin/tenants/:id/settings/:category'),
     ...TENANT_SETTINGS_SAVES.map((category) =>

@@ -101,3 +101,13 @@ export interface MappingHashKeyProvisioner {
    */
   ensureMappingHashKey(input: { tenantId: string }): Promise<void>;
 }
+
+/**
+ * The secret a tenant's sign-in hashes the domain of an address with, for the role assignment rules
+ * that name a domain, where the deployment has one per tenant and not one in
+ * `EMAIL_DOMAIN_HASH_SECRET`. Only the side that tries rules out needs it. Absent on Cloudflare.
+ */
+export interface EmailDomainHashSecrets {
+  /** The secret, or `null` when the tenant has none. Never creates one. */
+  getEmailDomainHashSecret(input: { tenantId: string }): Promise<string | null>;
+}
