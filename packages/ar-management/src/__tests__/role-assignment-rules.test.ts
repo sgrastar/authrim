@@ -10,6 +10,7 @@ const mocks = vi.hoisted(() => ({
   testRule: vi.fn(),
   getSecret: vi.fn(),
   hashDomain: vi.fn(),
+  audit: vi.fn(),
   logger: { error: vi.fn() },
 }));
 
@@ -25,6 +26,7 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
   };
 });
 
+vi.mock('../admin-operation-audit', () => ({ recordAdminOperationAudit: mocks.audit }));
 vi.mock('../routes/settings/tenant-resolver', () => ({
   resolveSettingsTenantId: vi.fn(() => 'tenant-a'),
   resolveSettingsCoreAdapter: vi.fn(() => mocks.adapter),
@@ -70,6 +72,7 @@ function context(
     query?: Record<string, string | undefined>;
     cacheDelete?: ReturnType<typeof vi.fn>;
     adminAuth?: Record<string, unknown>;
+    env?: Record<string, unknown>;
   } = {}
 ) {
   const cacheDelete = options.cacheDelete ?? vi.fn().mockResolvedValue(undefined);
@@ -80,7 +83,7 @@ function context(
       param: vi.fn((name: string) => (name === 'id' ? (options.id ?? 'rar_rule1') : undefined)),
       query: vi.fn((name: string) => query[name]),
     },
-    env: { SETTINGS: { delete: cacheDelete } },
+    env: { SETTINGS: { delete: cacheDelete }, ...options.env },
     get: vi.fn((key: string) =>
       key === 'adminAuth'
         ? (options.adminAuth ?? {
@@ -117,7 +120,8 @@ describe('role assignment rules settings API', () => {
           ].filter((role) => params.includes(role.id))
         : []
     );
-    mocks.adapter.execute.mockResolvedValue({ success: true, rowsAffected: 1 });
+    mocks.adapter.execute.mockReset().mockResolvedValue({ success: true, rowsAffected: 1 });
+    mocks.audit.mockReset().mockResolvedValue('audit-1');
     mocks.getSecret.mockResolvedValue('domain-hash-secret');
     mocks.hashDomain.mockResolvedValue('hashed-domain');
     mocks.testRule.mockReturnValue({ matched: true, actions: validInput.actions });
@@ -517,12 +521,17 @@ describe('role assignment rules settings API', () => {
     });
 
     it('returns not_found when no tenant-scoped row is deleted', async () => {
+      expect((await deleteRoleAssignmentRule(context())).status).toBe(404);
+      expect(mocks.adapter.execute).not.toHaveBeenCalled();
+      // Deleted by another request since it was read.
+      mocks.adapter.queryOne.mockResolvedValueOnce(row());
       mocks.adapter.execute.mockResolvedValueOnce({ rowsAffected: 0 });
       const response = await deleteRoleAssignmentRule(context());
       expect(response.status).toBe(404);
     });
 
     it('deletes a rule and tolerates cache invalidation failure', async () => {
+      mocks.adapter.queryOne.mockResolvedValueOnce(row());
       const response = await deleteRoleAssignmentRule(
         context({ cacheDelete: vi.fn().mockRejectedValue(new Error('KV unavailable')) })
       );
@@ -531,6 +540,7 @@ describe('role assignment rules settings API', () => {
     });
 
     it('returns server_error for delete failures', async () => {
+      mocks.adapter.queryOne.mockResolvedValueOnce(row());
       mocks.adapter.execute.mockRejectedValueOnce(new Error('delete failed'));
       const response = await deleteRoleAssignmentRule(context());
       expect(response.status).toBe(500);
@@ -566,8 +576,8 @@ describe('role assignment rules settings API', () => {
       ]
         .map((call) => String(call[0]))
         .filter((sql) => sql.includes('role_assignment_rules'));
-      // list (count, rows), get, update (read, write), delete, test.
-      expect(statements).toHaveLength(7);
+      // list (count, rows), get, update (read, write), delete (read, write), test.
+      expect(statements).toHaveLength(8);
       for (const sql of statements) expect(sql).toContain("rule_kind = 'rbac'");
     });
 
@@ -616,28 +626,262 @@ describe('role assignment rules settings API', () => {
     });
 
     it('deletes only the revision that was read', async () => {
-      mocks.adapter.execute.mockResolvedValueOnce({ success: true, rowsAffected: 0 });
-      // The rule is still there: it was changed, not deleted.
-      mocks.adapter.queryOne.mockResolvedValueOnce({ id: 'rar_rule1' });
+      mocks.adapter.queryOne.mockResolvedValueOnce(row({ updated_at: 120 }));
       const changed = await deleteRoleAssignmentRule(
         context({ query: { expected_updated_at: '100' } })
       );
       expect(changed.status).toBe(409);
-      expect(mocks.adapter.execute).toHaveBeenCalledWith(
-        expect.stringContaining('AND updated_at = ?'),
-        ['rar_rule1', 'tenant-a', 100]
-      );
+      expect(mocks.adapter.execute).not.toHaveBeenCalled();
 
       mocks.adapter.execute.mockResolvedValueOnce({ success: true, rowsAffected: 0 });
-      mocks.adapter.queryOne.mockResolvedValueOnce(null);
+      mocks.adapter.queryOne
+        .mockResolvedValueOnce(row({ updated_at: 100 }))
+        .mockResolvedValueOnce(null);
       const gone = await deleteRoleAssignmentRule(
         context({ query: { expected_updated_at: '100' } })
       );
       expect(gone.status).toBe(404);
+      expect(mocks.adapter.execute).toHaveBeenCalledWith(
+        expect.stringContaining('AND updated_at = ?'),
+        ['rar_rule1', 'tenant-a', 100]
+      );
+    });
+  });
+
+  describe('the admin audit record of a write', () => {
+    const recorded = () => mocks.audit.mock.calls.map((call) => call[1] as unknown);
+
+    it('records a created rule after it was written, without what it compares a person with', async () => {
+      mocks.audit.mockImplementationOnce(async () => {
+        expect(mocks.adapter.execute).toHaveBeenCalledTimes(1);
+      });
+      const response = await createRoleAssignmentRule(
+        context({
+          body: {
+            ...validInput,
+            description: 'For person@example.com',
+            condition: {
+              field: 'idp_claim',
+              claim_path: 'email',
+              operator: 'eq',
+              value: 'person@example.com',
+            },
+            scope_type: 'group',
+            scope_target: 'group:grp-1',
+            priority: 20,
+            is_active: false,
+          },
+        })
+      );
+      const { id } = await response.json<{ id: string }>();
+      expect(response.status).toBe(201);
+      expect(recorded()).toEqual([
+        {
+          action: 'role_assignment_rule.created',
+          resourceType: 'role_assignment_rule',
+          resourceId: id,
+          metadata: {
+            name: 'Engineering users',
+            role_id: 'role-engineer',
+            scope_type: 'group',
+            scope_target: 'group:grp-1',
+            priority: 20,
+            is_active: false,
+          },
+        },
+      ]);
+    });
+
+    it('records an updated rule as it is now, with the names of the fields that changed', async () => {
+      mocks.adapter.queryOne.mockResolvedValue(row({ priority: '10', is_active: '1' }));
+      const condition = { field: 'idp_claim', claim_path: 'sub', operator: 'eq', value: 'u-1' };
+      const response = await updateRoleAssignmentRule(
+        context({
+          // The name, the priority and the state are sent as they are stored.
+          body: {
+            name: 'Engineering users',
+            priority: 10,
+            is_active: true,
+            description: 'New',
+            condition,
+          },
+        })
+      );
+      expect(response.status).toBe(200);
+      expect(recorded()).toEqual([
+        {
+          action: 'role_assignment_rule.updated',
+          resourceType: 'role_assignment_rule',
+          resourceId: 'rar_rule1',
+          metadata: {
+            name: 'Engineering users',
+            role_id: 'role-engineer',
+            scope_type: 'global',
+            scope_target: '',
+            priority: 10,
+            is_active: true,
+            changed_fields: ['description', 'condition'],
+          },
+        },
+      ]);
+    });
+
+    it('saves and records an update that repairs a rule whose stored JSON cannot be read', async () => {
+      mocks.adapter.queryOne.mockResolvedValue(row({ conditions_json: '{broken' }));
+      const response = await updateRoleAssignmentRule(
+        context({ body: { condition: validInput.condition } })
+      );
+      expect(response.status).toBe(200);
+      expect(recorded()).toEqual([
+        expect.objectContaining({
+          action: 'role_assignment_rule.updated',
+          metadata: expect.objectContaining({ changed_fields: ['condition'] }) as unknown,
+        }),
+      ]);
+    });
+
+    it('records a deleted rule as it was, also one whose stored JSON cannot be read', async () => {
+      mocks.adapter.queryOne.mockResolvedValueOnce(
+        row({ is_active: '0', conditions_json: '{broken' })
+      );
+      const response = await deleteRoleAssignmentRule(context());
+      expect(response.status).toBe(200);
+      expect(recorded()).toEqual([
+        {
+          action: 'role_assignment_rule.deleted',
+          resourceType: 'role_assignment_rule',
+          resourceId: 'rar_rule1',
+          metadata: {
+            name: 'Engineering users',
+            role_id: 'role-engineer',
+            scope_type: 'global',
+            scope_target: '',
+            priority: 10,
+            is_active: false,
+          },
+        },
+      ]);
+    });
+
+    it('names what a rule gave, and where, before an update changed it', async () => {
+      mocks.adapter.queryOne.mockResolvedValue(row());
+      const metadataOf = async (body: Record<string, unknown>) => {
+        mocks.audit.mockClear();
+        expect((await updateRoleAssignmentRule(context({ body }))).status).toBe(200);
+        return (recorded()[0] as { metadata: Record<string, unknown> }).metadata;
+      };
+      expect(
+        await metadataOf({ role_id: 'role-new', scope_type: 'group', scope_target: 'group:grp-1' })
+      ).toEqual({
+        name: 'Engineering users',
+        role_id: 'role-new',
+        scope_type: 'group',
+        scope_target: 'group:grp-1',
+        priority: 10,
+        is_active: true,
+        changed_fields: ['role_id', 'scope_type', 'scope_target'],
+        previous_role_id: 'role-engineer',
+        previous_scope_type: 'global',
+        previous_scope_target: '',
+      });
+      const roleOnly = await metadataOf({ role_id: 'role-new', scope_type: 'global' });
+      expect(roleOnly).toMatchObject({
+        changed_fields: ['role_id'],
+        previous_role_id: 'role-engineer',
+      });
+      expect(roleOnly).not.toHaveProperty('previous_scope_type');
+      expect(roleOnly).not.toHaveProperty('previous_scope_target');
+    });
+
+    it('tells an unset field from one that holds the text "null"', async () => {
+      const changed = async (stored: string | null, description: string | null) => {
+        mocks.audit.mockClear();
+        mocks.adapter.queryOne.mockResolvedValue(row({ description: stored }));
+        await updateRoleAssignmentRule(context({ body: { description } }));
+        return (recorded()[0] as { metadata: { changed_fields: string[] } }).metadata
+          .changed_fields;
+      };
+      expect(await changed(null, 'null')).toEqual(['description']);
+      expect(await changed('null', null)).toEqual(['description']);
+      expect(await changed(null, null)).toEqual([]);
+    });
+
+    it('records nothing for a refused, an empty or a lost write, or for trying a rule out', async () => {
+      const adminAuth = { maxGrantTier: 2, permissions: ['admin:roles:write'] };
+      const above = { ...validInput, role_id: 'role-admin' };
+      const statuses = [
+        await createRoleAssignmentRule(context({ body: { ...validInput, name: '' } })),
+        await createRoleAssignmentRule(context({ body: above, adminAuth })),
+        await updateRoleAssignmentRule(context({ body: { name: 'New' } })),
+        await deleteRoleAssignmentRule(context()),
+        await deleteRoleAssignmentRule(context({ query: { expected_updated_at: 'abc' } })),
+      ];
+      mocks.adapter.queryOne.mockResolvedValue(row());
+      statuses.push(
+        // The name is taken.
+        await createRoleAssignmentRule(context({ body: validInput })),
+        await updateRoleAssignmentRule(context({ body: {} })),
+        await updateRoleAssignmentRule(context({ body: { scope_type: 'org' } })),
+        await updateRoleAssignmentRule(context({ body: { name: 'N', expected_updated_at: 99 } })),
+        await testRoleAssignmentRule(context({ body: { context: {} } })),
+        await evaluateRoleAssignmentRules(context({ body: { context: {} } }))
+      );
+      mocks.adapter.execute.mockResolvedValue({ success: true, rowsAffected: 0 });
+      statuses.push(
+        await updateRoleAssignmentRule(context({ body: { name: 'New' } })),
+        await deleteRoleAssignmentRule(context({ query: { expected_updated_at: '100' } }))
+      );
+      mocks.adapter.execute.mockRejectedValue(new Error('D1 unavailable'));
+      statuses.push(await updateRoleAssignmentRule(context({ body: { name: 'New' } })));
+      expect(statuses.map(({ status }) => status)).toEqual([
+        400, 403, 404, 404, 400, 409, 200, 400, 409, 200, 200, 409, 409, 500,
+      ]);
+      expect(mocks.audit).not.toHaveBeenCalled();
+    });
+
+    it('does not report success when the record could not be written', async () => {
+      mocks.audit.mockRejectedValue(new Error('admin_audit_write_failed'));
+      const created = await createRoleAssignmentRule(context({ body: validInput }));
+      mocks.adapter.queryOne.mockResolvedValue(row());
+      const updated = await updateRoleAssignmentRule(context({ body: { name: 'New' } }));
+      const deleted = await deleteRoleAssignmentRule(context());
+      for (const response of [created, updated, deleted]) {
+        expect(response.status).toBe(500);
+        await expect(response.json()).resolves.toMatchObject({ error: 'server_error' });
+      }
+      expect(mocks.audit).toHaveBeenCalledTimes(3);
     });
   });
 
   describe('evaluation', () => {
+    it('hashes a domain with the secret of the tenant where the deployment has one per tenant', async () => {
+      const getEmailDomainHashSecret = vi.fn().mockResolvedValue('tenant-secret');
+      const env = { EMAIL_DOMAIN_HASH_SECRETS: { getEmailDomainHashSecret } };
+      const body = { context: { email: 'person@example.com' } };
+      mocks.adapter.queryOne.mockResolvedValue(row());
+      await testRoleAssignmentRule(context({ body, env }));
+      await evaluateRoleAssignmentRules(context({ body, env }));
+      expect(getEmailDomainHashSecret.mock.calls).toEqual([
+        [{ tenantId: 'tenant-a' }],
+        [{ tenantId: 'tenant-a' }],
+      ]);
+      expect(mocks.hashDomain.mock.calls).toEqual([
+        ['person@example.com', 'tenant-secret'],
+        ['person@example.com', 'tenant-secret'],
+      ]);
+      expect(mocks.getSecret).not.toHaveBeenCalled();
+
+      // A tenant without one: no hash. One that cannot be read: no answer that it does not match.
+      getEmailDomainHashSecret.mockResolvedValue(null);
+      await evaluateRoleAssignmentRules(context({ body, env }));
+      expect(mocks.evaluate).toHaveBeenLastCalledWith(
+        expect.objectContaining({ email_domain_hash: undefined })
+      );
+      getEmailDomainHashSecret.mockRejectedValue(new Error('KMS unavailable'));
+      for (const handler of [testRoleAssignmentRule, evaluateRoleAssignmentRules])
+        expect((await handler(context({ body, env }))).status).toBe(500);
+    });
+
     it('returns not_found when testing a rule outside the tenant', async () => {
       const response = await testRoleAssignmentRule(context({ body: { context: {} } }));
       expect(response.status).toBe(404);

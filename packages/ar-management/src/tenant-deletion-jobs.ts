@@ -1,14 +1,12 @@
 import type { DatabaseAdapter, Env } from '@authrim/ar-lib-core';
-import {
-  ensureDatabaseAdapter,
-  listEnvironmentTenantDefaultStores,
-  tombstoneObjectCatalogEntryForTenant,
-} from '@authrim/ar-lib-core';
+import { ensureDatabaseAdapter, tombstoneObjectCatalogEntryForTenant } from '@authrim/ar-lib-core';
 import { purgeTenantAuthoritativeShards } from './tenant-deletion-authoritative-purge';
 import { tenantBackupObjectKeyPrefixes } from './admin-job-executor';
 import { disableTenantLookupDirectory } from './tenant-deletion-lookup-cleanup';
 import { getTenantDeletionInventory } from './tenant-deletion-control-inventory';
 import { readTenantRouteStateReading } from './tenant-deletion-chain';
+import { readTenantDeleteJobs } from './tenant-deletion-reactivation-guard';
+import { TENANT_DELETE_JOB_STALE_SECONDS } from './tenant-deletion-job-predicate';
 import { publishTenantRuntimeRegistryRouteState } from './tenant-runtime-registry-route-state';
 import { deleteTenantPublicAssets } from './r2-storage-maintenance';
 import { registerColdTenantPurge } from './log-archive-cold-tenant-purge';
@@ -48,6 +46,14 @@ interface TenantDeletionJobConfig {
   marker_aware?: boolean;
   /** Epoch seconds the job persisted, right before the lookup disable (the point of no return). */
   destructive_started_at?: number;
+  /**
+   * Set by the server: the tenant's version (`tenants.updated_at`) written when the deletion was
+   * accepted. The job only acts on a tenant it finds `deleting` at that version (see
+   * `verifyTenantDeletionAcceptance`). Absent on a job queued before this was recorded.
+   */
+  tenant_version?: number;
+  /** Set once the job found the tenant as its acceptance left it; not checked again after. */
+  acceptance_verified?: boolean;
 }
 
 interface TenantDeletionBackupJobRow {
@@ -63,6 +69,7 @@ const TENANT_DELETION_QUARANTINE_DRAIN_SECONDS = 30 * 60;
 const TENANT_DELETION_DEFAULT_MAX_ATTEMPTS = 3;
 const TENANT_DELETION_RETRY_SECONDS = [15, 60] as const;
 const NON_RETRYABLE_DELETION_ERRORS = new Set([
+  'tenant_deletion_acceptance_superseded',
   'tenant_deletion_job_config_invalid',
   'tenant_deletion_target_is_default',
   'tenant_deletion_backup_job_invalid',
@@ -141,7 +148,73 @@ function parseTenantDeletionJobConfig(config: string): TenantDeletionJobConfig {
       parsed.destructive_started_at > 0
         ? parsed.destructive_started_at
         : undefined,
+    tenant_version:
+      typeof parsed.tenant_version === 'number' &&
+      Number.isSafeInteger(parsed.tenant_version) &&
+      parsed.tenant_version > 0
+        ? parsed.tenant_version
+        : undefined,
+    acceptance_verified: parsed.acceptance_verified === true ? true : undefined,
   };
+}
+
+/** `error_message` of a job whose tenant was not as its acceptance left it: it touched nothing. */
+export const TENANT_DELETION_ACCEPTANCE_SUPERSEDED = 'tenant_deletion_acceptance_superseded';
+
+/**
+ * The job and the tenant are in two databases: the deletion is accepted by moving the tenant to
+ * `deleting` at a new version, then keeping the job with that version. A job kept late (after
+ * the tenant was moved back or put back in service) must not act: before its first step the job
+ * requires the tenant to be `deleting`, and records that it was. (The version is not compared
+ * with the tenant's: other writers of the row store the clock, which can be below it.)
+ * While the tenant is `deleting` with this job active nothing else changes its state, so the
+ * reading holds until the job's own first write. Returns the config to go on with.
+ */
+async function verifyTenantDeletionAcceptance(
+  adminAdapter: Pick<DatabaseAdapter, 'execute' | 'query'>,
+  coreAdapter: Pick<DatabaseAdapter, 'queryOne'>,
+  job: TenantDeletionJobRow,
+  config: TenantDeletionJobConfig
+): Promise<TenantDeletionJobConfig> {
+  if (config.tenant_version === undefined || config.acceptance_verified) return config;
+  const tenant = await coreAdapter.queryOne<{ lifecycle_state: string; updated_at: number }>(
+    'SELECT lifecycle_state, updated_at FROM tenants WHERE id = ?',
+    [config.tenant_id]
+  );
+  if (!tenant || tenant.lifecycle_state !== 'deleting') {
+    throw new Error(TENANT_DELETION_ACCEPTANCE_SUPERSEDED);
+  }
+  // Two requests can each keep a job where the statements of two connections do not see each
+  // other (PostgreSQL). One of them is to act: the one that already verified its acceptance,
+  // else the one of the later acceptance (the higher version; equal versions cannot be, one
+  // tenant write wins a version). The other ends here. (Two runs that read at the same moment
+  // could both pass; the route's operation id then stops the second one at its first publish.)
+  const others = await readTenantDeleteJobs(adminAdapter, config.tenant_id);
+  const newerAcceptance = others.some((other) => {
+    if (other.id === job.id) return false;
+    if (other.status !== 'pending' && other.status !== 'processing') return false;
+    try {
+      const otherConfig = JSON.parse(other.config ?? '{}') as {
+        tenant_version?: unknown;
+        acceptance_verified?: unknown;
+      };
+      if (otherConfig.acceptance_verified === true) return true;
+      return (
+        typeof otherConfig.tenant_version === 'number' &&
+        otherConfig.tenant_version > (config.tenant_version as number)
+      );
+    } catch {
+      return false;
+    }
+  });
+  if (newerAcceptance) throw new Error(TENANT_DELETION_ACCEPTANCE_SUPERSEDED);
+  const verified = { ...config, acceptance_verified: true };
+  const kept = await adminAdapter.execute(
+    'UPDATE admin_jobs SET config = ?, updated_at = ? WHERE id = ? AND tenant_id = ?',
+    [JSON.stringify(verified), Math.floor(Date.now() / 1000), job.id, job.tenant_id]
+  );
+  if (kept.rowsAffected !== 1) throw new Error('tenant_deletion_marker_write_failed');
+  return verified;
 }
 
 async function waitForTenantDeletionQuarantineDrain(
@@ -245,20 +318,17 @@ function shouldRetryTenantDeletion(error: unknown): boolean {
 }
 
 /**
- * The pre-purge backup: a tenant-database/export job kept in DB_ADMIN (`jobsAdapter`), where the
- * scheduled admin job run claims it. The deletion job (in `adapter`) waits until it completed.
+ * The pre-purge backup: a tenant-database/export job kept in DB_ADMIN beside the deletion job,
+ * where the scheduled admin job run claims it. The deletion job waits until it completed.
  */
 async function ensureDeletionBackupCompleted(
-  adapter: Pick<DatabaseAdapter, 'execute' | 'queryOne'>,
-  jobsAdapter: Pick<DatabaseAdapter, 'execute' | 'queryOne'> | null,
+  jobsAdapter: Pick<DatabaseAdapter, 'execute' | 'queryOne'>,
   job: TenantDeletionJobRow,
   config: TenantDeletionJobConfig
 ): Promise<{ completed: boolean; backupJobId: string | null }> {
   if (config.skip_backup || config.backup_policy === 'none') {
     return { completed: true, backupJobId: null };
   }
-  // Without DB_ADMIN the backup cannot run: the deletion stops, it never goes on without it.
-  if (!jobsAdapter) throw new Error('tenant_deletion_control_unavailable');
 
   const nowTs = Math.floor(Date.now() / 1000);
   const operationId = config.operation_id ?? job.id;
@@ -266,52 +336,32 @@ async function ensureDeletionBackupCompleted(
   if (config.backup_job_id && config.backup_job_id !== expectedJobId) {
     throw new Error('tenant_deletion_backup_job_invalid');
   }
-  // A backup requested before backups were kept in DB_ADMIN is in this database: one that ended
-  // counts as it ended; one that never ran (nothing claimed it here) is requested again in
-  // DB_ADMIN and removed here, so the backup is in one store only.
-  const legacy = await adapter.queryOne<TenantDeletionBackupJobRow>(
-    'SELECT status, job_type, created_by, config FROM admin_jobs WHERE id = ? AND tenant_id = ?',
-    [expectedJobId, config.tenant_id]
-  );
-  const legacyEnded = !!legacy && legacy.status !== 'pending' && legacy.status !== 'processing';
-  const backupStore = legacyEnded ? adapter : jobsAdapter;
-  if (!legacyEnded) {
-    await jobsAdapter.execute(
-      `INSERT INTO admin_jobs (
-        id, tenant_id, job_type, status, progress, config, created_by, created_at, updated_at
-      ) VALUES (?, ?, ?, 'pending', ?, ?, ?, ?, ?)
-      ON CONFLICT (id) DO NOTHING`,
-      [
-        expectedJobId,
-        config.tenant_id,
-        'tenant-database/export',
-        JSON.stringify({ stage: 'pending', policy: 'deletion_before_purge' }),
-        JSON.stringify(expectedBackupConfig(operationId)),
-        operationId,
-        nowTs,
-        nowTs,
-      ]
+  const readBackup = (id: string) =>
+    jobsAdapter.queryOne<TenantDeletionBackupJobRow>(
+      'SELECT status, job_type, created_by, config FROM admin_jobs WHERE id = ? AND tenant_id = ?',
+      [id, config.tenant_id]
     );
-    if (legacy) {
-      validateBackupJob(legacy, operationId);
-      await adapter.execute(
-        `DELETE FROM admin_jobs
-          WHERE id = ? AND tenant_id = ? AND job_type = 'tenant-database/export'
-            AND status IN ('pending', 'processing')`,
-        [expectedJobId, config.tenant_id]
-      );
-    }
-  }
+  // Requested on every pass until it exists (idempotent on its id).
+  await jobsAdapter.execute(
+    `INSERT INTO admin_jobs (
+      id, tenant_id, job_type, status, progress, config, created_by, created_at, updated_at
+    ) VALUES (?, ?, ?, 'pending', ?, ?, ?, ?, ?)
+    ON CONFLICT (id) DO NOTHING`,
+    [
+      expectedJobId,
+      config.tenant_id,
+      'tenant-database/export',
+      JSON.stringify({ stage: 'pending', policy: 'deletion_before_purge' }),
+      JSON.stringify(expectedBackupConfig(operationId)),
+      operationId,
+      nowTs,
+      nowTs,
+    ]
+  );
   if (!config.backup_job_id) {
     const nextConfig = { ...config, backup_job_id: expectedJobId };
-    validateBackupJob(
-      await backupStore.queryOne<TenantDeletionBackupJobRow>(
-        'SELECT status, job_type, created_by, config FROM admin_jobs WHERE id = ? AND tenant_id = ?',
-        [expectedJobId, config.tenant_id]
-      ),
-      operationId
-    );
-    await adapter.execute(
+    validateBackupJob(await readBackup(expectedJobId), operationId);
+    await jobsAdapter.execute(
       "UPDATE admin_jobs SET status = 'pending', progress = ?, config = ?, updated_at = ? WHERE id = ? AND tenant_id = ?",
       [
         JSON.stringify({ stage: 'backup_requested', backup_job_id: expectedJobId }),
@@ -324,13 +374,7 @@ async function ensureDeletionBackupCompleted(
     return { completed: false, backupJobId: expectedJobId };
   }
 
-  const backup = validateBackupJob(
-    await backupStore.queryOne<TenantDeletionBackupJobRow>(
-      'SELECT status, job_type, created_by, config FROM admin_jobs WHERE id = ? AND tenant_id = ?',
-      [config.backup_job_id, config.tenant_id]
-    ),
-    operationId
-  );
+  const backup = validateBackupJob(await readBackup(config.backup_job_id), operationId);
   if (backup.status === 'completed') {
     return { completed: true, backupJobId: config.backup_job_id };
   }
@@ -338,7 +382,7 @@ async function ensureDeletionBackupCompleted(
     throw new Error('tenant_deletion_backup_job_failed');
   }
 
-  await adapter.execute(
+  await jobsAdapter.execute(
     "UPDATE admin_jobs SET status = 'pending', progress = ?, updated_at = ? WHERE id = ? AND tenant_id = ?",
     [
       JSON.stringify({
@@ -601,16 +645,25 @@ export async function deleteTenantAdminJobs(
   );
 }
 
+/**
+ * `updated_at = ` this: the clock, or one past the current value when that is not behind the
+ * clock (two `?`: the clock twice). Portable SQL, no function.
+ */
+const TENANT_VERSION_FORWARD_SQL = 'CASE WHEN updated_at >= ? THEN updated_at + 1 ELSE ? END';
+
 async function suspendTenantAfterDeletionFailure(
   adapter: Pick<DatabaseAdapter, 'execute'>,
   targetTenantId: string | null
 ): Promise<number> {
   if (!targetTenantId) return 0;
 
+  const nowTs = Math.floor(Date.now() / 1000);
   const result = await adapter.execute(
     // Never the default tenant, whatever failed: a stale job must not take it offline.
-    "UPDATE tenants SET lifecycle_state = 'suspended', updated_at = ? WHERE id = ? AND lifecycle_state <> 'deleted' AND is_default = 0 AND default_tenant_guard IS NULL",
-    [Math.floor(Date.now() / 1000), targetTenantId]
+    // `updated_at` is the tenant's version and only ever moves forward: the commands that read
+    // the tenant and then check its deletion jobs (kept in another database) rely on it.
+    `UPDATE tenants SET lifecycle_state = 'suspended', updated_at = ${TENANT_VERSION_FORWARD_SQL} WHERE id = ? AND lifecycle_state <> 'deleted' AND is_default = 0 AND default_tenant_guard IS NULL`,
+    [nowTs, nowTs, targetTenantId]
   );
   return result.rowsAffected;
 }
@@ -641,22 +694,86 @@ async function assertDeletionTargetNotDefault(
  */
 async function markPlatformTenantDeleted(env: Env, targetTenantId: string): Promise<void> {
   if (!env.DB) return;
+  const nowTs = Math.floor(Date.now() / 1000);
   await ensureDatabaseAdapter(env.DB, 'tenant-deletion-platform').execute(
     // Never the default tenant, and never a row that is already deleted.
-    "UPDATE tenants SET lifecycle_state = 'deleted', updated_at = ? WHERE id = ? AND lifecycle_state <> 'deleted' AND is_default = 0 AND default_tenant_guard IS NULL",
-    [Math.floor(Date.now() / 1000), targetTenantId]
+    `UPDATE tenants SET lifecycle_state = 'deleted', updated_at = ${TENANT_VERSION_FORWARD_SQL} WHERE id = ? AND lifecycle_state <> 'deleted' AND is_default = 0 AND default_tenant_guard IS NULL`,
+    [nowTs, nowTs, targetTenantId]
   );
 }
 
+/** `error_message` of a deletion job whose worker was lost on every attempt it had. */
+export const TENANT_DELETION_WORKER_LOST = 'tenant_deletion_worker_lost';
+
+/**
+ * A job left `processing` by a worker that died (no touch for
+ * `TENANT_DELETE_JOB_STALE_SECONDS`, far longer than a run can last) goes back to `pending` as
+ * one more attempt, and runs again from its recorded config (every step is resumable, as for a
+ * retry). Out of attempts, it ends `failed`: the tenant stays `deleting` with no active job,
+ * which a new deletion requeues and a cancel puts back. Each row is written only as it was
+ * read, so two runs never requeue the same job twice.
+ */
+async function requeueStaleTenantDeletionJobs(
+  adminAdapter: DatabaseAdapter,
+  log: TenantDeletionJobLogger
+): Promise<void> {
+  const nowTs = Math.floor(Date.now() / 1000);
+  const stale = await adminAdapter.query<{
+    id: string;
+    attempt_count: number;
+    max_attempts: number;
+    updated_at: number;
+  }>(
+    `SELECT id, attempt_count, max_attempts, updated_at
+       FROM admin_jobs
+      WHERE job_type = 'tenants/delete'
+        AND status = 'processing'
+        AND updated_at < ?
+      ORDER BY updated_at ASC, id ASC
+      LIMIT 5`,
+    [nowTs - TENANT_DELETE_JOB_STALE_SECONDS]
+  );
+  for (const job of stale) {
+    const attempts = Number(job.attempt_count ?? 0) + 1;
+    const exhausted = attempts >= Number(job.max_attempts ?? 3);
+    const written = exhausted
+      ? await adminAdapter.execute(
+          `UPDATE admin_jobs
+              SET status = 'failed', error_message = ?, attempt_count = ?, next_run_at = NULL,
+                  completed_at = ?, updated_at = ?
+            WHERE id = ? AND job_type = 'tenants/delete' AND status = 'processing'
+              AND updated_at = ?`,
+          [TENANT_DELETION_WORKER_LOST, attempts, nowTs, nowTs, job.id, job.updated_at]
+        )
+      : await adminAdapter.execute(
+          `UPDATE admin_jobs
+              SET status = 'pending', attempt_count = ?, next_run_at = NULL, updated_at = ?
+            WHERE id = ? AND job_type = 'tenants/delete' AND status = 'processing'
+              AND updated_at = ?`,
+          [attempts, nowTs, job.id, job.updated_at]
+        );
+    if (written.rowsAffected === 1) {
+      log.info('Tenant deletion job left by a lost worker', {
+        job_id: job.id,
+        attempt_count: attempts,
+        outcome: exhausted ? 'failed' : 'requeued',
+      });
+    }
+  }
+}
+
+/**
+ * The deletion jobs are kept in DB_ADMIN (`adminAdapter`), with every other admin job; the tenant
+ * inventory (`tenants`) is in the platform database (`coreAdapter`). No transaction spans both.
+ */
 async function processPendingTenantDeletionJobsInStore(
   env: Env,
   log: TenantDeletionJobLogger,
+  adminAdapter: DatabaseAdapter,
   coreAdapter: DatabaseAdapter
 ): Promise<number> {
-  const adminAdapter = env.DB_ADMIN
-    ? ensureDatabaseAdapter(env.DB_ADMIN, 'tenant-deletion-admin')
-    : null;
-  const pendingJobs = await coreAdapter.query<TenantDeletionJobRow>(
+  await requeueStaleTenantDeletionJobs(adminAdapter, log);
+  const pendingJobs = await adminAdapter.query<TenantDeletionJobRow>(
     `SELECT id, tenant_id, config, attempt_count, max_attempts, created_at
        FROM admin_jobs
       WHERE job_type = 'tenants/delete'
@@ -671,7 +788,7 @@ async function processPendingTenantDeletionJobsInStore(
   for (const job of pendingJobs) {
     const jobTenantId = job.tenant_id;
     const nowTs = Math.floor(Date.now() / 1000);
-    const claim = await coreAdapter.execute(
+    const claim = await adminAdapter.execute(
       "UPDATE admin_jobs SET status = 'processing', started_at = ?, updated_at = ? WHERE id = ? AND tenant_id = ? AND status = 'pending'",
       [nowTs, nowTs, job.id, jobTenantId]
     );
@@ -680,16 +797,23 @@ async function processPendingTenantDeletionJobsInStore(
 
     let targetTenantId: string | null = null;
     try {
-      const config = parseTenantDeletionJobConfig(job.config);
-      targetTenantId = config.tenant_id;
-      const deletionTargetTenantId = config.tenant_id;
+      const queuedConfig = parseTenantDeletionJobConfig(job.config);
+      const deletionTargetTenantId = queuedConfig.tenant_id;
 
       // Nothing is changed for a default tenant: the check comes first and is repeated before each
       // step that changes the tenant's state or routes (and `set-default` and the reactivating
       // lifecycle commands refuse while this job is active, so the tenant cannot become one).
       await assertDeletionTargetNotDefault(coreAdapter, deletionTargetTenantId);
+      // Until this has passed the failure handling below does not touch the tenant either.
+      const config = await verifyTenantDeletionAcceptance(
+        adminAdapter,
+        coreAdapter,
+        job,
+        queuedConfig
+      );
+      targetTenantId = config.tenant_id;
 
-      const backup = await ensureDeletionBackupCompleted(coreAdapter, adminAdapter, job, config);
+      const backup = await ensureDeletionBackupCompleted(adminAdapter, job, config);
       if (!backup.completed) {
         log.info('Tenant deletion job waiting for pre-purge backup', {
           job_id: job.id,
@@ -699,7 +823,6 @@ async function processPendingTenantDeletionJobsInStore(
         continue;
       }
 
-      if (!adminAdapter) throw new Error('tenant_deletion_control_unavailable');
       const operationId = config.operation_id ?? job.id;
       const preserveJobIds = backup.backupJobId ? [job.id, backup.backupJobId] : [job.id];
       const inventory = await getTenantDeletionInventory(env, deletionTargetTenantId, operationId);
@@ -783,7 +906,7 @@ async function processPendingTenantDeletionJobsInStore(
               });
           if (
             await waitForTenantDeletionQuarantineDrain(
-              coreAdapter,
+              adminAdapter,
               job,
               config,
               quarantining.publishedAt
@@ -811,7 +934,7 @@ async function processPendingTenantDeletionJobsInStore(
         // progress, which a retry overwrites). If the write does not apply the job stops here,
         // retryable, and the destructive step does not run. Idempotent on retry.
         if (config.destructive_started_at === undefined) {
-          const marked = await coreAdapter.execute(
+          const marked = await adminAdapter.execute(
             'UPDATE admin_jobs SET config = ?, updated_at = ? WHERE id = ? AND tenant_id = ?',
             [
               JSON.stringify({
@@ -827,7 +950,7 @@ async function processPendingTenantDeletionJobsInStore(
           if (marked.rowsAffected !== 1) throw new Error('tenant_deletion_marker_write_failed');
         }
         await disableTenantLookupDirectory(env, inventory.lookupShards, deletionTargetTenantId);
-        await coreAdapter.execute(
+        await adminAdapter.execute(
           'UPDATE admin_jobs SET progress = ?, updated_at = ? WHERE id = ? AND tenant_id = ?',
           [
             JSON.stringify({ stage: 'lookup_disabled' }),
@@ -885,7 +1008,7 @@ async function processPendingTenantDeletionJobsInStore(
       const hotPurge = await registerHotTenantPurge(env, deletionTargetTenantId);
       const deletedPublicAssets = await deleteTenantPublicAssets(env, deletionTargetTenantId);
       const completedTs = Math.floor(Date.now() / 1000);
-      await coreAdapter.execute(
+      await adminAdapter.execute(
         "UPDATE admin_jobs SET status = 'completed', completed_at = ?, updated_at = ?, progress = ? WHERE id = ? AND tenant_id = ?",
         [completedTs, completedTs, JSON.stringify({ stage: 'completed' }), job.id, jobTenantId]
       );
@@ -908,7 +1031,7 @@ async function processPendingTenantDeletionJobsInStore(
           TENANT_DELETION_RETRY_SECONDS[
             Math.min(attemptCount - 1, TENANT_DELETION_RETRY_SECONDS.length - 1)
           ];
-        await coreAdapter.execute(
+        await adminAdapter.execute(
           `UPDATE admin_jobs
               SET status = 'pending', progress = ?, error_message = ?, attempt_count = ?,
                   max_attempts = ?, next_run_at = ?, completed_at = NULL, updated_at = ?
@@ -941,7 +1064,7 @@ async function processPendingTenantDeletionJobsInStore(
         continue;
       }
 
-      await coreAdapter.execute(
+      await adminAdapter.execute(
         `UPDATE admin_jobs
             SET status = 'failed', error_message = ?, attempt_count = ?, max_attempts = ?,
                 next_run_at = NULL, completed_at = ?, updated_at = ?
@@ -978,53 +1101,14 @@ export async function processPendingTenantDeletionJobs(
   env: Env,
   log: TenantDeletionJobLogger
 ): Promise<void> {
-  if (!env.AUTHRIM_CONFIG) throw new Error('tenant_deletion_tenant_directory_unavailable');
-
-  // The delete route queues its job in the platform database (`env.DB`), which is not necessarily
-  // any tenant's default store, so it is scanned on its own, before the tenant stores.
-  let selectedCount = 0;
-  if (env.DB) {
-    try {
-      selectedCount += await processPendingTenantDeletionJobsInStore(
-        env,
-        log,
-        ensureDatabaseAdapter(env.DB, 'tenant-deletion-jobs:platform')
-      );
-    } catch (error) {
-      log.error('Tenant deletion platform job scan failed', {}, error as Error);
-    }
-  }
-  // The budget is spent: leave the tenant cursor exactly where it is for the next run.
-  if (selectedCount >= 5) return;
-
-  const cursorKey = 'jobs:tenant-deletion:tenant-cursor';
-  const afterTenantId = (await env.AUTHRIM_CONFIG.get(cursorKey))?.trim() || undefined;
-  const tenants = await listEnvironmentTenantDefaultStores(env, {
-    limit: 8,
-    afterTenantId,
-    concurrency: 4,
-    // A job can live in a tenant's own store (for example when the platform database is itself a
-    // tenant's default store), and that tenant may already be deleting or suspended.
-    includeInactive: true,
-  });
-
-  let lastScannedTenantId = '';
-  let stoppedEarly = false;
-  for (const tenant of tenants) {
-    lastScannedTenantId = tenant.tenantId;
-    // Already scanned above as the platform database.
-    if (env.DB && tenant.store.source === env.DB) continue;
-    const adapter = ensureDatabaseAdapter(
-      tenant.store.source,
-      `tenant-deletion-jobs:${tenant.store.bindingRef}`
-    );
-    selectedCount += await processPendingTenantDeletionJobsInStore(env, log, adapter);
-    if (selectedCount >= 5) {
-      stoppedEarly = true;
-      break;
-    }
-  }
-
-  const nextCursor = stoppedEarly || tenants.length === 8 ? lastScannedTenantId : '';
-  await env.AUTHRIM_CONFIG.put(cursorKey, nextCursor);
+  // Both are needed: the jobs (DB_ADMIN) and the tenant inventory they act on (the platform
+  // database). Without either nothing is claimed, so no job is left half-processed.
+  if (!env.DB_ADMIN) throw new Error('tenant_deletion_admin_database_unavailable');
+  if (!env.DB) throw new Error('tenant_deletion_tenant_directory_unavailable');
+  await processPendingTenantDeletionJobsInStore(
+    env,
+    log,
+    ensureDatabaseAdapter(env.DB_ADMIN, 'tenant-deletion-jobs'),
+    ensureDatabaseAdapter(env.DB, 'tenant-deletion-platform')
+  );
 }

@@ -1,4 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { DatabaseSync, type SQLInputValue } from './test-sqlite';
+
+const NOW_SECONDS = 1_800_000_000;
 
 const mocks = vi.hoisted(() => ({
   adapter: {
@@ -250,6 +253,7 @@ describe('admin client trust and sign-in confirmation policy APIs', () => {
         expect.stringContaining('UPDATE tenants'),
         expect.arrayContaining([expect.any(String), expect.any(Number), 'tenant-a'])
       );
+      expect(mocks.adapter.execute.mock.calls[0]?.[1]).toHaveLength(4);
       const saved = JSON.parse(String(mocks.adapter.execute.mock.calls[0]?.[1]?.[0])) as Array<
         Record<string, unknown>
       >;
@@ -266,6 +270,53 @@ describe('admin client trust and sign-in confirmation policy APIs', () => {
         expect(saved[0].id).toBe('existing');
       }
     });
+
+    it.each([
+      ['older than the clock', NOW_SECONDS - 100, NOW_SECONDS],
+      ['the clock', NOW_SECONDS, NOW_SECONDS + 1],
+      ['ahead of the clock', NOW_SECONDS + 50, NOW_SECONDS + 51],
+    ])(
+      'writes the tenant version in seconds and only forward (stored: %s), the policy times in milliseconds',
+      async (_label, stored, written) => {
+        vi.useFakeTimers({ toFake: ['Date'] });
+        vi.setSystemTime(NOW_SECONDS * 1000 + 250);
+        try {
+          queueQueries([], []);
+          await adminSignInConfirmationPolicyUpsertHandler(context({ mode: 'every_time' }));
+        } finally {
+          vi.useRealTimers();
+        }
+        const [sql, params] = mocks.adapter.execute.mock.calls[0] as unknown as [
+          string,
+          SQLInputValue[],
+        ];
+        const db = new DatabaseSync(':memory:');
+        db.exec(
+          'CREATE TABLE tenants (id TEXT PRIMARY KEY, sign_in_confirmation_policies_json TEXT, updated_at INTEGER NOT NULL)'
+        );
+        for (const id of ['tenant-a', 'tenant-b'])
+          db.prepare('INSERT INTO tenants (id, updated_at) VALUES (?, ?)').run(id, stored);
+        db.prepare(sql).run(...params);
+        const read = (id: string) =>
+          db.prepare('SELECT * FROM tenants WHERE id = ?').get(id) as {
+            sign_in_confirmation_policies_json: string | null;
+            updated_at: number;
+          };
+        expect(read('tenant-a').updated_at).toBe(written);
+        expect(JSON.parse(read('tenant-a').sign_in_confirmation_policies_json ?? '[]')).toEqual([
+          expect.objectContaining({
+            mode: 'every_time',
+            created_at: NOW_SECONDS * 1000 + 250,
+            updated_at: NOW_SECONDS * 1000 + 250,
+          }),
+        ]);
+        expect(read('tenant-b')).toMatchObject({
+          sign_in_confirmation_policies_json: null,
+          updated_at: stored,
+        });
+        db.close();
+      }
+    );
 
     it.each([
       [undefined, 365],

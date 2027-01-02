@@ -2032,6 +2032,28 @@ export const CORE_RUNTIME_PERMISSION_MANIFEST = {
       tablePrivileges: ['DELETE'],
     },
     {
+      // A role assignment rule an administrator creates, changes or deletes
+      // (routes/settings/role-assignment-rules.ts). Its kind, which tells it from a provisioning
+      // rule of the same table, its tenant and its creation are never rewritten.
+      table: 'role_assignment_rules',
+      tablePrivileges: ['INSERT', 'DELETE'],
+      updatableColumns: [
+        'name',
+        'description',
+        'role_id',
+        'scope_type',
+        'scope_target',
+        'conditions_json',
+        'actions_json',
+        'priority',
+        'is_active',
+        'stop_processing',
+        'valid_from',
+        'valid_until',
+        'updated_at',
+      ],
+    },
+    {
       // INSERT ... ON CONFLICT DO UPDATE: the groups a first external sign-in joins, and a member
       // an administrator adds; UPDATE also revokes one. DELETE: the members of a deleted group too.
       table: 'group_memberships',

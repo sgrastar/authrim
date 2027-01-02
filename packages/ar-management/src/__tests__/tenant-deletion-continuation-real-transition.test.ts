@@ -47,8 +47,9 @@ function sqliteAdapter(getDb: () => SQLiteDatabase): DatabaseAdapter {
     try {
       return fn();
     } catch (error) {
-      // Tables of the admin baseline this test does not create hold nothing to delete.
-      if (String(error).includes('no such table')) return fallback;
+      // Tables this test does not create hold nothing to delete. Never `admin_jobs`: it is in
+      // the admin database only, and a statement sent to the other one must fail here.
+      if (/no such table: (?!admin_jobs)/u.test(String(error))) return fallback;
       throw error;
     }
   };
@@ -96,12 +97,9 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
   return {
     ...actual,
     ensureDatabaseAdapter: (source: unknown) => (source === 'admin-db' ? hooks.db : hooks.core),
-    // The cancel handler: the tenant inventory (jobs and tenants) and the registry in DB_ADMIN.
+    // The cancel handler: the tenant inventory, and the jobs and the registry in DB_ADMIN.
     createD1Adapter: () => hooks.core,
     requireDedicatedAdminDatabaseAdapter: () => hooks.db,
-    listEnvironmentTenantDefaultStores: async () => [
-      { tenantId: 'operator-tenant', store: { source: 'core-db', bindingRef: 'CORE' } },
-    ],
   };
 });
 
@@ -205,6 +203,36 @@ function openAdminDb(): SQLiteDatabase {
   return db;
 }
 
+/** A deletion job as the DELETE API keeps it: its columns say what its config says. */
+function addDeletionJob(
+  db: SQLiteDatabase,
+  job: {
+    id: string;
+    status: string;
+    config: Record<string, unknown>;
+    createdAt: number;
+    updatedAt?: number;
+    progress?: Record<string, unknown>;
+    errorMessage?: string;
+  }
+): void {
+  db.prepare(
+    `INSERT INTO admin_jobs (id, tenant_id, tenant_key, control_operation_id, job_type, status,
+       progress, config, error_message, created_at, updated_at)
+     VALUES (?, 'operator-tenant', ?, ?, 'tenants/delete', ?, ?, ?, ?, ?, ?)`
+  ).run(
+    job.id,
+    TENANT,
+    (job.config.operation_id as string | undefined) ?? job.id,
+    job.status,
+    job.progress ? JSON.stringify(job.progress) : null,
+    JSON.stringify({ tenant_id: TENANT, ...job.config }),
+    job.errorMessage ?? null,
+    job.createdAt,
+    job.updatedAt ?? job.createdAt
+  );
+}
+
 function seedRoute(db: SQLiteDatabase, routeStatus: string | null, operationId = CHAIN) {
   if (!routeStatus) return;
   db.prepare(
@@ -223,6 +251,7 @@ function seedRoute(db: SQLiteDatabase, routeStatus: string | null, operationId =
 
 function controlEnvironment() {
   return {
+    DB: 'core-db',
     DB_ADMIN: 'admin-db',
     AUTHRIM_CONFIG: { get: vi.fn().mockResolvedValue(null), put: vi.fn() },
     AUTHRIM_ENVIRONMENT_NAME: 'test',
@@ -261,30 +290,32 @@ describe('continued deletion job against the real route-state transition', () =>
     hooks.destructive = [];
     admin = openAdminDb();
     core = new DatabaseSync(':memory:');
-    core.exec(`CREATE TABLE admin_jobs (
-      id TEXT PRIMARY KEY, tenant_id TEXT, job_type TEXT, status TEXT, progress TEXT, config TEXT,
-      attempt_count INTEGER, max_attempts INTEGER, next_run_at INTEGER, completed_at INTEGER,
-      started_at INTEGER, updated_at INTEGER, created_at INTEGER, error_message TEXT
+    core.exec(`CREATE TABLE tenants (
+      id TEXT PRIMARY KEY, lifecycle_state TEXT NOT NULL, is_default INTEGER DEFAULT 0,
+      default_tenant_guard TEXT, updated_at INTEGER
     )`);
     core
-      .prepare(
-        `INSERT INTO admin_jobs (id, tenant_id, job_type, status, config, created_at, updated_at)
-         VALUES ('job-new', 'operator-tenant', 'tenants/delete', 'pending', ?, 1, 1)`
-      )
-      .run(JSON.stringify({ tenant_id: TENANT, operation_id: CHAIN, skip_backup: true }));
+      .prepare("INSERT INTO tenants (id, lifecycle_state, updated_at) VALUES (?, 'deleting', 100)")
+      .run(TENANT);
+    addDeletionJob(admin, {
+      id: 'job-new',
+      status: 'pending',
+      config: { operation_id: CHAIN, skip_backup: true },
+      createdAt: 1,
+    });
     hooks.db = sqliteAdapter(() => admin);
     hooks.core = sqliteAdapter(() => core);
   });
 
   const jobStatus = () =>
-    core.prepare("SELECT status, error_message FROM admin_jobs WHERE id = 'job-new'").get() as {
+    admin.prepare("SELECT status, error_message FROM admin_jobs WHERE id = 'job-new'").get() as {
       status: string;
       error_message: string | null;
     };
 
   const START = new Date('2026-11-14T12:00:00Z');
   const row = () =>
-    core
+    admin
       .prepare("SELECT status, progress, config, next_run_at FROM admin_jobs WHERE id = 'job-new'")
       .get() as {
       status: string;
@@ -346,11 +377,14 @@ describe('continued deletion job against the real route-state transition', () =>
     expect(log.error).not.toHaveBeenCalled();
     expect(jobStatus()).toMatchObject({ status: 'completed' });
     expect(hooks.publishes).toEqual([`quarantined:${CHAIN}`, `disabled:${CHAIN}`]);
+    expect(core.prepare('SELECT lifecycle_state FROM tenants').get()).toEqual({
+      lifecycle_state: 'deleted',
+    });
   });
 
   it('does not run the destructive step when the marker cannot be persisted', async () => {
     seedRoute(admin, 'quarantined');
-    core.exec(
+    admin.exec(
       `CREATE TRIGGER no_marker BEFORE UPDATE OF config ON admin_jobs
        WHEN NEW.config LIKE '%destructive_started_at%'
        BEGIN SELECT RAISE(ABORT, 'marker write failed'); END`
@@ -360,8 +394,8 @@ describe('continued deletion job against the real route-state transition', () =>
     expect(hooks.destructive).toEqual([]);
     expect(jobStatus().status).not.toBe('completed');
     // And once the write works, the marker is written once, before the destructive step.
-    core.exec('DROP TRIGGER no_marker');
-    core.prepare("UPDATE admin_jobs SET status = 'pending', next_run_at = NULL").run();
+    admin.exec('DROP TRIGGER no_marker');
+    admin.prepare("UPDATE admin_jobs SET status = 'pending', next_run_at = NULL").run();
     await processPendingTenantDeletionJobs(controlEnvironment(), log);
     expect(hooks.destructive).toEqual(['lookup', 'purge', 'finalize']);
   });
@@ -381,6 +415,65 @@ describe('continued deletion job against the real route-state transition', () =>
       ).run(TENANT, role, shardGroup, `db-${role}`, `name-${role}`, `BIND_${role}`);
     }
   }
+
+  it.each([
+    ['quarantining', 'ready', ['quarantined', 'disabled'], {}],
+    ['quarantined', 'ready', ['quarantined', 'disabled'], { destructive_started_at: 1 }],
+    ['disabled', 'finalized', ['disabled'], { destructive_started_at: 1 }],
+  ])(
+    'a job whose worker died with the route %s runs again under its own operation id, and completes',
+    async (routeStatus, controlState, published, progressOfJob) => {
+      const LOST = '22222222-2222-4333-8444-555555555555';
+      admin.exec("DELETE FROM admin_jobs WHERE job_type = 'tenants/delete'");
+      seedRoute(admin, routeStatus, LOST);
+      core.prepare("UPDATE tenants SET lifecycle_state = 'suspended' WHERE id = ?").run(TENANT);
+      addDeletionJob(admin, {
+        id: LOST,
+        status: 'processing',
+        config: {
+          skip_backup: true,
+          tenant_version: 100,
+          acceptance_verified: true,
+          quarantine_started_at: 1,
+          marker_aware: true,
+          ...progressOfJob,
+        },
+        createdAt: 1,
+      });
+      const env = controlEnvironment() as { CONTROL: Record<string, unknown> };
+      const log = { info: vi.fn(), error: vi.fn() };
+
+      await processPendingTenantDeletionJobs(
+        {
+          ...env,
+          CONTROL: {
+            ...env.CONTROL,
+            getTenantDeletionInventory: async ({
+              tenantId,
+              operationId,
+            }: Record<string, string>) => ({
+              environmentId: 'test',
+              tenantId,
+              operationId,
+              state: controlState,
+              lookupShards: [],
+              tenantShards: [],
+            }),
+          },
+        } as never,
+        log
+      );
+
+      expect(log.error).not.toHaveBeenCalled();
+      expect(hooks.publishes).toEqual(published.map((status) => `${status}:${LOST}`));
+      expect(
+        admin.prepare('SELECT status, attempt_count FROM admin_jobs WHERE id = ?').get(LOST)
+      ).toEqual({ status: 'completed', attempt_count: 1 });
+      expect(core.prepare('SELECT lifecycle_state FROM tenants').get()).toEqual({
+        lifecycle_state: 'deleted',
+      });
+    }
+  );
 
   it('completes when the predecessor left the route disabled over failed registry rows and active pointers', async () => {
     seedRoute(admin, 'disabled');
@@ -452,7 +545,6 @@ describe('cancelling a failed tenant deletion', () => {
     const base = controlEnvironment() as unknown as { CONTROL: Record<string, unknown> };
     return {
       ...base,
-      DB: 'core-db',
       BASE_DOMAIN: 'op.example.com',
       AUTHRIM_CONFIG: kv,
       CONTROL: { ...base.CONTROL, ...control },
@@ -506,12 +598,13 @@ describe('cancelling a failed tenant deletion', () => {
       updated_at: number;
     };
   const oldJob = () =>
-    core
-      .prepare('SELECT status, error_message, progress FROM admin_jobs WHERE id = ?')
+    admin
+      .prepare('SELECT status, error_message, progress, current_step FROM admin_jobs WHERE id = ?')
       .get(OLD_JOB) as {
       status: string;
       error_message: string | null;
       progress: string | null;
+      current_step: string | null;
     };
 
   beforeEach(() => {
@@ -528,11 +621,6 @@ describe('cancelling a failed tenant deletion', () => {
     admin = openAdminDb();
     core = new DatabaseSync(':memory:');
     core.exec(`
-      CREATE TABLE admin_jobs (
-        id TEXT PRIMARY KEY, tenant_id TEXT, job_type TEXT, status TEXT, progress TEXT, config TEXT,
-        attempt_count INTEGER, max_attempts INTEGER, next_run_at INTEGER, completed_at INTEGER,
-        started_at INTEGER, updated_at INTEGER, created_at INTEGER, error_message TEXT
-      );
       CREATE TABLE tenants (
         id TEXT PRIMARY KEY, lifecycle_state TEXT NOT NULL, is_default INTEGER DEFAULT 0,
         default_tenant_guard TEXT, updated_at INTEGER
@@ -542,20 +630,15 @@ describe('cancelling a failed tenant deletion', () => {
       .prepare("INSERT INTO tenants (id, lifecycle_state, updated_at) VALUES (?, 'suspended', 100)")
       .run(TENANT);
     // The failed deletion: its chain id is the route's operation id.
-    core
-      .prepare(
-        `INSERT INTO admin_jobs (id, tenant_id, job_type, status, progress, config, error_message, created_at, updated_at)
-         VALUES (?, 'operator-tenant', 'tenants/delete', 'failed', '{"stage":"retry_scheduled"}', ?, 'tenant_deletion_lookup_cleanup_unavailable', 10, 20)`
-      )
-      .run(
-        OLD_JOB,
-        JSON.stringify({
-          tenant_id: TENANT,
-          operation_id: CHAIN,
-          skip_backup: true,
-          marker_aware: true,
-        })
-      );
+    addDeletionJob(admin, {
+      id: OLD_JOB,
+      status: 'failed',
+      config: { operation_id: CHAIN, skip_backup: true, marker_aware: true },
+      createdAt: 10,
+      updatedAt: 20,
+      progress: { stage: 'retry_scheduled' },
+      errorMessage: 'tenant_deletion_lookup_cleanup_unavailable',
+    });
     seedActiveStores(admin);
     hooks.db = sqliteAdapter(() => admin);
     hooks.core = sqliteAdapter(() => core);
@@ -592,15 +675,15 @@ describe('cancelling a failed tenant deletion', () => {
   }
 
   async function freshDeletionCompletes(jobId: string) {
-    core
-      .prepare(
-        `INSERT INTO admin_jobs (id, tenant_id, job_type, status, config, created_at, updated_at)
-         VALUES (?, 'operator-tenant', 'tenants/delete', 'pending', ?, 1000, 1000)`
-      )
-      .run(jobId, JSON.stringify({ tenant_id: TENANT, skip_backup: true }));
+    addDeletionJob(admin, {
+      id: jobId,
+      status: 'pending',
+      config: { skip_backup: true },
+      createdAt: 1000,
+    });
     // What the DELETE API decides for it: nothing to adopt, the job keeps its own id.
     expect(
-      await resolveTenantDeletionChainOperationId(hooks.core as never, hooks.db as never, TENANT)
+      await resolveTenantDeletionChainOperationId(hooks.db as never, hooks.db as never, TENANT)
     ).toBeNull();
     const log = { info: vi.fn(), error: vi.fn() };
     const start = new Date('2026-11-14T12:00:00Z');
@@ -614,7 +697,7 @@ describe('cancelling a failed tenant deletion', () => {
       vi.useRealTimers();
     }
     expect(log.error).not.toHaveBeenCalled();
-    expect(core.prepare('SELECT status FROM admin_jobs WHERE id = ?').get(jobId)).toMatchObject({
+    expect(admin.prepare('SELECT status FROM admin_jobs WHERE id = ?').get(jobId)).toMatchObject({
       status: 'completed',
     });
   }
@@ -644,6 +727,7 @@ describe('cancelling a failed tenant deletion', () => {
       expect(oldJob()).toMatchObject({
         status: 'failed',
         error_message: 'tenant_deletion_cancelled',
+        current_step: 'cancelled',
       });
       expect(JSON.parse(oldJob().progress ?? '{}')).toMatchObject({
         stage: 'cancelled',
@@ -680,13 +764,15 @@ describe('cancelling a failed tenant deletion', () => {
     seedRoute(admin, 'quarantined');
     // Control: while the failed job is not cancelled it is adopted.
     expect(
-      await resolveTenantDeletionChainOperationId(hooks.core as never, hooks.db as never, TENANT)
+      await resolveTenantDeletionChainOperationId(hooks.db as never, hooks.db as never, TENANT)
     ).toBe(CHAIN);
-    core
-      .prepare("UPDATE admin_jobs SET error_message = 'tenant_deletion_cancelled' WHERE id = ?")
+    admin
+      .prepare(
+        "UPDATE admin_jobs SET error_message = 'tenant_deletion_cancelled', current_step = 'cancelled' WHERE id = ?"
+      )
       .run(OLD_JOB);
     expect(
-      await resolveTenantDeletionChainOperationId(hooks.core as never, hooks.db as never, TENANT)
+      await resolveTenantDeletionChainOperationId(hooks.db as never, hooks.db as never, TENANT)
     ).toBeNull();
   });
 
@@ -725,9 +811,12 @@ describe('cancelling a failed tenant deletion', () => {
     // The database says active, the published route does not: the job says so.
     expect(routeRow()).toMatchObject({ route_status: 'active' });
     expect(JSON.parse(oldJob().progress ?? '{}')).toMatchObject({ stage: 'cancelling' });
-    expect(oldJob().error_message).toBe('tenant_deletion_cancelled');
+    expect(oldJob()).toMatchObject({
+      error_message: 'tenant_deletion_cancelled',
+      current_step: 'cancelling',
+    });
     expect(
-      await failedTenantDeletionNeedsCancel(hooks.core as never, hooks.db as never, TENANT)
+      await failedTenantDeletionNeedsCancel(hooks.db as never, hooks.db as never, TENANT)
     ).toBe(true);
 
     // A repeat inside the lease is refused: the first request may still be publishing.
@@ -737,7 +826,7 @@ describe('cancelling a failed tenant deletion', () => {
       body: { error: 'tenant_deletion_cancel_in_progress' },
     });
     // After the lease the repeat replays the reactivation (already active under the same id).
-    core
+    admin
       .prepare(
         "UPDATE admin_jobs SET progress = json_set(progress, '$.cancelling_at', 1) WHERE id = ?"
       )
@@ -749,7 +838,7 @@ describe('cancelling a failed tenant deletion', () => {
     expect(hooks.publishes).toEqual([`reactivate:${CHAIN}`]);
     expect(JSON.parse(oldJob().progress ?? '{}')).toMatchObject({ stage: 'cancelled' });
     expect(
-      await failedTenantDeletionNeedsCancel(hooks.core as never, hooks.db as never, TENANT)
+      await failedTenantDeletionNeedsCancel(hooks.db as never, hooks.db as never, TENANT)
     ).toBe(false);
     // The refused repeat wrote no audit entry; the two requests that went on did.
     expect(hooks.audit).toHaveLength(2);
@@ -758,15 +847,15 @@ describe('cancelling a failed tenant deletion', () => {
   it('a newer failed job with its own chain does not hide the route owner: the repeat re-publishes under the owner id before anything is finalised', async () => {
     const NEWER = 'dddddddd-2222-4333-8444-555555555555';
     seedRoute(admin, 'quarantined');
-    core
-      .prepare(
-        `INSERT INTO admin_jobs (id, tenant_id, job_type, status, config, created_at, updated_at)
-         VALUES (?, 'operator-tenant', 'tenants/delete', 'failed', ?, 50, 50)`
-      )
-      .run(NEWER, JSON.stringify({ tenant_id: TENANT, marker_aware: true }));
+    addDeletionJob(admin, {
+      id: NEWER,
+      status: 'failed',
+      config: { marker_aware: true },
+      createdAt: 50,
+    });
     const stages = () =>
       (
-        core.prepare("SELECT progress FROM admin_jobs WHERE status = 'failed'").all() as {
+        admin.prepare("SELECT progress FROM admin_jobs WHERE status = 'failed'").all() as {
           progress: string;
         }[]
       ).map((job) => (JSON.parse(job.progress) as { stage: string }).stage);
@@ -776,12 +865,14 @@ describe('cancelling a failed tenant deletion', () => {
     expect(routeRow()).toMatchObject({ route_status: 'active', route_state_operation_id: CHAIN });
     expect(stages()).toEqual(['cancelling', 'cancelling']);
     expect(
-      await failedTenantDeletionNeedsCancel(hooks.core as never, hooks.db as never, TENANT)
+      await failedTenantDeletionNeedsCancel(hooks.db as never, hooks.db as never, TENANT)
     ).toBe(true);
 
     hooks.publishFailsAfterDb = false;
     hooks.publishes = [];
-    core.prepare("UPDATE admin_jobs SET progress = json_set(progress, '$.cancelling_at', 1)").run();
+    admin
+      .prepare("UPDATE admin_jobs SET progress = json_set(progress, '$.cancelling_at', 1)")
+      .run();
     const done = await cancel();
     expect(done.status).toBe(200);
     expect(done.body).toMatchObject({ operation_id: CHAIN, route_reactivated: true });
@@ -789,15 +880,15 @@ describe('cancelling a failed tenant deletion', () => {
     expect(hooks.publishes).toEqual([`reactivate:${CHAIN}`]);
     expect(stages()).toEqual(['cancelled', 'cancelled']);
     expect(
-      await failedTenantDeletionNeedsCancel(hooks.core as never, hooks.db as never, TENANT)
+      await failedTenantDeletionNeedsCancel(hooks.db as never, hooks.db as never, TENANT)
     ).toBe(false);
   });
 
   it('a repeat on an incomplete cancel whose route is still quarantined goes on from the reactivation', async () => {
     seedRoute(admin, 'quarantined');
-    core
+    admin
       .prepare(
-        "UPDATE admin_jobs SET error_message = 'tenant_deletion_cancelled', progress = ? WHERE id = ?"
+        "UPDATE admin_jobs SET error_message = 'tenant_deletion_cancelled', current_step = 'cancelling', progress = ? WHERE id = ?"
       )
       .run(
         JSON.stringify({ stage: 'cancelling', cancelling_at: 150, cancelled_by: 'admin-1' }),
@@ -815,9 +906,9 @@ describe('cancelling a failed tenant deletion', () => {
 
   it('a job with the destructive marker is past the point of no return, on the first request and on a repeat; the cancel stays incomplete', async () => {
     seedRoute(admin, 'quarantined');
-    core
+    admin
       .prepare(
-        "UPDATE admin_jobs SET config = json_set(config, '$.destructive_started_at', 1700000000), error_message = 'tenant_deletion_cancelled', progress = ? WHERE id = ?"
+        "UPDATE admin_jobs SET config = json_set(config, '$.destructive_started_at', 1700000000), error_message = 'tenant_deletion_cancelled', current_step = 'cancelling', progress = ? WHERE id = ?"
       )
       .run(JSON.stringify({ stage: 'cancelling', cancelling_at: 150 }), OLD_JOB);
     expect(await cancel()).toMatchObject({
@@ -827,27 +918,24 @@ describe('cancelling a failed tenant deletion', () => {
     expect(JSON.parse(oldJob().progress ?? '{}')).toMatchObject({ stage: 'cancelling' });
     expect(routeRow()).toMatchObject({ route_status: 'quarantined' });
     expect(
-      await failedTenantDeletionNeedsCancel(hooks.core as never, hooks.db as never, TENANT)
+      await failedTenantDeletionNeedsCancel(hooks.db as never, hooks.db as never, TENANT)
     ).toBe(true);
   });
 
   it('the marker of ANY job of the chain counts (an older failed job crossed the line)', async () => {
     seedRoute(admin, 'quarantined');
-    core
-      .prepare(
-        `INSERT INTO admin_jobs (id, tenant_id, job_type, status, config, created_at, updated_at)
-         VALUES ('cccccccc-2222-4333-8444-555555555555', 'operator-tenant', 'tenants/delete', 'failed', ?, 30, 30)`
-      )
-      .run(
-        JSON.stringify({
-          tenant_id: TENANT,
-          operation_id: CHAIN,
-          marker_aware: true,
-          destructive_started_at: 1700000000,
-        })
-      );
+    addDeletionJob(admin, {
+      id: 'cccccccc-2222-4333-8444-555555555555',
+      status: 'failed',
+      config: {
+        operation_id: CHAIN,
+        marker_aware: true,
+        destructive_started_at: 1700000000,
+      },
+      createdAt: 30,
+    });
     // The latest job (the one with the marker) is not the one OLD_JOB: still refused.
-    core
+    admin
       .prepare(
         "UPDATE admin_jobs SET created_at = 5 WHERE id = 'cccccccc-2222-4333-8444-555555555555'"
       )
@@ -861,18 +949,15 @@ describe('cancelling a failed tenant deletion', () => {
   it('a failed job of the tenant OUTSIDE the chain that carries the marker refuses the whole cancel (the set verified is the set marked)', async () => {
     seedRoute(admin, 'quarantined');
     const before = routeJson();
-    core
-      .prepare(
-        `INSERT INTO admin_jobs (id, tenant_id, job_type, status, config, created_at, updated_at)
-         VALUES ('eeeeeeee-2222-4333-8444-555555555555', 'operator-tenant', 'tenants/delete', 'failed', ?, 5, 5)`
-      )
-      .run(
-        JSON.stringify({
-          tenant_id: TENANT,
-          marker_aware: true,
-          destructive_started_at: 1700000000,
-        })
-      );
+    addDeletionJob(admin, {
+      id: 'eeeeeeee-2222-4333-8444-555555555555',
+      status: 'failed',
+      config: {
+        marker_aware: true,
+        destructive_started_at: 1700000000,
+      },
+      createdAt: 5,
+    });
     expect(await cancel()).toMatchObject({
       status: 409,
       body: { error: 'tenant_deletion_past_point_of_no_return', stage: 'destructive_started' },
@@ -880,7 +965,7 @@ describe('cancelling a failed tenant deletion', () => {
     expect(routeJson()).toEqual(before);
     expect(oldJob().error_message).not.toBe('tenant_deletion_cancelled');
     expect(
-      core.prepare('SELECT COUNT(*) AS n FROM admin_jobs WHERE error_message IS NOT NULL').get()
+      admin.prepare('SELECT COUNT(*) AS n FROM admin_jobs WHERE error_message IS NOT NULL').get()
     ).toMatchObject({ n: 1 });
     expect(hooks.audit).toEqual([]);
     expect(hooks.publishes).toEqual([]);
@@ -888,12 +973,12 @@ describe('cancelling a failed tenant deletion', () => {
 
   it('a pre-marker job outside the chain brings the legacy identifier probe into play', async () => {
     seedRoute(admin, 'quarantined');
-    core
-      .prepare(
-        `INSERT INTO admin_jobs (id, tenant_id, job_type, status, config, created_at, updated_at)
-         VALUES ('ffffffff-2222-4333-8444-555555555555', 'operator-tenant', 'tenants/delete', 'failed', ?, 5, 5)`
-      )
-      .run(JSON.stringify({ tenant_id: TENANT }));
+    addDeletionJob(admin, {
+      id: 'ffffffff-2222-4333-8444-555555555555',
+      status: 'failed',
+      config: {},
+      createdAt: 5,
+    });
     hooks.lookupTouched = async () => true;
     expect(await cancel()).toMatchObject({ status: 409, body: { stage: 'lookup_disabled' } });
   });
@@ -907,7 +992,7 @@ describe('cancelling a failed tenant deletion', () => {
 
   describe('a job that predates the marker (no marker_aware)', () => {
     beforeEach(() => {
-      core
+      admin
         .prepare(
           "UPDATE admin_jobs SET config = json_remove(config, '$.marker_aware') WHERE id = ?"
         )
@@ -951,12 +1036,12 @@ describe('cancelling a failed tenant deletion', () => {
     seedRoute(admin, 'quarantined');
     const before = routeJson();
     hooks.onAudit = () => {
-      core
-        .prepare(
-          `INSERT INTO admin_jobs (id, tenant_id, job_type, status, config, created_at, updated_at)
-           VALUES ('bbbbbbbb-2222-4333-8444-555555555555', 'operator-tenant', 'tenants/delete', 'pending', ?, 200, 200)`
-        )
-        .run(JSON.stringify({ tenant_id: TENANT, operation_id: CHAIN }));
+      addDeletionJob(admin, {
+        id: 'bbbbbbbb-2222-4333-8444-555555555555',
+        status: 'pending',
+        config: { operation_id: CHAIN },
+        createdAt: 200,
+      });
     };
     const result = await cancel();
     expect(result).toMatchObject({ status: 409, body: { error: 'tenant_state_changed' } });
@@ -1111,12 +1196,12 @@ describe('cancelling a failed tenant deletion', () => {
     seedRoute(admin, 'quarantined');
     const before = routeJson();
     hooks.stepUp = () => {
-      core
-        .prepare(
-          `INSERT INTO admin_jobs (id, tenant_id, job_type, status, config, created_at, updated_at)
-           VALUES ('bbbbbbbb-2222-4333-8444-555555555555', 'operator-tenant', 'tenants/delete', 'pending', ?, 200, 200)`
-        )
-        .run(JSON.stringify({ tenant_id: TENANT }));
+      addDeletionJob(admin, {
+        id: 'bbbbbbbb-2222-4333-8444-555555555555',
+        status: 'pending',
+        config: {},
+        createdAt: 200,
+      });
       return null;
     };
     const result = await cancel();
@@ -1157,12 +1242,31 @@ describe('cancelling a failed tenant deletion', () => {
   });
 
   describe('tenant and job state decide', () => {
+    const leaveDeleting = (updatedAt: number) =>
+      core
+        .prepare("UPDATE tenants SET lifecycle_state = 'deleting', updated_at = ? WHERE id = ?")
+        .run(updatedAt, TENANT);
+
     it('deleting: 409 tenant_deletion_in_progress', async () => {
-      core.prepare("UPDATE tenants SET lifecycle_state = 'deleting' WHERE id = ?").run(TENANT);
+      // Inside the lease it may be a deletion request between its two writes.
+      leaveDeleting(Math.floor(Date.now() / 1000));
       expect(await cancel()).toMatchObject({
         status: 409,
         body: { error: 'tenant_deletion_in_progress' },
       });
+      expect(tenantRow().lifecycle_state).toBe('deleting');
+      expect(oldJob().error_message).not.toBe('tenant_deletion_cancelled');
+    });
+
+    it('deleting with no active job, past the lease: accepted, the tenant is put to suspended', async () => {
+      leaveDeleting(100);
+      expect(await cancel()).toMatchObject({
+        status: 200,
+        body: { lifecycle_state: 'suspended', cancelled_job_id: OLD_JOB },
+      });
+      expect(tenantRow().lifecycle_state).toBe('suspended');
+      expect(tenantRow().updated_at).toBeGreaterThan(100);
+      expect(oldJob().error_message).toBe('tenant_deletion_cancelled');
     });
 
     it.each(['active', 'frozen', 'deleted'])(
@@ -1177,7 +1281,7 @@ describe('cancelling a failed tenant deletion', () => {
     );
 
     it('an active deletion job: 409 tenant_deletion_in_progress', async () => {
-      core.prepare("UPDATE admin_jobs SET status = 'pending' WHERE id = ?").run(OLD_JOB);
+      admin.prepare("UPDATE admin_jobs SET status = 'pending' WHERE id = ?").run(OLD_JOB);
       expect(await cancel()).toMatchObject({
         status: 409,
         body: { error: 'tenant_deletion_in_progress' },
@@ -1185,17 +1289,17 @@ describe('cancelling a failed tenant deletion', () => {
     });
 
     it('no deletion job, or a completed one: 409 tenant_deletion_not_failed', async () => {
-      core.prepare("UPDATE admin_jobs SET status = 'completed' WHERE id = ?").run(OLD_JOB);
+      admin.prepare("UPDATE admin_jobs SET status = 'completed' WHERE id = ?").run(OLD_JOB);
       expect((await cancel()).body.error).toBe('tenant_deletion_not_failed');
-      core.exec('DELETE FROM admin_jobs');
+      admin.exec('DELETE FROM admin_jobs');
       expect((await cancel()).body.error).toBe('tenant_deletion_not_failed');
     });
 
     it('a cancelled job whose route is not active is not an idempotent replay', async () => {
       seedRoute(admin, 'quarantined');
-      core
+      admin
         .prepare(
-          'UPDATE admin_jobs SET error_message = \'tenant_deletion_cancelled\', progress = \'{"stage":"cancelled"}\' WHERE id = ?'
+          "UPDATE admin_jobs SET error_message = 'tenant_deletion_cancelled', current_step = 'cancelled', progress = '{\"stage\":\"cancelled\"}' WHERE id = ?"
         )
         .run(OLD_JOB);
       expect((await cancel()).body.error).toBe('tenant_deletion_not_failed');

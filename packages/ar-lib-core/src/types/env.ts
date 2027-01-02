@@ -671,6 +671,10 @@ export interface Env extends LogIcebergSettingsEnv {
   KEY_RUNTIME_PORTS?: KeyRuntimePorts;
   /** Optional maker of a tenant's mapping hash key for non-Worker runtimes (absent on Cloudflare). */
   MAPPING_HASH_KEY_PROVISIONER?: import('./key-runtime-ports').MappingHashKeyProvisioner;
+  /** Optional reader of a tenant's email domain hash secret for non-Worker runtimes (absent on Cloudflare). */
+  EMAIL_DOMAIN_HASH_SECRETS?: import('./key-runtime-ports').EmailDomainHashSecrets;
+  /** Optional signing key status and rotation for runtimes without KEY_MANAGER (absent on Cloudflare). */
+  SIGNING_KEY_ADMIN?: import('./key-runtime-ports').SigningKeyAdminPort;
   /** Optional identity mapping reads for runtimes without DB_ADMIN (absent on Cloudflare). */
   IDENTITY_MAPPING_READ_PORTS?: import('./identity-mapping-ports').IdentityMappingReadPorts;
   /** Optional mapping failure counting for runtimes without DB_ADMIN (absent on Cloudflare). */

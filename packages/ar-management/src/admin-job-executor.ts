@@ -73,17 +73,19 @@ const TENANT_DATABASE_RESTORE_DRY_RUN_CONFIRMATION = 'VALIDATE_TENANT_DATABASE_R
 const TENANT_DATABASE_BACKUP_PURGE_CONFIRMATION = 'PURGE_TENANT_DATABASE_BACKUP';
 const TENANT_BACKUP_TABLE_ROW_LIMIT = 50_000;
 const TENANT_BACKUP_ARTIFACT_OBJECT_MAX_BYTES = 40 * 1024 * 1024;
-const TENANT_BACKUP_CORE_TABLES = [
+// Every name is a table of the current schema with a `tenant_id` column (a missing one fails
+// the whole export, and with it the pre-purge backup of a tenant deletion). Contact
+// verifications are part of `contact_points` (`verifications_json`).
+export const TENANT_BACKUP_CORE_TABLES = [
   'identity_subjects',
   'identity_accounts',
   'subject_account_links',
   'contact_points',
-  'contact_verifications',
   'sessions',
   'passkeys',
   'roles',
 ] as const;
-const TENANT_BACKUP_PII_TABLES = [
+export const TENANT_BACKUP_PII_TABLES = [
   'account_pii_records',
   'subject_identifiers',
   'linked_identities',
@@ -525,19 +527,24 @@ async function processTenantLifecycleValidationJob(
     evidence: 'admin audit storage is queryable',
   });
 
-  const currentVersion = await adapter.queryOne<{ updated_at: number }>(
-    'SELECT updated_at FROM tenants WHERE id = ?',
+  // The tenant is read again here (state and version), its deletion jobs after it, and the
+  // reactivating statement applies only at that version. The jobs are in DB_ADMIN
+  // (`stores.jobs`), so they cannot be part of the statement; a deletion accepted since this
+  // read has moved the tenant's version (see tenant-deletion-job-predicate).
+  const current = await adapter.queryOne<{ lifecycle_state: string; updated_at: number }>(
+    'SELECT lifecycle_state, updated_at FROM tenants WHERE id = ?',
     [job.tenant_id]
   );
-  const nowTs = Math.max(
-    Math.floor(Date.now() / 1000),
-    Number(currentVersion?.updated_at ?? 0) + 1
-  );
-  // The reactivating statement: only from the accepted state, never while the tenant has an
-  // active deletion job, and never after a deletion was accepted at or after this command (even
-  // one that failed since: a failed deletion leaves the tenant suspended, which an old resume
-  // would match again). An active deletion wins; reactivation yields. When it matches no row
-  // nothing is activated, no cache is enabled, and the job ends superseded.
+  if (!current || current.lifecycle_state !== allowedState) {
+    return supersededLifecycleValidation('tenant_changed_or_deletion_accepted');
+  }
+  const wallClockSeconds = Math.floor(Date.now() / 1000);
+  const nowTs = Math.max(wallClockSeconds, Number(current.updated_at ?? 0) + 1);
+  // Only from the accepted state, never while the tenant has an active deletion job, and never
+  // after a deletion was accepted at or after this command (even one that failed since: a failed
+  // deletion leaves the tenant suspended, which an old resume would match again). An active
+  // deletion wins; reactivation yields. When it is refused nothing is activated, no cache is
+  // enabled, and the job ends superseded.
   const activeDeletion = activeTenantDeleteJobGuard(job.tenant_id);
   // Both sides are wall-clock acceptance seconds. `job.created_at` is the tenant's version
   // (`max(clock, version + 1)`), which can run ahead of the clock, so it is not used. A job
@@ -551,27 +558,64 @@ async function processTenantLifecycleValidationJob(
       ? config.accepted_at
       : Number(job.created_at) - 1;
   const deletedSince = tenantDeleteAcceptedSinceGuard(job.tenant_id, acceptedAt);
+  const deletionStands = await stores.jobs.queryOne(
+    `SELECT 1 AS found WHERE EXISTS (${activeDeletion.sql}) OR EXISTS (${deletedSince.sql})`,
+    [...activeDeletion.params, ...deletedSince.params]
+  );
+  if (deletionStands) {
+    return supersededLifecycleValidation('tenant_changed_or_deletion_accepted');
+  }
   // A failed deletion that left the route quarantined or disabled is cancelled, not resumed: this
-  // activation would not touch the route (kept in DB_ADMIN, so it cannot be part of the UPDATE
-  // below). A route that cannot be read throws: the job fails and is retried, nothing activated.
-  if (await failedTenantDeletionNeedsCancel(adapter, stores.jobs, job.tenant_id)) {
+  // activation would not touch the route. A route that cannot be read throws: the job fails and
+  // is retried, nothing activated.
+  if (await failedTenantDeletionNeedsCancel(stores.jobs, stores.jobs, job.tenant_id)) {
     return supersededLifecycleValidation('tenant_deletion_failed_use_cancel');
   }
   const update = await adapter.execute(
     `UPDATE tenants SET lifecycle_state = ?, updated_at = ?
-      WHERE id = ? AND lifecycle_state = ?
-        AND NOT EXISTS (${activeDeletion.sql})
-        AND NOT EXISTS (${deletedSince.sql})`,
-    [
-      config.target_state,
-      nowTs,
-      job.tenant_id,
-      allowedState,
-      ...activeDeletion.params,
-      ...deletedSince.params,
-    ]
+      WHERE id = ? AND lifecycle_state = ? AND updated_at = ?`,
+    [config.target_state, nowTs, job.tenant_id, allowedState, current.updated_at]
   );
   if (update.rowsAffected === 0) {
+    return supersededLifecycleValidation('tenant_changed_or_deletion_accepted');
+  }
+  // Read once more after the write (see admin-tenants `createTenantDeletionJobsAdapter`): a
+  // deletion that became active around it is seen here and the activation is undone, before any
+  // cache is enabled.
+  const activeAfter = activeTenantDeleteJobGuard(job.tenant_id);
+  // By state, not by version: while a deletion is active the tenant is not left activated,
+  // whoever wrote the row since.
+  const undoActivation = () =>
+    adapter.execute(
+      `UPDATE tenants SET lifecycle_state = ?,
+              updated_at = CASE WHEN updated_at >= ? THEN updated_at + 1 ELSE ? END
+        WHERE id = ? AND lifecycle_state = ?
+          AND is_default = 0 AND default_tenant_guard IS NULL`,
+      [allowedState, nowTs + 1, nowTs + 1, job.tenant_id, config.target_state]
+    );
+  let deletionActiveAfter: boolean;
+  let cancelNeededAfter: boolean;
+  try {
+    deletionActiveAfter =
+      (await stores.jobs.queryOne(
+        `SELECT 1 AS found WHERE EXISTS (${activeAfter.sql})`,
+        activeAfter.params
+      )) !== null;
+    // A cancel that marked its jobs between the check above and the write is seen here too.
+    cancelNeededAfter =
+      !deletionActiveAfter &&
+      (await failedTenantDeletionNeedsCancel(stores.jobs, stores.jobs, job.tenant_id));
+  } catch (error) {
+    // Not readable: the activation does not stand either; the job fails and is retried.
+    await undoActivation();
+    throw error;
+  }
+  if (cancelNeededAfter) {
+    await undoActivation();
+    return supersededLifecycleValidation('tenant_deletion_failed_use_cancel');
+  }
+  if (deletionActiveAfter) {
+    await undoActivation();
     return supersededLifecycleValidation('tenant_changed_or_deletion_accepted');
   }
   if (config.target_state === 'active') {

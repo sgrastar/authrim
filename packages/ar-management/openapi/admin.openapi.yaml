@@ -4156,6 +4156,16 @@ paths:
       responses:
         '200':
           $ref: '#/components/responses/Tenant'
+        '409':
+          description: >-
+            `tenant_state_changed`: the tenant was changed by another request (for example a
+            lifecycle command or a deletion) while this update was processed; nothing was written.
+            Read the tenant again and repeat the update.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
       description: >-
         Update mutable tenant display metadata. Lifecycle state changes require a dedicated
         lifecycle command endpoint. The path parameter identifies the target tenant, so
@@ -4178,7 +4188,9 @@ paths:
             or already has a deletion queued or running, so nothing was started and no second job
             is queued. Retrying helps only after the tenant is a non-default tenant in an active,
             suspended, frozen or migration-read-only state again with no deletion job pending (for
-            example once an earlier job has failed). `default_tenant_protected` is the deployment
+            example once an earlier job has failed), or once a cancellation in progress has been
+            completed. A tenant left `deleting` with no deletion job (its job was not kept) is
+            accepted again by the same request once its last change is 120 seconds old. `default_tenant_protected` is the deployment
             default tenant, which is never deletable.
           content:
             application/json:
@@ -24126,8 +24138,9 @@ paths:
         Deletes a tenant-scoped role assignment rule by id and invalidates the cached rule set when
         cache storage is available. With the expected_updated_at query parameter (the updated_at
         that was read, Unix seconds), only that revision is deleted: 409 (reason version_conflict)
-        when the rule changed since. The identity-mapping provisioning rules kept in the same
-        table are not reachable here (404).
+        when the rule changed since. Without it, the same 409 is answered only when another request
+        changes the rule while it is being deleted. The identity-mapping provisioning rules kept in
+        the same table are not reachable here (404).
       responses:
         '200':
           $ref: '#/components/responses/Success'

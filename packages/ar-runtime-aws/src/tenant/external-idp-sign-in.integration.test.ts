@@ -8,7 +8,7 @@ import {
   fetchAwsExternalIdp,
 } from '@authrim/ar-bridge/aws-external-idp';
 import { fetchAwsOidcEndUser, isAwsOidcEndUserRoute } from '@authrim/ar-auth/aws-oidc-end-user';
-import type { Env } from '@authrim/ar-lib-core';
+import { generateEmailDomainHash, type Env } from '@authrim/ar-lib-core';
 import { createAwsExternalIdpAccountProvisioner } from '@authrim/ar-management/aws-external-idp-account-provisioner';
 import { exportJWK, generateKeyPair, SignJWT } from 'jose';
 import { describe, expect, it } from 'vitest';
@@ -30,6 +30,7 @@ import { createAwsAdminSettingsStore } from '../admin/admin-settings-store';
 import { createAwsSingleStoreAccountAllocation } from '../control/local-account-allocation';
 import { createAwsLiveLookupMembershipReader, createAwsRuntimeDataPorts } from '../data-runtime';
 import { createAwsExternalIdpHttpPort } from '../egress/external-idp-http';
+import { emailDomainHashSecretOf } from '../keys/external-idp-token-key';
 import type { EgressRelayRequest } from '../egress/relay-contract';
 import { rebuildTenantRequest, resolveAwsBrowserContext } from '../ingress/browser-context';
 import { buildAwsHostMap, dispatchAwsRequest, lookupAwsPublicHost } from '../ingress/host-map';
@@ -624,6 +625,53 @@ describe('external sign-in on AWS', () => {
     ]);
     expect(links[0].access_token_encrypted).not.toContain('upstream-access');
     expect(relay.asked).toContain('https://keys.example.test/jwks');
+  });
+
+  it('gives a first sign-in the role of a rule for its e-mail domain, as the rules stand then', async () => {
+    const domainHash = await generateEmailDomainHash(
+      'anyone@example.com',
+      emailDomainHashSecretOf(tokenKey('hex'))
+    );
+    const person = { sub: 'subject-42', email: 'person@example.com' };
+    const relay = provider(person);
+    const world = environment(relay);
+    await addProvider(world.dbs);
+    const signInAs = async (sub: string, email: string) => {
+      Object.assign(person, { sub, email });
+      const { callback, cookie } = await signIn(world);
+      const answered = await world.send(callback, { cookie });
+      expect(answered.headers.get('location')).not.toContain('error');
+      const { user_id: userId } = world.dbs.pii
+        .prepare('SELECT user_id FROM linked_identities WHERE provider_user_id = ?')
+        .get(sub) as { user_id: string };
+      return world.dbs.core
+        .prepare("SELECT role_id FROM role_assignments WHERE subject_id = ? AND role_id = 'staff'")
+        .all(userId);
+    };
+    world.dbs.core
+      .prepare(
+        `INSERT INTO roles (id, tenant_id, name, permissions_json, grant_tier, created_at, updated_at)
+         VALUES ('staff', ?, 'staff', '["report:read"]', 1, 1, 1)`
+      )
+      .run(TENANT);
+    expect(await signInAs('before', 'before@example.com')).toEqual([]);
+    world.dbs.core
+      .prepare(
+        `INSERT INTO role_assignment_rules (id, tenant_id, name, role_id, conditions_json,
+           actions_json, created_at, updated_at)
+         VALUES ('rar_1', ?, 'Staff', 'staff', ?, '[{"type":"assign_role"}]', 1, 1)`
+      )
+      .run(
+        TENANT,
+        JSON.stringify({ field: 'email_domain_hash', operator: 'eq', value: domainHash })
+      );
+    // Read at each sign-in: the one just before kept no copy of the rules.
+    expect(await signInAs('with', 'with@example.com')).toEqual([{ role_id: 'staff' }]);
+    expect(await signInAs('elsewhere', 'person@elsewhere.example')).toEqual([]);
+    world.dbs.core
+      .prepare("UPDATE role_assignment_rules SET is_active = 0 WHERE id = 'rar_1'")
+      .run();
+    expect(await signInAs('after', 'after@example.com')).toEqual([]);
   });
 
   it('links another provider to the account that asked for it', async () => {

@@ -104,9 +104,10 @@ async function call(handler: unknown, c: unknown) {
 interface Setup {
   tenant?: object | null;
   jobsStoreJob?: Record<string, unknown> | null;
-  inventoryJob?: Record<string, unknown> | null;
   updateRows?: number;
   deleting?: boolean;
+  /** A deletion job that is active only once the tenant was written. */
+  deletingAfterMove?: boolean | Error;
   insertError?: Error;
   moveBackRows?: number;
   moveBackError?: boolean;
@@ -119,9 +120,8 @@ function setup(options: Setup = {}) {
       ? options.tenant
       : createTenantRow('second', { lifecycle_state: 'active', updated_at: 10 });
   adapters.defaultAdapter = createAdapter((sql, _params, op) => {
-    if (op === 'queryOne' && sql.startsWith('SELECT 1 AS found'))
-      return options.deleting ? { found: 1 } : null;
-    if (op === 'queryOne' && sql.includes('FROM admin_jobs')) return options.inventoryJob ?? null;
+    // The tenant inventory has no such table.
+    if (sql.includes('admin_jobs')) throw new Error(`no such table: admin_jobs (${sql})`);
     if (
       op === 'queryOne' &&
       sql === 'SELECT lifecycle_state, updated_at FROM tenants WHERE id = ?'
@@ -132,7 +132,6 @@ function setup(options: Setup = {}) {
     if (op === 'queryOne' && sql.includes('FROM tenants WHERE id = ?')) return tenant;
     if (op === 'execute' && sql.includes('UPDATE tenants SET lifecycle_state = ?')) {
       const isMoveBack =
-        !sql.includes('NOT EXISTS') &&
         must(adapters.defaultAdapter).calls.filter((c) => c.op === 'execute').length > 1;
       if (isMoveBack) {
         if (options.moveBackError) throw new Error('move back failed');
@@ -143,6 +142,11 @@ function setup(options: Setup = {}) {
     return null;
   });
   adapters.lifecycleJobsAdapter = createAdapter((sql, _params, op) => {
+    if (op === 'queryOne' && sql.startsWith('SELECT 1 AS found')) {
+      const moved = must(adapters.defaultAdapter).calls.some((c) => c.op === 'execute');
+      if (moved && options.deletingAfterMove instanceof Error) throw options.deletingAfterMove;
+      return options.deleting || (moved && options.deletingAfterMove) ? { found: 1 } : null;
+    }
     if (op === 'queryOne' && sql.includes('FROM admin_jobs')) return options.jobsStoreJob ?? null;
     if (op === 'execute' && sql.includes('INSERT INTO admin_jobs') && options.insertError) {
       throw options.insertError;
@@ -269,9 +273,17 @@ describe('lifecycle command: the move and its job', () => {
     });
     // The version runs ahead of the clock: one past the tenant's own.
     const update = must(platform.calls.find((call) => call.op === 'execute'));
-    expect(update.params.slice(0, 2)).toEqual(['suspended', T0 + 51]);
-    expect(update.sql).toContain('AND NOT EXISTS (SELECT 1 FROM admin_jobs');
-    expect(update.params.slice(5)).toEqual(['second', expect.any(Number)]);
+    expect(update.sql).toBe(
+      'UPDATE tenants SET lifecycle_state = ?, updated_at = ? WHERE id = ? AND lifecycle_state = ? AND updated_at = ?'
+    );
+    expect(update.params).toEqual(['suspended', T0 + 51, 'second', 'suspended', T0 + 50]);
+    // The active deletion job is looked for in DB_ADMIN, before the tenant is written.
+    const lookup = jobs.calls.findIndex((call) => call.sql.startsWith('SELECT 1 AS found'));
+    expect(jobs.calls[lookup].sql).toContain('FROM admin_jobs');
+    expect(jobs.calls[lookup].params[0]).toBe('second');
+    expect(jobs.queryOne.mock.invocationCallOrder[lookup]).toBeLessThan(
+      platform.execute.mock.invocationCallOrder[0]
+    );
     const insert = must(jobs.calls.find((call) => call.sql.includes('INSERT INTO admin_jobs')));
     expect(insert.params[3]).toBe('pending');
     expect(insert.params[7]).toBe(T0 + 51);
@@ -315,18 +327,14 @@ describe('lifecycle command: the move and its job', () => {
       source_state: 'restore_pending',
       target_state: 'restore_validating',
     });
-    expect(
-      must(must(adapters.defaultAdapter).calls.find((call) => call.op === 'execute')).sql
-    ).toContain('AND NOT EXISTS');
+    expect(jobs.calls.some((call) => call.sql.startsWith('SELECT 1 AS found'))).toBe(true);
   });
 
   it('freezes at once, and unfreezing queues a validation', async () => {
-    setup();
+    const { jobs } = setup();
     const frozen = await call(adminTenantFreezeHandler, context(stateBody()));
     expect(frozen.body).toMatchObject({ lifecycle_state: 'frozen', status: 'completed' });
-    expect(
-      must(must(adapters.defaultAdapter).calls.find((call) => call.op === 'execute')).sql
-    ).not.toContain('NOT EXISTS');
+    expect(jobs.calls.some((call) => call.sql.startsWith('SELECT 1 AS found'))).toBe(false);
     setup({ tenant: createTenantRow('second', { lifecycle_state: 'frozen', updated_at: 10 }) });
     const unfrozen = await call(
       adminTenantUnfreezeHandler,
@@ -386,12 +394,17 @@ describe('lifecycle command: reactivation and races', () => {
       fakes.needsCancel.mockClear();
       setup({ tenant: createTenantRow('second', { lifecycle_state: state, updated_at: 10 }) });
       await call(handler, context(stateBody({ expected_state: state })));
-      expect(fakes.needsCancel).toHaveBeenCalledTimes(1);
-      expect(fakes.needsCancel.mock.calls[0]).toEqual([
-        adapters.defaultAdapter,
-        adapters.lifecycleJobsAdapter,
-        'second',
-      ]);
+      // Before the tenant is written, and once more after it.
+      expect(fakes.needsCancel).toHaveBeenCalledTimes(2);
+      for (const args of fakes.needsCancel.mock.calls as unknown[][]) {
+        expect(args[0]).toBe(adapters.lifecycleJobsAdapter);
+        expect(args[1]).toBe(adapters.lifecycleJobsAdapter);
+        expect(args[2]).toBe('second');
+      }
+      const [before, after] = fakes.needsCancel.mock.invocationCallOrder;
+      const [written] = must(adapters.defaultAdapter).execute.mock.invocationCallOrder;
+      expect(before).toBeLessThan(written);
+      expect(after).toBeGreaterThan(written);
     }
     fakes.needsCancel.mockClear();
     setup();
@@ -434,8 +447,8 @@ describe('lifecycle command: reactivation and races', () => {
     expect(platform.calls.filter((call) => call.op === 'execute')).toHaveLength(0);
   });
 
-  it('answers 409 deletion in progress when the guarded update matched nothing and a deletion runs', async () => {
-    const { jobs } = setup({ tenant: suspendedTenant(), updateRows: 0, deleting: true });
+  it('answers 409 deletion in progress when DB_ADMIN has an active deletion job, writing nothing', async () => {
+    const { platform, jobs } = setup({ tenant: suspendedTenant(), deleting: true });
     const result = await call(
       adminTenantResumeHandler,
       context(stateBody({ expected_state: 'suspended' }))
@@ -446,10 +459,130 @@ describe('lifecycle command: reactivation and races', () => {
       error_description:
         'The tenant has a deletion in progress; wait for it to finish or fail before reactivating it',
     });
+    expect(platform.execute).not.toHaveBeenCalled();
     expect(jobs.execute).not.toHaveBeenCalled();
   });
 
-  it('answers 409 conflict when the guarded update matched nothing and no deletion runs', async () => {
+  it.each([
+    ['resume', adminTenantResumeHandler, 'suspended', 'suspended'],
+    [
+      'restore-validate',
+      adminTenantRestoreValidateHandler,
+      'restore_pending',
+      'restore_validating',
+    ],
+  ])(
+    'undoes the move of a %s when a deletion job is active after it, and keeps no validation job',
+    async (_name, handler, from, to) => {
+      const { platform, jobs } = setup({
+        tenant: createTenantRow('second', { lifecycle_state: from, updated_at: 10 }),
+        deletingAfterMove: true,
+      });
+      const result = await call(handler, context(stateBody({ expected_state: from })));
+      expect(result.status).toBe(409);
+      expect(result.body.error).toBe('tenant_deletion_in_progress');
+      const writes = platform.calls.filter((call) => call.op === 'execute');
+      expect(writes.map((call) => call.params)).toEqual([
+        [to, T0, 'second', from, 10],
+        [from, T0 + 1, T0 + 1, 'second', to],
+      ]);
+      // By state, whatever the version is by then, the version only forward, never a default.
+      expect(writes[1].sql).toMatch(
+        /updated_at = CASE WHEN updated_at >= \? THEN updated_at \+ 1 ELSE \? END\s+WHERE id = \? AND lifecycle_state = \?\s+AND is_default = 0 AND default_tenant_guard IS NULL$/
+      );
+      expect(jobs.execute).not.toHaveBeenCalled();
+      expect(createAuditLogFromContext).not.toHaveBeenCalled();
+      expect(putTenantExistsCache).not.toHaveBeenCalled();
+    }
+  );
+
+  it.each([
+    ['resume', adminTenantResumeHandler, 'suspended', 'suspended'],
+    [
+      'restore-validate',
+      adminTenantRestoreValidateHandler,
+      'restore_pending',
+      'restore_validating',
+    ],
+  ])(
+    'undoes the move of a %s when the deletion jobs cannot be read after it, and the request fails',
+    async (_name, handler, from, to) => {
+      const { platform, jobs } = setup({
+        tenant: createTenantRow('second', { lifecycle_state: from, updated_at: 10 }),
+        deletingAfterMove: new Error('jobs db down'),
+      });
+      await expect(call(handler, context(stateBody({ expected_state: from })))).rejects.toThrow(
+        'jobs db down'
+      );
+      const writes = platform.calls.filter((call) => call.op === 'execute');
+      expect(writes.map((call) => call.params)).toEqual([
+        [to, T0, 'second', from, 10],
+        [from, T0 + 1, T0 + 1, 'second', to],
+      ]);
+      // By state, whatever the version is by then, the version only forward, never a default.
+      expect(writes[1].sql).toMatch(
+        /updated_at = CASE WHEN updated_at >= \? THEN updated_at \+ 1 ELSE \? END\s+WHERE id = \? AND lifecycle_state = \?\s+AND is_default = 0 AND default_tenant_guard IS NULL$/
+      );
+      expect(jobs.execute).not.toHaveBeenCalled();
+      expect(createAuditLogFromContext).not.toHaveBeenCalled();
+      expect(putTenantExistsCache).not.toHaveBeenCalled();
+    }
+  );
+
+  it.each([
+    ['resume', adminTenantResumeHandler, 'suspended', 'suspended'],
+    ['unfreeze', adminTenantUnfreezeHandler, 'frozen', 'frozen'],
+    [
+      'restore-validate',
+      adminTenantRestoreValidateHandler,
+      'restore_pending',
+      'restore_validating',
+    ],
+  ])(
+    'undoes the move of a %s when a failed deletion must be cancelled by then, or that cannot be read',
+    async (_name, handler, from, to) => {
+      const tenant = createTenantRow('second', { lifecycle_state: from, updated_at: 10 });
+      const expectUndone = ({ platform, jobs }: ReturnType<typeof setup>) => {
+        const writes = platform.calls.filter((call) => call.op === 'execute');
+        expect(writes.map((call) => call.params)).toEqual([
+          [to, T0, 'second', from, 10],
+          [from, T0 + 1, T0 + 1, 'second', to],
+        ]);
+        expect(jobs.execute).not.toHaveBeenCalled();
+        expect(createAuditLogFromContext).not.toHaveBeenCalled();
+        expect(putTenantExistsCache).not.toHaveBeenCalled();
+      };
+
+      const marked = setup({ tenant });
+      fakes.needsCancel.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+      const result = await call(handler, context(stateBody({ expected_state: from })));
+      expect(result.status).toBe(409);
+      expect(result.body.error).toBe('tenant_deletion_failed_use_cancel');
+      expectUndone(marked);
+
+      const unreadable = setup({ tenant });
+      fakes.needsCancel
+        .mockResolvedValueOnce(false)
+        .mockRejectedValueOnce(new Error('route unreadable'));
+      await expect(call(handler, context(stateBody({ expected_state: from })))).rejects.toThrow(
+        'route unreadable'
+      );
+      expectUndone(unreadable);
+    }
+  );
+
+  it('names the active deletion, not the cancel, when both hold after the move', async () => {
+    setup({ tenant: suspendedTenant(), deletingAfterMove: true });
+    fakes.needsCancel.mockResolvedValueOnce(false).mockResolvedValue(true);
+    const result = await call(
+      adminTenantResumeHandler,
+      context(stateBody({ expected_state: 'suspended' }))
+    );
+    expect(result.body.error).toBe('tenant_deletion_in_progress');
+    expect(fakes.needsCancel).toHaveBeenCalledTimes(1);
+  });
+
+  it('answers 409 conflict when the update matched nothing at the version read', async () => {
     setup({ tenant: suspendedTenant(), updateRows: 0 });
     const resumed = await call(
       adminTenantResumeHandler,
@@ -460,10 +593,10 @@ describe('lifecycle command: reactivation and races', () => {
       error_description: 'Tenant lifecycle changed concurrently',
     });
     // A command that does not reactivate never asks about deletions.
-    const { platform } = setup({ updateRows: 0, deleting: true });
+    const { jobs } = setup({ updateRows: 0, deleting: true });
     const suspended = await call(adminTenantSuspendHandler, context(stateBody()));
     expect(suspended.body.error).toBe('lifecycle_conflict');
-    expect(platform.calls.some((call) => call.sql.startsWith('SELECT 1 AS found'))).toBe(false);
+    expect(jobs.calls.some((call) => call.sql.startsWith('SELECT 1 AS found'))).toBe(false);
   });
 
   it('moves the tenant back when its job cannot be kept, and the request fails', async () => {

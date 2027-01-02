@@ -462,9 +462,12 @@ export async function adminSignInConfirmationPolicyUpsertHandler(c: Context<{ Bi
 
     await authCtx.coreAdapter.execute(
       `UPDATE tenants
-          SET sign_in_confirmation_policies_json = ?, updated_at = ?
+          SET sign_in_confirmation_policies_json = ?,
+              updated_at = CASE WHEN updated_at >= ? THEN updated_at + 1 ELSE ? END
         WHERE id = ?`,
-      [JSON.stringify(nextList), now, tenantId]
+      // `tenants.updated_at` is in seconds (the policy's own timestamps are milliseconds), and
+      // is the tenant's version: it does not go back.
+      [JSON.stringify(nextList), Math.floor(now / 1000), Math.floor(now / 1000), tenantId]
     );
     return adminSignInConfirmationPoliciesListHandler(c);
   } catch (error) {

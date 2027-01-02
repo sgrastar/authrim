@@ -12,6 +12,8 @@ const state = vi.hoisted(() => ({
   executed: [] as string[],
   // What the tenant inventory answers for the tenant row (the cancel tests make it `suspended`).
   tenantState: 'active',
+  tenantVersion: 100,
+  mark: null as null | { error: string; progress: string },
 }));
 
 vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
@@ -19,7 +21,12 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
   const adapter = {
     queryOne: async (sql: string) => {
       if (sql.includes('FROM tenants')) {
-        return { id: 'second', is_default: 0, lifecycle_state: state.tenantState, updated_at: 100 };
+        return {
+          id: 'second',
+          is_default: 0,
+          lifecycle_state: state.tenantState,
+          updated_at: state.tenantVersion,
+        };
       }
       // The deletion-cancel reads: no active deletion; the latest one failed; no route row.
       if (sql.includes('WHERE EXISTS')) return null;
@@ -32,30 +39,38 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
               id: 'job-failed',
               status: 'failed',
               config: '{"tenant_id":"second"}',
-              progress: null,
-              error_message: null,
+              // As the cancel's own mark left it, once it has been written.
+              progress: state.mark?.progress ?? null,
+              error_message: state.mark?.error ?? null,
               created_at: 1,
             },
           ]
         : [],
-    execute: async (sql: string) => {
+    execute: async (sql: string, params: unknown[] = []) => {
       state.executed.push(sql);
+      // The cancel's tenant write: the row is read back at the version it wrote.
+      if (sql.includes("UPDATE tenants SET lifecycle_state = 'suspended'")) {
+        state.tenantVersion = params[0] as number;
+      }
       return { rowsAffected: 1 };
     },
     transaction: async (fn: (tx: unknown) => Promise<unknown>) => fn(adapter),
-    batch: async (statements: Array<{ sql: string }>) =>
+    batch: async (statements: Array<{ sql: string; params?: unknown[] }>) =>
       statements.map((statement) => {
         state.executed.push(statement.sql);
-        // The cancel's lease takeover matches nothing (no stale mark); every other statement one row.
-        return {
-          success: true,
-          rowsAffected: statement.sql.includes('SET progress = ?, updated_at = ?') ? 0 : 1,
-        };
+        if (statement.sql.includes('SET error_message = ?, progress = ?')) {
+          state.mark = {
+            error: statement.params?.[0] as string,
+            progress: statement.params?.[1] as string,
+          };
+        }
+        return { success: true, rowsAffected: 1 };
       }),
   } as unknown as DatabaseAdapter;
   return {
     ...actual,
     createD1Adapter: () => adapter,
+    ensureDatabaseAdapter: () => adapter,
     requireDedicatedAdminDatabaseAdapter: () => adapter,
     createAuditLogFromContext: async () => {},
   };
@@ -172,6 +187,8 @@ describe('cancelling a failed tenant deletion by a machine principal', () => {
       { BASE_DOMAIN: 'op.example.com', ...extraEnv }
     );
     state.tenantState = 'active';
+    state.tenantVersion = 100;
+    state.mark = null;
     return { status: response.status, body: await response.json<Record<string, unknown>>() };
   }
 

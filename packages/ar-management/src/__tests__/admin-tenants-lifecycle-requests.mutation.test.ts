@@ -105,7 +105,6 @@ async function call(handler: unknown, c: unknown) {
 interface Setup {
   tenant?: object | null;
   jobsStoreJob?: Record<string, unknown> | null;
-  inventoryJob?: Record<string, unknown> | null;
   updateRows?: number;
   deleting?: boolean;
   insertError?: Error;
@@ -120,11 +119,8 @@ function setup(options: Setup = {}) {
       ? options.tenant
       : createTenantRow('second', { lifecycle_state: 'active', updated_at: 10 });
   adapters.defaultAdapter = createAdapter((sql, _params, op) => {
-    if (op === 'queryOne' && sql.startsWith('SELECT 1 AS found'))
-      return options.deleting ? { found: 1 } : null;
-    if (op === 'query' && sql.includes('FROM admin_jobs'))
-      return options.inventoryJob ? [options.inventoryJob] : [];
-    if (op === 'queryOne' && sql.includes('FROM admin_jobs')) return options.inventoryJob ?? null;
+    // The tenant inventory has no such table.
+    if (sql.includes('admin_jobs')) throw new Error(`no such table: admin_jobs (${sql})`);
     if (
       op === 'queryOne' &&
       sql === 'SELECT lifecycle_state, updated_at FROM tenants WHERE id = ?'
@@ -135,7 +131,6 @@ function setup(options: Setup = {}) {
     if (op === 'queryOne' && sql.includes('FROM tenants WHERE id = ?')) return tenant;
     if (op === 'execute' && sql.includes('UPDATE tenants SET lifecycle_state = ?')) {
       const isMoveBack =
-        !sql.includes('NOT EXISTS') &&
         must(adapters.defaultAdapter).calls.filter((c) => c.op === 'execute').length > 1;
       if (isMoveBack) {
         if (options.moveBackError) throw new Error('move back failed');
@@ -146,6 +141,8 @@ function setup(options: Setup = {}) {
     return null;
   });
   adapters.lifecycleJobsAdapter = createAdapter((sql, _params, op) => {
+    if (op === 'queryOne' && sql.startsWith('SELECT 1 AS found'))
+      return options.deleting ? { found: 1 } : null;
     if (op === 'queryOne' && sql.includes('FROM admin_jobs')) return options.jobsStoreJob ?? null;
     if (op === 'execute' && sql.includes('INSERT INTO admin_jobs') && options.insertError) {
       throw options.insertError;
@@ -377,16 +374,6 @@ describe('lifecycle command: idempotent replay', () => {
       idempotent_replay: true,
       progress: null,
     });
-  });
-
-  it('finds a job kept in the tenant inventory before, after looking in DB_ADMIN', async () => {
-    const { platform, jobs } = setup({
-      inventoryJob: job({ ...sameConfig, idempotency_key: 'key-1' }, { id: 'legacy-1' }),
-    });
-    const result = await call(adminTenantSuspendHandler, context(stateBody()));
-    expect(result.body.job_id).toBe('legacy-1');
-    expect(jobs.calls).toHaveLength(1);
-    expect(platform.calls).toHaveLength(1);
   });
 
   it.each([
