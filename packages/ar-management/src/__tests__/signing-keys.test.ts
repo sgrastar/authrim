@@ -15,7 +15,12 @@ vi.mock('../admin-step-up-gate', () => ({
   refuseAdminFreshAuth: vi.fn(),
 }));
 import { Hono } from 'hono';
-import type { Env, AdminAuthContext } from '@authrim/ar-lib-core';
+import {
+  SigningKeyAdminConflictError,
+  type Env,
+  type AdminAuthContext,
+  type SigningKeyAdminPort,
+} from '@authrim/ar-lib-core';
 import {
   adminSigningKeysStatusHandler,
   adminSigningKeysRotateHandler,
@@ -764,6 +769,179 @@ describe('POST /api/admin/signing-keys/vc/:kid/revoke', () => {
 
     expect(response.status).toBe(403);
     expect(revokeVcIssuerKeyRpc).not.toHaveBeenCalled();
+    expect(audit.write).not.toHaveBeenCalled();
+  });
+});
+
+describe('signing keys through the runtime port', () => {
+  const REASON = 'Private key found in a support bundle';
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+  });
+
+  const STATUS = {
+    keys: [{ kid: 'port-key', status: 'active' as const, createdAt: 1 }],
+    activeKeyId: 'port-key',
+    lastRotation: 1,
+  };
+
+  /** No KEY_MANAGER, and a config store that only reads: as a runtime with its own port. */
+  function createPortEnv() {
+    const port = {
+      getStatus: vi.fn(async () => STATUS),
+      rotate: vi.fn(async () => ({ kid: 'port-key-2' })),
+      emergencyRotate: vi.fn(async () => ({ oldKid: 'port-key', newKid: 'port-key-3' })),
+    } satisfies SigningKeyAdminPort;
+    const config = { get: vi.fn(), put: vi.fn(), delete: vi.fn() };
+    const env = { SIGNING_KEY_ADMIN: port, AUTHRIM_CONFIG: config } as unknown as Env;
+    return { env, port, config };
+  }
+
+  const send = (env: Env, path: string, body?: unknown) =>
+    createTestApp().fetch(
+      new Request(`http://localhost/api/admin/signing-keys/${path}`, {
+        ...(path === 'status'
+          ? {}
+          : {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(body ?? {}),
+            }),
+      }),
+      env
+    );
+
+  it('answers the status from the port and records the read', async () => {
+    const { env, port } = createPortEnv();
+    const response = await send(env, 'status');
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual(STATUS);
+    expect(port.getStatus).toHaveBeenCalledWith({ tenantId: 'default' });
+    expect(audit.write).toHaveBeenCalledWith(
+      expect.anything(),
+      'signing_keys.status.read',
+      'signing_keys',
+      'port-key',
+      { keyCount: 1 },
+      'info'
+    );
+  });
+
+  it('rotates through the port, naming the administrator, without the KV cache signals', async () => {
+    const { env, port, config } = createPortEnv();
+    const response = await send(env, 'rotate');
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ success: true, newKeyId: 'port-key-2' });
+    expect(port.rotate).toHaveBeenCalledWith({ tenantId: 'default', actorId: 'test-admin' });
+    expect(stepUp.gate).toHaveBeenCalledTimes(1);
+    expect(config.put).not.toHaveBeenCalled();
+    expect(config.delete).not.toHaveBeenCalled();
+    expect(audit.write).toHaveBeenCalledWith(
+      expect.anything(),
+      'signing_keys.rotate.normal',
+      'signing_keys',
+      'port-key-2',
+      { oldKeyId: 'previous-key', newKeyId: 'port-key-2', overlapPeriod: '24h' },
+      'warning'
+    );
+  });
+
+  it('emergency-rotates through the port without the KV cache signals', async () => {
+    const { env, port, config } = createPortEnv();
+    const response = await send(env, 'emergency-rotate', { reason: REASON });
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      revokedKeyId: 'port-key',
+      newKeyId: 'port-key-3',
+    });
+    expect(port.emergencyRotate).toHaveBeenCalledWith({
+      tenantId: 'default',
+      reason: REASON,
+      actorId: 'test-admin',
+    });
+    expect(config.put).not.toHaveBeenCalled();
+    expect(config.delete).not.toHaveBeenCalled();
+    expect(audit.write).toHaveBeenCalledWith(
+      expect.anything(),
+      'signing_keys.rotate.emergency',
+      'signing_keys',
+      'port-key-3',
+      { reason: REASON, oldKid: 'port-key', newKid: 'port-key-3' },
+      'critical'
+    );
+  });
+
+  it('takes a reason of 2048 bytes and refuses a longer one before the step-up', async () => {
+    const { env, port } = createPortEnv();
+    // Three bytes each in UTF-8.
+    const atLimit = `${'あ'.repeat(682)}ab`;
+    expect((await send(env, 'emergency-rotate', { reason: atLimit })).status).toBe(200);
+    vi.clearAllMocks();
+
+    const response = await send(env, 'emergency-rotate', { reason: `${atLimit}c` });
+    expect(response.status).toBe(400);
+    expect(stepUp.gate).not.toHaveBeenCalled();
+    expect(port.emergencyRotate).not.toHaveBeenCalled();
+  });
+
+  it.each([[1234567890], [['a reason in a list']], [null], [{ text: 'a reason in an object' }]])(
+    'refuses a reason that is not a string (%j) before the step-up',
+    async (reason) => {
+      const { env, port } = createPortEnv();
+
+      const response = await send(env, 'emergency-rotate', { reason });
+      expect(response.status).toBe(400);
+      expect(stepUp.gate).not.toHaveBeenCalled();
+      expect(port.emergencyRotate).not.toHaveBeenCalled();
+    }
+  );
+
+  it('refuses a body that is not an object before the step-up', async () => {
+    const { env, port } = createPortEnv();
+
+    const response = await send(env, 'emergency-rotate', 'only a string');
+    expect(response.status).toBe(400);
+    expect(stepUp.gate).not.toHaveBeenCalled();
+    expect(port.emergencyRotate).not.toHaveBeenCalled();
+  });
+
+  it('does not change a key when the step-up is refused', async () => {
+    const { env, port } = createPortEnv();
+    stepUp.gate.mockResolvedValueOnce(new Response('{}', { status: 403 }));
+
+    expect((await send(env, 'rotate')).status).toBe(403);
+    expect(port.rotate).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['rotate', 'rotate', undefined],
+    ['emergency-rotate', 'emergencyRotate', { reason: REASON }],
+  ] as const)(
+    'answers %s with 409 when a concurrent change won, and records nothing',
+    async (path, method, body) => {
+      const { env, port } = createPortEnv();
+      port[method].mockRejectedValueOnce(new SigningKeyAdminConflictError());
+
+      expect((await send(env, path, body)).status).toBe(409);
+      expect(audit.write).not.toHaveBeenCalled();
+    }
+  );
+
+  it.each([
+    ['rotate', 'rotate', undefined],
+    ['emergency-rotate', 'emergencyRotate', { reason: REASON }],
+  ] as const)('answers %s with 500 for any other failure', async (path, method, body) => {
+    const { env, port } = createPortEnv();
+    port[method].mockRejectedValueOnce(new Error('unreadable'));
+
+    expect((await send(env, path, body)).status).toBe(500);
     expect(audit.write).not.toHaveBeenCalled();
   });
 });

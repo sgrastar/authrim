@@ -1,7 +1,7 @@
 /**
  * Platform-neutral port for reading a tenant's OIDC keys and secrets.
  *
- * Types only: nothing here imports a Cloudflare type, so a non-Worker runtime can implement it.
+ * Nothing here imports a Cloudflare type, so a non-Worker runtime can implement it.
  * On Cloudflare `env.KEY_RUNTIME_PORTS` is absent and the shared key functions
  * (`utils/tenant-keys.ts`, `utils/jwks-cache.ts`, `utils/token-introspection.ts`) keep reading the
  * per-tenant KeyManager Durable Object and the `v1:key-version:{tenant}` KV signal.
@@ -110,4 +110,49 @@ export interface MappingHashKeyProvisioner {
 export interface EmailDomainHashSecrets {
   /** The secret, or `null` when the tenant has none. Never creates one. */
   getEmailDomainHashSecret(input: { tenantId: string }): Promise<string | null>;
+}
+
+/** A key as the signing key status reports it; the private half is never part of it. */
+export interface SigningKeyAdminKey {
+  kid: string;
+  status: 'active' | 'overlap' | 'revoked';
+  createdAt: number;
+  expiresAt?: number;
+  revokedAt?: number;
+  revokedReason?: string;
+}
+
+export interface SigningKeyAdminStatus {
+  keys: SigningKeyAdminKey[];
+  activeKeyId: string | null;
+  lastRotation: number | null;
+}
+
+/**
+ * The Admin API's view of a tenant's RS256 signing keys, for runtimes that have no KeyManager
+ * Durable Object. On Cloudflare it is absent and the KeyManager is asked. `actorId` names the
+ * administrator in the runtime's own key change record.
+ *
+ * A change that lost against a concurrent one throws `SigningKeyAdminConflictError`, with
+ * nothing written.
+ */
+export interface SigningKeyAdminPort {
+  /** Empty, with no active key, when the tenant has no key state. Never creates a key. */
+  getStatus(input: { tenantId: string }): Promise<SigningKeyAdminStatus>;
+  /** A new active key; the previous one stays valid for the overlap period. */
+  rotate(input: { tenantId: string; actorId?: string }): Promise<{ kid: string }>;
+  /** A new active key; the previous one is revoked at once. `reason` is at most 2048 bytes. */
+  emergencyRotate(input: {
+    tenantId: string;
+    reason: string;
+    actorId?: string;
+  }): Promise<{ oldKid: string; newKid: string }>;
+}
+
+/** The tenant's key state changed while a change was being made. */
+export class SigningKeyAdminConflictError extends Error {
+  constructor() {
+    super('signing_key_admin_conflict');
+    this.name = 'SigningKeyAdminConflictError';
+  }
 }

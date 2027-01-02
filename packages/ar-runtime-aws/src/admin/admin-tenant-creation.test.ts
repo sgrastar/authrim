@@ -42,6 +42,7 @@ const EXPECTED_TENANTS_KEYS = [
   'KEY_RUNTIME_PORTS',
   'MAPPING_HASH_KEY_PROVISIONER',
   'EMAIL_DOMAIN_HASH_SECRETS',
+  'SIGNING_KEY_ADMIN',
 ] as const;
 
 function fakeDb(name: string) {
@@ -176,6 +177,7 @@ describe('m6_tenants composition and single-store Control provisioning', () => {
     expect(usersEnv).not.toHaveProperty('KEY_RUNTIME_PORTS');
     expect(usersEnv).not.toHaveProperty('MAPPING_HASH_KEY_PROVISIONER');
     expect(usersEnv).not.toHaveProperty('EMAIL_DOMAIN_HASH_SECRETS');
+    expect(usersEnv).not.toHaveProperty('SIGNING_KEY_ADMIN');
   });
 
   it('signs runtime registry snapshots with Ed25519 JWS verifiable against the exposed public JWK', async () => {

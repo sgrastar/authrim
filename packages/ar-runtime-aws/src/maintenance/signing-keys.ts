@@ -8,21 +8,23 @@ import { KeyManagerStateEnvelopeError } from '@authrim/ar-lib-core/services/tena
 import {
   KeyStateOperationError,
   OIDC_KEY_PURPOSES,
-  rotateOidcKeys,
   type OidcKeyPurpose,
 } from '@authrim/ar-lib-core/services/tenant-portability/key-manager-state-operations';
 import {
-  createKeyStateStore,
   KeyStateConflictError,
   KeyStateRowMismatchError,
   KeyStateStoreError,
 } from '../keys/key-state-store';
 import {
-  assertSigningKeyContext,
-  commitSigningKeyState,
+  rotateSigningKeyState,
+  SIGNING_KEY_ROTATION_MODES,
+  type RotateSigningKeysResult,
+  type SigningKeyRotationContext,
+  type SigningKeyRotationMode,
+} from '../keys/signing-key-rotation';
+import {
   initializeSigningKeys,
   isValidSigningKeyTenantId,
-  readCurrentSigningKeyState,
   SigningKeyMaintenanceError,
   type InitializeSigningKeysResult,
   type SigningKeyOperationContext,
@@ -31,15 +33,16 @@ import { assertMaintenanceTls, createMaintenanceSqlClient } from './database';
 
 export {
   initializeSigningKeys,
+  SIGNING_KEY_ROTATION_MODES,
   SigningKeyMaintenanceError,
   type InitializeSigningKeysResult,
+  type RotateSigningKeysResult,
   type SigningKeyOperationContext,
+  type SigningKeyRotationMode,
 };
 
 export const SIGNING_KEY_ACTIONS = ['initialize-signing-keys', 'rotate-signing-keys'] as const;
 export type SigningKeyAction = (typeof SIGNING_KEY_ACTIONS)[number];
-export const SIGNING_KEY_ROTATION_MODES = ['routine', 'emergency'] as const;
-export type SigningKeyRotationMode = (typeof SIGNING_KEY_ROTATION_MODES)[number];
 const MAX_REASON_LENGTH = 200;
 // eslint-disable-next-line no-control-regex -- control characters are what this refuses
 const CONTROL = /[\u0000-\u001f\u007f-\u009f]/u;
@@ -132,24 +135,10 @@ export function createMaintenanceCoreAdapter(connectionString: string): Postgres
   });
 }
 
-export interface RotateSigningKeysResult {
-  tenantId: string;
-  changed: true;
-  mode: SigningKeyRotationMode;
-  previousRevision: number;
-  revision: number;
-  rotated: { purpose: OidcKeyPurpose; newKid: string; previousKid: string | null }[];
-  tombstoned: { purpose: OidcKeyPurpose; kid: string }[];
-}
-
+/** The maintenance action's rotation: its own limits on the input, then the shared rotation. */
 export async function rotateSigningKeys(
-  context: SigningKeyOperationContext & {
-    mode: SigningKeyRotationMode;
-    purposes?: readonly OidcKeyPurpose[];
-    reason?: string;
-  }
+  context: SigningKeyRotationContext
 ): Promise<RotateSigningKeysResult> {
-  await assertSigningKeyContext(context);
   const { mode, purposes, reason } = context;
   if (
     !SIGNING_KEY_ROTATION_MODES.includes(mode) ||
@@ -158,53 +147,7 @@ export async function rotateSigningKeys(
     (mode === 'emergency' && reason === undefined)
   )
     throw new SigningKeyMaintenanceError('invalid_input');
-  const store = createKeyStateStore(context.adapter);
-  const current = await readCurrentSigningKeyState(store, context);
-  if (!current) throw new SigningKeyMaintenanceError('not_initialized');
-  const result = await rotateOidcKeys({
-    now: context.now,
-    snapshot: current.snapshot,
-    mode,
-    ...(purposes !== undefined ? { purposes } : {}),
-    ...(mode === 'emergency' ? { reason } : {}),
-  });
-  const rotated = result.rotated.map(({ purpose, newKid, previousKid }) => ({
-    purpose,
-    newKid,
-    previousKid,
-  }));
-  const tombstoned = result.tombstoned.map(({ purpose, kid }) => ({
-    purpose: purpose as OidcKeyPurpose,
-    kid,
-  }));
-  const revision = await commitSigningKeyState(store, context, {
-    snapshot: result.snapshot,
-    expectedRevision: current.revision,
-    eventType: `signing_keys.rotate.${mode}`,
-    severity: mode === 'emergency' ? 'critical' : 'warning',
-    reasonCode: mode,
-    details: {
-      operation: 'rotate',
-      mode,
-      ...(reason !== undefined ? { reason } : {}),
-      rotated: result.rotated.map(({ purpose, newKid, previousKid, previousState }) => ({
-        purpose,
-        newKid,
-        previousKid,
-        previousState,
-      })),
-      tombstoned,
-    },
-  });
-  return {
-    tenantId: context.tenantId,
-    changed: true,
-    mode,
-    previousRevision: current.revision,
-    revision,
-    rotated,
-    tombstoned,
-  };
+  return rotateSigningKeyState(context);
 }
 
 export function signingKeyFailureName(error: unknown): string | undefined {

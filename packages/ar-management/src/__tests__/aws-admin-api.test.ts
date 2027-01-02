@@ -777,6 +777,25 @@ describe('AWS Admin API M6 tenant creation and provisioning surface', () => {
   });
 });
 
+describe('AWS Admin API M6 signing keys', () => {
+  it.each([
+    ['GET', '/api/admin/signing-keys/status'],
+    ['POST', '/api/admin/signing-keys/rotate'],
+    ['POST', '/api/admin/signing-keys/emergency-rotate'],
+  ])('reaches %s %s under m6_tenants only', (method, path) => {
+    expect(isAwsAdminApiRoute(method, path, 'm6_tenants')).toBe(true);
+    expect(isAwsAdminApiRoute(method, path, 'm5_users')).toBe(false);
+  });
+
+  it.each([
+    ['POST', '/api/admin/signing-keys/vc/kid-1/revoke'],
+    ['GET', '/api/admin/signing-keys/rotate'],
+    ['POST', '/api/admin/signing-keys/status'],
+  ])('refuses %s %s under m6_tenants', (method, path) => {
+    expect(isAwsAdminApiRoute(method, path, 'm6_tenants')).toBe(false);
+  });
+});
+
 describe('AWS Admin API M6 role assignment rule trials', () => {
   it.each([
     ['POST', '/api/admin/role-assignment-rules/evaluate'],

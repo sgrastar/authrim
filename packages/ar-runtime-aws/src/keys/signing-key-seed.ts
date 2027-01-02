@@ -45,6 +45,8 @@ export interface SigningKeyOperationContext {
   now: number;
   /** Audit row id; a random UUID by default. */
   id?: () => string;
+  /** Who the audit row names; the maintenance action by default. */
+  actor?: { type: 'admin'; id: string };
 }
 
 export interface InitializeSigningKeysResult {
@@ -145,8 +147,8 @@ export async function commitSigningKeyState(
         AUDIT_CATEGORY,
         input.eventType,
         input.severity,
-        AUDIT_ACTOR_TYPE,
-        `aws-maintenance:${input.eventType}`,
+        context.actor?.type ?? AUDIT_ACTOR_TYPE,
+        context.actor?.id ?? `aws-maintenance:${input.eventType}`,
         AUDIT_RESOURCE_TYPE,
         context.tenantId,
         input.reasonCode,

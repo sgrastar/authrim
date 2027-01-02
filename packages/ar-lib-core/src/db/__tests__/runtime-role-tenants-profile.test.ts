@@ -303,6 +303,21 @@ describe('the Admin tenants grant profile and writer level', () => {
     );
   });
 
+  // A signing key rotation from the Admin API (ar-runtime-aws keys/signing-key-seed.ts): the
+  // batch guard, the key state row's compare-and-swap and the audit row.
+  it('holds what a signing key rotation writes, at the tenants level', () => {
+    const privileges = adminDirectoryWriterPrivileges(CORE_RUNTIME_PERMISSION_MANIFEST, 'tenants');
+    expect(privileges).toEqual(
+      expect.arrayContaining([
+        { table: 'core_audit_events', privilege: 'INSERT' },
+        { table: 'core_coordination_state', privilege: 'SELECT' },
+        { table: 'core_coordination_state', privilege: 'UPDATE', column: 'value_json' },
+        { table: 'core_coordination_state', privilege: 'UPDATE', column: 'epoch_or_version' },
+        { table: 'core_coordination_state', privilege: 'UPDATE', column: 'updated_at' },
+      ])
+    );
+  });
+
   it('may write every column of the consent projection job it upserts, at the tenants level only', () => {
     const { sql } = enqueueStatementConsentProjection('tenant-a', 'terms', 1);
     const assigned = [...(sql.split('DO UPDATE SET')[1] ?? '').matchAll(/^\s*(\w+)\s*=/gmu)].map(
