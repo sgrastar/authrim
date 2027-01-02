@@ -37,10 +37,10 @@ export async function resolveTenantDeletionChainOperationId(
         WHERE job_type = 'tenants/delete'
           AND status = 'failed'
           AND (error_message IS NULL OR error_message <> ?)
-          AND json_extract(config, '$.tenant_id') = ?
-          AND (id = ? OR json_extract(config, '$.operation_id') = ?)
+          AND tenant_key = ?
+          AND control_operation_id = ?
         LIMIT 1`,
-      [TENANT_DELETION_CANCELLED_ERROR, targetTenantId, candidate, candidate]
+      [TENANT_DELETION_CANCELLED_ERROR, targetTenantId, candidate]
     );
     return owner ? candidate : null;
   } catch {

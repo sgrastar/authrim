@@ -18,6 +18,8 @@ export interface TenantDeleteJobRecord {
   progress: string | null;
   error_message: string | null;
   created_at: number;
+  /** Last touch (wall-clock seconds); tells a `processing` job whose worker died. */
+  updated_at?: number;
 }
 
 /**
@@ -29,8 +31,8 @@ export async function readTenantDeleteJobs(
   targetTenantId: string
 ): Promise<TenantDeleteJobRecord[]> {
   const rows = await jobsAdapter.query<TenantDeleteJobRecord>(
-    `SELECT id, status, config, progress, error_message, created_at FROM admin_jobs
-      WHERE job_type = 'tenants/delete' AND json_extract(config, '$.tenant_id') = ?
+    `SELECT id, status, config, progress, error_message, created_at, updated_at FROM admin_jobs
+      WHERE job_type = 'tenants/delete' AND tenant_key = ?
       ORDER BY created_at DESC, updated_at DESC, id DESC`,
     [targetTenantId]
   );
@@ -109,7 +111,7 @@ export function tenantDeleteJobChainId(job: Pick<TenantDeleteJobRecord, 'id' | '
  * that never reached quarantine (route active or no row) does not block.
  *
  * Fail closed: for (i/iii) a route that cannot be read throws, and the caller refuses. The jobs
- * live in the tenant inventory and the route in DB_ADMIN (two databases): a code check.
+ * and the route are both in DB_ADMIN, the tenant in the tenant inventory: a code check.
  */
 export async function failedTenantDeletionNeedsCancel(
   jobsAdapter: Pick<DatabaseAdapter, 'query'>,

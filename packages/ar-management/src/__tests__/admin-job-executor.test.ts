@@ -444,12 +444,16 @@ describe('generic admin job executor', () => {
           tenant_lifecycle_state: 'restore_validating',
         },
       ]);
+      // The tenant inventory (`env.DB`): a database of its own, with no `admin_jobs` table.
+      const inventory = {
+        ...mockTenantMetadataAdapter,
+        queryOne: vi
+          .fn()
+          .mockResolvedValueOnce({ id: 'tenant-a', lifecycle_state: 'restore_validating' })
+          .mockResolvedValueOnce({ lifecycle_state: 'restore_validating', updated_at: 10 }),
+        execute: vi.fn().mockResolvedValue({ rowsAffected: 1 }),
+      };
       mockAdapter.queryOne
-        .mockResolvedValueOnce({
-          id: 'tenant-a',
-          lifecycle_state: 'restore_validating',
-          updated_at: 1,
-        })
         .mockResolvedValueOnce({ ok: 1 })
         .mockResolvedValueOnce({
           state_key: 'lifecycle:job-lifecycle-restore',
@@ -457,7 +461,9 @@ describe('generic admin job executor', () => {
         })
         .mockResolvedValueOnce({ count: 1 })
         .mockResolvedValueOnce({ id: 'audit-1' })
-        .mockResolvedValueOnce({ updated_at: 10 });
+        // No active deletion, and none accepted since the command; none after the activation.
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce(null);
 
       await processPendingGenericAdminJobs(
         {
@@ -466,8 +472,7 @@ describe('generic admin job executor', () => {
           INITIAL_ACCESS_TOKENS: tokenKv,
           EXPORT_ARTIFACTS: r2.bucket,
           DB_ADMIN: mockTenantCoreAdapter,
-          // The tenant inventory, where the lifecycle command moved the tenant.
-          DB: mockAdminDb,
+          DB: inventory,
         } as never,
         logger
       );
@@ -481,10 +486,22 @@ describe('generic admin job executor', () => {
       expect(kv.put).toHaveBeenCalledWith('v1:tenant-exists:tenant-a', 'true', {
         expirationTtl: 3600,
       });
-      expect(mockAdapter.execute).toHaveBeenCalledWith(
-        expect.stringContaining('UPDATE tenants SET lifecycle_state = ?'),
-        expect.arrayContaining(['active', 'tenant-a', 'restore_validating'])
+      // Activated only at the version read before the deletion jobs were.
+      expect(inventory.execute).toHaveBeenCalledOnce();
+      expect(inventory.execute).toHaveBeenCalledWith(
+        expect.stringMatching(
+          /UPDATE tenants SET lifecycle_state = \?, updated_at = \?\s+WHERE id = \? AND lifecycle_state = \? AND updated_at = \?/
+        ),
+        ['active', expect.any(Number), 'tenant-a', 'restore_validating', 10]
       );
+      const jobReads = mockAdapter.queryOne.mock.calls.filter(([sql]) =>
+        String(sql).includes("job_type = 'tenants/delete'")
+      );
+      // Before the activating write, and once more after it.
+      expect(jobReads).toHaveLength(2);
+      for (const call of [...inventory.queryOne.mock.calls, ...inventory.execute.mock.calls]) {
+        expect(String(call[0])).not.toContain('admin_jobs');
+      }
       expect(lifecycleAudit.prepare.mock.calls.at(-1)?.[2]).toMatchObject({
         tenantId: 'tenant-a',
         sourceDataset: 'admin.admin_audit_log',

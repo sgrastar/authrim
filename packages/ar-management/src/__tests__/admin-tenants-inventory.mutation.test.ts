@@ -400,8 +400,9 @@ describe('tenant update', () => {
       expect(writes(adapter)).toEqual([
         {
           op: 'execute',
-          sql: 'UPDATE tenants SET name = ?, tenant_code = ?, description = ?, updated_at = ? WHERE id = ?',
-          params: ['New', 'new-code', 'new text', 1767225600, 'second'],
+          // Only at the version read (the last parameter).
+          sql: 'UPDATE tenants SET name = ?, tenant_code = ?, description = ?, updated_at = ? WHERE id = ? AND updated_at = ?',
+          params: ['New', 'new-code', 'new text', 1767225600, 'second', expect.any(Number)],
         },
       ]);
       expect(
@@ -423,7 +424,7 @@ describe('tenant update', () => {
     const adapter = setup();
     await run(adminTenantUpdateHandler, { description: null }, {}, { id: 'second' });
     expect(writes(adapter)[0].sql).toBe(
-      'UPDATE tenants SET description = ?, updated_at = ? WHERE id = ?'
+      'UPDATE tenants SET description = ?, updated_at = ? WHERE id = ? AND updated_at = ?'
     );
     expect(writes(adapter)[0].params[0]).toBeNull();
   });

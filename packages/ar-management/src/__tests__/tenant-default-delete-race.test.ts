@@ -1,15 +1,23 @@
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { Hono } from 'hono';
 import type { AdminAuthContext, DatabaseAdapter, Env } from '@authrim/ar-lib-core';
 import { DatabaseSync, type SQLInputValue, type SQLiteDatabase } from './test-sqlite';
 
 /**
- * `set-default` and `DELETE` on the same tenant, run on a real SQLite tenants table (with the
- * unique default guard) through the real handlers and the real statements: whichever runs its
- * write first wins and the other is refused with 409, so a default tenant is never `deleting`.
+ * `set-default` and `DELETE` on the same tenant, run on two real SQLite databases as deployed (the
+ * platform database with `tenants` and its unique default guard, and DB_ADMIN with `admin_jobs`)
+ * through the real handlers and the real statements: whichever writes the tenant first wins and
+ * the other is refused with 409, so a default tenant is never `deleting`. The platform database
+ * has no `admin_jobs` table: a deletion job statement sent there fails the test.
  */
+interface Databases {
+  /** `env.DB`: the tenant inventory. */
+  core: SQLiteDatabase;
+  /** `env.DB_ADMIN`: the admin jobs and the route state. */
+  admin: SQLiteDatabase;
+}
 interface Hooks {
-  db: unknown;
+  db: Databases | null;
   beforeExecute: null | { match: RegExp; run: () => Promise<void> };
   beforeBatch: null | (() => Promise<void>);
   onAudit: null | (() => Promise<void>);
@@ -27,54 +35,73 @@ const hooks = vi.hoisted(
 
 vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@authrim/ar-lib-core')>();
-  const database = () => hooks.db as SQLiteDatabase;
-  const adapter = {
-    queryOne: async (sql: string, params: SQLInputValue[] = []) =>
-      database()
-        .prepare(sql)
-        .get(...params) ?? null,
-    query: async (sql: string, params: SQLInputValue[] = []) =>
-      database()
-        .prepare(sql)
-        .all(...params),
-    execute: async (sql: string, params: SQLInputValue[] = []) => {
-      const hook = hooks.beforeExecute;
-      if (hook?.match.test(sql)) {
-        hooks.beforeExecute = null;
-        await hook.run();
-      }
-      const result = database()
-        .prepare(sql)
-        .run(...params);
-      return { success: true, rowsAffected: Number(result.changes) };
-    },
-    transaction: async (fn: (tx: unknown) => Promise<unknown>) => fn(adapter),
-    batch: async (statements: Array<{ sql: string; params?: SQLInputValue[] }>) => {
-      const hook = hooks.beforeBatch;
-      if (hook) {
-        hooks.beforeBatch = null;
-        await hook();
-      }
-      database().exec('BEGIN IMMEDIATE');
-      try {
-        const results = statements.map((statement) => {
-          const result = database()
-            .prepare(statement.sql)
-            .run(...(statement.params ?? []));
-          return { success: true, rowsAffected: Number(result.changes) };
-        });
-        database().exec('COMMIT');
-        return results;
-      } catch (error) {
-        database().exec('ROLLBACK');
-        throw error;
-      }
-    },
-  } as unknown as DatabaseAdapter;
+  const adapterOf = (role: keyof Databases): DatabaseAdapter => {
+    const database = (): SQLiteDatabase => {
+      if (!hooks.db) throw new Error('databases not opened');
+      return hooks.db[role];
+    };
+    const adapter = {
+      queryOne: async (sql: string, params: SQLInputValue[] = []) =>
+        database()
+          .prepare(sql)
+          .get(...params) ?? null,
+      query: async (sql: string, params: SQLInputValue[] = []) =>
+        database()
+          .prepare(sql)
+          .all(...params),
+      execute: async (sql: string, params: SQLInputValue[] = []) => {
+        const hook = hooks.beforeExecute;
+        if (hook?.match.test(sql)) {
+          hooks.beforeExecute = null;
+          await hook.run();
+        }
+        const result = database()
+          .prepare(sql)
+          .run(...params);
+        return { success: true, rowsAffected: Number(result.changes) };
+      },
+      transaction: async (fn: (tx: unknown) => Promise<unknown>) => fn(adapter),
+      batch: async (
+        statements: Array<{ sql: string; params?: SQLInputValue[]; expectedRowsAffected?: number }>
+      ) => {
+        const hook = hooks.beforeBatch;
+        if (hook) {
+          hooks.beforeBatch = null;
+          await hook();
+        }
+        database().exec('BEGIN IMMEDIATE');
+        try {
+          const results = statements.map((statement) => {
+            const result = database()
+              .prepare(statement.sql)
+              .run(...(statement.params ?? []));
+            const rowsAffected = Number(result.changes);
+            if (
+              statement.expectedRowsAffected !== undefined &&
+              statement.expectedRowsAffected !== rowsAffected
+            ) {
+              throw new Error('database_batch_rows_affected_mismatch');
+            }
+            return { success: true, rowsAffected };
+          });
+          database().exec('COMMIT');
+          return results;
+        } catch (error) {
+          database().exec('ROLLBACK');
+          throw error;
+        }
+      },
+    } as unknown as DatabaseAdapter;
+    return adapter;
+  };
+  const byRole = { core: adapterOf('core'), admin: adapterOf('admin') };
+  // The bindings of `call` below name their database.
+  const bound = (binding: unknown) => byRole[(binding as { role: keyof Databases }).role];
   return {
     ...actual,
-    createD1Adapter: () => adapter,
-    requireDedicatedAdminDatabaseAdapter: () => adapter,
+    createD1Adapter: (binding: unknown) => bound(binding),
+    ensureDatabaseAdapter: (binding: unknown) => bound(binding),
+    requireDedicatedAdminDatabaseAdapter: (env: { DB_ADMIN?: unknown }) => bound(env.DB_ADMIN),
     createAuditLogFromContext: async () => {},
   };
 });
@@ -100,13 +127,10 @@ vi.mock('../tenant-runtime-registry-route-state', async () => {
   return {
     // Stands in for the reactivation (its real transition is covered by the real-transition
     // test): the route turns active in the registry row.
-    publishTenantRuntimeRegistryReactivation: async (
-      _env: unknown,
-      options: { tenantId: string }
-    ) => {
+    publishTenantRuntimeRegistryReactivation: async (env: Env, options: { tenantId: string }) => {
       if (hooks.onPublish) await hooks.onPublish();
       await lib
-        .requireDedicatedAdminDatabaseAdapter({}, 'test')
+        .requireDedicatedAdminDatabaseAdapter(env, 'test')
         .execute(
           "UPDATE admin_coordination_state SET epoch_or_version = epoch_or_version + 1, value_json = json_set(value_json, '$.route_status', 'active', '$.route_state_reactivated_at', 'now') WHERE namespace = 'runtime_cache_generation' AND scope_id = ?",
           [options.tenantId]
@@ -129,9 +153,21 @@ import { activeTenantDeleteJobGuard } from '../tenant-deletion-job-predicate';
 // Admin operations are recorded through the forwarding shim (see the helper).
 vi.mock('../admin-operation-audit', () => import('./helpers/legacy-admin-audit-shim'));
 
-function openDatabase(lifecycle = 'active'): SQLiteDatabase {
-  const db = new DatabaseSync(':memory:');
-  db.exec(`
+beforeEach(() => {
+  hooks.db = null;
+  hooks.beforeExecute = null;
+  hooks.beforeBatch = null;
+  hooks.onAudit = null;
+  hooks.onPublish = null;
+});
+
+/** The statement that accepts a deletion: the first write of the delete handler. */
+const DELETE_MOVES_TENANT = /SET lifecycle_state = 'deleting'/;
+
+function openDatabase(lifecycle = 'active'): Databases {
+  const core = new DatabaseSync(':memory:');
+  const admin = new DatabaseSync(':memory:');
+  core.exec(`
     CREATE TABLE tenants (
       id TEXT PRIMARY KEY, tenant_code TEXT, name TEXT, description TEXT,
       isolation_policy TEXT DEFAULT 'shared_pool', lifecycle_state TEXT NOT NULL,
@@ -139,6 +175,8 @@ function openDatabase(lifecycle = 'active'): SQLiteDatabase {
       created_at INTEGER DEFAULT 1, updated_at INTEGER DEFAULT 1
     );
     CREATE UNIQUE INDEX idx_tenants_is_default ON tenants(default_tenant_guard);
+  `);
+  admin.exec(`
     CREATE TABLE admin_coordination_state (
       namespace TEXT NOT NULL, scope_id TEXT NOT NULL, state_key TEXT NOT NULL,
       epoch_or_version INTEGER NOT NULL DEFAULT 0, lease_owner TEXT, lease_expires_at INTEGER,
@@ -147,19 +185,22 @@ function openDatabase(lifecycle = 'active'): SQLiteDatabase {
       PRIMARY KEY (namespace, scope_id, state_key)
     );
     CREATE TABLE admin_jobs (
+      tenant_key TEXT, control_operation_id TEXT, current_step TEXT,
       id TEXT PRIMARY KEY, tenant_id TEXT, idempotency_key TEXT, job_type TEXT, status TEXT,
       progress TEXT, config TEXT, created_by TEXT, created_at INTEGER, updated_at INTEGER,
       estimated_completion INTEGER, attempt_count INTEGER, max_attempts INTEGER, result TEXT,
       error_code TEXT, error_message TEXT, next_run_at INTEGER, completed_at INTEGER
     );
   `);
-  db.prepare(
-    "INSERT INTO tenants (id, tenant_code, name, lifecycle_state, is_default, default_tenant_guard) VALUES ('default', 'default', 'Default', 'active', 1, 'default')"
-  ).run();
-  db.prepare(
-    'INSERT INTO tenants (id, tenant_code, name, lifecycle_state) VALUES (?, ?, ?, ?)'
-  ).run('second', 'second', 'Second', lifecycle);
-  return db;
+  core
+    .prepare(
+      "INSERT INTO tenants (id, tenant_code, name, lifecycle_state, is_default, default_tenant_guard) VALUES ('default', 'default', 'Default', 'active', 1, 'default')"
+    )
+    .run();
+  core
+    .prepare('INSERT INTO tenants (id, tenant_code, name, lifecycle_state) VALUES (?, ?, ?, ?)')
+    .run('second', 'second', 'Second', lifecycle);
+  return { core, admin };
 }
 
 const AUTH: AdminAuthContext = {
@@ -208,6 +249,8 @@ async function call(
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     },
     {
+      DB: { role: 'core' },
+      DB_ADMIN: { role: 'admin' },
       BASE_DOMAIN: 'op.example.com',
       AUTHRIM_ENVIRONMENT_NAME: 'test',
       CONTROL: {
@@ -225,35 +268,46 @@ async function call(
   return { status: response.status, body: await response.json<Record<string, unknown>>() };
 }
 
-const row = (db: SQLiteDatabase, id: string) =>
-  db.prepare('SELECT lifecycle_state, is_default FROM tenants WHERE id = ?').get(id) as {
+const row = (db: Databases, id: string) =>
+  db.core.prepare('SELECT lifecycle_state, is_default FROM tenants WHERE id = ?').get(id) as {
     lifecycle_state: string;
     is_default: number;
   };
-const jobs = (db: SQLiteDatabase) =>
-  Number((db.prepare('SELECT COUNT(*) AS n FROM admin_jobs').get() as { n: number }).n);
+const versionOf = (db: Databases) =>
+  (
+    db.core.prepare("SELECT updated_at FROM tenants WHERE id = 'second'").get() as {
+      updated_at: number;
+    }
+  ).updated_at;
+const jobs = (db: Databases) =>
+  Number((db.admin.prepare('SELECT COUNT(*) AS n FROM admin_jobs').get() as { n: number }).n);
 
 const DELETE_PATH = '/api/admin/tenants/second';
 const SET_DEFAULT_PATH = '/api/admin/tenants/second/set-default';
 
 describe('set-default and delete on the same tenant', () => {
   it('delete alone and set-default alone work', async () => {
-    hooks.db = openDatabase();
+    const deleted = openDatabase();
+    hooks.db = deleted;
     expect((await call('DELETE', DELETE_PATH)).status).toBe(202);
-    expect(row(hooks.db as SQLiteDatabase, 'second').lifecycle_state).toBe('deleting');
-    expect(jobs(hooks.db as SQLiteDatabase)).toBe(1);
+    expect(row(deleted, 'second').lifecycle_state).toBe('deleting');
+    expect(jobs(deleted)).toBe(1);
 
-    hooks.db = openDatabase();
+    const defaulted = openDatabase();
+    hooks.db = defaulted;
     expect((await call('POST', SET_DEFAULT_PATH)).status).toBe(200);
-    expect(row(hooks.db as SQLiteDatabase, 'second')).toMatchObject({ is_default: 1 });
-    expect(row(hooks.db as SQLiteDatabase, 'default')).toMatchObject({ is_default: 0 });
+    expect(row(defaulted, 'second')).toMatchObject({ is_default: 1 });
+    expect(row(defaulted, 'default')).toMatchObject({ is_default: 0 });
   });
 
-  it('set-default lands between the delete handler’s read and its batch: the delete is refused', async () => {
+  it('set-default lands between the delete handler’s read and its first write: the delete is refused', async () => {
     const db = openDatabase();
     hooks.db = db;
-    hooks.beforeBatch = async () => {
-      expect((await call('POST', SET_DEFAULT_PATH)).status).toBe(200);
+    hooks.beforeExecute = {
+      match: DELETE_MOVES_TENANT,
+      run: async () => {
+        expect((await call('POST', SET_DEFAULT_PATH)).status).toBe(200);
+      },
     };
     const result = await call('DELETE', DELETE_PATH);
     expect(result).toMatchObject({ status: 409, body: { error: 'tenant_state_changed' } });
@@ -268,7 +322,8 @@ describe('set-default and delete on the same tenant', () => {
       expect((await call('DELETE', DELETE_PATH)).status).toBe(202);
     };
     const result = await call('POST', SET_DEFAULT_PATH);
-    expect(result).toMatchObject({ status: 409, body: { error: 'tenant_deletion_in_progress' } });
+    // No active job when it looked; the tenant's version has moved since.
+    expect(result).toMatchObject({ status: 409, body: { error: 'tenant_state_changed' } });
     expect(row(db, 'second')).toEqual({ lifecycle_state: 'deleting', is_default: 0 });
     // The old default is untouched.
     expect(row(db, 'default')).toEqual({ lifecycle_state: 'active', is_default: 1 });
@@ -287,21 +342,26 @@ describe('set-default and delete on the same tenant', () => {
     hooks.db = db;
     expect((await call('DELETE', DELETE_PATH)).status).toBe(202);
     // The first job failed and suspended the tenant; its retry is still pending.
-    db.prepare("UPDATE tenants SET lifecycle_state = 'suspended' WHERE id = 'second'").run();
+    db.core.prepare("UPDATE tenants SET lifecycle_state = 'suspended' WHERE id = 'second'").run();
     const second = await call('DELETE', DELETE_PATH);
     expect(second).toMatchObject({ status: 409, body: { error: 'tenant_state_changed' } });
     expect(row(db, 'second').lifecycle_state).toBe('suspended');
     expect(jobs(db)).toBe(1);
   });
 
-  it('a delete that runs between another delete’s read and its batch wins alone and is not undone', async () => {
+  it('a delete that runs between another delete’s read and its first write wins alone and is not undone', async () => {
     const db = openDatabase();
     hooks.db = db;
-    // Request A has read an active tenant; before its batch, the tenant was suspended (a failed
+    // Request A has read an active tenant; before its first write, the tenant was suspended (a failed
     // older job) and request B started a deletion and queued its job.
-    hooks.beforeBatch = async () => {
-      db.prepare("UPDATE tenants SET lifecycle_state = 'suspended' WHERE id = 'second'").run();
-      expect((await call('DELETE', DELETE_PATH)).status).toBe(202);
+    hooks.beforeExecute = {
+      match: DELETE_MOVES_TENANT,
+      run: async () => {
+        db.core
+          .prepare("UPDATE tenants SET lifecycle_state = 'suspended' WHERE id = 'second'")
+          .run();
+        expect((await call('DELETE', DELETE_PATH)).status).toBe(202);
+      },
     };
     const a = await call('DELETE', DELETE_PATH);
     expect(a).toMatchObject({ status: 409, body: { error: 'tenant_state_changed' } });
@@ -310,10 +370,10 @@ describe('set-default and delete on the same tenant', () => {
     expect(jobs(db)).toBe(1);
   });
 
-  it('a failing job insert rolls the lifecycle update back with it', async () => {
+  it('a failing job insert moves the tenant back to the state it was in', async () => {
     const db = openDatabase('suspended');
     hooks.db = db;
-    db.exec(
+    db.admin.exec(
       "CREATE TRIGGER fail_job BEFORE INSERT ON admin_jobs BEGIN SELECT RAISE(ABORT, 'job insert failed'); END"
     );
     const result = await call('DELETE', DELETE_PATH);
@@ -325,8 +385,8 @@ describe('set-default and delete on the same tenant', () => {
   describe('while the tenant has an active deletion job', () => {
     const RESUME_PATH = '/api/admin/tenants/second/lifecycle/resume';
     let seq = 0;
-    const resume = (db: SQLiteDatabase) => {
-      const { updated_at } = db
+    const resume = (db: Databases) => {
+      const { updated_at } = db.core
         .prepare("SELECT updated_at FROM tenants WHERE id = 'second'")
         .get() as { updated_at: number };
       return call(
@@ -337,18 +397,18 @@ describe('set-default and delete on the same tenant', () => {
       );
     };
     const addJob = (
-      db: SQLiteDatabase,
+      db: Databases,
       status: string,
-      config: object,
+      config: { tenant_id: string; stage?: string },
       updatedAt = Math.floor(Date.now() / 1000)
     ) =>
-      db
+      db.admin
         .prepare(
-          "INSERT INTO admin_jobs (id, tenant_id, job_type, status, config, updated_at) VALUES (?, 'default', 'tenants/delete', ?, ?, ?)"
+          "INSERT INTO admin_jobs (id, tenant_id, job_type, status, config, tenant_key, updated_at) VALUES (?, 'default', 'tenants/delete', ?, ?, ?, ?)"
         )
-        .run(`job-${seq++}`, status, JSON.stringify(config), updatedAt);
+        .run(`job-${seq++}`, status, JSON.stringify(config), config.tenant_id, updatedAt);
 
-    it('refuses resume and set-default in their own statement, with a clear code', async () => {
+    it('refuses resume and set-default with a clear code', async () => {
       const db = openDatabase('suspended');
       hooks.db = db;
       addJob(db, 'pending', { tenant_id: 'second', stage: 'retry_scheduled' });
@@ -359,7 +419,7 @@ describe('set-default and delete on the same tenant', () => {
       });
       expect(row(db, 'second').lifecycle_state).toBe('suspended');
 
-      db.prepare("UPDATE tenants SET lifecycle_state = 'active' WHERE id = 'second'").run();
+      db.core.prepare("UPDATE tenants SET lifecycle_state = 'active' WHERE id = 'second'").run();
       expect(await call('POST', SET_DEFAULT_PATH)).toMatchObject({
         status: 409,
         body: { error: 'tenant_deletion_in_progress' },
@@ -368,46 +428,48 @@ describe('set-default and delete on the same tenant', () => {
       expect(row(db, 'second')).toEqual({ lifecycle_state: 'active', is_default: 0 });
     });
 
-    it('is decided in the statement, not on an earlier read: a job queued after the read still blocks', async () => {
+    it('a deletion accepted after the resume looked for one still blocks it: the version moved', async () => {
       const db = openDatabase('suspended');
       hooks.db = db;
       hooks.beforeExecute = {
         match: /UPDATE tenants SET lifecycle_state = \?/,
         run: async () => {
-          addJob(db, 'pending', { tenant_id: 'second' });
+          expect((await call('DELETE', DELETE_PATH)).status).toBe(202);
         },
       };
-      expect((await resume(db)).status).toBe(409);
-      expect(row(db, 'second').lifecycle_state).toBe('suspended');
+      expect(await resume(db)).toMatchObject({
+        status: 409,
+        body: { error: 'lifecycle_conflict' },
+      });
+      expect(row(db, 'second').lifecycle_state).toBe('deleting');
+      // The deletion job only: the refused resume queued no validation.
+      expect(jobs(db)).toBe(1);
     });
 
-    it('can be abandoned: a failed or completed job, or a stale processing one, no longer blocks', async () => {
-      for (const [status, age] of [
-        ['failed', 0],
-        ['completed', 0],
-        ['processing', 7 * 60 * 60],
-      ] as const) {
+    it('no longer blocks once it failed or completed, and blocks while it is processing whatever its age', async () => {
+      for (const status of ['failed', 'completed']) {
         const db = openDatabase('suspended');
         hooks.db = db;
-        addJob(db, status, { tenant_id: 'second' }, Math.floor(Date.now() / 1000) - age);
+        addJob(db, status, { tenant_id: 'second' });
         expect((await resume(db)).status).toBe(202);
         expect(row(db, 'second').lifecycle_state).toBe('suspended');
       }
-      // A fresh processing job does block.
-      const db = openDatabase('suspended');
-      hooks.db = db;
-      addJob(db, 'processing', { tenant_id: 'second' });
-      expect((await resume(db)).status).toBe(409);
+      for (const age of [0, 7 * 60 * 60]) {
+        const db = openDatabase('suspended');
+        hooks.db = db;
+        addJob(db, 'processing', { tenant_id: 'second' }, Math.floor(Date.now() / 1000) - age);
+        expect((await resume(db)).status).toBe(409);
+      }
     });
 
     it('records the wall-clock acceptance time in the validation job even when the tenant version runs ahead', async () => {
       const db = openDatabase('suspended');
       hooks.db = db;
       const ahead = Math.floor(Date.now() / 1000) + 500;
-      db.prepare("UPDATE tenants SET updated_at = ? WHERE id = 'second'").run(ahead);
+      db.core.prepare("UPDATE tenants SET updated_at = ? WHERE id = 'second'").run(ahead);
       const before = Math.floor(Date.now() / 1000);
       expect((await resume(db)).status).toBe(202);
-      const accepted = db
+      const accepted = db.admin
         .prepare(
           "SELECT created_at, config FROM admin_jobs WHERE job_type = 'tenants/lifecycle-validation'"
         )
@@ -419,15 +481,17 @@ describe('set-default and delete on the same tenant', () => {
       expect(acceptedAt).toBeLessThan(ahead);
     });
 
-    it('matches the target tenant exactly, whatever the JSON spacing or key order', () => {
+    it('matches the target tenant exactly, by its column and not by the config', () => {
       const db = openDatabase();
       addJob(db, 'pending', { stage: 'queued', tenant_id: 'demo-10' });
-      db.prepare(
-        "INSERT INTO admin_jobs (id, tenant_id, job_type, status, config, updated_at) VALUES ('spaced', 'default', 'tenants/delete', 'pending', '{ \"stage\": \"x\",  \"tenant_id\" : \"xdemo-1\" }', 1)"
-      ).run();
+      db.admin
+        .prepare(
+          "INSERT INTO admin_jobs (id, tenant_id, job_type, status, config, tenant_key, updated_at) VALUES ('other', 'default', 'tenants/delete', 'pending', '{\"tenant_id\":\"demo-1\"}', 'xdemo-1', 1)"
+        )
+        .run();
       const active = (tenantId: string) => {
         const guard = activeTenantDeleteJobGuard(tenantId);
-        return db
+        return db.admin
           .prepare(`SELECT EXISTS (${guard.sql}) AS found`)
           .get(...(guard.params as never[])) as {
           found: number;
@@ -451,46 +515,62 @@ describe('delete of a tenant whose previous deletion failed', () => {
   function seed(options: {
     routeStatus?: string | null;
     routeOperationId?: string;
-    predecessorConfig?: Record<string, unknown>;
+    predecessorConfig?: { operation_id: string };
     predecessorStatus?: string;
-  }): SQLiteDatabase {
+  }): Databases {
     const db = openDatabase('suspended');
     if (options.predecessorStatus !== null) {
-      db.prepare(
-        "INSERT INTO admin_jobs (id, tenant_id, job_type, status, config, created_at, updated_at) VALUES (?, 'default', 'tenants/delete', ?, ?, 10, 10)"
-      ).run(
-        PREDECESSOR,
-        options.predecessorStatus ?? 'failed',
-        JSON.stringify({ tenant_id: 'second', ...(options.predecessorConfig ?? {}) })
-      );
+      db.admin
+        .prepare(
+          "INSERT INTO admin_jobs (id, tenant_id, job_type, status, config, tenant_key, control_operation_id, created_at, updated_at) VALUES (?, 'default', 'tenants/delete', ?, ?, 'second', ?, 10, 10)"
+        )
+        .run(
+          PREDECESSOR,
+          options.predecessorStatus ?? 'failed',
+          JSON.stringify({ tenant_id: 'second', ...(options.predecessorConfig ?? {}) }),
+          options.predecessorConfig?.operation_id ?? PREDECESSOR
+        );
     }
     if (options.routeStatus) {
-      db.prepare(
-        "INSERT INTO admin_coordination_state (namespace, scope_id, state_key, epoch_or_version, value_json, created_at, updated_at) VALUES ('runtime_cache_generation', 'second', 'runtime_registry', 2, ?, 1, 1)"
-      ).run(
-        JSON.stringify({
-          route_status: options.routeStatus,
-          quarantine_deny_generation: 1,
-          route_state_operation_id: options.routeOperationId ?? PREDECESSOR,
-        })
-      );
+      db.admin
+        .prepare(
+          "INSERT INTO admin_coordination_state (namespace, scope_id, state_key, epoch_or_version, value_json, created_at, updated_at) VALUES ('runtime_cache_generation', 'second', 'runtime_registry', 2, ?, 1, 1)"
+        )
+        .run(
+          JSON.stringify({
+            route_status: options.routeStatus,
+            quarantine_deny_generation: 1,
+            route_state_operation_id: options.routeOperationId ?? PREDECESSOR,
+          })
+        );
     }
     hooks.db = db;
     return db;
   }
 
-  // The queued job's config without the server-set `marker_aware` flag (asserted on its own).
-  const newJobConfig = (db: SQLiteDatabase) => {
-    const { marker_aware: markerAware, ...config } = JSON.parse(
-      (
-        db
-          .prepare(
-            "SELECT config FROM admin_jobs WHERE status = 'pending' AND job_type = 'tenants/delete'"
-          )
-          .get() as { config: string }
-      ).config
-    ) as Record<string, unknown>;
+  // The queued job's config without the server-set `marker_aware` flag and `tenant_version`
+  // (asserted on their own).
+  const newJobConfig = (db: Databases) => {
+    const queued = db.admin
+      .prepare(
+        "SELECT id, config, tenant_key, control_operation_id FROM admin_jobs WHERE status = 'pending' AND job_type = 'tenants/delete'"
+      )
+      .get() as {
+      id: string;
+      config: string;
+      tenant_key: string;
+      control_operation_id: string;
+    };
+    const {
+      marker_aware: markerAware,
+      tenant_version: tenantVersion,
+      ...config
+    } = JSON.parse(queued.config) as Record<string, unknown>;
+    // The columns the guards match say the same as the config.
+    expect(queued.tenant_key).toBe(config.tenant_id);
+    expect(queued.control_operation_id).toBe(config.operation_id ?? queued.id);
     expect(markerAware).toBe(true);
+    expect(tenantVersion).toBe(versionOf(db));
     return config;
   };
 
@@ -513,11 +593,40 @@ describe('delete of a tenant whose previous deletion failed', () => {
     expect(newJobConfig(db)).toEqual({ tenant_id: 'second', operation_id: OTHER });
   });
 
+  it.each([
+    ['under its own id', PREDECESSOR, undefined],
+    ['under the operation it continued', OTHER, { operation_id: OTHER }],
+  ])(
+    'keeps no job when the owner of the adopted chain (%s) was cancelled before the INSERT',
+    async (_name, routeOperationId, predecessorConfig) => {
+      const db = seed({ routeStatus: 'quarantined', routeOperationId, predecessorConfig });
+      // A completed cancel: only the adoption guard refuses it.
+      hooks.beforeExecute = {
+        match: /INSERT INTO admin_jobs/,
+        run: async () => {
+          db.admin
+            .prepare(
+              "UPDATE admin_jobs SET error_message = 'tenant_deletion_cancelled', progress = '{\"stage\":\"cancelled\"}', current_step = 'cancelled' WHERE id = ?"
+            )
+            .run(PREDECESSOR);
+        },
+      };
+      expect(await call('DELETE', DELETE_PATH)).toMatchObject({
+        status: 409,
+        body: { error: 'tenant_state_changed' },
+      });
+      expect(jobs(db)).toBe(1);
+      expect(row(db, 'second').lifecycle_state).toBe('suspended');
+    }
+  );
+
   it('adopts the older failed job that owns the route state when a newer failed job is unrelated', async () => {
     const db = seed({ routeStatus: 'quarantined' });
-    db.prepare(
-      "INSERT INTO admin_jobs (id, tenant_id, job_type, status, config, created_at, updated_at) VALUES (?, 'default', 'tenants/delete', 'failed', ?, 20, 20)"
-    ).run(OTHER, JSON.stringify({ tenant_id: 'second' }));
+    db.admin
+      .prepare(
+        "INSERT INTO admin_jobs (id, tenant_id, job_type, status, config, tenant_key, control_operation_id, created_at, updated_at) VALUES (?, 'default', 'tenants/delete', 'failed', ?, 'second', ?, 20, 20)"
+      )
+      .run(OTHER, JSON.stringify({ tenant_id: 'second' }), OTHER);
     expect((await call('DELETE', DELETE_PATH)).status).toBe(202);
     expect(newJobConfig(db)).toEqual({ tenant_id: 'second', operation_id: PREDECESSOR });
   });
@@ -562,7 +671,7 @@ describe('delete of a tenant whose previous deletion failed', () => {
 
   it('does not adopt when the route state cannot be read', async () => {
     const db = seed({ routeStatus: 'quarantined' });
-    db.exec("UPDATE admin_coordination_state SET value_json = '{not json'");
+    db.admin.exec("UPDATE admin_coordination_state SET value_json = '{not json'");
     expect((await call('DELETE', DELETE_PATH)).status).toBe(202);
     expect(newJobConfig(db)).toEqual({ tenant_id: 'second' });
   });
@@ -587,36 +696,41 @@ describe('reactivating a tenant whose last deletion failed', () => {
     jobStatus?: string | null;
     jobError?: string | null;
     jobProgress?: string | null;
-  }): SQLiteDatabase {
+  }): Databases {
     const db = openDatabase(options.lifecycle ?? 'suspended');
     if (options.jobStatus !== null) {
-      db.prepare(
-        "INSERT INTO admin_jobs (id, tenant_id, job_type, status, config, error_message, progress, created_at, updated_at) VALUES (?, 'default', 'tenants/delete', ?, ?, ?, ?, 10, 10)"
-      ).run(
-        FAILED_JOB,
-        options.jobStatus ?? 'failed',
-        JSON.stringify({ tenant_id: 'second' }),
-        options.jobError ?? null,
-        options.jobProgress ?? null
-      );
+      db.admin
+        .prepare(
+          "INSERT INTO admin_jobs (id, tenant_id, job_type, status, config, tenant_key, control_operation_id, error_message, progress, created_at, updated_at) VALUES (?, 'default', 'tenants/delete', ?, ?, 'second', ?, ?, ?, 10, 10)"
+        )
+        .run(
+          FAILED_JOB,
+          options.jobStatus ?? 'failed',
+          JSON.stringify({ tenant_id: 'second' }),
+          FAILED_JOB,
+          options.jobError ?? null,
+          options.jobProgress ?? null
+        );
     }
     if (options.routeStatus) {
-      db.prepare(
-        "INSERT INTO admin_coordination_state (namespace, scope_id, state_key, epoch_or_version, value_json, created_at, updated_at) VALUES ('runtime_cache_generation', 'second', 'runtime_registry', 2, ?, 1, 1)"
-      ).run(
-        JSON.stringify({
-          route_status: options.routeStatus,
-          quarantine_deny_generation: 1,
-          route_state_operation_id: FAILED_JOB,
-        })
-      );
+      db.admin
+        .prepare(
+          "INSERT INTO admin_coordination_state (namespace, scope_id, state_key, epoch_or_version, value_json, created_at, updated_at) VALUES ('runtime_cache_generation', 'second', 'runtime_registry', 2, ?, 1, 1)"
+        )
+        .run(
+          JSON.stringify({
+            route_status: options.routeStatus,
+            quarantine_deny_generation: 1,
+            route_state_operation_id: FAILED_JOB,
+          })
+        );
     }
     hooks.db = db;
     return db;
   }
 
-  function command(db: SQLiteDatabase, name: 'resume' | 'unfreeze' | 'restore-validate') {
-    const { lifecycle_state, updated_at } = db
+  function command(db: Databases, name: 'resume' | 'unfreeze' | 'restore-validate') {
+    const { lifecycle_state, updated_at } = db.core
       .prepare("SELECT lifecycle_state, updated_at FROM tenants WHERE id = 'second'")
       .get() as { lifecycle_state: string; updated_at: number };
     return call(
@@ -626,10 +740,10 @@ describe('reactivating a tenant whose last deletion failed', () => {
       `key-${seq++}`
     );
   }
-  const validationJobs = (db: SQLiteDatabase) =>
+  const validationJobs = (db: Databases) =>
     Number(
       (
-        db
+        db.admin
           .prepare(
             "SELECT COUNT(*) AS n FROM admin_jobs WHERE job_type = 'tenants/lifecycle-validation'"
           )
@@ -725,7 +839,7 @@ describe('reactivating a tenant whose last deletion failed', () => {
   });
 });
 
-describe('cancel and DELETE serialise on the platform database', () => {
+describe('cancel and DELETE serialise on the tenant row and the jobs in DB_ADMIN', () => {
   const JOB_A = '11111111-2222-4333-8444-555555555555';
   const JOB_B = '22222222-2222-4333-8444-555555555555';
   const JOB_C = '33333333-2222-4333-8444-555555555555';
@@ -736,49 +850,55 @@ describe('cancel and DELETE serialise on the platform database', () => {
    * A failed deletion chain: A (own id), then B and C continuing A's id, newest last. `count`
    * says how many of them exist. The route is quarantined under A's id.
    */
-  function seed(count = 1, options: { progress?: string; error?: string } = {}): SQLiteDatabase {
+  function seed(count = 1, options: { progress?: string; error?: string } = {}): Databases {
     const db = openDatabase('suspended');
     [JOB_A, JOB_B, JOB_C].slice(0, count).forEach((id, index) => {
-      db.prepare(
-        "INSERT INTO admin_jobs (id, tenant_id, job_type, status, config, error_message, progress, created_at, updated_at) VALUES (?, 'default', 'tenants/delete', 'failed', ?, ?, ?, ?, ?)"
-      ).run(
-        id,
-        JSON.stringify({
-          tenant_id: 'second',
-          marker_aware: true,
-          ...(index === 0 ? {} : { operation_id: JOB_A }),
-        }),
-        options.error ?? null,
-        options.progress ?? null,
-        10 + index,
-        10 + index
-      );
+      db.admin
+        .prepare(
+          "INSERT INTO admin_jobs (id, tenant_id, job_type, status, config, tenant_key, control_operation_id, error_message, progress, current_step, created_at, updated_at) VALUES (?, 'default', 'tenants/delete', 'failed', ?, 'second', ?, ?, ?, ?, ?, ?)"
+        )
+        .run(
+          id,
+          JSON.stringify({
+            tenant_id: 'second',
+            marker_aware: true,
+            ...(index === 0 ? {} : { operation_id: JOB_A }),
+          }),
+          JOB_A,
+          options.error ?? null,
+          options.progress ?? null,
+          options.error ? 'cancelling' : null,
+          10 + index,
+          10 + index
+        );
     });
-    db.prepare(
-      "INSERT INTO admin_coordination_state (namespace, scope_id, state_key, epoch_or_version, correlation_id, value_json, created_at, updated_at) VALUES ('runtime_cache_generation', 'second', 'runtime_registry', 2, '2026-01-01T00:00:00.000Z', ?, 1, 1)"
-    ).run(
-      JSON.stringify({
-        route_status: 'quarantined',
-        quarantine_deny_generation: 1,
-        route_state_operation_id: JOB_A,
-      })
-    );
+    db.admin
+      .prepare(
+        "INSERT INTO admin_coordination_state (namespace, scope_id, state_key, epoch_or_version, correlation_id, value_json, created_at, updated_at) VALUES ('runtime_cache_generation', 'second', 'runtime_registry', 2, '2026-01-01T00:00:00.000Z', ?, 1, 1)"
+      )
+      .run(
+        JSON.stringify({
+          route_status: 'quarantined',
+          quarantine_deny_generation: 1,
+          route_state_operation_id: JOB_A,
+        })
+      );
     hooks.db = db;
     return db;
   }
-  const pendingDeletes = (db: SQLiteDatabase) =>
+  const pendingDeletes = (db: Databases) =>
     Number(
       (
-        db
+        db.admin
           .prepare(
             "SELECT COUNT(*) AS n FROM admin_jobs WHERE status = 'pending' AND job_type = 'tenants/delete'"
           )
           .get() as { n: number }
       ).n
     );
-  const jobStates = (db: SQLiteDatabase) =>
+  const jobStates = (db: Databases) =>
     (
-      db
+      db.admin
         .prepare(
           "SELECT id, error_message, progress FROM admin_jobs WHERE status = 'failed' ORDER BY created_at"
         )
@@ -788,8 +908,8 @@ describe('cancel and DELETE serialise on the platform database', () => {
       marked: job.error_message === 'tenant_deletion_cancelled',
       stage: (JSON.parse(job.progress ?? '{}') as { stage?: string }).stage ?? null,
     }));
-  const routeStatus = (db: SQLiteDatabase) => {
-    const { metadata_json } = db
+  const routeStatus = (db: Databases) => {
+    const { metadata_json } = db.admin
       .prepare(
         "SELECT value_json AS metadata_json FROM admin_coordination_state WHERE namespace = 'runtime_cache_generation'"
       )
@@ -817,19 +937,22 @@ describe('cancel and DELETE serialise on the platform database', () => {
       expect(
         JSON.parse(
           (
-            db.prepare("SELECT config FROM admin_jobs WHERE status = 'pending'").get() as {
+            db.admin.prepare("SELECT config FROM admin_jobs WHERE status = 'pending'").get() as {
               config: string;
             }
           ).config
         )
-      ).toEqual({ tenant_id: 'second', marker_aware: true });
+      ).toEqual({ tenant_id: 'second', marker_aware: true, tenant_version: versionOf(db) });
     }
   );
 
   it('a DELETE that read the adoption before the cancel, with three chain jobs, is refused after the cancel', async () => {
     const db = seed(3);
-    hooks.beforeBatch = async () => {
-      expect((await call('POST', CANCEL_PATH, BODY)).status).toBe(200);
+    hooks.beforeExecute = {
+      match: DELETE_MOVES_TENANT,
+      run: async () => {
+        expect((await call('POST', CANCEL_PATH, BODY)).status).toBe(200);
+      },
     };
     const result = await call('DELETE', DELETE_PATH);
     expect(result).toMatchObject({ status: 409, body: { error: 'tenant_state_changed' } });
@@ -859,9 +982,11 @@ describe('cancel and DELETE serialise on the platform database', () => {
         progress: '{"stage":"cancelling","cancelling_at":5}',
         error: 'tenant_deletion_cancelled',
       });
-      db.prepare(
-        "UPDATE admin_coordination_state SET value_json = json_set(value_json, '$.route_status', ?)"
-      ).run(status);
+      db.admin
+        .prepare(
+          "UPDATE admin_coordination_state SET value_json = json_set(value_json, '$.route_status', ?)"
+        )
+        .run(status);
       const result = await call('DELETE', DELETE_PATH);
       expect(result).toMatchObject({ status: 409, body: { error: 'tenant_state_changed' } });
       expect(pendingDeletes(db)).toBe(0);
@@ -870,9 +995,11 @@ describe('cancel and DELETE serialise on the platform database', () => {
 
   it('decides the chain from the route: a later failed job with its own id does not hide the owner (A holds the quarantine, B failed on the conflict)', async () => {
     const db = seed(1);
-    db.prepare(
-      "INSERT INTO admin_jobs (id, tenant_id, job_type, status, config, created_at, updated_at) VALUES (?, 'default', 'tenants/delete', 'failed', ?, 50, 50)"
-    ).run(JOB_B, JSON.stringify({ tenant_id: 'second', marker_aware: true }));
+    db.admin
+      .prepare(
+        "INSERT INTO admin_jobs (id, tenant_id, job_type, status, config, tenant_key, control_operation_id, created_at, updated_at) VALUES (?, 'default', 'tenants/delete', 'failed', ?, 'second', ?, 50, 50)"
+      )
+      .run(JOB_B, JSON.stringify({ tenant_id: 'second', marker_aware: true }), JOB_B);
     const result = await call('POST', CANCEL_PATH, BODY);
     expect(result.status).toBe(200);
     expect(result.body).toMatchObject({ operation_id: JOB_A, cancelled_job_id: JOB_A });
@@ -882,9 +1009,11 @@ describe('cancel and DELETE serialise on the platform database', () => {
 
   it('a quarantine owned by an operation that is not a deletion job of this tenant is not touched', async () => {
     const db = seed(1);
-    db.prepare(
-      "UPDATE admin_coordination_state SET value_json = json_set(value_json, '$.route_state_operation_id', '99999999-2222-4333-8444-555555555555')"
-    ).run();
+    db.admin
+      .prepare(
+        "UPDATE admin_coordination_state SET value_json = json_set(value_json, '$.route_state_operation_id', '99999999-2222-4333-8444-555555555555')"
+      )
+      .run();
     expect(await call('POST', CANCEL_PATH, BODY)).toMatchObject({
       status: 409,
       body: { error: 'tenant_route_owned_by_other_operation' },
@@ -923,9 +1052,11 @@ describe('cancel and DELETE serialise on the platform database', () => {
       const db = seed(1);
       // The slow request A is inside the publication when its lease passes and B takes over.
       hooks.onPublish = async () => {
-        db.prepare(
-          "UPDATE admin_jobs SET progress = json_set(progress, '$.cancelling_at', 1) WHERE error_message = 'tenant_deletion_cancelled'"
-        ).run();
+        db.admin
+          .prepare(
+            "UPDATE admin_jobs SET progress = json_set(progress, '$.cancelling_at', 1) WHERE error_message = 'tenant_deletion_cancelled'"
+          )
+          .run();
         hooks.onPublish = null;
         expect((await call('POST', CANCEL_PATH, BODY)).status).toBe(200);
       };

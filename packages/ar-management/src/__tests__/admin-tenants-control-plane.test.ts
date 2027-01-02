@@ -359,6 +359,47 @@ const deleteCtx = () =>
     typeof adminTenantDeleteHandler
   >[0];
 
+/**
+ * The two databases of a tenant deletion: the tenant inventory (no `admin_jobs` table, any job SQL
+ * is unexpected there) and DB_ADMIN with the jobs.
+ */
+function mockDeletionAdapters(
+  tenant: { is_default?: number; lifecycle_state?: string },
+  options: { moved?: number; insertError?: Error; activeJob?: boolean } = {}
+) {
+  const core = createAdapter((sql, _params, op) => {
+    if (
+      op === 'queryOne' &&
+      sql === 'SELECT id, is_default, lifecycle_state, updated_at FROM tenants WHERE id = ?'
+    ) {
+      return { id: 'second', is_default: 0, lifecycle_state: 'active', updated_at: 10, ...tenant };
+    }
+    if (op === 'execute' && sql.includes("UPDATE tenants SET lifecycle_state = 'deleting'")) {
+      return { rowsAffected: options.moved ?? 1 };
+    }
+    if (op === 'execute' && sql.includes('UPDATE tenants SET lifecycle_state = ?')) {
+      return { rowsAffected: 1 };
+    }
+    throw new Error(`unexpected default adapter SQL: ${sql}`);
+  });
+  const jobs = createAdapter((sql, _params, op) => {
+    if (op === 'queryOne' && sql.startsWith('SELECT 1 AS found WHERE EXISTS')) {
+      return options.activeJob ? { found: 1 } : null;
+    }
+    // The route state (no row), and the lookup of a job whose INSERT threw (absent).
+    if (op === 'queryOne' && sql.includes('FROM admin_coordination_state')) return null;
+    if (op === 'queryOne' && sql.startsWith('SELECT id FROM admin_jobs WHERE id = ?')) return null;
+    if (op === 'execute' && sql.includes('INSERT INTO admin_jobs')) {
+      if (options.insertError) throw options.insertError;
+      return { rowsAffected: 1 };
+    }
+    throw new Error(`unexpected DB_ADMIN SQL: ${sql}`);
+  });
+  adapters.defaultAdapter = core;
+  adapters.lifecycleJobsAdapter = jobs;
+  return { core, jobs };
+}
+
 function mockProvisioningAdapters() {
   let tenant: TenantRow | null = null;
   let operation: Record<string, unknown> | null = null;
@@ -1035,8 +1076,6 @@ describe('Control Plane tenant management', () => {
   it('suspends an active tenant through a dedicated idempotent command', async () => {
     let tenantRow = createTenantRow('second', { lifecycle_state: 'active', updated_at: 10 });
     adapters.defaultAdapter = createAdapter((sql, params, op) => {
-      if (op === 'queryOne' && sql.includes('FROM admin_jobs')) return null;
-      if (op === 'query' && sql.includes('FROM admin_jobs')) return [];
       if (op === 'queryOne' && sql.includes('FROM tenants WHERE id = ?')) return tenantRow;
       if (op === 'execute' && sql.includes('UPDATE tenants SET lifecycle_state = ?')) {
         tenantRow = {
@@ -1050,6 +1089,7 @@ describe('Control Plane tenant management', () => {
     });
     adapters.lifecycleJobsAdapter = createAdapter((sql, _params, op) => {
       if (op === 'queryOne' && sql.includes('FROM admin_jobs')) return null;
+      if (op === 'query' && sql.includes("job_type = 'tenants/delete'")) return [];
       if (op === 'execute' && sql.includes('INSERT INTO admin_jobs')) return { rowsAffected: 1 };
       throw new Error(`unexpected SQL: ${sql}`);
     });
@@ -1076,8 +1116,6 @@ describe('Control Plane tenant management', () => {
   it('queues resume validation without activating the tenant early', async () => {
     let tenantRow = createTenantRow('second', { lifecycle_state: 'suspended', updated_at: 10 });
     adapters.defaultAdapter = createAdapter((sql, params, op) => {
-      if (op === 'queryOne' && sql.includes('FROM admin_jobs')) return null;
-      if (op === 'query' && sql.includes('FROM admin_jobs')) return [];
       if (op === 'queryOne' && sql.includes('FROM tenants WHERE id = ?')) return tenantRow;
       if (op === 'execute' && sql.includes('UPDATE tenants SET lifecycle_state = ?')) {
         tenantRow = { ...tenantRow, updated_at: Number(params[1]) };
@@ -1087,6 +1125,7 @@ describe('Control Plane tenant management', () => {
     });
     adapters.lifecycleJobsAdapter = createAdapter((sql, _params, op) => {
       if (op === 'queryOne' && sql.includes('FROM admin_jobs')) return null;
+      if (op === 'query' && sql.includes("job_type = 'tenants/delete'")) return [];
       if (op === 'execute' && sql.includes('INSERT INTO admin_jobs')) return { rowsAffected: 1 };
       throw new Error(`unexpected SQL: ${sql}`);
     });
@@ -1115,8 +1154,6 @@ describe('Control Plane tenant management', () => {
     // A break-glass resume of an active tenant: the command keeps it active, with a validation.
     let tenantRow = createTenantRow('second', { lifecycle_state: 'active', updated_at: 10 });
     adapters.defaultAdapter = createAdapter((sql, params, op) => {
-      if (op === 'queryOne' && sql.includes('FROM admin_jobs')) return null;
-      if (op === 'query' && sql.includes('FROM admin_jobs')) return [];
       if (op === 'queryOne' && sql.includes('FROM tenants WHERE id = ?')) return tenantRow;
       if (op === 'execute' && sql.includes('UPDATE tenants SET lifecycle_state = ?')) {
         // The command's move; then another command freezes the tenant before the move back.
@@ -1131,6 +1168,7 @@ describe('Control Plane tenant management', () => {
     });
     adapters.lifecycleJobsAdapter = createAdapter((sql, _params, op) => {
       if (op === 'queryOne' && sql.includes('FROM admin_jobs')) return null;
+      if (op === 'query' && sql.includes("job_type = 'tenants/delete'")) return [];
       if (op === 'execute' && sql.includes('INSERT INTO admin_jobs')) {
         throw new Error('jobs database unavailable');
       }
@@ -1172,8 +1210,6 @@ describe('Control Plane tenant management', () => {
 
   it('rejects stale lifecycle commands before writing a job', async () => {
     adapters.defaultAdapter = createAdapter((sql, _params, op) => {
-      if (op === 'queryOne' && sql.includes('FROM admin_jobs')) return null;
-      if (op === 'query' && sql.includes('FROM admin_jobs')) return [];
       if (op === 'queryOne' && sql.includes('FROM tenants WHERE id = ?')) {
         return createTenantRow('second', { lifecycle_state: 'active', updated_at: 11 });
       }
@@ -1204,8 +1240,6 @@ describe('Control Plane tenant management', () => {
     'refuses to %s the deployment default tenant even without the default label',
     async (_command, handler) => {
       adapters.defaultAdapter = createAdapter((sql, _params, op) => {
-        if (op === 'queryOne' && sql.includes('FROM admin_jobs')) return null;
-        if (op === 'query' && sql.includes('FROM admin_jobs')) return [];
         if (op === 'queryOne' && sql.includes('FROM tenants WHERE id = ?')) {
           return createTenantRow('second', { lifecycle_state: 'active', updated_at: 10 });
         }
@@ -1281,9 +1315,8 @@ describe('Control Plane tenant management', () => {
   });
 
   it('requeues a failed lifecycle validation job with retry history preserved', async () => {
-    // The tenant inventory has no copy of the job (one a move left there is removed).
-    adapters.defaultAdapter = createAdapter((sql, _params, op) => {
-      if (op === 'queryOne' && sql.includes('FROM admin_jobs')) return null;
+    // The tenant inventory keeps no jobs: it is not asked.
+    adapters.defaultAdapter = createAdapter((sql) => {
       throw new Error(`unexpected SQL: ${sql}`);
     });
     adapters.lifecycleJobsAdapter = createAdapter((sql, _params, op) => {
@@ -1360,60 +1393,42 @@ describe('Control Plane tenant management', () => {
     expect(adapters.defaultAdapter.execute).not.toHaveBeenCalled();
   });
 
-  it('queues tenant deletion and lifecycle update in one transaction', async () => {
-    adapters.defaultAdapter = createAdapter((sql, _params, op) => {
-      if (
-        op === 'queryOne' &&
-        sql === 'SELECT id, is_default, lifecycle_state FROM tenants WHERE id = ?'
-      ) {
-        return { id: 'second', is_default: 0, lifecycle_state: 'active' };
-      }
-      if (
-        op === 'execute' &&
-        (sql.includes("UPDATE tenants SET lifecycle_state = 'deleting'") ||
-          sql.includes('INSERT INTO admin_jobs'))
-      ) {
-        return { rowsAffected: 1 };
-      }
-      throw new Error(`unexpected default adapter SQL: ${sql}`);
-    });
+  it('moves the tenant to deleting first, then keeps its deletion job in DB_ADMIN', async () => {
+    const { core, jobs } = mockDeletionAdapters({});
 
-    const response = await adminTenantDeleteHandler(createContext({}, {}, { id: 'second' }));
-    const body = (await response.json()) as { job_id: string; status: string };
+    const response = await adminTenantDeleteHandler(deleteCtx());
+    const body = await response.json<{ job_id: string; status: string }>();
 
     expect(response.status).toBe(202);
     expect(body.status).toBe('pending');
-    expect(adapters.defaultAdapter.batch).toHaveBeenCalledOnce();
-    const [statements] = adapters.defaultAdapter.batch.mock.calls[0] as unknown as [
-      Array<{ sql: string; params: unknown[] }>,
-    ];
-    expect(statements[0].sql).toContain("SET lifecycle_state = 'deleting'");
-    expect(statements[0].params.slice(0, 2)).toEqual([expect.any(Number), 'second']);
-    expect(statements[1].sql).toContain('INSERT INTO admin_jobs');
-    expect(statements[1].params).toEqual(
+    expect(core.batch).not.toHaveBeenCalled();
+    expect(core.execute).toHaveBeenCalledOnce();
+    const [moveSql, moveParams] = core.execute.mock.calls[0] as [string, unknown[]];
+    expect(moveSql).toContain("SET lifecycle_state = 'deleting'");
+    expect(moveParams).toEqual([expect.any(Number), 'second', 'active', 10]);
+    expect(jobs.execute).toHaveBeenCalledOnce();
+    const [insertSql, insertParams] = jobs.execute.mock.calls[0] as [string, unknown[]];
+    expect(insertSql).toContain('INSERT INTO admin_jobs');
+    expect(insertParams).toEqual(
       expect.arrayContaining([
+        body.job_id,
         'tenants/delete',
         'pending',
-        JSON.stringify({ tenant_id: 'second', marker_aware: true }),
+        JSON.stringify({
+          tenant_id: 'second',
+          marker_aware: true,
+          tenant_version: moveParams[0],
+        }),
       ])
+    );
+    expect(core.execute.mock.invocationCallOrder[0]).toBeLessThan(
+      jobs.execute.mock.invocationCallOrder[0]
     );
   });
 
   it('starts deletion only through one guarded update, and queues nothing when it matches no row', async () => {
     // The read saw a non-default active tenant; `set-default` ran before the update.
-    adapters.defaultAdapter = createAdapter((sql, _params, op) => {
-      if (
-        op === 'queryOne' &&
-        sql === 'SELECT id, is_default, lifecycle_state FROM tenants WHERE id = ?'
-      ) {
-        return { id: 'second', is_default: 0, lifecycle_state: 'active' };
-      }
-      throw new Error(`unexpected default adapter SQL: ${sql}`);
-    });
-    adapters.defaultAdapter.batch.mockResolvedValue([
-      { rowsAffected: 0, success: true },
-      { rowsAffected: 0, success: true },
-    ]);
+    const { core, jobs } = mockDeletionAdapters({}, { moved: 0 });
     stepUp.gate.mockReset();
     stepUp.gate.mockResolvedValue(null);
     const kv = createKVNamespace();
@@ -1424,57 +1439,64 @@ describe('Control Plane tenant management', () => {
 
     expect(response.status).toBe(409);
     expect(await response.json()).toMatchObject({ error: 'tenant_state_changed' });
-    const [statements] = adapters.defaultAdapter.batch.mock.calls[0] as unknown as [
-      Array<{ sql: string }>,
-    ];
-    expect(statements[0].sql).toContain('is_default = 0');
-    expect(statements[0].sql).toContain('default_tenant_guard IS NULL');
-    expect(statements[0].sql).toContain("'active', 'suspended', 'frozen', 'migration_read_only'");
-    expect(statements[0].sql).toContain('NOT EXISTS');
-    expect(statements[1].sql).toContain("lifecycle_state = 'deleting'");
-    expect(adapters.defaultAdapter.execute).not.toHaveBeenCalled();
+    expect(core.execute).toHaveBeenCalledOnce();
+    const [sql] = core.execute.mock.calls[0] as [string];
+    expect(sql).toContain('is_default = 0');
+    expect(sql).toContain('default_tenant_guard IS NULL');
+    expect(sql).toContain('lifecycle_state = ? AND updated_at = ?');
+    expect(jobs.execute).not.toHaveBeenCalled();
     expect(kv.delete).not.toHaveBeenCalled();
     expect(createAuditLogFromContext).not.toHaveBeenCalled();
   });
 
-  it('writes nothing outside the atomic batch, so a failed batch leaves the tenant as it was', async () => {
-    adapters.defaultAdapter = createAdapter((sql, _params, op) => {
-      if (
-        op === 'queryOne' &&
-        sql === 'SELECT id, is_default, lifecycle_state FROM tenants WHERE id = ?'
-      ) {
-        return { id: 'second', is_default: 0, lifecycle_state: 'suspended' };
-      }
-      throw new Error(`unexpected default adapter SQL: ${sql}`);
-    });
-    adapters.defaultAdapter.batch.mockRejectedValueOnce(new Error('boom'));
+  it('moves the tenant back to the state it was in when its job cannot be kept', async () => {
+    const { core } = mockDeletionAdapters(
+      { lifecycle_state: 'suspended' },
+      { insertError: new Error('boom') }
+    );
     stepUp.gate.mockReset();
     stepUp.gate.mockResolvedValue(null);
 
     const response = await adminTenantDeleteHandler(deleteCtx());
 
     expect(response.status).toBe(500);
-    // No compensating statement: the lifecycle update and the job insert are one unit.
-    expect(adapters.defaultAdapter.execute).not.toHaveBeenCalled();
+    expect(core.execute).toHaveBeenCalledTimes(2);
+    const [, moveParams] = core.execute.mock.calls[0] as [string, unknown[]];
+    const [backSql, backParams] = core.execute.mock.calls[1] as [string, unknown[]];
+    const version = Number(moveParams[0]);
+    expect(backSql).toContain("lifecycle_state = 'deleting' AND updated_at = ?");
+    expect(backParams).toEqual(['suspended', version + 1, 'second', version]);
   });
 
   it('sets the default in one guarded batch, and changes nothing when the tenant is no longer active', async () => {
     const setup = (rows: number) => {
       adapters.defaultAdapter = createAdapter((sql, _params, op) => {
-        // After a refused batch: is a deletion in progress? (no)
-        if (op === 'queryOne' && sql.startsWith('SELECT 1 AS found WHERE EXISTS')) return null;
-        if (op === 'queryOne' && sql.startsWith('SELECT id, lifecycle_state FROM tenants')) {
-          return { id: 'second', lifecycle_state: 'active' };
+        if (
+          op === 'queryOne' &&
+          sql === 'SELECT id, lifecycle_state, updated_at FROM tenants WHERE id = ?'
+        ) {
+          return { id: 'second', lifecycle_state: 'active', updated_at: 10 };
         }
         if (op === 'queryOne' && sql.includes('FROM tenants WHERE id = ?')) {
           return createTenantRow('second', { is_default: 1 });
         }
         throw new Error(`unexpected default adapter SQL: ${sql}`);
       });
-      adapters.defaultAdapter.batch.mockResolvedValue([
-        { rowsAffected: rows, success: true },
-        { rowsAffected: rows, success: true },
-      ]);
+      // Like the real adapters, refuses a statement that did not change the rows it expects.
+      adapters.defaultAdapter.batch = vi.fn(
+        async (statements: Array<{ expectedRowsAffected?: number }>) =>
+          statements.map(({ expectedRowsAffected }) => {
+            if (expectedRowsAffected !== undefined && expectedRowsAffected !== rows) {
+              throw new Error('database_batch_rows_affected_mismatch');
+            }
+            return { rows: [], rowsAffected: rows, success: true };
+          })
+      );
+      // Is a deletion in progress? (no)
+      adapters.lifecycleJobsAdapter = createAdapter((sql, _params, op) => {
+        if (op === 'queryOne' && sql.startsWith('SELECT 1 AS found WHERE EXISTS')) return null;
+        throw new Error(`unexpected DB_ADMIN SQL: ${sql}`);
+      });
     };
     const ctx = () =>
       createContext({}, {}, { id: 'second' }) as unknown as Parameters<
@@ -1486,9 +1508,13 @@ describe('Control Plane tenant management', () => {
     const refused = await adminTenantSetDefaultHandler(ctx());
     expect(refused.status).toBe(409);
     expect(await refused.json()).toMatchObject({ error: 'tenant_state_changed' });
-    const [statements] = adapters.defaultAdapter!.batch.mock.calls[0] as [Array<{ sql: string }>];
-    expect(statements[0].sql).toContain("lifecycle_state = 'active'");
-    expect(statements[1].sql).toContain("lifecycle_state = 'active'");
+    const [statements] = adapters.defaultAdapter!.batch.mock.calls[0] as [
+      Array<{ sql: string; expectedRowsAffected?: number }>,
+    ];
+    expect(statements[0].sql).toContain("lifecycle_state = 'active' AND updated_at = ?");
+    expect(statements[1].sql).toContain("lifecycle_state = 'active' AND updated_at = ?");
+    // There may be no old default, so only the second statement must apply.
+    expect(statements.map((s) => s.expectedRowsAffected)).toEqual([undefined, 1]);
     expect(createAuditLogFromContext).not.toHaveBeenCalled();
 
     setup(1);
@@ -1496,75 +1522,48 @@ describe('Control Plane tenant management', () => {
   });
 
   it('rejects deleting the current default tenant by row flag', async () => {
-    adapters.defaultAdapter = createAdapter((sql, _params, op) => {
-      if (
-        op === 'queryOne' &&
-        sql === 'SELECT id, is_default, lifecycle_state FROM tenants WHERE id = ?'
-      ) {
-        return { id: 'second', is_default: 1, lifecycle_state: 'active' };
-      }
-      throw new Error(`unexpected default adapter SQL: ${sql}`);
-    });
+    const { core, jobs } = mockDeletionAdapters({ is_default: 1 });
 
-    const response = await adminTenantDeleteHandler(createContext({}, {}, { id: 'second' }));
-    const body = (await response.json()) as { details?: { variables?: { reason?: string } } };
+    const response = await adminTenantDeleteHandler(deleteCtx());
+    const body = await response.json<{ details?: { variables?: { reason?: string } } }>();
 
     expect(response.status).toBe(400);
     expect(body.details?.variables?.reason).toBe('Cannot delete the default tenant');
-    expect(adapters.defaultAdapter.transaction).not.toHaveBeenCalled();
+    expect(core.execute).not.toHaveBeenCalled();
+    expect(jobs.execute).not.toHaveBeenCalled();
   });
 
   it('rejects deleting tenants already in internal lifecycle states', async () => {
-    adapters.defaultAdapter = createAdapter((sql, _params, op) => {
-      if (
-        op === 'queryOne' &&
-        sql === 'SELECT id, is_default, lifecycle_state FROM tenants WHERE id = ?'
-      ) {
-        return { id: 'second', is_default: 0, lifecycle_state: 'deleting' };
-      }
-      throw new Error(`unexpected default adapter SQL: ${sql}`);
-    });
+    const { core, jobs } = mockDeletionAdapters(
+      { lifecycle_state: 'deleting' },
+      { activeJob: true }
+    );
 
-    const response = await adminTenantDeleteHandler(createContext({}, {}, { id: 'second' }));
-    const body = (await response.json()) as { details?: { variables?: { reason?: string } } };
+    const response = await adminTenantDeleteHandler(deleteCtx());
+    const body = await response.json<{ details?: { variables?: { reason?: string } } }>();
 
     expect(response.status).toBe(400);
     expect(body.details?.variables?.reason).toBe('Lifecycle state requires a dedicated operation');
-    expect(adapters.defaultAdapter.transaction).not.toHaveBeenCalled();
+    expect(core.execute).not.toHaveBeenCalled();
+    expect(jobs.execute).not.toHaveBeenCalled();
   });
 
-  it('does not invalidate tenant cache when deletion transaction fails', async () => {
+  it('drops the tenant cache entry once the tenant moved, even when the deletion job cannot be kept', async () => {
     const kv = createKVNamespace();
-    adapters.defaultAdapter = createAdapter((sql, _params, op) => {
-      if (
-        op === 'queryOne' &&
-        sql === 'SELECT id, is_default, lifecycle_state FROM tenants WHERE id = ?'
-      ) {
-        return { id: 'second', is_default: 0, lifecycle_state: 'active' };
-      }
-      throw new Error(`unexpected default adapter SQL: ${sql}`);
-    });
-    adapters.defaultAdapter.batch.mockRejectedValueOnce(new Error('job insert failed'));
+    const { jobs } = mockDeletionAdapters({}, { insertError: new Error('job insert failed') });
 
     const response = await adminTenantDeleteHandler(
-      createContext({}, { AUTHRIM_CONFIG: kv }, { id: 'second' })
+      protectedContext({}, { AUTHRIM_CONFIG: kv }, { id: 'second' })
     );
 
     expect(response.status).toBe(500);
-    expect(kv.delete).not.toHaveBeenCalled();
+    expect(jobs.execute).toHaveBeenCalledOnce();
+    expect(kv.delete).toHaveBeenCalledExactlyOnceWith('v1:tenant-exists:second');
+    expect(kv.put).not.toHaveBeenCalled();
   });
+
   it('needs step-up to delete a tenant, and acts only after it passes', async () => {
-    const tenantRow = { id: 'second', is_default: 0, lifecycle_state: 'active' };
-    adapters.defaultAdapter = createAdapter((sql, _params, op) => {
-      if (
-        op === 'queryOne' &&
-        sql === 'SELECT id, is_default, lifecycle_state FROM tenants WHERE id = ?'
-      ) {
-        return tenantRow;
-      }
-      if (op === 'execute') return { rowsAffected: 1 };
-      throw new Error(`unexpected default adapter SQL: ${sql}`);
-    });
+    const { core, jobs } = mockDeletionAdapters({});
     stepUp.gate.mockReset();
     stepUp.gate.mockResolvedValue(null);
     stepUp.gate.mockResolvedValueOnce(
@@ -1574,7 +1573,8 @@ describe('Control Plane tenant management', () => {
     const refused = await adminTenantDeleteHandler(deleteCtx());
     expect(refused.status).toBe(403);
     expect(await refused.json()).toEqual({ error: 'step_up_required' });
-    expect(adapters.defaultAdapter.transaction).not.toHaveBeenCalled();
+    expect(core.execute).not.toHaveBeenCalled();
+    expect(jobs.execute).not.toHaveBeenCalled();
 
     const allowed = await adminTenantDeleteHandler(deleteCtx());
     expect(allowed.status).toBe(202);
@@ -1588,15 +1588,7 @@ describe('Control Plane tenant management', () => {
   it('does not spend a receipt on a tenant deletion that is refused anyway', async () => {
     stepUp.gate.mockReset();
     stepUp.gate.mockResolvedValue(null);
-    adapters.defaultAdapter = createAdapter((sql, _params, op) => {
-      if (
-        op === 'queryOne' &&
-        sql === 'SELECT id, is_default, lifecycle_state FROM tenants WHERE id = ?'
-      ) {
-        return { id: 'second', is_default: 1, lifecycle_state: 'active' };
-      }
-      throw new Error(`unexpected default adapter SQL: ${sql}`);
-    });
+    mockDeletionAdapters({ is_default: 1 });
 
     expect((await adminTenantDeleteHandler(deleteCtx())).status).toBe(400);
     adapters.defaultAdapter = createAdapter((sql, _params, op) => {
@@ -1800,24 +1792,13 @@ describe('Control Plane tenant management', () => {
         vi.clearAllMocks();
         stepUp.gate.mockReset();
         stepUp.gate.mockResolvedValue(null);
-        adapters.defaultAdapter = createAdapter((sql, _params, op) => {
-          if (
-            op === 'queryOne' &&
-            sql === 'SELECT id, is_default, lifecycle_state FROM tenants WHERE id = ?'
-          ) {
-            return { id: 'second', is_default: 0, lifecycle_state: 'active' };
-          }
-          if (op === 'execute') return { rowsAffected: 1 };
-          throw new Error(`unexpected default adapter SQL: ${sql}`);
-        });
+        const { jobs } = mockDeletionAdapters({});
         const response = await adminTenantDeleteHandler(contextFor({}, { id: 'second' }, auth));
         expect(response.status).toBe(202);
-        const [statements] = adapters.defaultAdapter.batch.mock.calls[0] as unknown as [
-          Array<{ sql: string; params: unknown[] }>,
-        ];
-        // created_by is the seventh bound value of the job insert (the batch's second statement).
-        expect(statements[1].sql).toContain('INSERT INTO admin_jobs');
-        expect(statements[1].params[6]).toBe(expected);
+        // created_by is the seventh bound value of the job insert.
+        const [sql, params] = jobs.execute.mock.calls[0] as [string, unknown[]];
+        expect(sql).toContain('INSERT INTO admin_jobs');
+        expect(params[6]).toBe(expected);
         expect(createAuditLogFromContext).toHaveBeenCalledWith(
           expect.anything(),
           'tenant.delete_queued',
