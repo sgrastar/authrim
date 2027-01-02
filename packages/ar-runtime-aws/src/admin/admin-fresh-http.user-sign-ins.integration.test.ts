@@ -4,7 +4,7 @@
 // for its five databases and in-memory ones for its transient state. The same requests run on
 // PostgreSQL, with the real state stores and roles, in admin-fresh-http.users.postgres.test.ts.
 import { resolve } from 'node:path';
-import { afterAll, beforeAll, describe, vi } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { Env } from '@authrim/ar-lib-core';
 import type { DatabaseAdapter, PreparedStatement } from '@authrim/ar-lib-core/db/adapter';
 import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
@@ -19,6 +19,7 @@ import {
 import { openSqlite, sqliteAdapter } from '../__tests__/sqlite-adapter';
 import { testRoleAndGroupWrites } from '../__tests__/role-group-writes';
 import { testRoleRuleWrites } from '../__tests__/role-rule-writes';
+import { testSigningKeyWrites } from '../__tests__/signing-key-writes';
 import { testUserRoleAssignments, type UserAuditEvent } from '../__tests__/user-role-assignments';
 import { testInactiveUserViews } from '../__tests__/user-inactive-views';
 import { testEndingUserSignIns } from '../__tests__/user-sign-in-ends';
@@ -403,4 +404,22 @@ describe('what an administrator does to an existing user on a fresh environment'
     }),
     { createdUsersHaveState: false }
   );
+  testSigningKeyWrites(() => ({
+    send: (path, init) => sendAdminRequest(served.app, path, { cookie, ...init }),
+    admin,
+    core,
+    dataKeys,
+    adminEnv: () => served.admin.env(),
+  }));
+  it.each([
+    ['GET', 'status'],
+    ['POST', 'rotate'],
+    ['POST', 'emergency-rotate'],
+  ])('does not serve %s signing-keys/%s at m5_users', async (method, path) => {
+    const answer = await sendAdminRequest(usersOnly.app, `/api/admin/signing-keys/${path}`, {
+      cookie,
+      method,
+    });
+    expect(answer.status, JSON.stringify(answer.body)).toBe(404);
+  });
 });

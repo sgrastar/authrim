@@ -47,6 +47,8 @@
  *   tenant that has none (keys/mapping-hash-key.ts). The sign-in guards read the same ports.
  * - `EMAIL_DOMAIN_HASH_SECRETS`: with them, what each tenant's sign-in hashes an address's domain
  *   with, so a role assignment rule an administrator tries out matches as it does at sign-in.
+ * - `SIGNING_KEY_ADMIN`: with them, the signing key status and rotation the KeyManager answers on
+ *   Cloudflare, over the same sealed key state (keys/signing-key-admin.ts).
  * - `ENABLE_LOGIN_RUNTIME_FLOW`: `false`.
  * - `SAML_RUNTIME_PORTS`, `STATE_STORE`, `KV`, `FLOW_RUNTIME_HMAC_SECRET`, the SAML and replication
  *   bindings: absent. No admin route of the `m0`/`m0_setup` profiles reads them.
@@ -142,6 +144,7 @@ import {
 import { createAwsExternalIdpAdmin } from './admin-external-idp';
 import { createAwsExternalIdpHttpPort } from '../egress/external-idp-http';
 import { createAwsKeyRuntimePorts } from '../keys/key-runtime-ports';
+import { createAwsSigningKeyAdmin } from '../keys/signing-key-admin';
 import { createKeyStateStore } from '../keys/key-state-store';
 import { createAwsEmailDomainHashSecrets } from '../keys/external-idp-token-key';
 import { createAwsMappingHashKeyProvisioner } from '../keys/mapping-hash-key';
@@ -743,6 +746,10 @@ export function createAwsFreshAdminEnv(input: CreateAwsFreshAdminEnvInput): Env 
       ? {
           KEY_RUNTIME_PORTS: tenantKeys,
           EMAIL_DOMAIN_HASH_SECRETS: createAwsEmailDomainHashSecrets(tenantKeys),
+          SIGNING_KEY_ADMIN: createAwsSigningKeyAdmin({
+            core: input.databases.core,
+            dataKeys: input.tenantProvisioning.dataKeys,
+          }),
           MAPPING_HASH_KEY_PROVISIONER: createAwsMappingHashKeyProvisioner({
             core: input.databases.core,
             dataKeys: input.tenantProvisioning.dataKeys,

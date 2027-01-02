@@ -17,8 +17,10 @@ import {
   AR_ERROR_CODES,
   getLogger,
   getTenantIdFromContext,
+  SigningKeyAdminConflictError,
 } from '@authrim/ar-lib-core';
 import type {
+  AdminAuthContext,
   SigningKeysStatusResponse,
   KeyRotationResponse,
   EmergencyRotationRequest,
@@ -45,6 +47,16 @@ async function invalidateJwksKvCache(env: Env, tenantId: string): Promise<void> 
   await env.AUTHRIM_CONFIG?.delete(`cache:jwks:${tenantId}`).catch(() => {});
 }
 
+/** The administrator a runtime's own key change record names. */
+function actorIdOf(c: Context<{ Bindings: Env }>): string | undefined {
+  return (c as unknown as Context<{ Variables: { adminAuth?: AdminAuthContext } }>).get('adminAuth')
+    ?.userId;
+}
+
+function tenantKeyManager(env: Env, tenantId: string) {
+  return env.KEY_MANAGER.get(env.KEY_MANAGER.idFromName(`${tenantId}-v3`));
+}
+
 /**
  * GET /api/admin/signing-keys/status
  *
@@ -54,11 +66,13 @@ async function invalidateJwksKvCache(env: Env, tenantId: string): Promise<void> 
 export async function adminSigningKeysStatusHandler(c: Context<{ Bindings: Env }>) {
   try {
     const tenantId = getTenantIdFromContext(c);
-    // Get key status from per-tenant KeyManager DO
-    const keyManagerId = c.env.KEY_MANAGER.idFromName(`${tenantId}-v3`);
-    const keyManager = c.env.KEY_MANAGER.get(keyManagerId);
-
-    const data = (await keyManager.getStatusRpc()) as SigningKeysStatusResponse;
+    // The runtime's own port where it has one, else the per-tenant KeyManager DO
+    const port = c.env.SIGNING_KEY_ADMIN;
+    const data = (
+      port
+        ? await port.getStatus({ tenantId })
+        : await tenantKeyManager(c.env, tenantId).getStatusRpc()
+    ) as SigningKeysStatusResponse;
 
     // Record audit log (info severity for read operations)
     await recordAdminOperationAudit(c, {
@@ -86,17 +100,17 @@ export async function adminSigningKeysStatusHandler(c: Context<{ Bindings: Env }
 export async function adminSigningKeysRotateHandler(c: Context<{ Bindings: Env }>) {
   try {
     const tenantId = getTenantIdFromContext(c);
-    // Perform normal rotation via per-tenant KeyManager DO
+    // Perform normal rotation
     const stepUpRefused = await requireAdminStepUp(c as never, {
       operation: 'signing_key.rotate',
       targetTenantId: tenantId,
       params: { mode: 'normal' },
     });
     if (stepUpRefused) return stepUpRefused;
-    const keyManagerId = c.env.KEY_MANAGER.idFromName(`${tenantId}-v3`);
-    const keyManager = c.env.KEY_MANAGER.get(keyManagerId);
-
-    const rotationResult = await keyManager.rotateKeysRpc();
+    const port = c.env.SIGNING_KEY_ADMIN;
+    const rotationResult = port
+      ? await port.rotate({ tenantId, actorId: actorIdOf(c) })
+      : await tenantKeyManager(c.env, tenantId).rotateKeysRpc();
 
     if (!rotationResult || !rotationResult.kid) {
       const log = getLogger(c).module('SIGNING-KEYS');
@@ -109,11 +123,14 @@ export async function adminSigningKeysRotateHandler(c: Context<{ Bindings: Env }
     // Get old active key for audit log
     const oldKeyId = 'previous-key'; // We don't have this info from the response, but it's in overlap now
 
-    // Invalidate JWKS KV cache and bump version signal before returning
-    await Promise.allSettled([
-      invalidateJwksKvCache(c.env, tenantId),
-      bumpKeyVersion(c.env, tenantId),
-    ]);
+    // Invalidate JWKS KV cache and bump version signal before returning. A runtime with its own
+    // port has neither: it reads the key state itself.
+    if (!port) {
+      await Promise.allSettled([
+        invalidateJwksKvCache(c.env, tenantId),
+        bumpKeyVersion(c.env, tenantId),
+      ]);
+    }
 
     // Record audit log (warning severity for key rotation)
     await recordAdminOperationAudit(c, {
@@ -136,7 +153,12 @@ export async function adminSigningKeysRotateHandler(c: Context<{ Bindings: Env }
   } catch (error) {
     const log = getLogger(c).module('SIGNING-KEYS');
     log.error('Failed to perform key rotation', {}, error as Error);
-    return createErrorResponse(c, AR_ERROR_CODES.INTERNAL_ERROR);
+    return createErrorResponse(
+      c,
+      error instanceof SigningKeyAdminConflictError
+        ? AR_ERROR_CODES.ADMIN_CONFLICT
+        : AR_ERROR_CODES.INTERNAL_ERROR
+    );
   }
 }
 
@@ -157,41 +179,54 @@ export async function adminSigningKeysEmergencyRotateHandler(c: Context<{ Bindin
     // Parse request body
     const body = (await c.req.json()) as EmergencyRotationRequest;
 
-    // Validate reason (required, minimum 10 characters)
-    if (!body.reason || body.reason.length < 10) {
+    // Validate reason (required, minimum 10 characters; a runtime's own port also takes only a
+    // string, of at most 2048 UTF-8 bytes)
+    const port = c.env.SIGNING_KEY_ADMIN;
+    if (
+      (port && typeof (body as { reason?: unknown } | null)?.reason !== 'string') ||
+      !body.reason ||
+      body.reason.length < 10 ||
+      (port && new TextEncoder().encode(body.reason).byteLength > 2048)
+    ) {
       return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_REQUIRED_FIELD, {
         variables: { field: 'reason' },
       });
     }
 
     const tenantId = getTenantIdFromContext(c);
-    // Execute emergency rotation via per-tenant KeyManager DO
+    // Execute emergency rotation
     const stepUpRefused = await requireAdminStepUp(c as never, {
       operation: 'signing_key.rotate',
       targetTenantId: tenantId,
       params: { mode: 'emergency', reason: body.reason },
     });
     if (stepUpRefused) return stepUpRefused;
-    const keyManagerId = c.env.KEY_MANAGER.idFromName(`${tenantId}-v3`);
-    const keyManager = c.env.KEY_MANAGER.get(keyManagerId);
-
     let result: { oldKid: string; newKid: string };
     try {
-      result = await keyManager.emergencyRotateKeysRpc(body.reason);
+      result = port
+        ? await port.emergencyRotate({ tenantId, reason: body.reason, actorId: actorIdOf(c) })
+        : await tenantKeyManager(c.env, tenantId).emergencyRotateKeysRpc(body.reason);
     } catch (error) {
       const log = getLogger(c).module('SIGNING-KEYS');
       log.error('Failed to perform emergency rotation', {}, error as Error);
-      return createErrorResponse(c, AR_ERROR_CODES.INTERNAL_ERROR);
+      return createErrorResponse(
+        c,
+        error instanceof SigningKeyAdminConflictError
+          ? AR_ERROR_CODES.ADMIN_CONFLICT
+          : AR_ERROR_CODES.INTERNAL_ERROR
+      );
     }
 
     // Invalidate JWKS KV cache and bump version signal immediately
     const log = getLogger(c).module('SIGNING-KEYS');
-    try {
-      await samlDrAll([invalidateJwksKvCache(c.env, tenantId), bumpKeyVersion(c.env, tenantId)]);
-      log.info('Emergency rotation: JWKS cache and version signal updated', { tenantId });
-    } catch (error) {
-      log.error('Failed to invalidate JWKS cache after emergency rotation', {}, error as Error);
-      // This is critical - log as error but don't fail the operation
+    if (!port) {
+      try {
+        await samlDrAll([invalidateJwksKvCache(c.env, tenantId), bumpKeyVersion(c.env, tenantId)]);
+        log.info('Emergency rotation: JWKS cache and version signal updated', { tenantId });
+      } catch (error) {
+        log.error('Failed to invalidate JWKS cache after emergency rotation', {}, error as Error);
+        // This is critical - log as error but don't fail the operation
+      }
     }
 
     // Record CRITICAL audit log

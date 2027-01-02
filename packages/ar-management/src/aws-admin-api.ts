@@ -523,6 +523,9 @@ const CONSENT_STATEMENTS_STATIC = ['usage', 'reference-audit'] as const;
  * - External identity providers: list, create, read, update, delete, and registering this
  *   deployment as a client at the provider. Each change commits with its audit record. A
  *   deployment with no way out to providers lists none and refuses a change.
+ * - `GET /api/admin/signing-keys/status`, `POST .../rotate` and `.../emergency-rotate`: a
+ *   tenant's RS256 signing keys, in its sealed key state. Each change commits with a Core audit row
+ *   and is recorded in the admin audit log. Revoking a VC issuer key is not here.
  * - `POST /api/admin/role-assignment-rules/evaluate` and `.../:id/test`: what the role assignment
  *   rules give a person. They save nothing, and hash the domain of an address with the tenant's own
  *   key, as its sign-in does.
@@ -591,6 +594,10 @@ const M6_TENANTS: AwsAdminApiProfile = {
     `POST ${EXTERNAL_PROVIDERS}`,
     // Trying the role assignment rules out
     'POST /api/admin/role-assignment-rules/evaluate',
+    // Signing keys
+    'GET /api/admin/signing-keys/status',
+    'POST /api/admin/signing-keys/rotate',
+    'POST /api/admin/signing-keys/emergency-rotate',
     // What the pages choose from
     'GET /api/admin/custom-claims',
     // Settings
