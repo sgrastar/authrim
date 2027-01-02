@@ -29,11 +29,10 @@ import {
  * The workflows that keep admin jobs for the scheduled admin job run (tenant lifecycle validation,
  * the backup before a tenant deletion, Support Ops cohort snapshots), over the real baselines as
  * three databases: the tenant inventory (`DB`), the tenant's routed Core database, and DB_ADMIN. A
- * row kept in one and looked for in another is never found.
+ * row kept in one and looked for in another is never found, and `admin_jobs` is in DB_ADMIN only.
  */
 const mocks = vi.hoisted(() => ({
   core: null as DatabaseAdapter | null,
-  coreSource: null as D1Database | null,
   /** Runs before the tenant's Core database is resolved (to interleave another run). */
   beforeTenantResolve: null as ((partition: string) => void) | null,
 }));
@@ -57,9 +56,6 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
       mocks.beforeTenantResolve?.('support-ops-snapshot-tenant');
       return { tenantId, coreDb: mocks.core };
     }),
-    listEnvironmentTenantDefaultStores: vi.fn(async () => [
-      { tenantId: 'platform', store: { source: mocks.coreSource, bindingRef: 'DB' } },
-    ]),
     createAuditLogFromContext: vi.fn(async () => undefined),
     emitRuntimeLogRecords: vi.fn(async () => ({ tenantKey: 'tk_test', targetResults: [] })),
   };
@@ -156,15 +152,7 @@ beforeEach(async () => {
   insertTenant(core, 'platform');
   insertTenant(core, 'tenant-a');
   admin = openAdminDatabase();
-  const adminJobsDdl = (
-    admin
-      .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'admin_jobs'")
-      .get() as { sql: string }
-  ).sql;
-  inventory.exec(adminJobsDdl);
-  core.exec(adminJobsDdl);
-  mocks.coreSource = d1OverSqlite(core);
-  mocks.core = ensureDatabaseAdapter(mocks.coreSource, 'test-core');
+  mocks.core = ensureDatabaseAdapter(d1OverSqlite(core), 'test-core');
   env = {
     ...logging.env,
     DB: d1OverSqlite(inventory),
@@ -237,7 +225,6 @@ describe('tenant lifecycle validation', () => {
     const res = await resume(app);
     expect(res.status).toBe(202);
     const { job_id } = (await res.json()) as { job_id: string };
-    expect(jobsIn(inventory)).toEqual([]);
     expect(jobsIn(admin)).toEqual([
       { id: job_id, job_type: 'tenants/lifecycle-validation', status: 'pending' },
     ]);
@@ -270,6 +257,65 @@ describe('tenant lifecycle validation', () => {
     expect(
       admin.prepare("SELECT count(*) n FROM admin_audit_log WHERE event_kind = 'audit'").get()
     ).toMatchObject({ n: 0 });
+  });
+
+  it('refuses to resume a tenant whose deletion was left by a lost worker, and the deletion then goes on', async () => {
+    // The worker died with the route quarantined, more than the window ago, and no run has put the
+    // job back yet: it is still active for the commands.
+    const jobId = '33333333-2222-4333-8444-555555555555';
+    admin
+      .prepare(
+        `INSERT INTO admin_jobs (id, tenant_id, tenant_key, control_operation_id, job_type, status,
+           config, created_by, created_at, updated_at)
+         VALUES (?, 'platform', 'tenant-a', ?, 'tenants/delete', 'processing', ?, 'admin-1', 1, 1)`
+      )
+      .run(
+        jobId,
+        jobId,
+        JSON.stringify({
+          tenant_id: 'tenant-a',
+          skip_backup: true,
+          tenant_version: 9,
+          acceptance_verified: true,
+          quarantine_started_at: 1,
+        })
+      );
+    admin
+      .prepare(
+        `INSERT INTO admin_coordination_state
+           (namespace, scope_id, state_key, epoch_or_version, value_json, updated_at)
+         VALUES ('runtime_cache_generation', 'tenant-a', 'runtime_registry', 2, ?, 1)`
+      )
+      .run(
+        JSON.stringify({
+          route_status: 'quarantined',
+          quarantine_deny_generation: 1,
+          route_state_operation_id: jobId,
+        })
+      );
+    const refused = await resume(createApp());
+    expect(refused.status).toBe(409);
+    expect(await refused.json()).toMatchObject({ error: 'tenant_deletion_in_progress' });
+    await processPendingGenericAdminJobs(env, logger);
+    expect(tenantRow()).toEqual({ lifecycle_state: 'suspended', updated_at: 10 });
+
+    env = {
+      ...env,
+      AUTHRIM_ENVIRONMENT_NAME: 'test',
+      CONTROL: {
+        getTenantDeletionInventory: vi.fn(async () => {
+          throw new Error('tenant_deletion_test_stops_here');
+        }),
+      },
+    } as unknown as Env;
+    await processPendingTenantDeletionJobs(env, logger);
+
+    // The old job is put back and goes on with its deletion; the tenant was never in service.
+    expect(
+      admin.prepare('SELECT status, attempt_count FROM admin_jobs WHERE id = ?').get(jobId)
+      // One attempt for the lost worker, one for this run (stopped at Control).
+    ).toEqual({ status: 'pending', attempt_count: 2 });
+    expect(tenantRow().lifecycle_state).toBe('suspended');
   });
 
   it('moves the tenant back when its job cannot be kept, so the request can be sent again', async () => {
@@ -308,88 +354,6 @@ describe('tenant lifecycle validation', () => {
       expect.objectContaining({ job_id: null, job_kept: false, target_state: 'suspended' })
     );
   });
-
-  const insertLegacyValidation = () =>
-    inventory
-      .prepare(
-        `INSERT INTO admin_jobs (id, tenant_id, job_type, status, config, error_code, created_by,
-           created_at, updated_at)
-         VALUES ('legacy-1', 'tenant-a', 'tenants/lifecycle-validation', 'failed', ?, 'admin_job_store_moved',
-           'admin-1', 10, 10)`
-      )
-      .run(
-        JSON.stringify({
-          command: 'resume',
-          source_state: 'suspended',
-          target_state: 'active',
-          reason: 'incident resolved',
-          idempotency_key: 'old-key',
-        })
-      );
-
-  it('moves a validation kept in the tenant inventory to DB_ADMIN when it is retried', async () => {
-    insertLegacyValidation();
-    const app = createApp();
-
-    const listed = await app.request('/api/admin/tenants/tenant-a/lifecycle/jobs', {}, env);
-    expect(
-      ((await listed.json()) as { jobs: Array<{ id: string }> }).jobs.map((j) => j.id)
-    ).toEqual(['legacy-1']);
-
-    const retried = await app.request(
-      '/api/admin/tenants/tenant-a/lifecycle/jobs/legacy-1/retry',
-      { method: 'POST' },
-      env
-    );
-    expect(retried.status).toBe(202);
-    expect(jobsIn(inventory)).toEqual([]);
-    expect(jobsIn(admin)).toEqual([
-      { id: 'legacy-1', job_type: 'tenants/lifecycle-validation', status: 'pending' },
-    ]);
-
-    await processPendingGenericAdminJobs(env, logger);
-    expect(
-      jobsIn(admin)[0]?.status,
-      logger.error.mock.calls
-        .map((call) =>
-          call.map((value) => (value instanceof Error ? value.message : String(value))).join(':')
-        )
-        .join(';')
-    ).toBe('completed');
-    expect(tenantRow().lifecycle_state).toBe('active');
-
-    const after = await app.request('/api/admin/tenants/tenant-a/lifecycle/jobs', {}, env);
-    expect(((await after.json()) as { jobs: Array<{ id: string }> }).jobs).toHaveLength(1);
-  });
-
-  it('removes the inventory copy a retry left when it stopped half way through a move', async () => {
-    insertLegacyValidation();
-    // The move kept the job in DB_ADMIN, then stopped before removing it from the inventory.
-    admin
-      .prepare(
-        `INSERT INTO admin_jobs (id, tenant_id, job_type, status, config, created_by, created_at,
-           updated_at)
-         VALUES ('legacy-1', 'tenant-a', 'tenants/lifecycle-validation', 'pending', '{}', 'admin-1', 5, 6)`
-      )
-      .run();
-    const app = createApp();
-
-    const listed = await app.request('/api/admin/tenants/tenant-a/lifecycle/jobs', {}, env);
-    expect((await listed.json()) as unknown).toMatchObject({
-      jobs: [{ id: 'legacy-1', status: 'pending' }],
-    });
-    const retried = await app.request(
-      '/api/admin/tenants/tenant-a/lifecycle/jobs/legacy-1/retry',
-      { method: 'POST' },
-      env
-    );
-
-    expect(retried.status).toBe(409);
-    expect(jobsIn(inventory)).toEqual([]);
-    expect(jobsIn(admin)).toEqual([
-      { id: 'legacy-1', job_type: 'tenants/lifecycle-validation', status: 'pending' },
-    ]);
-  });
 });
 
 describe('backup before a tenant deletion', () => {
@@ -405,16 +369,20 @@ describe('backup before a tenant deletion', () => {
       AUTHRIM_CONFIG: { get: vi.fn(async () => null), put: vi.fn(async () => undefined) },
       CONTROL: { getTenantDeletionInventory },
     } as unknown as Env;
-    core
+    admin
       .prepare(
-        `INSERT INTO admin_jobs (id, tenant_id, job_type, status, config, created_by, created_at, updated_at)
-         VALUES ('delete-1', 'platform', 'tenants/delete', 'pending', ?, 'admin-1', 1, 1)`
+        `INSERT INTO admin_jobs (id, tenant_id, tenant_key, control_operation_id, job_type, status, config,
+           created_by, created_at, updated_at)
+         VALUES ('delete-1', 'platform', 'tenant-a', 'delete-1', 'tenants/delete', 'pending', ?,
+           'admin-1', 1, 1)`
       )
       .run(JSON.stringify({ tenant_id: 'tenant-a' }));
   });
 
   const deletionJob = () =>
-    core.prepare("SELECT status, progress, config FROM admin_jobs WHERE id = 'delete-1'").get() as {
+    admin
+      .prepare("SELECT status, progress, config FROM admin_jobs WHERE id = 'delete-1'")
+      .get() as {
       status: string;
       progress: string;
       config: string;
@@ -426,9 +394,9 @@ describe('backup before a tenant deletion', () => {
   it('goes past the backup only once the export the scheduled run claims completed', async () => {
     await processPendingTenantDeletionJobs(env, logger);
     expect(jobsIn(admin)).toEqual([
+      { id: 'delete-1', job_type: 'tenants/delete', status: 'pending' },
       { id: backupId, job_type: 'tenant-database/export', status: 'pending' },
     ]);
-    expect(jobsIn(core).map((job) => job.id)).toEqual(['delete-1']);
     expect(JSON.parse(deletionJob().progress).stage).toBe('backup_requested');
 
     // The scheduled admin job run claims the export (this test gives it no artifact storage, so
@@ -459,37 +427,14 @@ describe('backup before a tenant deletion', () => {
     expect(getTenantDeletionInventory).not.toHaveBeenCalled();
   });
 
-  it('stops the deletion without DB_ADMIN, where the backup would run', async () => {
+  it('claims nothing without DB_ADMIN, where the jobs are', async () => {
     env = { ...env, DB_ADMIN: undefined } as unknown as Env;
 
-    await processPendingTenantDeletionJobs(env, logger);
+    await expect(processPendingTenantDeletionJobs(env, logger)).rejects.toThrow(
+      'tenant_deletion_admin_database_unavailable'
+    );
 
-    expect(deletionJob().status).toBe('failed');
-    expect(getTenantDeletionInventory).not.toHaveBeenCalled();
-  });
-
-  it('requests again in DB_ADMIN a backup that waited where it never ran', async () => {
-    const backupConfig = JSON.stringify({
-      policy: 'deletion_before_purge',
-      consistency: 'maintenance_read_only',
-      reason: 'pre-purge backup for tenant deletion job delete-1',
-    });
-    core
-      .prepare(
-        `INSERT INTO admin_jobs (id, tenant_id, job_type, status, config, created_by, created_at, updated_at)
-         VALUES (?, 'tenant-a', 'tenant-database/export', 'pending', ?, 'delete-1', 1, 1)`
-      )
-      .run(backupId, backupConfig);
-    core
-      .prepare("UPDATE admin_jobs SET config = ? WHERE id = 'delete-1'")
-      .run(JSON.stringify({ tenant_id: 'tenant-a', backup_job_id: backupId }));
-
-    await processPendingTenantDeletionJobs(env, logger);
-
-    expect(jobsIn(core).map((job) => job.id)).toEqual(['delete-1']);
-    expect(jobsIn(admin)).toEqual([
-      { id: backupId, job_type: 'tenant-database/export', status: 'pending' },
-    ]);
+    expect(deletionJob().status).toBe('pending');
     expect(getTenantDeletionInventory).not.toHaveBeenCalled();
   });
 });

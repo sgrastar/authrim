@@ -1,12 +1,11 @@
-import { createRequire } from 'node:module';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DatabaseAdapter } from '@authrim/ar-lib-core';
+import { DatabaseSync, type SQLInputValue, type SQLiteDatabase } from './test-sqlite';
 
 const {
-  mockListEnvironmentTenantDefaultStores,
   mockEnsureDatabaseAdapter,
   mockAdapter,
-  mockTx,
   mockControlAdapter,
   mockControlTx,
   mockDisableTenantLookupDirectory,
@@ -17,17 +16,14 @@ const {
   mockRegisterHotTenantPurge,
   mockCreateAdminPurgeAuditWriter,
 } = vi.hoisted(() => {
-  const tx = {
-    execute: vi.fn(),
-  };
+  // The platform database (`env.DB`): the tenant inventory, no jobs.
   const adapter = {
     query: vi.fn(),
     queryOne: vi.fn(),
     execute: vi.fn(),
-    transaction: vi.fn(async (callback: (tx: Pick<DatabaseAdapter, 'execute'>) => Promise<void>) =>
-      callback(tx)
-    ),
+    transaction: vi.fn(),
   };
+  // DB_ADMIN: the deletion jobs and every other admin table.
   const controlTx = {
     execute: vi.fn(),
   };
@@ -41,10 +37,8 @@ const {
   };
 
   return {
-    mockListEnvironmentTenantDefaultStores: vi.fn(),
     mockEnsureDatabaseAdapter: vi.fn().mockReturnValue(controlAdapter),
     mockAdapter: adapter,
-    mockTx: tx,
     mockControlAdapter: controlAdapter,
     mockControlTx: controlTx,
     mockDisableTenantLookupDirectory: vi.fn(),
@@ -62,7 +56,6 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
   return {
     ...actual,
     ensureDatabaseAdapter: mockEnsureDatabaseAdapter,
-    listEnvironmentTenantDefaultStores: mockListEnvironmentTenantDefaultStores,
   };
 });
 
@@ -140,6 +133,7 @@ const mockFinalizeTenantDeletionControlState = vi.fn();
 
 function controlEnvironment(overrides: Record<string, unknown> = {}) {
   return {
+    DB: 'core-db',
     DB_ADMIN: 'admin-db',
     AUTHRIM_CONFIG: {
       get: vi.fn().mockResolvedValue(null),
@@ -154,6 +148,16 @@ function controlEnvironment(overrides: Record<string, unknown> = {}) {
   } as never;
 }
 
+/** What DB_ADMIN answers for the queue of deletion jobs, and for the target tenant's other jobs. */
+let pendingDeletionJobs: unknown[] = [];
+let otherTenantJobs: unknown[] = [];
+function queueDeletionJobs(jobs: unknown[]): void {
+  pendingDeletionJobs = jobs;
+}
+
+const SUSPEND_TENANT_SQL =
+  "UPDATE tenants SET lifecycle_state = 'suspended', updated_at = CASE WHEN updated_at >= ? THEN updated_at + 1 ELSE ? END WHERE id = ? AND lifecycle_state <> 'deleted' AND is_default = 0 AND default_tenant_guard IS NULL";
+
 describe('tenant deletion jobs', () => {
   const logger = {
     info: vi.fn(),
@@ -162,23 +166,24 @@ describe('tenant deletion jobs', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
-    mockListEnvironmentTenantDefaultStores.mockResolvedValue([
-      {
-        tenantId: 'operator-tenant',
-        store: { source: 'tenant-job-db', bindingRef: 'TENANT_JOB_DB' },
-      },
-    ]);
+    pendingDeletionJobs = [];
+    otherTenantJobs = [];
     mockAdapter.query.mockReset();
     mockAdapter.queryOne.mockReset();
     mockAdapter.execute.mockReset();
     mockAdapter.execute.mockResolvedValue({ rowsAffected: 1, success: true });
     mockAdapter.transaction.mockClear();
-    mockTx.execute.mockReset();
-    mockEnsureDatabaseAdapter.mockImplementation((source: unknown) =>
-      source === 'admin-db' ? mockControlAdapter : mockAdapter
-    );
+    mockEnsureDatabaseAdapter.mockImplementation((source: unknown) => {
+      if (source === 'admin-db') return mockControlAdapter;
+      if (source === 'core-db') return mockAdapter;
+      throw new Error(`unexpected database ${String(source)}`);
+    });
     mockControlAdapter.query.mockReset();
-    mockControlAdapter.query.mockResolvedValue([]);
+    mockControlAdapter.query.mockImplementation(async (sql: string) => {
+      if (!sql.includes('FROM admin_jobs')) return [];
+      if (sql.includes("status = 'pending'")) return pendingDeletionJobs;
+      return sql.includes('id NOT IN') ? otherTenantJobs : [];
+    });
     mockControlAdapter.queryOne.mockReset();
     mockControlAdapter.execute.mockReset();
     mockControlAdapter.execute.mockResolvedValue({ rowsAffected: 1, success: true });
@@ -240,10 +245,15 @@ describe('tenant deletion jobs', () => {
 
   afterEach(() => {
     vi.useRealTimers();
+    // `admin_jobs` is not in the platform database: nothing sent to it may mention the table.
+    for (const method of [mockAdapter.query, mockAdapter.queryOne, mockAdapter.execute]) {
+      expect(method.mock.calls.filter(([sql]) => String(sql).includes('admin_jobs'))).toEqual([]);
+    }
+    expect(mockAdapter.transaction).not.toHaveBeenCalled();
   });
 
   it('updates job rows with id and tenant_id while tombstoning the target tenant', async () => {
-    mockAdapter.query.mockResolvedValue([
+    queueDeletionJobs([
       {
         id: 'job-1',
         tenant_id: 'operator-tenant',
@@ -251,23 +261,16 @@ describe('tenant deletion jobs', () => {
       },
     ]);
 
-    const environment = controlEnvironment();
-    await processPendingTenantDeletionJobs(environment, logger);
+    await processPendingTenantDeletionJobs(controlEnvironment(), logger);
 
-    expect(mockListEnvironmentTenantDefaultStores).toHaveBeenCalledWith(
-      environment,
-      expect.objectContaining({ limit: 8, concurrency: 4 })
-    );
-    expect(mockEnsureDatabaseAdapter).toHaveBeenCalledWith(
-      'tenant-job-db',
-      'tenant-deletion-jobs:TENANT_JOB_DB'
-    );
+    expect(mockEnsureDatabaseAdapter).toHaveBeenCalledWith('admin-db', 'tenant-deletion-jobs');
+    expect(mockEnsureDatabaseAdapter).toHaveBeenCalledWith('core-db', 'tenant-deletion-platform');
 
-    expect(mockAdapter.query).toHaveBeenCalledWith(
+    expect(mockControlAdapter.query).toHaveBeenCalledWith(
       expect.stringContaining('SELECT id, tenant_id, config, attempt_count, max_attempts'),
       [expect.any(Number)]
     );
-    expect(mockAdapter.execute).toHaveBeenCalledWith(
+    expect(mockControlAdapter.execute).toHaveBeenCalledWith(
       "UPDATE admin_jobs SET status = 'processing', started_at = ?, updated_at = ? WHERE id = ? AND tenant_id = ? AND status = 'pending'",
       [expect.any(Number), expect.any(Number), 'job-1', 'operator-tenant']
     );
@@ -275,8 +278,12 @@ describe('tenant deletion jobs', () => {
       expect.stringContaining('UPDATE tenant_database_registry'),
       ['deleting', expect.any(String), 'job-1', expect.any(String), 'target-tenant']
     );
+    const firstRegistryWrite = mockControlAdapter.execute.mock.calls.findIndex(([sql]) =>
+      String(sql).includes('UPDATE tenant_database_registry')
+    );
     expect(mockPublishTenantRuntimeRegistryRouteState.mock.invocationCallOrder[2]).toBeLessThan(
-      mockControlAdapter.execute.mock.invocationCallOrder[0] ?? Number.POSITIVE_INFINITY
+      mockControlAdapter.execute.mock.invocationCallOrder[firstRegistryWrite] ??
+        Number.NEGATIVE_INFINITY
     );
     expect(mockPublishTenantRuntimeRegistryRouteState).toHaveBeenNthCalledWith(
       1,
@@ -313,11 +320,12 @@ describe('tenant deletion jobs', () => {
       lookupShards,
       'target-tenant'
     );
-    expect(mockAdapter.execute).toHaveBeenCalledWith(
-      "UPDATE tenants SET lifecycle_state = 'suspended', updated_at = ? WHERE id = ? AND lifecycle_state <> 'deleted' AND is_default = 0 AND default_tenant_guard IS NULL",
-      [expect.any(Number), 'target-tenant']
-    );
-    expect(mockAdapter.execute).toHaveBeenCalledWith(
+    expect(mockAdapter.execute).toHaveBeenCalledWith(SUSPEND_TENANT_SQL, [
+      expect.any(Number),
+      expect.any(Number),
+      'target-tenant',
+    ]);
+    expect(mockControlAdapter.execute).toHaveBeenCalledWith(
       'UPDATE admin_jobs SET progress = ?, updated_at = ? WHERE id = ? AND tenant_id = ?',
       [JSON.stringify({ stage: 'lookup_disabled' }), expect.any(Number), 'job-1', 'operator-tenant']
     );
@@ -366,8 +374,7 @@ describe('tenant deletion jobs', () => {
         execute.mock.calls.some(([sql]) => /\btenant_database_migration_state\b/u.test(String(sql)))
       ).toBe(false);
     }
-    expect(mockAdapter.transaction).not.toHaveBeenCalled();
-    expect(mockAdapter.execute).toHaveBeenCalledWith(
+    expect(mockControlAdapter.execute).toHaveBeenCalledWith(
       "UPDATE admin_jobs SET status = 'completed', completed_at = ?, updated_at = ?, progress = ? WHERE id = ? AND tenant_id = ?",
       [
         expect.any(Number),
@@ -384,21 +391,17 @@ describe('tenant deletion jobs', () => {
   });
 
   it('tombstones the result artifacts of the tenant jobs kept in DB_ADMIN before removing them', async () => {
-    mockAdapter.query.mockResolvedValue([
+    queueDeletionJobs([
       {
         id: 'job-1',
         tenant_id: 'operator-tenant',
         config: JSON.stringify({ tenant_id: 'target-tenant', skip_backup: true }),
       },
     ]);
-    mockControlAdapter.query.mockImplementation(async (sql: string) =>
-      sql.includes('FROM admin_jobs') && sql.includes('id NOT IN')
-        ? [
-            { object_catalog_id: 'catalog-1', result_r2_key: null },
-            { object_catalog_id: null, result_r2_key: 'exports/target-tenant/result.json' },
-          ]
-        : []
-    );
+    otherTenantJobs = [
+      { object_catalog_id: 'catalog-1', result_r2_key: null },
+      { object_catalog_id: null, result_r2_key: 'exports/target-tenant/result.json' },
+    ];
     const exportArtifacts = { delete: vi.fn(async () => undefined) };
 
     await processPendingTenantDeletionJobs(
@@ -420,32 +423,25 @@ describe('tenant deletion jobs', () => {
   });
 
   it('tombstones the backup artifacts an export job of the tenant names in its result', async () => {
-    mockAdapter.query.mockResolvedValue([
+    queueDeletionJobs([
       {
         id: 'job-1',
         tenant_id: 'operator-tenant',
         config: JSON.stringify({ tenant_id: 'target-tenant', skip_backup: true }),
       },
     ]);
-    mockControlAdapter.query.mockImplementation(async (sql: string) =>
-      sql.includes('FROM admin_jobs') && sql.includes('id NOT IN')
-        ? [
-            {
-              id: 'old-backup',
-              job_type: 'tenant-database/export',
-              object_catalog_id: null,
-              result_r2_key: null,
-              result: JSON.stringify({
-                manifest: { object_catalog_id: 'manifest-1' },
-                table_artifacts: [
-                  { object_catalog_id: 'table-1' },
-                  { object_catalog_id: 'table-2' },
-                ],
-              }),
-            },
-          ]
-        : []
-    );
+    otherTenantJobs = [
+      {
+        id: 'old-backup',
+        job_type: 'tenant-database/export',
+        object_catalog_id: null,
+        result_r2_key: null,
+        result: JSON.stringify({
+          manifest: { object_catalog_id: 'manifest-1' },
+          table_artifacts: [{ object_catalog_id: 'table-1' }, { object_catalog_id: 'table-2' }],
+        }),
+      },
+    ];
 
     await processPendingTenantDeletionJobs(controlEnvironment(), logger);
 
@@ -458,25 +454,21 @@ describe('tenant deletion jobs', () => {
   });
 
   it('keeps the job rows while an artifact they find cannot be removed', async () => {
-    mockAdapter.query.mockResolvedValue([
+    queueDeletionJobs([
       {
         id: 'job-1',
         tenant_id: 'operator-tenant',
         config: JSON.stringify({ tenant_id: 'target-tenant', skip_backup: true }),
       },
     ]);
-    mockControlAdapter.query.mockImplementation(async (sql: string) =>
-      sql.includes('FROM admin_jobs') && sql.includes('id NOT IN')
-        ? [
-            {
-              job_type: 'users/import',
-              object_catalog_id: null,
-              result_r2_key: 'imports/target-tenant/result.json',
-              result: null,
-            },
-          ]
-        : []
-    );
+    otherTenantJobs = [
+      {
+        job_type: 'users/import',
+        object_catalog_id: null,
+        result_r2_key: 'imports/target-tenant/result.json',
+        result: null,
+      },
+    ];
 
     await processPendingTenantDeletionJobs(controlEnvironment(), logger);
 
@@ -484,22 +476,14 @@ describe('tenant deletion jobs', () => {
       expect.stringContaining('DELETE FROM admin_jobs'),
       expect.anything()
     );
-    expect(mockAdapter.execute).toHaveBeenCalledWith(
+    expect(mockControlAdapter.execute).toHaveBeenCalledWith(
       expect.stringContaining("SET status = 'pending', progress = ?, error_message = ?"),
       expect.arrayContaining(['tenant_deletion_artifact_storage_unavailable'])
     );
   });
 
-  it('fails closed when the signed tenant directory cursor store is unavailable', async () => {
-    await expect(
-      processPendingTenantDeletionJobs(controlEnvironment({ AUTHRIM_CONFIG: undefined }), logger)
-    ).rejects.toThrow('tenant_deletion_tenant_directory_unavailable');
-    expect(mockListEnvironmentTenantDefaultStores).not.toHaveBeenCalled();
-    expect(mockAdapter.query).not.toHaveBeenCalled();
-  });
-
   it('refuses to purge a tenant that is the default, and fails the job without retrying', async () => {
-    mockAdapter.query.mockResolvedValue([
+    queueDeletionJobs([
       {
         id: 'job-d',
         tenant_id: 'operator-tenant',
@@ -512,7 +496,7 @@ describe('tenant deletion jobs', () => {
 
     await processPendingTenantDeletionJobs(controlEnvironment(), logger);
 
-    expect(mockAdapter.execute).toHaveBeenCalledWith(
+    expect(mockControlAdapter.execute).toHaveBeenCalledWith(
       expect.stringContaining("SET status = 'failed', error_message = ?, attempt_count = ?"),
       expect.arrayContaining(['tenant_deletion_target_is_default', 'job-d'])
     );
@@ -522,7 +506,7 @@ describe('tenant deletion jobs', () => {
   });
 
   it('marks the scoped job failed when the config is invalid', async () => {
-    mockAdapter.query.mockResolvedValue([
+    queueDeletionJobs([
       {
         id: 'job-2',
         tenant_id: 'operator-tenant',
@@ -532,7 +516,7 @@ describe('tenant deletion jobs', () => {
 
     await processPendingTenantDeletionJobs(controlEnvironment(), logger);
 
-    expect(mockAdapter.execute).toHaveBeenCalledWith(
+    expect(mockControlAdapter.execute).toHaveBeenCalledWith(
       expect.stringContaining("SET status = 'failed', error_message = ?, attempt_count = ?"),
       [
         'tenant_deletion_job_config_invalid',
@@ -544,14 +528,14 @@ describe('tenant deletion jobs', () => {
         'operator-tenant',
       ]
     );
-    expect(mockAdapter.transaction).not.toHaveBeenCalled();
+    expect(mockControlAdapter.transaction).not.toHaveBeenCalled();
   });
 
   it('defers destructive deletion until the 30-minute quarantine drain expires', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-05-16T00:10:00.000Z'));
     const quarantineStartedAt = Math.floor(new Date('2026-05-16T00:10:00.000Z').getTime() / 1000);
-    mockAdapter.query.mockResolvedValue([
+    queueDeletionJobs([
       {
         id: 'job-drain',
         tenant_id: 'operator-tenant',
@@ -568,7 +552,7 @@ describe('tenant deletion jobs', () => {
 
     await processPendingTenantDeletionJobs(controlEnvironment(), logger);
 
-    expect(mockAdapter.execute).toHaveBeenCalledWith(
+    expect(mockControlAdapter.execute).toHaveBeenCalledWith(
       "UPDATE admin_jobs SET status = 'pending', progress = ?, config = ?, next_run_at = ?, updated_at = ? WHERE id = ? AND tenant_id = ?",
       [
         JSON.stringify({
@@ -585,14 +569,14 @@ describe('tenant deletion jobs', () => {
     );
     expect(mockPublishTenantRuntimeRegistryRouteState).toHaveBeenCalledTimes(1);
     expect(mockDisableTenantLookupDirectory).not.toHaveBeenCalled();
-    expect(mockAdapter.transaction).not.toHaveBeenCalled();
+    expect(mockControlAdapter.transaction).not.toHaveBeenCalled();
   });
 
   it('resumes from the persisted quarantine checkpoint without rolling route state back', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-05-16T01:00:01.000Z'));
     const quarantineStartedAt = Math.floor(new Date('2026-05-16T00:30:00.000Z').getTime() / 1000);
-    mockAdapter.query.mockResolvedValue([
+    queueDeletionJobs([
       {
         id: 'job-quarantined-resume',
         tenant_id: 'operator-tenant',
@@ -624,26 +608,19 @@ describe('tenant deletion jobs', () => {
   });
 
   describe('quarantine drain scheduling against a real SQLite table', () => {
-    // The mocks above cannot evaluate the selection SQL, so the job table is a real in-memory
-    // SQLite database and the adapter runs the statements the code issues against it.
-    const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite') as {
-      DatabaseSync: new (path: string) => {
-        exec(sql: string): void;
-        prepare(sql: string): {
-          all(...p: unknown[]): Record<string, unknown>[];
-          run(...p: unknown[]): { changes: number | bigint };
-        };
-      };
-    };
+    // The mocks above cannot evaluate the selection SQL, so the jobs are in a real in-memory
+    // admin database (the real schema) and every `admin_jobs` statement runs against it.
     const t0 = Math.floor(new Date('2026-05-16T00:00:00.000Z').getTime() / 1000);
-    let db: InstanceType<typeof DatabaseSync>;
+    let db: SQLiteDatabase;
 
     function insertJob(id: string, createdAt: number): void {
       db.prepare(
-        `INSERT INTO admin_jobs (id, tenant_id, job_type, status, config, attempt_count, max_attempts,
-                                 created_at, updated_at)
-         VALUES (?, 'operator-tenant', 'tenants/delete', 'pending', ?, 0, 3, ?, ?)`
+        `INSERT INTO admin_jobs (id, tenant_id, tenant_key, control_operation_id, job_type, status, config,
+                                 attempt_count, max_attempts, created_at, updated_at)
+         VALUES (?, 'operator-tenant', ?, ?, 'tenants/delete', 'pending', ?, 0, 3, ?, ?)`
       ).run(
+        id,
+        `target-${id}`,
         id,
         JSON.stringify({ tenant_id: `target-${id}`, skip_backup: true, quarantine_started_at: t0 }),
         createdAt,
@@ -651,7 +628,7 @@ describe('tenant deletion jobs', () => {
       );
     }
     function row(id: string): Record<string, unknown> {
-      return db.prepare('SELECT * FROM admin_jobs WHERE id = ?').all(id)[0];
+      return db.prepare('SELECT * FROM admin_jobs WHERE id = ?').get(id) as Record<string, unknown>;
     }
     async function runAt(seconds: number): Promise<void> {
       vi.setSystemTime(new Date(seconds * 1000));
@@ -661,20 +638,23 @@ describe('tenant deletion jobs', () => {
     beforeEach(() => {
       vi.useFakeTimers();
       db = new DatabaseSync(':memory:');
-      db.exec(`CREATE TABLE admin_jobs (
-        id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, job_type TEXT NOT NULL, status TEXT NOT NULL,
-        progress TEXT, config TEXT, attempt_count INTEGER NOT NULL DEFAULT 0,
-        max_attempts INTEGER NOT NULL DEFAULT 3, next_run_at INTEGER, started_at INTEGER,
-        completed_at INTEGER, error_message TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
-      )`);
-      mockAdapter.query.mockImplementation((sql: string, params: unknown[] = []) =>
-        Promise.resolve(/FROM admin_jobs/.test(sql) ? db.prepare(sql).all(...params) : [])
+      for (const sql of readCurrentStreamSql(
+        new URL('../../../../migrations/admin/d1/', import.meta.url)
+      )) {
+        db.exec(sql);
+      }
+      mockControlAdapter.query.mockImplementation(
+        async (sql: string, params: SQLInputValue[] = []) =>
+          sql.includes('admin_jobs') ? db.prepare(sql).all(...params) : []
       );
-      mockAdapter.execute.mockImplementation(async (sql: string, params: unknown[] = []) => {
-        if (!/^\s*UPDATE admin_jobs/.test(sql)) return { rowsAffected: 1, success: true };
-        const result = db.prepare(sql).run(...params);
-        return { rowsAffected: Number(result.changes), success: true };
-      });
+      mockControlAdapter.execute.mockImplementation(
+        async (sql: string, params: SQLInputValue[] = []) => ({
+          rowsAffected: sql.includes('admin_jobs')
+            ? Number(db.prepare(sql).run(...params).changes)
+            : 1,
+          success: true,
+        })
+      );
       // The route state is published at the current (fake) time, as in production.
       mockPublishTenantRuntimeRegistryRouteState.mockImplementation(
         async (_env: unknown, options: { routeStatus: string }) => ({
@@ -723,29 +703,30 @@ describe('tenant deletion jobs', () => {
   });
 
   it('skips a job when another worker claimed it first', async () => {
-    mockAdapter.query.mockResolvedValue([
+    queueDeletionJobs([
       {
         id: 'job-race',
         tenant_id: 'operator-tenant',
         config: JSON.stringify({ tenant_id: 'target-tenant', skip_backup: true }),
       },
     ]);
-    mockAdapter.execute.mockResolvedValueOnce({ rowsAffected: 0, success: true });
+    mockControlAdapter.execute.mockResolvedValueOnce({ rowsAffected: 0, success: true });
 
     await processPendingTenantDeletionJobs(controlEnvironment(), logger);
 
-    expect(mockAdapter.execute).toHaveBeenCalledWith(
+    expect(mockControlAdapter.execute).toHaveBeenCalledWith(
       "UPDATE admin_jobs SET status = 'processing', started_at = ?, updated_at = ? WHERE id = ? AND tenant_id = ? AND status = 'pending'",
       [expect.any(Number), expect.any(Number), 'job-race', 'operator-tenant']
     );
-    expect(mockAdapter.transaction).not.toHaveBeenCalled();
-    expect(mockTx.execute).not.toHaveBeenCalled();
-    expect(mockAdapter.execute).toHaveBeenCalledTimes(1);
+    expect(mockControlAdapter.transaction).not.toHaveBeenCalled();
+    expect(mockControlTx.execute).not.toHaveBeenCalled();
+    expect(mockControlAdapter.execute).toHaveBeenCalledTimes(1);
+    expect(mockAdapter.execute).not.toHaveBeenCalled();
   });
 
   it('automatically retries the scoped job without reactivating lifecycle after purge starts', async () => {
     const failure = new Error('delete failed');
-    mockAdapter.query.mockResolvedValue([
+    queueDeletionJobs([
       {
         id: 'job-3',
         tenant_id: 'operator-tenant',
@@ -756,11 +737,12 @@ describe('tenant deletion jobs', () => {
 
     await processPendingTenantDeletionJobs(controlEnvironment(), logger);
 
-    expect(mockAdapter.execute).toHaveBeenCalledWith(
-      "UPDATE tenants SET lifecycle_state = 'suspended', updated_at = ? WHERE id = ? AND lifecycle_state <> 'deleted' AND is_default = 0 AND default_tenant_guard IS NULL",
-      [expect.any(Number), 'target-tenant']
-    );
-    expect(mockAdapter.execute).toHaveBeenCalledWith(
+    expect(mockAdapter.execute).toHaveBeenCalledWith(SUSPEND_TENANT_SQL, [
+      expect.any(Number),
+      expect.any(Number),
+      'target-tenant',
+    ]);
+    expect(mockControlAdapter.execute).toHaveBeenCalledWith(
       expect.stringContaining("SET status = 'pending', progress = ?, error_message = ?"),
       [
         expect.stringContaining('retry_scheduled'),
@@ -773,7 +755,7 @@ describe('tenant deletion jobs', () => {
         'operator-tenant',
       ]
     );
-    expect(mockAdapter.execute).not.toHaveBeenCalledWith(
+    expect(mockControlAdapter.execute).not.toHaveBeenCalledWith(
       "UPDATE admin_jobs SET status = 'completed', completed_at = ?, updated_at = ?, progress = ? WHERE id = ? AND tenant_id = ?",
       expect.any(Array)
     );
@@ -786,7 +768,7 @@ describe('tenant deletion jobs', () => {
 
   it('fails closed and suspends the tenant when Lookup cleanup is not reflected', async () => {
     const failure = new Error('tenant_deletion_lookup_cleanup_not_reflected');
-    mockAdapter.query.mockResolvedValue([
+    queueDeletionJobs([
       {
         id: 'job-lookup-failed',
         tenant_id: 'operator-tenant',
@@ -797,13 +779,13 @@ describe('tenant deletion jobs', () => {
 
     await processPendingTenantDeletionJobs(controlEnvironment(), logger);
 
-    expect(mockAdapter.execute).toHaveBeenCalledWith(
-      "UPDATE tenants SET lifecycle_state = 'suspended', updated_at = ? WHERE id = ? AND lifecycle_state <> 'deleted' AND is_default = 0 AND default_tenant_guard IS NULL",
-      [expect.any(Number), 'target-tenant']
-    );
-    expect(mockAdapter.transaction).not.toHaveBeenCalled();
+    expect(mockAdapter.execute).toHaveBeenCalledWith(SUSPEND_TENANT_SQL, [
+      expect.any(Number),
+      expect.any(Number),
+      'target-tenant',
+    ]);
     expect(mockControlAdapter.transaction).not.toHaveBeenCalled();
-    expect(mockAdapter.execute).toHaveBeenCalledWith(
+    expect(mockControlAdapter.execute).toHaveBeenCalledWith(
       expect.stringContaining("SET status = 'pending', progress = ?, error_message = ?"),
       [
         expect.stringContaining('retry_scheduled'),
@@ -820,7 +802,7 @@ describe('tenant deletion jobs', () => {
 
   it('fails closed when control cleanup fails after authoritative shard purge', async () => {
     const failure = new Error('control cleanup failed');
-    mockAdapter.query.mockResolvedValue([
+    queueDeletionJobs([
       {
         id: 'job-control-failed',
         tenant_id: 'operator-tenant',
@@ -832,11 +814,12 @@ describe('tenant deletion jobs', () => {
     await processPendingTenantDeletionJobs(controlEnvironment(), logger);
 
     expect(mockPurgeTenantAuthoritativeShards).toHaveBeenCalled();
-    expect(mockAdapter.execute).toHaveBeenCalledWith(
-      "UPDATE tenants SET lifecycle_state = 'suspended', updated_at = ? WHERE id = ? AND lifecycle_state <> 'deleted' AND is_default = 0 AND default_tenant_guard IS NULL",
-      [expect.any(Number), 'target-tenant']
-    );
-    expect(mockAdapter.execute).toHaveBeenCalledWith(
+    expect(mockAdapter.execute).toHaveBeenCalledWith(SUSPEND_TENANT_SQL, [
+      expect.any(Number),
+      expect.any(Number),
+      'target-tenant',
+    ]);
+    expect(mockControlAdapter.execute).toHaveBeenCalledWith(
       expect.stringContaining("SET status = 'pending', progress = ?, error_message = ?"),
       [
         expect.stringContaining('retry_scheduled'),
@@ -852,7 +835,7 @@ describe('tenant deletion jobs', () => {
   });
 
   it('completes Admin cleanup after a lost Control finalization response', async () => {
-    mockAdapter.query.mockResolvedValue([
+    queueDeletionJobs([
       {
         id: 'job-finalized',
         tenant_id: 'operator-tenant',
@@ -879,14 +862,14 @@ describe('tenant deletion jobs', () => {
       expect.objectContaining({ routeStatus: 'disabled', operationId: 'job-finalized' })
     );
     expect(mockControlAdapter.transaction).toHaveBeenCalledTimes(1);
-    expect(mockAdapter.execute).toHaveBeenCalledWith(
+    expect(mockControlAdapter.execute).toHaveBeenCalledWith(
       expect.stringContaining("SET status = 'completed'"),
       expect.arrayContaining(['job-finalized', 'operator-tenant'])
     );
   });
 
   it('removes the administrators homed in the tenant right after the Admin rows, before it is marked deleted', async () => {
-    mockAdapter.query.mockResolvedValue([
+    queueDeletionJobs([
       {
         id: 'job-purge',
         tenant_id: 'operator-tenant',
@@ -923,7 +906,7 @@ describe('tenant deletion jobs', () => {
   });
 
   it('asks the cold log archive to drop the tenant right after it is marked deleted, and does not wait for it', async () => {
-    mockAdapter.query.mockResolvedValue([
+    queueDeletionJobs([
       {
         id: 'job-purge',
         tenant_id: 'operator-tenant',
@@ -952,7 +935,7 @@ describe('tenant deletion jobs', () => {
   });
 
   it('retries the job, without a second completion, when the cold registration fails', async () => {
-    mockAdapter.query.mockResolvedValue([
+    queueDeletionJobs([
       {
         id: 'job-purge',
         tenant_id: 'operator-tenant',
@@ -977,7 +960,7 @@ describe('tenant deletion jobs', () => {
       created_at: 1_700_000_000,
       config: JSON.stringify({ tenant_id: 'target-tenant', skip_backup: true }),
     };
-    mockAdapter.query.mockResolvedValue([job]);
+    queueDeletionJobs([job]);
     mockRegisterHotTenantPurge.mockResolvedValue({ status: 'registered', scopes: 2 });
     await processPendingTenantDeletionJobs(controlEnvironment(), logger);
     expect(mockRegisterHotTenantPurge).toHaveBeenCalledWith(expect.anything(), 'target-tenant');
@@ -999,7 +982,7 @@ describe('tenant deletion jobs', () => {
   });
 
   it('removes them on the finalized-resume branch as well', async () => {
-    mockAdapter.query.mockResolvedValue([
+    queueDeletionJobs([
       {
         id: 'job-resume',
         tenant_id: 'operator-tenant',
@@ -1024,7 +1007,7 @@ describe('tenant deletion jobs', () => {
   });
 
   it('does not remove any administrator when the job fails before the purge', async () => {
-    mockAdapter.query.mockResolvedValue([
+    queueDeletionJobs([
       {
         id: 'job-early-failure',
         tenant_id: 'operator-tenant',
@@ -1039,7 +1022,7 @@ describe('tenant deletion jobs', () => {
   });
 
   it('does not remove any administrator of a tenant that is the default', async () => {
-    mockAdapter.query.mockResolvedValue([
+    queueDeletionJobs([
       {
         id: 'job-default',
         tenant_id: 'operator-tenant',
@@ -1054,7 +1037,7 @@ describe('tenant deletion jobs', () => {
   });
 
   it('retries the step, and does not mark the tenant deleted, when the purge fails', async () => {
-    mockAdapter.query.mockResolvedValue([
+    queueDeletionJobs([
       {
         id: 'job-purge-failed',
         tenant_id: 'operator-tenant',
@@ -1070,11 +1053,11 @@ describe('tenant deletion jobs', () => {
     expect(
       mockControlAdapter.execute.mock.calls.some((call) => isDeletedLifecycleWrite(call))
     ).toBe(false);
-    expect(mockAdapter.execute).not.toHaveBeenCalledWith(
+    expect(mockControlAdapter.execute).not.toHaveBeenCalledWith(
       expect.stringContaining("SET status = 'completed'"),
       expect.anything()
     );
-    expect(mockAdapter.execute).toHaveBeenCalledWith(
+    expect(mockControlAdapter.execute).toHaveBeenCalledWith(
       expect.stringContaining("SET status = 'pending', progress = ?, error_message = ?"),
       [
         expect.stringContaining('retry_scheduled'),
@@ -1091,7 +1074,7 @@ describe('tenant deletion jobs', () => {
 
   it('marks the scoped job failed and suspends the tenant when the pre-purge backup job failed', async () => {
     const backupJobId = 'tenant-delete-backup:job-backup-failed';
-    mockAdapter.query.mockResolvedValue([
+    queueDeletionJobs([
       {
         id: 'job-backup-failed',
         tenant_id: 'operator-tenant',
@@ -1101,8 +1084,7 @@ describe('tenant deletion jobs', () => {
         }),
       },
     ]);
-    // The backup is kept in DB_ADMIN (none left in the deletion's database).
-    mockAdapter.queryOne.mockResolvedValue(null);
+    // The backup is kept in DB_ADMIN, beside the deletion job.
     mockControlAdapter.queryOne.mockResolvedValueOnce({
       status: 'failed',
       job_type: 'tenant-database/export',
@@ -1120,11 +1102,12 @@ describe('tenant deletion jobs', () => {
       'SELECT status, job_type, created_by, config FROM admin_jobs WHERE id = ? AND tenant_id = ?',
       [backupJobId, 'target-tenant']
     );
-    expect(mockAdapter.execute).toHaveBeenCalledWith(
-      "UPDATE tenants SET lifecycle_state = 'suspended', updated_at = ? WHERE id = ? AND lifecycle_state <> 'deleted' AND is_default = 0 AND default_tenant_guard IS NULL",
-      [expect.any(Number), 'target-tenant']
-    );
-    expect(mockAdapter.execute).toHaveBeenCalledWith(
+    expect(mockAdapter.execute).toHaveBeenCalledWith(SUSPEND_TENANT_SQL, [
+      expect.any(Number),
+      expect.any(Number),
+      'target-tenant',
+    ]);
+    expect(mockControlAdapter.execute).toHaveBeenCalledWith(
       expect.stringContaining("SET status = 'failed', error_message = ?, attempt_count = ?"),
       [
         'tenant_deletion_backup_job_failed',
@@ -1136,11 +1119,11 @@ describe('tenant deletion jobs', () => {
         'operator-tenant',
       ]
     );
-    expect(mockAdapter.transaction).not.toHaveBeenCalled();
+    expect(mockControlAdapter.transaction).not.toHaveBeenCalled();
   });
 
   it('creates and waits for a deletion-before-purge backup job by default', async () => {
-    mockAdapter.query.mockResolvedValue([
+    queueDeletionJobs([
       {
         id: 'job-backup-first',
         tenant_id: 'operator-tenant',
@@ -1175,7 +1158,7 @@ describe('tenant deletion jobs', () => {
         expect.any(String),
       ])
     );
-    expect(mockAdapter.execute).toHaveBeenCalledWith(
+    expect(mockControlAdapter.execute).toHaveBeenCalledWith(
       "UPDATE admin_jobs SET status = 'pending', progress = ?, config = ?, updated_at = ? WHERE id = ? AND tenant_id = ?",
       expect.arrayContaining([
         expect.stringContaining('backup_requested'),
@@ -1185,11 +1168,11 @@ describe('tenant deletion jobs', () => {
         'operator-tenant',
       ])
     );
-    expect(mockAdapter.transaction).not.toHaveBeenCalled();
+    expect(mockControlAdapter.transaction).not.toHaveBeenCalled();
   });
 
   it('does not adopt a deterministic backup id owned by another job', async () => {
-    mockAdapter.query.mockResolvedValue([
+    queueDeletionJobs([
       {
         id: 'job-backup-conflict',
         tenant_id: 'operator-tenant',
@@ -1210,9 +1193,9 @@ describe('tenant deletion jobs', () => {
 
     await processPendingTenantDeletionJobs(controlEnvironment(), logger);
 
-    expect(mockAdapter.transaction).not.toHaveBeenCalled();
+    expect(mockControlAdapter.transaction).not.toHaveBeenCalled();
     expect(mockDisableTenantLookupDirectory).not.toHaveBeenCalled();
-    expect(mockAdapter.execute).toHaveBeenCalledWith(
+    expect(mockControlAdapter.execute).toHaveBeenCalledWith(
       expect.stringContaining("SET status = 'failed', error_message = ?, attempt_count = ?"),
       [
         'tenant_deletion_backup_job_invalid',
@@ -1229,7 +1212,7 @@ describe('tenant deletion jobs', () => {
   it('runs a continued deletion under its chain id: route state, Control calls and backup', async () => {
     const chainId = '11111111-2222-4333-8444-555555555555';
     const backupId = `tenant-delete-backup:${chainId}`;
-    mockAdapter.query.mockResolvedValue([
+    queueDeletionJobs([
       {
         id: 'job-continued',
         tenant_id: 'operator-tenant',
@@ -1275,7 +1258,7 @@ describe('tenant deletion jobs', () => {
       'job-continued',
       backupId,
     ]);
-    expect(mockAdapter.execute).toHaveBeenCalledWith(
+    expect(mockControlAdapter.execute).toHaveBeenCalledWith(
       expect.stringContaining("SET status = 'completed'"),
       expect.arrayContaining(['job-continued'])
     );
@@ -1283,7 +1266,7 @@ describe('tenant deletion jobs', () => {
 
   it('refuses a backup created by the continued job itself instead of its chain', async () => {
     const chainId = '11111111-2222-4333-8444-555555555555';
-    mockAdapter.query.mockResolvedValue([
+    queueDeletionJobs([
       {
         id: 'job-continued',
         tenant_id: 'operator-tenant',
@@ -1313,7 +1296,7 @@ describe('tenant deletion jobs', () => {
   });
 
   it('fails a job whose operation id is not a UUID without touching the tenant', async () => {
-    mockAdapter.query.mockResolvedValue([
+    queueDeletionJobs([
       {
         id: 'job-bad-chain',
         tenant_id: 'operator-tenant',
@@ -1331,7 +1314,7 @@ describe('tenant deletion jobs', () => {
     const chainId = '11111111-2222-4333-8444-555555555555';
 
     function arrange(routeOperationId: string) {
-      mockAdapter.query.mockResolvedValue([
+      queueDeletionJobs([
         {
           id: 'job-continued',
           tenant_id: 'operator-tenant',
@@ -1389,7 +1372,7 @@ describe('tenant deletion jobs', () => {
     });
 
     it('reads no route state for a job without an operation id', async () => {
-      mockAdapter.query.mockResolvedValue([
+      queueDeletionJobs([
         {
           id: 'job-plain',
           tenant_id: 'operator-tenant',
@@ -1411,7 +1394,7 @@ describe('tenant deletion jobs', () => {
     const chainId = '11111111-2222-4333-8444-555555555555';
 
     function arrange(options: { operationId?: string; route: string | null; routeOp: string }) {
-      mockAdapter.query.mockResolvedValue([
+      queueDeletionJobs([
         {
           id: 'job-continued',
           tenant_id: 'operator-tenant',

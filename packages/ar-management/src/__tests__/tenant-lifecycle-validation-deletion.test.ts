@@ -7,8 +7,8 @@ import { DatabaseSync, type SQLInputValue, type SQLiteDatabase } from './test-sq
 
 /**
  * The real validation-job executor (the job that completes an accepted resume / unfreeze /
- * restore-validate) on real SQLite databases: the tenant inventory with its deletion jobs, and
- * the admin jobs table. A deletion that started after the reactivation was accepted wins: the
+ * restore-validate) on real SQLite databases: the tenant inventory (no `admin_jobs` table), and
+ * DB_ADMIN with the validation and the deletion jobs. A deletion that started after the reactivation was accepted wins: the
  * validation job must not set the tenant back to `active`, nor enable its caches.
  */
 const lifecycleAudit = vi.hoisted(() => ({
@@ -80,10 +80,6 @@ function setup() {
     CREATE TABLE tenants (
       id TEXT PRIMARY KEY, lifecycle_state TEXT NOT NULL, is_default INTEGER DEFAULT 0,
       default_tenant_guard TEXT, updated_at INTEGER
-    );
-    CREATE TABLE admin_jobs (
-      id TEXT PRIMARY KEY, tenant_id TEXT, job_type TEXT, status TEXT, config TEXT,
-      error_message TEXT, progress TEXT, created_at INTEGER, updated_at INTEGER
     );
   `);
   inventory
@@ -161,9 +157,9 @@ describe('accepted reactivation vs a deletion', () => {
     inventory
       .prepare("UPDATE tenants SET updated_at = ? WHERE id = 'tenant-a'")
       .run(ACCEPTED_AT + 5);
-    inventory
+    admin
       .prepare(
-        "INSERT INTO admin_jobs (id, tenant_id, job_type, status, config, created_at, updated_at) VALUES ('del-1', 'default', 'tenants/delete', 'pending', '{\"tenant_id\":\"tenant-a\"}', ?, ?)"
+        "INSERT INTO admin_jobs (id, tenant_id, job_type, status, config, tenant_key, control_operation_id, created_at, updated_at) VALUES ('del-1', 'default', 'tenants/delete', 'pending', '{\"tenant_id\":\"tenant-a\"}', 'tenant-a', 'del-1', ?, ?)"
       )
       .run(ACCEPTED_AT - 100, Math.floor(Date.now() / 1000));
     await processGenericAdminJobNow(env, logger, 'tenant-a', 'val-1');
@@ -188,9 +184,9 @@ describe('accepted reactivation vs a deletion', () => {
     const { inventory, admin, kv, env } = setup();
     // Resume accepted at ACCEPTED_AT, then a deletion accepted a second later; its job failed and
     // left the tenant suspended again, the state the old resume started from.
-    inventory
+    admin
       .prepare(
-        "INSERT INTO admin_jobs (id, tenant_id, job_type, status, config, created_at, updated_at) VALUES ('del-1', 'default', 'tenants/delete', 'failed', '{\"tenant_id\":\"tenant-a\"}', ?, ?)"
+        "INSERT INTO admin_jobs (id, tenant_id, job_type, status, config, tenant_key, control_operation_id, created_at, updated_at) VALUES ('del-1', 'default', 'tenants/delete', 'failed', '{\"tenant_id\":\"tenant-a\"}', 'tenant-a', 'del-1', ?, ?)"
       )
       .run(ACCEPTED_AT + 1, ACCEPTED_AT + 5);
     await processGenericAdminJobNow(env, logger, 'tenant-a', 'val-1');
@@ -218,9 +214,9 @@ describe('accepted reactivation vs a deletion', () => {
     // then failed and left the tenant suspended.
     const T = ACCEPTED_AT;
     admin.prepare("UPDATE admin_jobs SET created_at = ? WHERE id = 'val-1'").run(T + 1);
-    inventory
+    admin
       .prepare(
-        "INSERT INTO admin_jobs (id, tenant_id, job_type, status, config, created_at, updated_at) VALUES ('del-1', 'default', 'tenants/delete', 'failed', '{\"tenant_id\":\"tenant-a\"}', ?, ?)"
+        "INSERT INTO admin_jobs (id, tenant_id, job_type, status, config, tenant_key, control_operation_id, created_at, updated_at) VALUES ('del-1', 'default', 'tenants/delete', 'failed', '{\"tenant_id\":\"tenant-a\"}', 'tenant-a', 'del-1', ?, ?)"
       )
       .run(T, T + 3);
     await processGenericAdminJobNow(env, logger, 'tenant-a', 'val-1');
@@ -231,9 +227,9 @@ describe('accepted reactivation vs a deletion', () => {
 
   it('an active deletion job alone blocks the activation, even at the accepted version', async () => {
     const { inventory, admin, kv, env } = setup();
-    inventory
+    admin
       .prepare(
-        "INSERT INTO admin_jobs (id, tenant_id, job_type, status, config, created_at, updated_at) VALUES ('del-1', 'default', 'tenants/delete', 'processing', '{\"tenant_id\":\"tenant-a\"}', ?, ?)"
+        "INSERT INTO admin_jobs (id, tenant_id, job_type, status, config, tenant_key, control_operation_id, created_at, updated_at) VALUES ('del-1', 'default', 'tenants/delete', 'processing', '{\"tenant_id\":\"tenant-a\"}', 'tenant-a', 'del-1', ?, ?)"
       )
       .run(ACCEPTED_AT - 100, Math.floor(Date.now() / 1000));
     await processGenericAdminJobNow(env, logger, 'tenant-a', 'val-1');
@@ -242,11 +238,147 @@ describe('accepted reactivation vs a deletion', () => {
     expect(kv.put).not.toHaveBeenCalled();
   });
 
+  it('a deletion accepted after its jobs were read supersedes it: the tenant version moved', async () => {
+    const { inventory, admin, kv, env } = setup();
+    const db = (env as { DB: DatabaseAdapter }).DB;
+    const execute = db.execute.bind(db);
+    let interleaved = false;
+    db.execute = async (sql, params) => {
+      if (!interleaved && sql.includes('UPDATE tenants SET lifecycle_state = ?')) {
+        interleaved = true;
+        // Accepted, failed and back to `suspended`, all before the activating statement.
+        inventory
+          .prepare("UPDATE tenants SET updated_at = updated_at + 2 WHERE id = 'tenant-a'")
+          .run();
+      }
+      return execute(sql, params);
+    };
+    await processGenericAdminJobNow(env, logger, 'tenant-a', 'val-1');
+    expect(interleaved).toBe(true);
+    expect(tenant(inventory)).toEqual({ lifecycle_state: 'suspended' });
+    expect(job(admin).status).toBe('partial_failure');
+    expect(job(admin).progress).toContain('tenant_lifecycle_validation_superseded');
+    expect(kv.put).not.toHaveBeenCalled();
+  });
+
+  it('a deletion job that becomes active after its jobs were read undoes the activation, nothing cached', async () => {
+    const { inventory, admin, kv, env } = setup();
+    const db = (env as { DB: DatabaseAdapter }).DB;
+    const execute = db.execute.bind(db);
+    const states: unknown[] = [];
+    db.execute = async (sql, params) => {
+      if (states.length === 0) {
+        // Its tenant move is hidden: the tenant is still at the version that was read.
+        admin
+          .prepare(
+            "INSERT INTO admin_jobs (id, tenant_id, job_type, status, config, tenant_key, control_operation_id, created_at, updated_at) VALUES ('del-1', 'default', 'tenants/delete', 'pending', '{\"tenant_id\":\"tenant-a\"}', 'tenant-a', 'del-1', ?, ?)"
+          )
+          .run(ACCEPTED_AT - 100, Math.floor(Date.now() / 1000));
+      }
+      const result = await execute(sql, params);
+      states.push(
+        inventory
+          .prepare("SELECT lifecycle_state, updated_at FROM tenants WHERE id = 'tenant-a'")
+          .get()
+      );
+      return result;
+    };
+    await processGenericAdminJobNow(env, logger, 'tenant-a', 'val-1');
+    const [activated, undone, ...rest] = states as {
+      lifecycle_state: string;
+      updated_at: number;
+    }[];
+    expect(rest).toEqual([]);
+    expect(activated.lifecycle_state).toBe('active');
+    expect(undone).toEqual({
+      lifecycle_state: 'suspended',
+      updated_at: activated.updated_at + 1,
+    });
+    expect(tenant(inventory)).toEqual({ lifecycle_state: 'suspended' });
+    expect(job(admin).status).toBe('partial_failure');
+    expect(job(admin).progress).toContain('tenant_lifecycle_validation_superseded');
+    expect(job(admin).progress).toContain('tenant_changed_or_deletion_accepted');
+    expect(kv.put).not.toHaveBeenCalled();
+  });
+
+  it('undoes the activation also when another writer moved only the version since', async () => {
+    const { inventory, admin, kv, env } = setup();
+    const { DB, DB_ADMIN } = env as { DB: DatabaseAdapter; DB_ADMIN: DatabaseAdapter };
+    const execute = DB.execute.bind(DB);
+    const queryOne = DB_ADMIN.queryOne.bind(DB_ADMIN);
+    const version = () =>
+      (
+        inventory.prepare("SELECT updated_at FROM tenants WHERE id = 'tenant-a'").get() as {
+          updated_at: number;
+        }
+      ).updated_at;
+    let activated = false;
+    let edited = 0;
+    DB.execute = async (sql, params) => {
+      const result = await execute(sql, params);
+      activated = true;
+      return result;
+    };
+    DB_ADMIN.queryOne = async <T>(sql: string, params?: unknown[]): Promise<T | null> => {
+      if (activated && edited === 0 && sql.includes("job_type = 'tenants/delete'")) {
+        inventory
+          .prepare("UPDATE tenants SET updated_at = updated_at + 7 WHERE id = 'tenant-a'")
+          .run();
+        edited = version();
+        admin
+          .prepare(
+            "INSERT INTO admin_jobs (id, tenant_id, job_type, status, config, tenant_key, control_operation_id, created_at, updated_at) VALUES ('del-1', 'default', 'tenants/delete', 'pending', '{\"tenant_id\":\"tenant-a\"}', 'tenant-a', 'del-1', ?, ?)"
+          )
+          .run(ACCEPTED_AT - 100, Math.floor(Date.now() / 1000));
+      }
+      return queryOne<T>(sql, params);
+    };
+    await processGenericAdminJobNow(env, logger, 'tenant-a', 'val-1');
+    expect(edited).toBeGreaterThan(0);
+    expect(tenant(inventory)).toEqual({ lifecycle_state: 'suspended' });
+    expect(version()).toBe(edited + 1);
+    expect(job(admin).progress).toContain('tenant_lifecycle_validation_superseded');
+    expect(kv.put).not.toHaveBeenCalled();
+  });
+
+  it('undoes the activation when the deletion jobs cannot be read after it; the retry activates the tenant', async () => {
+    const { inventory, admin, kv, env } = setup();
+    const { DB, DB_ADMIN } = env as { DB: DatabaseAdapter; DB_ADMIN: DatabaseAdapter };
+    const execute = DB.execute.bind(DB);
+    const queryOne = DB_ADMIN.queryOne.bind(DB_ADMIN);
+    let activated: unknown = null;
+    let failed = false;
+    DB.execute = async (sql, params) => {
+      const result = await execute(sql, params);
+      activated ??= tenant(inventory);
+      return result;
+    };
+    DB_ADMIN.queryOne = async <T>(sql: string, params?: unknown[]): Promise<T | null> => {
+      if (activated && !failed && sql.includes("job_type = 'tenants/delete'")) {
+        failed = true;
+        throw new Error('DB_ADMIN unavailable');
+      }
+      return queryOne<T>(sql, params);
+    };
+    await processGenericAdminJobNow(env, logger, 'tenant-a', 'val-1');
+    expect(activated).toEqual({ lifecycle_state: 'active' });
+    expect(failed).toBe(true);
+    expect(tenant(inventory)).toEqual({ lifecycle_state: 'suspended' });
+    expect(job(admin).status).toBe('pending');
+    expect(kv.put).not.toHaveBeenCalled();
+
+    admin.prepare("UPDATE admin_jobs SET next_run_at = NULL WHERE id = 'val-1'").run();
+    await processGenericAdminJobNow(env, logger, 'tenant-a', 'val-1');
+    expect(tenant(inventory)).toEqual({ lifecycle_state: 'active' });
+    expect(job(admin).status).toBe('completed');
+    expect(kv.put).toHaveBeenCalledWith('v1:tenant-exists:tenant-a', 'true', expect.anything());
+  });
+
   it('a finished deletion job does not block it (a failed one that never quarantined the route: no route row)', async () => {
-    const { inventory, env } = setup();
-    inventory
+    const { inventory, admin, env } = setup();
+    admin
       .prepare(
-        "INSERT INTO admin_jobs (id, tenant_id, job_type, status, config, created_at, updated_at) VALUES ('del-1', 'default', 'tenants/delete', 'failed', '{\"tenant_id\":\"tenant-a\"}', ?, ?)"
+        "INSERT INTO admin_jobs (id, tenant_id, job_type, status, config, tenant_key, control_operation_id, created_at, updated_at) VALUES ('del-1', 'default', 'tenants/delete', 'failed', '{\"tenant_id\":\"tenant-a\"}', 'tenant-a', 'del-1', ?, ?)"
       )
       .run(ACCEPTED_AT - 100, Math.floor(Date.now() / 1000));
     await processGenericAdminJobNow(env, logger, 'tenant-a', 'val-1');
@@ -255,15 +387,22 @@ describe('accepted reactivation vs a deletion', () => {
 
   describe('a failed deletion whose route is still out of service', () => {
     const seedFailedDeletion = (
-      inventory: SQLiteDatabase,
       admin: SQLiteDatabase,
       options: { routeStatus: string | null; error?: string | null; progress?: string | null }
     ) => {
-      inventory
+      admin
         .prepare(
-          "INSERT INTO admin_jobs (id, tenant_id, job_type, status, config, error_message, progress, created_at, updated_at) VALUES ('del-1', 'default', 'tenants/delete', 'failed', '{\"tenant_id\":\"tenant-a\"}', ?, ?, ?, ?)"
+          "INSERT INTO admin_jobs (id, tenant_id, job_type, status, config, tenant_key, control_operation_id, error_message, progress, current_step, created_at, updated_at) VALUES ('del-1', 'default', 'tenants/delete', 'failed', '{\"tenant_id\":\"tenant-a\"}', 'tenant-a', 'del-1', ?, ?, ?, ?, ?)"
         )
-        .run(options.error ?? null, options.progress ?? null, ACCEPTED_AT - 100, ACCEPTED_AT - 50);
+        .run(
+          options.error ?? null,
+          options.progress ?? null,
+          options.error
+            ? ((JSON.parse(options.progress ?? '{}') as { stage?: string }).stage ?? null)
+            : null,
+          ACCEPTED_AT - 100,
+          ACCEPTED_AT - 50
+        );
       if (options.routeStatus) {
         admin
           .prepare(
@@ -283,7 +422,7 @@ describe('accepted reactivation vs a deletion', () => {
       'does not activate the tenant while the route is %s: the job ends superseded, nothing cached',
       async (routeStatus) => {
         const { inventory, admin, kv, env } = setup();
-        seedFailedDeletion(inventory, admin, { routeStatus });
+        seedFailedDeletion(admin, { routeStatus });
         await processGenericAdminJobNow(env, logger, 'tenant-a', 'val-1');
         expect(tenant(inventory)).toEqual({ lifecycle_state: 'suspended' });
         expect(job(admin).status).toBe('partial_failure');
@@ -295,7 +434,7 @@ describe('accepted reactivation vs a deletion', () => {
 
     it('fails closed when the route cannot be read: nothing is activated', async () => {
       const { inventory, admin, kv, env } = setup();
-      seedFailedDeletion(inventory, admin, { routeStatus: 'bogus' });
+      seedFailedDeletion(admin, { routeStatus: 'bogus' });
       await processGenericAdminJobNow(env, logger, 'tenant-a', 'val-1');
       expect(tenant(inventory)).toEqual({ lifecycle_state: 'suspended' });
       expect(job(admin).status).not.toBe('completed');
@@ -304,7 +443,7 @@ describe('accepted reactivation vs a deletion', () => {
 
     it('activates after the deletion was cancelled (job marked, route active)', async () => {
       const { inventory, admin, kv, env } = setup();
-      seedFailedDeletion(inventory, admin, {
+      seedFailedDeletion(admin, {
         routeStatus: 'active',
         error: 'tenant_deletion_cancelled',
         progress: '{"stage":"cancelled"}',
@@ -318,7 +457,7 @@ describe('accepted reactivation vs a deletion', () => {
     it('does not activate while the cancel is incomplete, whatever the database route says', async () => {
       for (const routeStatus of ['active', 'quarantined', null]) {
         const { inventory, admin, kv, env } = setup();
-        seedFailedDeletion(inventory, admin, {
+        seedFailedDeletion(admin, {
           routeStatus,
           error: 'tenant_deletion_cancelled',
           progress: '{"stage":"cancelling"}',
@@ -330,9 +469,68 @@ describe('accepted reactivation vs a deletion', () => {
       }
     });
 
+    it('undoes the activation when a cancel marked its jobs between the checks and the write', async () => {
+      const { inventory, admin, kv, env } = setup();
+      // The route was never quarantined, so the first check lets the activation through.
+      seedFailedDeletion(admin, { routeStatus: 'active' });
+      const db = (env as { DB: DatabaseAdapter }).DB;
+      const execute = db.execute.bind(db);
+      const states: { lifecycle_state: string; updated_at: number }[] = [];
+      db.execute = async (sql, params) => {
+        if (states.length === 0) {
+          admin
+            .prepare(
+              `UPDATE admin_jobs SET error_message = 'tenant_deletion_cancelled', progress = '{"stage":"cancelling"}', current_step = 'cancelling' WHERE id = 'del-1'`
+            )
+            .run();
+        }
+        const result = await execute(sql, params);
+        states.push(
+          inventory
+            .prepare("SELECT lifecycle_state, updated_at FROM tenants WHERE id = 'tenant-a'")
+            .get() as (typeof states)[number]
+        );
+        return result;
+      };
+      await processGenericAdminJobNow(env, logger, 'tenant-a', 'val-1');
+      expect(states.map((state) => state.lifecycle_state)).toEqual(['active', 'suspended']);
+      expect(states[1].updated_at).toBe(states[0].updated_at + 1);
+      expect(job(admin).status).toBe('partial_failure');
+      expect(job(admin).progress).toContain('tenant_lifecycle_validation_superseded');
+      expect(job(admin).progress).toContain('tenant_deletion_failed_use_cancel');
+      expect(kv.put).not.toHaveBeenCalled();
+    });
+
+    it('undoes the activation when that cannot be read after it: the job is retried', async () => {
+      const { inventory, admin, kv, env } = setup();
+      const { DB, DB_ADMIN } = env as { DB: DatabaseAdapter; DB_ADMIN: DatabaseAdapter };
+      const execute = DB.execute.bind(DB);
+      const query = DB_ADMIN.query.bind(DB_ADMIN);
+      let activated: unknown = null;
+      let failed = false;
+      DB.execute = async (sql, params) => {
+        const result = await execute(sql, params);
+        activated ??= tenant(inventory);
+        return result;
+      };
+      DB_ADMIN.query = async <T>(sql: string, params?: unknown[]): Promise<T[]> => {
+        if (activated && !failed && sql.includes("job_type = 'tenants/delete'")) {
+          failed = true;
+          throw new Error('DB_ADMIN unavailable');
+        }
+        return query<T>(sql, params);
+      };
+      await processGenericAdminJobNow(env, logger, 'tenant-a', 'val-1');
+      expect(activated).toEqual({ lifecycle_state: 'active' });
+      expect(failed).toBe(true);
+      expect(tenant(inventory)).toEqual({ lifecycle_state: 'suspended' });
+      expect(job(admin).status).toBe('pending');
+      expect(kv.put).not.toHaveBeenCalled();
+    });
+
     it('does not activate a completed cancel whose route is non-active', async () => {
       const { inventory, admin, kv, env } = setup();
-      seedFailedDeletion(inventory, admin, {
+      seedFailedDeletion(admin, {
         routeStatus: 'quarantined',
         error: 'tenant_deletion_cancelled',
         progress: '{"stage":"cancelled"}',
@@ -344,7 +542,7 @@ describe('accepted reactivation vs a deletion', () => {
 
     it('activates when the failed deletion left the route active', async () => {
       const { inventory, admin, env } = setup();
-      seedFailedDeletion(inventory, admin, { routeStatus: 'active' });
+      seedFailedDeletion(admin, { routeStatus: 'active' });
       await processGenericAdminJobNow(env, logger, 'tenant-a', 'val-1');
       expect(tenant(inventory)).toEqual({ lifecycle_state: 'active' });
     });

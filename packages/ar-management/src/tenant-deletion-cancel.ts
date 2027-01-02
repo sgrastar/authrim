@@ -3,7 +3,9 @@
  *
  * Cancels a FAILED tenant deletion: the route (quarantining or quarantined) goes back to active
  * with the function disaster recovery uses, the failed job is marked cancelled, and the tenant
- * stays `suspended` (bringing it back to `active` is the existing `resume` operation).
+ * stays `suspended` (bringing it back to `active` is the existing `resume` operation). A tenant
+ * with failed deletion jobs that a later deletion request left `deleting` without keeping its job
+ * is put to `suspended` by the same cancel.
  *
  * The point of no return is the lookup disable inside the deletion job: everything before it only
  * changes route state and generations. It is decided from persisted state, never from the job's
@@ -15,7 +17,7 @@ import type { Context } from 'hono';
 import {
   ADMIN_PERMISSIONS,
   AR_ERROR_CODES,
-  createD1Adapter,
+  ensureDatabaseAdapter,
   createErrorResponse,
   deleteTenantExistsCache,
   getDefaultTenantId,
@@ -33,7 +35,8 @@ import { ensureSupportedTenantId } from './single-tenant-guard';
 import { getTenantDeletionInventory } from './tenant-deletion-control-inventory';
 import {
   activeTenantDeleteJobGuard,
-  TENANT_DELETION_CANCEL_LEASE_SECONDS,
+  TENANT_DELETE_JOB_OF_TENANT_SQL,
+  tenantLastWriteOlderThanLease,
   TENANT_DELETION_CANCELLED_ERROR,
 } from './tenant-deletion-job-predicate';
 import { tenantLookupIdentifierDisableEvidence } from './tenant-deletion-lookup-cleanup';
@@ -169,9 +172,13 @@ export async function cancelTenantDeletion(c: Ctx): Promise<Response> {
 
   const log = getLogger(c).module('ADMIN-TENANTS');
   try {
-    const adapter: DatabaseAdapter = createD1Adapter(c.env.DB, 'tenant-inventory');
+    // The tenant inventory (`tenants`) and DB_ADMIN (the deletion jobs): two databases, no
+    // transaction spans them. The tenant row is where requests for one tenant are serialised
+    // (`updated_at` is its version and only moves forward).
+    const adapter: DatabaseAdapter = ensureDatabaseAdapter(c.env.DB, 'tenant-inventory');
+    const jobsAdapter = requireDedicatedAdminDatabaseAdapter(c.env, 'tenant-deletion-jobs');
 
-    const tenant = await adapter.queryOne<{
+    let tenant = await adapter.queryOne<{
       id: string;
       is_default: number;
       lifecycle_state: string;
@@ -188,18 +195,22 @@ export async function cancelTenantDeletion(c: Ctx): Promise<Response> {
         variables: { field: 'id', reason: 'Cannot cancel the deletion of the default tenant' },
       });
     }
-    if (tenant.lifecycle_state === 'deleting') return inProgress(c);
-    if (tenant.lifecycle_state !== 'suspended') return notFailed(c);
-
     const activeJob = activeTenantDeleteJobGuard(id);
-    const active = await adapter.queryOne(`SELECT 1 AS found WHERE EXISTS (${activeJob.sql})`, [
+    const active = await jobsAdapter.queryOne(`SELECT 1 AS found WHERE EXISTS (${activeJob.sql})`, [
       ...activeJob.params,
     ]);
     if (active) return inProgress(c);
+    // `deleting` with no active deletion job: a deletion that moved the tenant and kept no job
+    // (or whose worker died). Inside the lease it may be a request between its two writes.
+    const orphanedDeleting =
+      tenant.lifecycle_state === 'deleting' &&
+      tenantLastWriteOlderThanLease(tenant.updated_at, Math.floor(Date.now() / 1000));
+    if (tenant.lifecycle_state === 'deleting' && !orphanedDeleting) return inProgress(c);
+    if (tenant.lifecycle_state !== 'suspended' && !orphanedDeleting) return notFailed(c);
 
     // The cancel works on the tenant's deletion jobs as a SET (a chain can have several failed
     // jobs: a failed deletion, its failed continuations, a failed unrelated attempt).
-    const jobs = await readTenantDeleteJobs(adapter, id);
+    const jobs = await readTenantDeleteJobs(jobsAdapter, id);
     const latest = jobs[0];
     if (!latest || latest.status !== 'failed') return notFailed(c);
     const failedJobs = jobs.filter((job) => job.status === 'failed');
@@ -210,9 +221,9 @@ export async function cancelTenantDeletion(c: Ctx): Promise<Response> {
     // A cancel mark inside its lease belongs to a request that may still be publishing the route.
     if (
       cancelling.some(
-        (job) =>
-          (tenantDeleteJobCancellingAt(job) ?? 0) >
-          nowSeconds - TENANT_DELETION_CANCEL_LEASE_SECONDS
+        // The stamp is the tenant version the cancel wrote: as for the tenant's own last write,
+        // one far ahead of the clock tells no time and is taken as run out.
+        (job) => !tenantLastWriteOlderThanLease(tenantDeleteJobCancellingAt(job) ?? 0, nowSeconds)
       )
     ) {
       return refusal(
@@ -242,8 +253,13 @@ export async function cancelTenantDeletion(c: Ctx): Promise<Response> {
     const routeStatus = route?.routeStatus ?? 'active';
 
     if (unmarked.length === 0 && !incomplete) {
-      // Every failed job is cancelled: an idempotent repeat while the route is active.
-      if (routeStatus !== 'active' || tenantDeleteJobCancelStage(latest) !== 'cancelled') {
+      // Every failed job is cancelled: an idempotent repeat while the route is active. (A tenant
+      // left `deleting` with no job has nothing to cancel: its deletion is requested again.)
+      if (
+        orphanedDeleting ||
+        routeStatus !== 'active' ||
+        tenantDeleteJobCancelStage(latest) !== 'cancelled'
+      ) {
         return notFailed(c);
       }
       return c.json({
@@ -360,7 +376,7 @@ export async function cancelTenantDeletion(c: Ctx): Promise<Response> {
       resourceType: 'tenant',
       resourceId: id,
       result: 'success',
-      before: { lifecycle_state: 'suspended', route_status: routeStatus },
+      before: { lifecycle_state: tenant.lifecycle_state, route_status: routeStatus },
       after: { lifecycle_state: 'suspended', route_status: 'active' },
       metadata: {
         tenant_id: id,
@@ -381,84 +397,112 @@ export async function cancelTenantDeletion(c: Ctx): Promise<Response> {
       );
     }
 
-    // ONE atomic guarded write in the platform database (it holds both `tenants` and the
-    // deletion jobs). Every failed, unmarked deletion job of the tenant is marked `cancelling`
-    // with this request's `cancelling_at`; a `cancelling` mark whose lease has run out is taken
-    // over (same stamp). The tenant version is bumped in the same batch. Guards: the tenant is
-    // still `suspended` at the version read, no deletion is active. A DELETE queued meanwhile
-    // makes this fail; a cancel committed first makes the DELETE's own guard fail.
+    // Two guarded writes, in this order:
+    //  1. the tenant's version is moved, only from the state and version read above (a tenant
+    //     left `deleting` with no job is put to `suspended` here). A DELETE, a lifecycle command
+    //     or another cancel that wrote the tenant meanwhile makes this not apply, and nothing
+    //     is changed; one that read the tenant before this write does not apply either.
+    //  2. in DB_ADMIN, one batch: every failed, unmarked deletion job of the tenant is marked
+    //     `cancelling` with this request's `cancelling_at`; a `cancelling` mark whose lease has
+    //     run out is taken over (same stamp). Guard: no deletion is active. A DELETE that kept
+    //     its job first makes this mark nothing; marks made first make that DELETE keep no job
+    //     (its own statement refuses while a job is `cancelling`) and move its tenant back.
     const nowTs = Math.max(Math.floor(Date.now() / 1000), tenant.updated_at + 1);
-    const lease = nowTs - TENANT_DELETION_CANCEL_LEASE_SECONDS;
-    const activeGuard = activeTenantDeleteJobGuard(id, nowTs);
+    const activeGuard = activeTenantDeleteJobGuard(id);
     const markedProgress = JSON.stringify({
       stage: 'cancelling',
       cancelling_at: nowTs,
       cancelled_by: actor,
     });
-    const tenantStillSuspended =
-      "EXISTS (SELECT 1 FROM tenants WHERE id = ? AND lifecycle_state = 'suspended' AND updated_at = ?)";
-    const ownJobs = "job_type = 'tenants/delete' AND json_extract(config, '$.tenant_id') = ?";
-    const [markFresh, takeOver, bumpTenant] = await adapter.batch([
-      {
-        sql: `UPDATE admin_jobs SET error_message = ?, progress = ?, updated_at = ?
-               WHERE ${ownJobs} AND status = 'failed'
+    const bumpTenant = await adapter.execute(
+      `UPDATE tenants SET lifecycle_state = 'suspended', updated_at = ?
+        WHERE id = ? AND lifecycle_state = ? AND updated_at = ?
+          AND is_default = 0 AND default_tenant_guard IS NULL`,
+      [nowTs, id, tenant.lifecycle_state, tenant.updated_at]
+    );
+    if (bumpTenant.rowsAffected !== 1) return stateChanged(c);
+    tenant = { ...tenant, lifecycle_state: 'suspended', updated_at: nowTs };
+
+    const ownJobs = TENANT_DELETE_JOB_OF_TENANT_SQL;
+    // Only the jobs this request read and checked: one that failed since (a deletion accepted
+    // and failed meanwhile) is not marked, so what is marked, finalised and taken back is the
+    // same set.
+    const marks = await jobsAdapter.batch([
+      ...unmarked.map((job) => ({
+        sql: `UPDATE admin_jobs
+                 SET error_message = ?, progress = ?, current_step = 'cancelling', updated_at = ?
+               WHERE id = ? AND ${ownJobs} AND status = 'failed'
                  AND (error_message IS NULL OR error_message <> ?)
-                 AND ${tenantStillSuspended}
                  AND NOT EXISTS (${activeGuard.sql})`,
         params: [
           TENANT_DELETION_CANCELLED_ERROR,
           markedProgress,
           nowTs,
+          job.id,
           id,
           TENANT_DELETION_CANCELLED_ERROR,
-          id,
-          tenant.updated_at,
           ...activeGuard.params,
         ],
-      },
-      {
+      })),
+      // The marks read above, all of them past their lease (one inside it refused this request):
+      // each is taken over only as it was read, so a request that took it first keeps it.
+      ...cancelling.map((job) => ({
         sql: `UPDATE admin_jobs SET progress = ?, updated_at = ?
-               WHERE ${ownJobs} AND status = 'failed' AND error_message = ?
-                 AND COALESCE(json_extract(progress, '$.stage'), '') <> 'cancelled'
-                 AND COALESCE(json_extract(progress, '$.cancelling_at'), 0) <= ?
-                 AND COALESCE(json_extract(progress, '$.cancelling_at'), 0) <> ?
-                 AND ${tenantStillSuspended}
+               WHERE id = ? AND ${ownJobs} AND status = 'failed' AND error_message = ?
+                 AND current_step = 'cancelling' AND progress = ?
                  AND NOT EXISTS (${activeGuard.sql})`,
         params: [
           markedProgress,
           nowTs,
+          job.id,
           id,
           TENANT_DELETION_CANCELLED_ERROR,
-          lease,
-          nowTs,
-          id,
-          tenant.updated_at,
+          job.progress,
           ...activeGuard.params,
         ],
-      },
-      {
-        sql: `UPDATE tenants SET updated_at = ?
-               WHERE id = ? AND lifecycle_state = 'suspended' AND updated_at = ?
-                 AND EXISTS (SELECT 1 FROM admin_jobs WHERE ${ownJobs} AND error_message = ?
-                               AND json_extract(progress, '$.cancelling_at') = ?)
-                 AND NOT EXISTS (SELECT 1 FROM admin_jobs WHERE ${ownJobs} AND error_message = ?
-                               AND COALESCE(json_extract(progress, '$.stage'), '') <> 'cancelled'
-                               AND COALESCE(json_extract(progress, '$.cancelling_at'), 0) <> ?)`,
-        params: [
-          nowTs,
-          id,
-          tenant.updated_at,
-          id,
-          TENANT_DELETION_CANCELLED_ERROR,
-          nowTs,
-          id,
-          TENANT_DELETION_CANCELLED_ERROR,
-          nowTs,
-        ],
-      },
+      })),
     ]);
-    const markedCount = Number(markFresh?.rowsAffected ?? 0) + Number(takeOver?.rowsAffected ?? 0);
-    if (markedCount < 1 || bumpTenant?.rowsAffected !== 1) return stateChanged(c);
+    const markedCount = marks.reduce((sum, result) => sum + Number(result?.rowsAffected ?? 0), 0);
+    if (markedCount < 1) return stateChanged(c);
+    // Every mark that is not yet `cancelled` must be this request's: one inside another
+    // request's lease was not taken over, and that request may still be publishing the route.
+    const foreignMark = (await readTenantDeleteJobs(jobsAdapter, id)).some(
+      (job) =>
+        tenantDeleteJobCancelStage(job) === 'cancelling' &&
+        tenantDeleteJobCancellingAt(job) !== nowTs
+    );
+    if (foreignMark) return stateChanged(c);
+    // The tenant is read once more after the marks: a command that wrote it between the two
+    // writes above (a resume accepted earlier whose validation completed, a deletion) is seen
+    // here. The marks this request made are taken back, so they do not stand against a tenant
+    // this cancel did not leave `suspended`; nothing else was changed (the route comes after).
+    const held = await adapter.queryOne<{ lifecycle_state: string; updated_at: number }>(
+      'SELECT lifecycle_state, updated_at FROM tenants WHERE id = ?',
+      [id]
+    );
+    if (!held || held.lifecycle_state !== 'suspended' || Number(held.updated_at) !== nowTs) {
+      // One batch: all of them or none, so a repeat never finds only some marks left.
+      if (unmarked.length > 0) {
+        await jobsAdapter.batch(
+          unmarked.map((job) => ({
+            sql: `UPDATE admin_jobs
+                     SET error_message = ?, progress = ?, current_step = NULL, updated_at = ?
+                   WHERE id = ? AND job_type = 'tenants/delete' AND status = 'failed'
+                     AND error_message = ? AND progress = ?`,
+            // Only a mark exactly as this request wrote it.
+            params: [
+              job.error_message,
+              job.progress,
+              nowTs,
+              job.id,
+              TENANT_DELETION_CANCELLED_ERROR,
+              markedProgress,
+            ],
+          }))
+        );
+      }
+      return stateChanged(c);
+    }
 
     const reactivate = quarantined;
     if (reactivate || republish) {
@@ -492,14 +536,22 @@ export async function cancelTenantDeletion(c: Ctx): Promise<Response> {
     // Only now, the route confirmed: every job of the set is `cancelled` together. Guarded by
     // the `cancelling_at` this request wrote, so a request that lost its lease finalises nothing.
     const doneAt = Math.floor(Date.now() / 1000);
-    const finished = await adapter.execute(
-      `UPDATE admin_jobs
-          SET progress = json_set(COALESCE(progress, '{}'), '$.stage', 'cancelled', '$.cancelled_at', ?),
-              updated_at = ?
+    const finished = await jobsAdapter.execute(
+      `UPDATE admin_jobs SET progress = ?, current_step = 'cancelled', updated_at = ?
         WHERE ${ownJobs} AND status = 'failed' AND error_message = ?
-          AND json_extract(progress, '$.stage') = 'cancelling'
-          AND json_extract(progress, '$.cancelling_at') = ?`,
-      [doneAt, doneAt, id, TENANT_DELETION_CANCELLED_ERROR, nowTs]
+          AND current_step = 'cancelling' AND progress = ?`,
+      [
+        JSON.stringify({
+          stage: 'cancelled',
+          cancelling_at: nowTs,
+          cancelled_by: actor,
+          cancelled_at: doneAt,
+        }),
+        doneAt,
+        id,
+        TENANT_DELETION_CANCELLED_ERROR,
+        markedProgress,
+      ]
     );
     if (finished.rowsAffected !== markedCount) return stateChanged(c);
 

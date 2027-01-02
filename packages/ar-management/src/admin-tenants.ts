@@ -66,10 +66,15 @@ import { isDirectoryAdapter } from './directory-adapter';
 import { requireAdminStepUp } from './admin-step-up-gate';
 import {
   activeTenantDeleteJobGuard,
+  tenantLastWriteOlderThanLease,
   TENANT_DELETION_CANCELLED_ERROR,
 } from './tenant-deletion-job-predicate';
 import { resolveTenantDeletionChainOperationId } from './tenant-deletion-chain';
-import { failedTenantDeletionNeedsCancel } from './tenant-deletion-reactivation-guard';
+import {
+  failedTenantDeletionNeedsCancel,
+  readTenantDeleteJobs,
+  tenantDeleteJobCancelStage,
+} from './tenant-deletion-reactivation-guard';
 import { cancelTenantDeletion } from './tenant-deletion-cancel';
 import { getAdminActorAuditMetadata } from './admin-shared';
 import { createOpaqueTenantKey } from './logging-tenant-key';
@@ -372,11 +377,35 @@ const TENANT_INVENTORY_SELECT =
 
 /**
  * DB_ADMIN, where tenant lifecycle validation jobs are kept: the scheduled admin job run claims
- * them there. Those created before were kept in the tenant inventory, never run; they are read
- * there too, and moved here when retried.
+ * them there. (The tenant inventory database has no `admin_jobs` table.)
  */
 function createLifecycleJobsAdapter(c: Context<{ Bindings: Env }>): DatabaseAdapter {
   return requireDedicatedAdminDatabaseAdapter(c.env, 'tenant-lifecycle-jobs');
+}
+
+/**
+ * DB_ADMIN, where tenant deletion jobs (`tenants/delete`) are kept with every other admin job.
+ * The tenant inventory is another database, so no transaction spans a tenant and its deletion
+ * jobs. RULE: a command reads the tenant, then its deletion jobs, then writes the tenant only at
+ * the version (`tenants.updated_at`) it read; a command that reactivates reads the jobs once
+ * more after its write and undoes it when a deletion is active. A deletion is accepted by moving
+ * the tenant first (to `deleting`, at a new version), its job second, and the job acts only on a
+ * tenant it finds `deleting` at that version. So whichever way a deletion and a reactivation
+ * interleave, either the reactivation is refused or undone, or the job does nothing.
+ */
+function createTenantDeletionJobsAdapter(c: Context<{ Bindings: Env }>): DatabaseAdapter {
+  return requireDedicatedAdminDatabaseAdapter(c.env, 'tenant-deletion-jobs');
+}
+
+async function hasActiveTenantDeleteJob(
+  jobsAdapter: Pick<DatabaseAdapter, 'queryOne'>,
+  targetTenantId: string
+): Promise<boolean> {
+  const guard = activeTenantDeleteJobGuard(targetTenantId);
+  return (
+    (await jobsAdapter.queryOne(`SELECT 1 AS found WHERE EXISTS (${guard.sql})`, guard.params)) !==
+    null
+  );
 }
 
 interface TenantLifecycleJobRow {
@@ -2061,10 +2090,16 @@ export async function adminTenantUpdateHandler(c: Context<{ Bindings: Env }>) {
       return c.json(formatTenant(existing));
     }
 
-    const nowTs = Math.floor(Date.now() / 1000);
+    // The tenant's version only moves forward (the lifecycle and deletion commands compare it).
+    const nowTs = Math.max(Math.floor(Date.now() / 1000), Number(existing.updated_at ?? 0) + 1);
     fields.push('updated_at = ?');
     values.push(nowTs);
     values.push(id);
+    // Only at the version read: a command that wrote the tenant since (a deletion accepted, a
+    // lifecycle move) is not followed by a write carrying an older version.
+    values.push(existing.updated_at);
+    const updateSql = `UPDATE tenants SET ${fields.join(', ')} WHERE id = ? AND updated_at = ?`;
+    let updateApplied = false;
 
     const directoryAudit = adminDirectoryAuditCoCommitEnabled(c.env);
     if (directoryAudit) {
@@ -2076,24 +2111,46 @@ export async function adminTenantUpdateHandler(c: Context<{ Bindings: Env }>) {
         core: adapter,
         intentMetadata: { changes: updates },
         change: async (marker) => {
+          // The marker first, selected from the row at the version read: a request that lost
+          // the version to another one (which may have written this same new version) leaves
+          // no marker either.
           const { statement } = marker({
             table: 'tenants',
             where: 'id = ? AND updated_at = ?',
-            params: [id, nowTs],
+            params: [id, existing.updated_at],
           });
-          const results = await adapter.batch([
-            { sql: `UPDATE tenants SET ${fields.join(', ')} WHERE id = ?`, params: values },
-            statement,
-          ]);
+          // Where another connection can commit between the two statements (PostgreSQL), an
+          // update that does not apply takes its marker back with it.
+          const results = await adapter
+            .batch([statement, { sql: updateSql, params: values, expectedRowsAffected: 1 }])
+            .catch((error: unknown) => {
+              if (
+                error instanceof Error &&
+                error.message === 'database_batch_rows_affected_mismatch'
+              ) {
+                return null;
+              }
+              throw error;
+            });
+          updateApplied = results?.[1]?.rowsAffected === 1;
           return {
             value: undefined,
-            applied: results[0]?.rowsAffected === 1 && results[1]?.rowsAffected === 1,
+            applied: updateApplied && results?.[0]?.rowsAffected === 1,
             metadata: { changes: updates },
           };
         },
       });
     } else {
-      await adapter.execute(`UPDATE tenants SET ${fields.join(', ')} WHERE id = ?`, values);
+      updateApplied = (await adapter.execute(updateSql, values)).rowsAffected === 1;
+    }
+    if (!updateApplied) {
+      return c.json(
+        {
+          error: 'tenant_state_changed',
+          error_description: 'The tenant changed while it was being updated; read it again',
+        },
+        409
+      );
     }
 
     const updated = await adapter.queryOne<TenantRow>(
@@ -2172,33 +2229,13 @@ async function executeTenantLifecycleCommand(
 
   const adapter = createAdapter(c);
   const jobsAdapter = createLifecycleJobsAdapter(c);
-  let existingJob = await jobsAdapter.queryOne<TenantLifecycleJobRow>(
+  const existingJob = await jobsAdapter.queryOne<TenantLifecycleJobRow>(
     `SELECT ${TENANT_LIFECYCLE_JOB_COLUMNS} FROM admin_jobs
       WHERE tenant_id = ? AND job_type = 'tenants/lifecycle-validation'
         AND idempotency_key = ?
       ORDER BY created_at DESC LIMIT 1`,
     [id, idempotencyKey]
   );
-  if (!existingJob) {
-    const legacyCandidates = await adapter.query<TenantLifecycleJobRow>(
-      `SELECT ${TENANT_LIFECYCLE_JOB_COLUMNS} FROM admin_jobs
-        WHERE tenant_id = ? AND job_type = 'tenants/lifecycle-validation'
-        ORDER BY created_at DESC LIMIT 20`,
-      [id]
-    );
-    existingJob =
-      legacyCandidates.find((row) => {
-        try {
-          return (
-            row.config !== null &&
-            (JSON.parse(row.config) as { idempotency_key?: unknown }).idempotency_key ===
-              idempotencyKey
-          );
-        } catch {
-          return false;
-        }
-      }) ?? null;
-  }
   if (existingJob) {
     const existingConfig = existingJob.config
       ? (JSON.parse(existingJob.config) as Record<string, unknown>)
@@ -2330,7 +2367,7 @@ async function executeTenantLifecycleCommand(
     let needsCancel: boolean;
     try {
       needsCancel = await failedTenantDeletionNeedsCancel(
-        adapter,
+        createTenantDeletionJobsAdapter(c),
         requireDedicatedAdminDatabaseAdapter(c.env, 'tenant-deletion-chain'),
         id
       );
@@ -2357,39 +2394,80 @@ async function executeTenantLifecycleCommand(
       );
     }
   }
-  const activeDeletion = activeTenantDeleteJobGuard(id, nowTs);
+  // Read after the tenant row above and before the write below, which applies only at the
+  // version read: a deletion accepted since has moved that version (see
+  // `createTenantDeletionJobsAdapter`).
+  if (reactivates && (await hasActiveTenantDeleteJob(createTenantDeletionJobsAdapter(c), id))) {
+    return c.json(
+      {
+        error: 'tenant_deletion_in_progress',
+        error_description:
+          'The tenant has a deletion in progress; wait for it to finish or fail before reactivating it',
+      },
+      409
+    );
+  }
   const update = await adapter.execute(
-    `UPDATE tenants SET lifecycle_state = ?, updated_at = ? WHERE id = ? AND lifecycle_state = ? AND updated_at = ?${
-      reactivates ? ` AND NOT EXISTS (${activeDeletion.sql})` : ''
-    }`,
-    [
-      nextState,
-      nowTs,
-      id,
-      tenant.lifecycle_state,
-      tenant.updated_at,
-      ...(reactivates ? activeDeletion.params : []),
-    ]
+    'UPDATE tenants SET lifecycle_state = ?, updated_at = ? WHERE id = ? AND lifecycle_state = ? AND updated_at = ?',
+    [nextState, nowTs, id, tenant.lifecycle_state, tenant.updated_at]
   );
   if (update.rowsAffected === 0) {
-    if (reactivates) {
-      const deleting = await adapter.queryOne(
-        `SELECT 1 AS found WHERE EXISTS (${activeDeletion.sql})`,
-        activeDeletion.params
-      );
-      if (deleting) {
-        return c.json(
-          {
-            error: 'tenant_deletion_in_progress',
-            error_description:
-              'The tenant has a deletion in progress; wait for it to finish or fail before reactivating it',
-          },
-          409
-        );
-      }
-    }
     return c.json(
       { error: 'lifecycle_conflict', error_description: 'Tenant lifecycle changed concurrently' },
+      409
+    );
+  }
+  // Read once more after the write: a deletion whose job was kept between the read above and
+  // this write (its tenant move hidden by another writer of the row) is seen here, and the move
+  // is undone. A job kept after this read finds the tenant moved and does not act.
+  // By state, not by version: while a deletion is active the tenant is not left in the state
+  // this command moved it to, whoever wrote the row since.
+  const undoMove = () =>
+    adapter.execute(
+      `UPDATE tenants SET lifecycle_state = ?,
+              updated_at = CASE WHEN updated_at >= ? THEN updated_at + 1 ELSE ? END
+        WHERE id = ? AND lifecycle_state = ?
+          AND is_default = 0 AND default_tenant_guard IS NULL`,
+      [tenant.lifecycle_state, nowTs + 1, nowTs + 1, id, nextState]
+    );
+  let deletionActiveAfter = false;
+  let cancelNeededAfter = false;
+  if (reactivates) {
+    try {
+      deletionActiveAfter = await hasActiveTenantDeleteJob(createTenantDeletionJobsAdapter(c), id);
+      // A cancel that marked its jobs between the check above and the write is seen here too.
+      cancelNeededAfter =
+        !deletionActiveAfter &&
+        (await failedTenantDeletionNeedsCancel(
+          createTenantDeletionJobsAdapter(c),
+          requireDedicatedAdminDatabaseAdapter(c.env, 'tenant-deletion-chain'),
+          id
+        ));
+    } catch (error) {
+      // Not readable: the move does not stand either.
+      await undoMove();
+      throw error;
+    }
+  }
+  if (cancelNeededAfter) {
+    await undoMove();
+    return c.json(
+      {
+        error: 'tenant_deletion_failed_use_cancel',
+        error_description:
+          'The last deletion of this tenant failed and left its route out of service; cancel it with POST /api/admin/tenants/{id}/deletion/cancel before reactivating the tenant',
+      },
+      409
+    );
+  }
+  if (deletionActiveAfter) {
+    await undoMove();
+    return c.json(
+      {
+        error: 'tenant_deletion_in_progress',
+        error_description:
+          'The tenant has a deletion in progress; wait for it to finish or fail before reactivating it',
+      },
       409
     );
   }
@@ -2520,21 +2598,13 @@ export async function adminTenantLifecycleJobsHandler(c: Context<{ Bindings: Env
   const blocked = await ensureSupportedTenantId(c, id);
   if (blocked) return blocked;
 
-  // DB_ADMIN's jobs, and those kept in the tenant inventory before (none of them in both).
-  const byId = new Map<string, TenantLifecycleJobRow>();
-  for (const store of [createLifecycleJobsAdapter(c), createAdapter(c)]) {
-    const rows = await store.query<TenantLifecycleJobRow>(
-      `SELECT ${TENANT_LIFECYCLE_JOB_COLUMNS}
-         FROM admin_jobs
-        WHERE tenant_id = ? AND job_type = 'tenants/lifecycle-validation'
-        ORDER BY created_at DESC, id ASC LIMIT 20`,
-      [id]
-    );
-    for (const row of rows) if (!byId.has(row.id)) byId.set(row.id, row);
-  }
-  const jobs = [...byId.values()]
-    .sort((a, b) => b.created_at - a.created_at || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
-    .slice(0, 20);
+  const jobs = await createLifecycleJobsAdapter(c).query<TenantLifecycleJobRow>(
+    `SELECT ${TENANT_LIFECYCLE_JOB_COLUMNS}
+       FROM admin_jobs
+      WHERE tenant_id = ? AND job_type = 'tenants/lifecycle-validation'
+      ORDER BY created_at DESC, id ASC LIMIT 20`,
+    [id]
+  );
   return c.json({
     jobs: jobs.map(({ created_by: _createdBy, error_code: _errorCode, ...job }) => ({
       ...job,
@@ -2553,26 +2623,12 @@ export async function adminTenantLifecycleJobRetryHandler(c: Context<{ Bindings:
   const blocked = await ensureSupportedTenantId(c, id);
   if (blocked) return blocked;
 
-  const inventoryAdapter = createAdapter(c);
   const jobsAdapter = createLifecycleJobsAdapter(c);
-  const findJob = (store: DatabaseAdapter) =>
-    store.queryOne<TenantLifecycleJobRow>(
-      `SELECT ${TENANT_LIFECYCLE_JOB_COLUMNS} FROM admin_jobs
-        WHERE id = ? AND tenant_id = ? AND job_type = 'tenants/lifecycle-validation'`,
-      [jobId, id]
-    );
-  const removeLegacyJob = () =>
-    inventoryAdapter.execute(
-      `DELETE FROM admin_jobs
-        WHERE id = ? AND tenant_id = ? AND job_type = 'tenants/lifecycle-validation'
-          AND status IN ('failed', 'partial_failure')`,
-      [jobId, id]
-    );
-  const movedJob = await findJob(jobsAdapter);
-  const legacyJob = await findJob(inventoryAdapter);
-  // Moved by a retry that stopped before removing it from the inventory: removed now.
-  if (movedJob && legacyJob) await removeLegacyJob();
-  const job = movedJob ?? legacyJob;
+  const job = await jobsAdapter.queryOne<TenantLifecycleJobRow>(
+    `SELECT ${TENANT_LIFECYCLE_JOB_COLUMNS} FROM admin_jobs
+      WHERE id = ? AND tenant_id = ? AND job_type = 'tenants/lifecycle-validation'`,
+    [jobId, id]
+  );
   if (!job) {
     return createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND, {
       variables: { resource: 'tenant lifecycle job' },
@@ -2590,49 +2646,14 @@ export async function adminTenantLifecycleJobRetryHandler(c: Context<{ Bindings:
 
   const nowTs = Math.floor(Date.now() / 1000);
   const retryProgress = JSON.stringify({ stage: 'retry_queued', checks: [] });
-  if (!movedJob && legacyJob) {
-    // Kept in the tenant inventory, where it never ran: moved to DB_ADMIN, pending, and removed
-    // from the inventory (so the job is in one store only).
-    let legacyIdempotencyKey: string | null = null;
-    try {
-      const parsedLegacyConfig = legacyJob.config
-        ? (JSON.parse(legacyJob.config) as { idempotency_key?: unknown })
-        : null;
-      if (typeof parsedLegacyConfig?.idempotency_key === 'string') {
-        legacyIdempotencyKey = parsedLegacyConfig.idempotency_key;
-      }
-    } catch {
-      legacyIdempotencyKey = null;
-    }
-    await jobsAdapter.execute(
-      `INSERT INTO admin_jobs (
-        id, tenant_id, idempotency_key, job_type, status, progress, config, created_by,
-        created_at, updated_at, attempt_count, max_attempts, next_run_at
-      ) VALUES (?, ?, ?, 'tenants/lifecycle-validation', 'pending', ?, ?, ?, ?, ?, 0, 3, ?)
-      ON CONFLICT (id) DO NOTHING`,
-      [
-        jobId,
-        id,
-        legacyIdempotencyKey,
-        retryProgress,
-        legacyJob.config,
-        legacyJob.created_by,
-        legacyJob.created_at,
-        nowTs,
-        nowTs,
-      ]
-    );
-    await removeLegacyJob();
-  } else {
-    await jobsAdapter.execute(
-      `UPDATE admin_jobs
-          SET status = 'pending', progress = ?, result = NULL, error_code = NULL,
-              error_message = NULL, attempt_count = 0, next_run_at = ?,
-              dead_lettered_at = NULL, completed_at = NULL, updated_at = ?
-        WHERE id = ? AND tenant_id = ? AND status IN ('failed', 'partial_failure')`,
-      [retryProgress, nowTs, nowTs, jobId, id]
-    );
-  }
+  await jobsAdapter.execute(
+    `UPDATE admin_jobs
+        SET status = 'pending', progress = ?, result = NULL, error_code = NULL,
+            error_message = NULL, attempt_count = 0, next_run_at = ?,
+            dead_lettered_at = NULL, completed_at = NULL, updated_at = ?
+      WHERE id = ? AND tenant_id = ? AND status IN ('failed', 'partial_failure')`,
+    [retryProgress, nowTs, nowTs, jobId, id]
+  );
   await recordAdminOperationAudit(c, {
     action: 'tenant.lifecycle.validation_retry_requested',
     resourceType: 'tenant',
@@ -2936,12 +2957,14 @@ export async function adminTenantDeleteHandler(c: Context<{ Bindings: Env }>) {
 
   try {
     const adapter = createAdapter(c);
+    const jobsAdapter = createTenantDeletionJobsAdapter(c);
 
     const existing = await adapter.queryOne<{
       id: string;
       is_default: number;
       lifecycle_state: TenantLifecycleState;
-    }>('SELECT id, is_default, lifecycle_state FROM tenants WHERE id = ?', [id]);
+      updated_at: number;
+    }>('SELECT id, is_default, lifecycle_state, updated_at FROM tenants WHERE id = ?', [id]);
 
     if (!existing) {
       return createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND, {
@@ -2961,13 +2984,51 @@ export async function adminTenantDeleteHandler(c: Context<{ Bindings: Env }>) {
       });
     }
 
-    if (!isOperatorMutableLifecycleState(existing.lifecycle_state)) {
+    // Wall-clock seconds: the job's acceptance time (`created_at`), and the clock of the
+    // active-job window. The tenant's version (`updated_at`) may run ahead of it.
+    const nowTs = Math.floor(Date.now() / 1000);
+    // A tenant left `deleting` with no active deletion job: its deletion was accepted (the tenant
+    // moved) but the job was not kept (the tenant and its jobs are in two databases), or its job
+    // was abandoned by a worker that died. The same request queues the job again.
+    const hasActiveJob = await hasActiveTenantDeleteJob(jobsAdapter, id);
+    // Only once the tenant's last write is older than a request can live: inside that time it
+    // may be a deletion between its two writes, whose job (kept with the version it wrote) a
+    // requeue's own version move would leave without effect.
+    const requeue =
+      existing.lifecycle_state === 'deleting' &&
+      !hasActiveJob &&
+      tenantLastWriteOlderThanLease(existing.updated_at, nowTs);
+    if (!requeue && !isOperatorMutableLifecycleState(existing.lifecycle_state)) {
       return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_VALUE, {
         variables: {
           field: 'lifecycle_state',
           reason: 'Lifecycle state requires a dedicated operation',
         },
       });
+    }
+
+    const stateChanged = () =>
+      c.json(
+        {
+          error: 'tenant_state_changed',
+          error_description:
+            'The tenant became the default, changed state, or already has a deletion queued; deletion was not started',
+        },
+        409 as const
+      );
+    // A deletion job that is still working the tenant (which it leaves `suspended` between its
+    // steps): nothing is written, so that job keeps the tenant it is working on.
+    if (hasActiveJob) return stateChanged();
+    // A requeue while a cancel is in progress would keep no job (the statement below refuses)
+    // and, having moved the tenant's version, would stop a concurrent request from moving the
+    // tenant back: refused before any write. The cancel is completed by repeating it.
+    if (
+      requeue &&
+      (await readTenantDeleteJobs(jobsAdapter, id)).some(
+        (job) => tenantDeleteJobCancelStage(job) === 'cancelling'
+      )
+    ) {
+      return stateChanged();
     }
 
     // Every check has passed; the receipt is spent here, right before the tenant is deactivated.
@@ -2981,103 +3042,133 @@ export async function adminTenantDeleteHandler(c: Context<{ Bindings: Env }>) {
     // The job records who asked for the deletion (an Admin user or a machine principal).
     const createdBy = getAdminActorId(c);
 
-    const nowTs = Math.floor(Date.now() / 1000);
     const jobId = crypto.randomUUID();
     // Estimate completion: max 1 hour (next hourly cron tick)
     const estimatedCompletion = nowTs + 3600;
 
-    // One atomic batch (D1 runs `batch` as a single transaction; the PostgreSQL adapter runs it
-    // between BEGIN and COMMIT, in order, so the second statement sees the first one's effect):
-    //  1. the guarded UPDATE is the one place the decision is made: it applies only to a tenant
-    //     that is still not the default, still in an operator-mutable state, and has no pending or
-    //     running deletion job, so a `set-default` or another deletion that ran since the read
-    //     above wins and nothing is changed;
-    //  2. the job row is inserted only for a tenant now `deleting` without such a job, which
-    //     statement 1 having matched guarantees. Either both happen or neither: no compensation.
-    const activeJob = activeTenantDeleteJobGuard(id, nowTs);
     // Server-decided only: continues a failed deletion's route state, Control state and backup.
     let chainOperationId: string | null = null;
     try {
       chainOperationId = await resolveTenantDeletionChainOperationId(
-        adapter,
+        jobsAdapter,
         requireDedicatedAdminDatabaseAdapter(c.env, 'tenant-deletion-chain'),
         id
       );
     } catch {
       chainOperationId = null;
     }
-    // The adoption was read above, before this batch. Re-verified inside it: a failed deletion job
-    // of this tenant that is NOT cancel-marked must still own the adopted id, so a cancel that
-    // marked it meanwhile makes this batch not apply (409 below). And a cancel in progress (job
-    // marked `cancelling`, route not yet confirmed active) refuses a new deletion outright: the
-    // cancel is completed by repeating it. Both serialise with the cancel on this database.
+
+    // Two writes in two databases, in this order (no transaction spans them):
+    //  1. the tenant moves to `deleting`, only at the version read above and only while it is
+    //     still not the default. This is where requests for one tenant are serialised: a
+    //     `set-default`, a lifecycle command, a cancel or another deletion that wrote the tenant
+    //     since the read wins, and nothing is changed here;
+    //  2. the job is kept in DB_ADMIN, in ONE statement that decides against the other deletion
+    //     jobs of the tenant (same database): none active, none being cancelled, and the adopted
+    //     chain still owned by a failed job that is not cancel-marked.
+    // The job is never kept for a tenant that did not move. A tenant that moved and whose job
+    // was not kept is moved back; if that cannot be done (or this request dies in between) the
+    // tenant stays `deleting` with no job, and the same request queues it again (`requeue`).
+    // The job carries the version written in 1 (`tenant_version`) and acts only on a tenant it
+    // finds `deleting` at that version: a job kept after the tenant was moved again (moved back,
+    // requeued under another job, put back in service) fails without touching anything.
+    const tenantVersion = Math.max(nowTs, existing.updated_at + 1);
+    const started = await adapter.execute(
+      `UPDATE tenants SET lifecycle_state = 'deleting', updated_at = ?
+        WHERE id = ? AND is_default = 0 AND default_tenant_guard IS NULL
+          AND lifecycle_state = ? AND updated_at = ?`,
+      [tenantVersion, id, existing.lifecycle_state, existing.updated_at]
+    );
+    if (started.rowsAffected !== 1) return stateChanged();
+    // The tenant has moved: no positive cache entry stands from here on, whatever becomes of
+    // the job (a tenant moved back is read again from the inventory).
+    await deleteTenantExistsCache(c.env.AUTHRIM_CONFIG, id).catch(() => undefined);
+
+    /** Moves the tenant back to where this request found it, unless it was written since. */
+    const moveTenantBack = async (): Promise<void> => {
+      if (requeue) return;
+      await adapter.execute(
+        `UPDATE tenants SET lifecycle_state = ?, updated_at = ?
+          WHERE id = ? AND lifecycle_state = 'deleting' AND updated_at = ?`,
+        [existing.lifecycle_state, tenantVersion + 1, id, tenantVersion]
+      );
+    };
+
+    const activeJob = activeTenantDeleteJobGuard(id);
+    // The adoption was read above. Re-verified in the statement that keeps the job: a cancel that
+    // marked the owning job meanwhile makes it not apply. And a cancel in progress (job marked
+    // `cancelling`, route not yet confirmed active) refuses a new deletion outright: the cancel
+    // is completed by repeating it. Both serialise with the cancel's marks in DB_ADMIN.
     const adoptionGuardSql = chainOperationId
       ? `AND EXISTS (SELECT 1 FROM admin_jobs
                       WHERE job_type = 'tenants/delete' AND status = 'failed'
                         AND (error_message IS NULL OR error_message <> ?)
-                        AND json_extract(config, '$.tenant_id') = ?
-                        AND (id = ? OR json_extract(config, '$.operation_id') = ?))`
+                        AND tenant_key = ? AND control_operation_id = ?)`
       : '';
     const adoptionGuardParams = chainOperationId
-      ? [TENANT_DELETION_CANCELLED_ERROR, id, chainOperationId, chainOperationId]
+      ? [TENANT_DELETION_CANCELLED_ERROR, id, chainOperationId]
       : [];
     const cancellingJobSql = `SELECT 1 FROM admin_jobs
                       WHERE job_type = 'tenants/delete' AND error_message = ?
-                        AND json_extract(config, '$.tenant_id') = ?
-                        AND (json_extract(progress, '$.stage') IS NULL
-                             OR json_extract(progress, '$.stage') <> 'cancelled')`;
+                        AND tenant_key = ?
+                        AND (current_step IS NULL OR current_step <> 'cancelled')`;
     const cancellingJobParams = [TENANT_DELETION_CANCELLED_ERROR, id];
-    const [started, queued] = await adapter.batch([
-      {
-        sql: `UPDATE tenants SET lifecycle_state = 'deleting', updated_at = ?
-               WHERE id = ? AND is_default = 0 AND default_tenant_guard IS NULL
-                 AND lifecycle_state IN (${TENANT_OPERATOR_MUTABLE_LIFECYCLE_STATES.map((state) => `'${state}'`).join(', ')})
-                 AND NOT EXISTS (${activeJob.sql})
-                 ${adoptionGuardSql}
-                 AND NOT EXISTS (${cancellingJobSql})`,
-        params: [nowTs, id, ...activeJob.params, ...adoptionGuardParams, ...cancellingJobParams],
-      },
-      {
-        sql: `INSERT INTO admin_jobs (
-                id, tenant_id, job_type, status, progress, config,
-                created_by, created_at, updated_at, estimated_completion
-              )
-              SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-               WHERE EXISTS (SELECT 1 FROM tenants WHERE id = ? AND lifecycle_state = 'deleting')
-                 AND NOT EXISTS (${activeJob.sql})`,
-        params: [
+    let queued: boolean;
+    try {
+      const inserted = await jobsAdapter.execute(
+        `INSERT INTO admin_jobs (
+           id, tenant_id, job_type, status, progress, config,
+           created_by, created_at, updated_at, estimated_completion,
+           tenant_key, control_operation_id
+         )
+         SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+          WHERE NOT EXISTS (${activeJob.sql})
+            ${adoptionGuardSql}
+            AND NOT EXISTS (${cancellingJobSql})`,
+        [
           jobId,
           getTenantIdFromContext(c),
           'tenants/delete',
           'pending',
           JSON.stringify({ stage: 'queued' }),
-          JSON.stringify(
-            chainOperationId
-              ? { tenant_id: id, operation_id: chainOperationId, marker_aware: true }
-              : { tenant_id: id, marker_aware: true }
-          ),
+          JSON.stringify({
+            tenant_id: id,
+            ...(chainOperationId ? { operation_id: chainOperationId } : {}),
+            marker_aware: true,
+            tenant_version: tenantVersion,
+          }),
           createdBy,
           nowTs,
           nowTs,
           estimatedCompletion,
+          // The target tenant and the deletion operation, as columns (what the guards match).
           id,
+          chainOperationId ?? jobId,
           ...activeJob.params,
-        ],
-      },
-    ]);
-    if (started?.rowsAffected !== 1) {
-      return c.json(
-        {
-          error: 'tenant_state_changed',
-          error_description:
-            'The tenant became the default, changed state, or already has a deletion queued; deletion was not started',
-        },
-        409
+          ...adoptionGuardParams,
+          ...cancellingJobParams,
+        ]
       );
+      queued = inserted.rowsAffected === 1;
+    } catch (error) {
+      // The statement may have been applied all the same. Only a job read as absent moves the
+      // tenant back; one that cannot be read leaves the tenant `deleting` (never back in service
+      // with a deletion job that may exist).
+      const kept = await jobsAdapter.queryOne<{ id: string }>(
+        "SELECT id FROM admin_jobs WHERE id = ? AND job_type = 'tenants/delete'",
+        [jobId]
+      );
+      if (!kept) {
+        await moveTenantBack();
+        throw error;
+      }
+      queued = true;
     }
-    if (queued?.rowsAffected !== 1) {
-      // Unreachable while the batch is atomic (statement 1 matching implies statement 2 does).
-      throw new Error('tenant_deletion_job_not_queued');
+    if (!queued) {
+      // Refused because another deletion job is active: the tenant is that job's, and is left
+      // as it is. Otherwise (a cancel in progress, an adoption lost) it is moved back.
+      if (!(await hasActiveTenantDeleteJob(jobsAdapter, id))) await moveTenantBack();
+      return stateChanged();
     }
 
     // Invalidate cache so subsequent requests to this tenant return 404 immediately.
@@ -3139,10 +3230,11 @@ export async function adminTenantSetDefaultHandler(c: Context<{ Bindings: Env }>
   try {
     const adapter = createAdapter(c);
 
-    const existing = await adapter.queryOne<{ id: string; lifecycle_state: TenantLifecycleState }>(
-      'SELECT id, lifecycle_state FROM tenants WHERE id = ?',
-      [id]
-    );
+    const existing = await adapter.queryOne<{
+      id: string;
+      lifecycle_state: TenantLifecycleState;
+      updated_at: number;
+    }>('SELECT id, lifecycle_state, updated_at FROM tenants WHERE id = ?', [id]);
 
     if (!existing) {
       return createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND, {
@@ -3156,45 +3248,60 @@ export async function adminTenantSetDefaultHandler(c: Context<{ Bindings: Env }>
       });
     }
 
-    const nowTs = Math.floor(Date.now() / 1000);
+    const wallClockSeconds = Math.floor(Date.now() / 1000);
+    const nowTs = Math.max(wallClockSeconds, existing.updated_at + 1);
 
-    // One all-or-nothing batch whose statements both depend on the target still being active, so a
-    // deletion (or lifecycle change) that ran since the read above wins: nothing changes and the
-    // old default stays. A deletion that starts after this batch sees `is_default = 1` and refuses.
-    // Neither while the tenant has an active deletion job: that job must not find it the default.
-    const activeJob = activeTenantDeleteJobGuard(id, nowTs);
-    const results = await adapter.batch([
+    // Never while the tenant has an active deletion job: that job must not find it the default.
+    // The jobs are in DB_ADMIN, so this is read here, after the tenant row and before the write,
+    // which applies only at the version read (see `createTenantDeletionJobsAdapter`).
+    if (await hasActiveTenantDeleteJob(createTenantDeletionJobsAdapter(c), id)) {
+      return c.json(
+        {
+          error: 'tenant_deletion_in_progress',
+          error_description: 'The tenant has a deletion in progress; it cannot become the default',
+        },
+        409
+      );
+    }
+
+    // One all-or-nothing batch whose statements both depend on the target still being active at
+    // the version read, so a deletion (or lifecycle change) that ran since the read above wins:
+    // nothing changes and the old default stays. A deletion that starts after this batch sees
+    // `is_default = 1` and refuses.
+    const setDefaultStatements = [
       {
-        sql: `UPDATE tenants SET is_default = 0, default_tenant_guard = NULL, updated_at = ?
-               WHERE is_default = 1
-                 AND EXISTS (SELECT 1 FROM tenants WHERE id = ? AND lifecycle_state = 'active')
-                 AND NOT EXISTS (${activeJob.sql})`,
-        params: [nowTs, id, ...activeJob.params],
+        // The old default's own version moves forward (`nowTs` is derived from the target's).
+        sql: `UPDATE tenants SET is_default = 0, default_tenant_guard = NULL,
+                     updated_at = CASE WHEN updated_at >= ? THEN updated_at + 1 ELSE ? END
+               WHERE is_default = 1 AND id <> ?
+                 AND EXISTS (SELECT 1 FROM tenants
+                              WHERE id = ? AND lifecycle_state = 'active' AND updated_at = ?)`,
+        params: [nowTs, nowTs, id, id, existing.updated_at],
       },
       {
         sql: `UPDATE tenants SET is_default = 1, default_tenant_guard = ?, updated_at = ?
-               WHERE id = ? AND lifecycle_state = 'active'
-                 AND NOT EXISTS (${activeJob.sql})`,
-        params: [getDefaultTenantGuard(true), nowTs, id, ...activeJob.params],
+               WHERE id = ? AND lifecycle_state = 'active' AND updated_at = ?`,
+        params: [getDefaultTenantGuard(true), nowTs, id, existing.updated_at],
+        // Where statements of a batch are not isolated from other connections (PostgreSQL),
+        // the first one is rolled back when this one does not apply.
+        expectedRowsAffected: 1,
       },
-    ]);
-    if (results[1]?.rowsAffected !== 1) {
-      const deleting = await adapter.queryOne(
-        `SELECT 1 AS found WHERE EXISTS (${activeJob.sql})`,
-        activeJob.params
-      );
+    ];
+    const applied = await adapter.batch(setDefaultStatements).then(
+      () => true,
+      (error: unknown) => {
+        if (error instanceof Error && error.message === 'database_batch_rows_affected_mismatch') {
+          return false;
+        }
+        throw error;
+      }
+    );
+    if (!applied) {
       return c.json(
-        deleting
-          ? {
-              error: 'tenant_deletion_in_progress',
-              error_description:
-                'The tenant has a deletion in progress; it cannot become the default',
-            }
-          : {
-              error: 'tenant_state_changed',
-              error_description:
-                'The tenant is no longer active; the default tenant was not changed',
-            },
+        {
+          error: 'tenant_state_changed',
+          error_description: 'The tenant is no longer active; the default tenant was not changed',
+        },
         409
       );
     }

@@ -329,8 +329,8 @@ describe('zod pins: UpdateTenantSchema (PATCH /tenants/:id, strict)', () => {
     expect(
       updates.map((call) => [call.sql.replace(/updated_at = \?/, 'U'), call.params[0]])
     ).toEqual([
-      ['UPDATE tenants SET description = ?, U WHERE id = ?', null],
-      ['UPDATE tenants SET description = ?, U WHERE id = ?', ''],
+      ['UPDATE tenants SET description = ?, U WHERE id = ? AND updated_at = ?', null],
+      ['UPDATE tenants SET description = ?, U WHERE id = ? AND updated_at = ?', ''],
     ]);
   });
 });

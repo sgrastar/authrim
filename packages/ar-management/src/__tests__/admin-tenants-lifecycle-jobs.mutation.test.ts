@@ -97,7 +97,6 @@ async function call(handler: unknown, c: unknown) {
 interface Setup {
   tenant?: object | null;
   jobsStoreJob?: Record<string, unknown> | null;
-  inventoryJob?: Record<string, unknown> | null;
   updateRows?: number;
   deleting?: boolean;
   insertError?: Error;
@@ -112,9 +111,8 @@ function setup(options: Setup = {}) {
       ? options.tenant
       : createTenantRow('second', { lifecycle_state: 'active', updated_at: 10 });
   adapters.defaultAdapter = createAdapter((sql, _params, op) => {
-    if (op === 'queryOne' && sql.startsWith('SELECT 1 AS found'))
-      return options.deleting ? { found: 1 } : null;
-    if (op === 'queryOne' && sql.includes('FROM admin_jobs')) return options.inventoryJob ?? null;
+    // The tenant inventory has no such table.
+    if (sql.includes('admin_jobs')) throw new Error(`no such table: admin_jobs (${sql})`);
     if (
       op === 'queryOne' &&
       sql === 'SELECT lifecycle_state, updated_at FROM tenants WHERE id = ?'
@@ -125,7 +123,6 @@ function setup(options: Setup = {}) {
     if (op === 'queryOne' && sql.includes('FROM tenants WHERE id = ?')) return tenant;
     if (op === 'execute' && sql.includes('UPDATE tenants SET lifecycle_state = ?')) {
       const isMoveBack =
-        !sql.includes('NOT EXISTS') &&
         must(adapters.defaultAdapter).calls.filter((c) => c.op === 'execute').length > 1;
       if (isMoveBack) {
         if (options.moveBackError) throw new Error('move back failed');
@@ -136,6 +133,8 @@ function setup(options: Setup = {}) {
     return null;
   });
   adapters.lifecycleJobsAdapter = createAdapter((sql, _params, op) => {
+    if (op === 'queryOne' && sql.startsWith('SELECT 1 AS found'))
+      return options.deleting ? { found: 1 } : null;
     if (op === 'queryOne' && sql.includes('FROM admin_jobs')) return options.jobsStoreJob ?? null;
     if (op === 'execute' && sql.includes('INSERT INTO admin_jobs') && options.insertError) {
       throw options.insertError;
@@ -179,34 +178,22 @@ describe('tenant lifecycle jobs', () => {
     ...extra,
   });
 
-  it('merges both stores, newest first with ids as tie break, at most 20, without internal columns', async () => {
-    adapters.defaultAdapter = createAdapter((sql, _params, op) =>
+  it('lists the jobs of DB_ADMIN in its order, without internal columns', async () => {
+    const { platform } = setup();
+    const jobs = createAdapter((_sql, _params, op) =>
       op === 'query'
         ? [
-            jobRow('b', 5),
-            jobRow('shared', 7),
-            ...Array.from({ length: 19 }, (_, i) => jobRow(`old-${i}`, 1)),
-          ]
-        : null
-    );
-    adapters.lifecycleJobsAdapter = createAdapter((_sql, _params, op) =>
-      op === 'query'
-        ? [
-            jobRow('a', 5),
-            jobRow('shared', 7, { status: 'pending' }),
             jobRow('z', 9, { progress: null, result: null, config: null }),
+            jobRow('y', 7, { status: 'pending' }),
+            jobRow('a', 5),
+            jobRow('b', 5),
           ]
         : null
     );
+    adapters.lifecycleJobsAdapter = jobs;
     const result = await call(adminTenantLifecycleJobsHandler, context({}));
     expect(result.status).toBe(200);
-    expect(result.body.jobs).toHaveLength(20);
-    expect(result.body.jobs.slice(0, 4).map((job: { id: string }) => job.id)).toEqual([
-      'z',
-      'shared',
-      'a',
-      'b',
-    ]);
+    expect(result.body.jobs.map((job: { id: string }) => job.id)).toEqual(['z', 'y', 'a', 'b']);
     expect(result.body.jobs[1].status).toBe('pending');
     expect(result.body.jobs[0]).toMatchObject({ progress: null, result: null, config: null });
     expect(result.body.jobs[2]).toMatchObject({
@@ -216,10 +203,10 @@ describe('tenant lifecycle jobs', () => {
     });
     expect('created_by' in result.body.jobs[0]).toBe(false);
     expect('error_code' in result.body.jobs[0]).toBe(false);
-    for (const adapter of [adapters.defaultAdapter, adapters.lifecycleJobsAdapter]) {
-      expect(adapter.calls[0].params).toEqual(['second']);
-      expect(adapter.calls[0].sql).toContain('LIMIT 20');
-    }
+    expect(jobs.calls).toHaveLength(1);
+    expect(jobs.calls[0].params).toEqual(['second']);
+    expect(jobs.calls[0].sql).toContain('ORDER BY created_at DESC, id ASC LIMIT 20');
+    expect(platform.calls).toHaveLength(0);
   });
 
   it('is refused for a tenant administrator and by the single-tenant guard', async () => {
@@ -242,31 +229,27 @@ describe('tenant lifecycle job retry', () => {
     ...extra,
   });
 
-  function retrySetup(options: { moved?: unknown; legacy?: unknown } = {}) {
-    adapters.defaultAdapter = createAdapter((sql, _params, op) =>
-      op === 'queryOne' && sql.includes('FROM admin_jobs')
-        ? (options.legacy ?? null)
-        : { rowsAffected: 1 }
+  function retrySetup(job: unknown = null) {
+    const { platform } = setup();
+    const jobs = createAdapter((sql, _params, op) =>
+      op === 'queryOne' && sql.includes('FROM admin_jobs') ? job : { rowsAffected: 1 }
     );
-    adapters.lifecycleJobsAdapter = createAdapter((sql, _params, op) =>
-      op === 'queryOne' && sql.includes('FROM admin_jobs')
-        ? (options.moved ?? null)
-        : { rowsAffected: 1 }
-    );
-    return { inventory: adapters.defaultAdapter, jobs: adapters.lifecycleJobsAdapter };
+    adapters.lifecycleJobsAdapter = jobs;
+    return { inventory: platform, jobs };
   }
 
-  it('answers 404 for a job that exists nowhere', async () => {
+  it('answers 404 for a job that does not exist, looking in DB_ADMIN only', async () => {
     const { inventory, jobs } = retrySetup();
     const result = await call(adminTenantLifecycleJobRetryHandler, context({}));
     expect(result.status).toBe(404);
     expect(result.body.details).toEqual({ variables: { resource: 'tenant lifecycle job' } });
-    expect(inventory.calls[0].params).toEqual(['job-1', 'second']);
+    expect(inventory.calls).toHaveLength(0);
+    expect(jobs.calls).toHaveLength(1);
     expect(jobs.calls[0].params).toEqual(['job-1', 'second']);
   });
 
   it.each(['pending', 'processing', 'completed'])('refuses to retry a %s job', async (status) => {
-    const { jobs } = retrySetup({ moved: failed({ status }) });
+    const { jobs } = retrySetup(failed({ status }));
     const result = await call(adminTenantLifecycleJobRetryHandler, context({}));
     expect(result.status).toBe(409);
     expect(result.body).toEqual({
@@ -277,7 +260,7 @@ describe('tenant lifecycle job retry', () => {
   });
 
   it.each(['failed', 'partial_failure'])('re-queues a %s job in DB_ADMIN', async (status) => {
-    const { jobs, inventory } = retrySetup({ moved: failed({ status }) });
+    const { jobs, inventory } = retrySetup(failed({ status }));
     const result = await call(adminTenantLifecycleJobRetryHandler, context({}));
     expect(result.status).toBe(202);
     expect(result.body).toEqual({
@@ -298,7 +281,7 @@ describe('tenant lifecycle job retry', () => {
       'job-1',
       'second',
     ]);
-    expect(inventory.calls.filter((call) => call.op === 'execute')).toHaveLength(0);
+    expect(inventory.calls).toHaveLength(0);
     expect(createAuditLogFromContext).toHaveBeenCalledWith(
       expect.anything(),
       'tenant.lifecycle.validation_retry_requested',
@@ -313,7 +296,7 @@ describe('tenant lifecycle job retry', () => {
   });
 
   it('defaults the state to frozen and the audited config to null when the job has none', async () => {
-    retrySetup({ moved: failed({ config: null }) });
+    retrySetup(failed({ config: null }));
     const result = await call(adminTenantLifecycleJobRetryHandler, context({}));
     expect(result.body.lifecycle_state).toBe('frozen');
     expect(createAuditLogFromContext).toHaveBeenCalledWith(
@@ -323,53 +306,14 @@ describe('tenant lifecycle job retry', () => {
       'second',
       expect.objectContaining({ config: null })
     );
-    retrySetup({ moved: failed({ config: '{}' }) });
+    retrySetup(failed({ config: '{}' }));
     expect(
       (await call(adminTenantLifecycleJobRetryHandler, context({}))).body.lifecycle_state
     ).toBe('frozen');
   });
 
-  it('moves a job kept in the inventory to DB_ADMIN, pending, and removes the old row', async () => {
-    const { jobs, inventory } = retrySetup({ legacy: failed() });
-    const result = await call(adminTenantLifecycleJobRetryHandler, context({}));
-    expect(result.status).toBe(202);
-    const insert = must(jobs.calls.find((call) => call.op === 'execute'));
-    expect(insert.sql).toContain('INSERT INTO admin_jobs');
-    expect(insert.sql).toContain('ON CONFLICT (id) DO NOTHING');
-    expect(insert.sql).toContain("'pending'");
-    expect(insert.params).toEqual([
-      'job-1',
-      'second',
-      null,
-      '{"stage":"retry_queued","checks":[]}',
-      '{"source_state":"suspended","command":"resume"}',
-      'creator',
-      42,
-      T0,
-      T0,
-    ]);
-    const removal = must(inventory.calls.find((call) => call.op === 'execute'));
-    expect(removal.sql).toContain('DELETE FROM admin_jobs');
-    expect(removal.sql).toContain("status IN ('failed', 'partial_failure')");
-    expect(removal.params).toEqual(['job-1', 'second']);
-  });
-
-  it('removes a leftover inventory copy of a job already moved, then retries the moved one', async () => {
-    const { jobs, inventory } = retrySetup({
-      moved: failed(),
-      legacy: failed({ created_by: 'old' }),
-    });
-    await call(adminTenantLifecycleJobRetryHandler, context({}));
-    expect(
-      inventory.calls.filter((call) => call.sql.startsWith('DELETE FROM admin_jobs'))
-    ).toHaveLength(1);
-    expect(must(jobs.calls.find((call) => call.op === 'execute')).sql).toContain(
-      'UPDATE admin_jobs'
-    );
-  });
-
   it('is refused for a tenant administrator and by the single-tenant guard', async () => {
-    retrySetup({ moved: failed() });
+    retrySetup(failed());
     expect(
       (await call(adminTenantLifecycleJobRetryHandler, context({}, { auth: TENANT_ADMIN }))).status
     ).toBe(403);
@@ -380,61 +324,74 @@ describe('tenant lifecycle job retry', () => {
 
 describe('tenant delete: continuing a failed deletion', () => {
   function deleteSetup() {
-    adapters.defaultAdapter = createAdapter((sql, _params, op) =>
-      op === 'queryOne' &&
-      sql === 'SELECT id, is_default, lifecycle_state FROM tenants WHERE id = ?'
-        ? { id: 'second', is_default: 0, lifecycle_state: 'suspended' }
-        : null
-    );
-    return adapters.defaultAdapter;
+    const core = createAdapter((sql, _params, op) => {
+      if (sql.includes('admin_jobs')) throw new Error(`no such table: admin_jobs (${sql})`);
+      return op === 'queryOne' &&
+        sql === 'SELECT id, is_default, lifecycle_state, updated_at FROM tenants WHERE id = ?'
+        ? { id: 'second', is_default: 0, lifecycle_state: 'suspended', updated_at: 10 }
+        : null;
+    });
+    const jobs = createAdapter();
+    adapters.defaultAdapter = core;
+    adapters.lifecycleJobsAdapter = jobs;
+    return { core, jobs };
   }
+  const insertOf = (jobs: ReturnType<typeof deleteSetup>['jobs']) =>
+    must(jobs.calls.find((call) => call.sql.includes('INSERT INTO admin_jobs')));
 
-  it('adopts the failed deletion chain in the guarded update and the job config', async () => {
-    const adapter = deleteSetup();
-    adapters.lifecycleJobsAdapter = createAdapter();
+  it('adopts the failed deletion chain in the guarded job insert and the job config', async () => {
+    const { jobs } = deleteSetup();
     fakes.chainId.mockResolvedValue('chain-1');
     const result = await call(adminTenantDeleteHandler, context({}));
     expect(result.status).toBe(202);
-    const [statements] = adapter.batch.mock.calls[0] as unknown as [
-      Array<{ sql: string; params: unknown[] }>,
-    ];
-    expect(statements[0].sql).toContain("json_extract(config, '$.tenant_id') = ?");
-    expect(statements[0].sql).toContain('AND EXISTS (SELECT 1 FROM admin_jobs');
-    expect(statements[0].params).toContain('chain-1');
-    expect(statements[0].params).toEqual(
-      expect.arrayContaining(['tenant_deletion_cancelled', 'second', 'chain-1', 'chain-1'])
-    );
-    expect(JSON.parse(String(statements[1].params[5]))).toEqual({
+    const insert = insertOf(jobs);
+    expect(insert.sql).toContain('tenant_key = ?');
+    expect(insert.sql).toContain('AND EXISTS (SELECT 1 FROM admin_jobs');
+    expect(insert.sql).toContain('AND tenant_key = ? AND control_operation_id = ?)');
+    // After ten values: the target and its operation, the active-job guard, the adoption guard,
+    // the cancelling guard.
+    expect(insert.params.slice(10)).toEqual([
+      'second',
+      'chain-1',
+      'second',
+      'tenant_deletion_cancelled',
+      'second',
+      'chain-1',
+      'tenant_deletion_cancelled',
+      'second',
+    ]);
+    expect(JSON.parse(String(insert.params[5]))).toEqual({
       tenant_id: 'second',
       operation_id: 'chain-1',
       marker_aware: true,
+      tenant_version: T0,
     });
-    expect(fakes.chainId).toHaveBeenCalledWith(adapter, adapters.lifecycleJobsAdapter, 'second');
+    const [jobsStore, registryStore, tenantId] = fakes.chainId.mock.calls[0] as unknown[];
+    expect(jobsStore).toBe(jobs);
+    expect(registryStore).toBe(jobs);
+    expect(tenantId).toBe('second');
   });
 
   it('starts a fresh chain when none is adopted, or when it cannot be read', async () => {
-    const adapter = deleteSetup();
-    adapters.lifecycleJobsAdapter = createAdapter();
+    const first = deleteSetup();
     fakes.chainId.mockResolvedValue(null);
-    await call(adminTenantDeleteHandler, context({}));
-    const [first] = adapter.batch.mock.calls[0] as unknown as [
-      Array<{ sql: string; params: unknown[] }>,
-    ];
-    expect(first[0].sql).not.toContain('AND EXISTS (SELECT 1 FROM admin_jobs');
-    expect(JSON.parse(String(first[1].params[5]))).toEqual({
+    expect((await call(adminTenantDeleteHandler, context({}))).status).toBe(202);
+    expect(insertOf(first.jobs).sql).not.toContain('AND EXISTS (SELECT 1 FROM admin_jobs');
+    expect(JSON.parse(String(insertOf(first.jobs).params[5]))).toEqual({
       tenant_id: 'second',
       marker_aware: true,
+      tenant_version: T0,
     });
-    adapter.batch.mockClear();
+    // Its own operation: the job's id.
+    const { params } = insertOf(first.jobs);
+    expect(params.slice(10, 12)).toEqual(['second', params[0]]);
+    const second = deleteSetup();
     fakes.chainId.mockRejectedValue(new Error('unreadable'));
-    const result = await call(adminTenantDeleteHandler, context({}));
-    expect(result.status).toBe(202);
-    const [second] = adapter.batch.mock.calls[0] as unknown as [
-      Array<{ sql: string; params: unknown[] }>,
-    ];
-    expect(JSON.parse(String(second[1].params[5]))).toEqual({
+    expect((await call(adminTenantDeleteHandler, context({}))).status).toBe(202);
+    expect(JSON.parse(String(insertOf(second.jobs).params[5]))).toEqual({
       tenant_id: 'second',
       marker_aware: true,
+      tenant_version: T0,
     });
   });
 });
