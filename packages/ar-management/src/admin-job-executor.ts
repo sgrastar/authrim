@@ -73,17 +73,19 @@ const TENANT_DATABASE_RESTORE_DRY_RUN_CONFIRMATION = 'VALIDATE_TENANT_DATABASE_R
 const TENANT_DATABASE_BACKUP_PURGE_CONFIRMATION = 'PURGE_TENANT_DATABASE_BACKUP';
 const TENANT_BACKUP_TABLE_ROW_LIMIT = 50_000;
 const TENANT_BACKUP_ARTIFACT_OBJECT_MAX_BYTES = 40 * 1024 * 1024;
-const TENANT_BACKUP_CORE_TABLES = [
+// Every name is a table of the current schema with a `tenant_id` column (a missing one fails
+// the whole export, and with it the pre-purge backup of a tenant deletion). Contact
+// verifications are part of `contact_points` (`verifications_json`).
+export const TENANT_BACKUP_CORE_TABLES = [
   'identity_subjects',
   'identity_accounts',
   'subject_account_links',
   'contact_points',
-  'contact_verifications',
   'sessions',
   'passkeys',
   'roles',
 ] as const;
-const TENANT_BACKUP_PII_TABLES = [
+export const TENANT_BACKUP_PII_TABLES = [
   'account_pii_records',
   'subject_identifiers',
   'linked_identities',
