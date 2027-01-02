@@ -596,6 +596,10 @@ describe('the Core writer grant check at the users level', () => {
     ['group_role_assignments', 'UPDATE', 'expires_at'],
     ['resource_permissions', 'DELETE', undefined],
     ['dynamic_group_evaluations', 'UPDATE', 'invalidation_pending'],
+    // Role assignment rules
+    ['role_assignment_rules', 'INSERT', undefined],
+    ['role_assignment_rules', 'DELETE', undefined],
+    ['role_assignment_rules', 'UPDATE', 'conditions_json'],
     // Ending a user's sign-ins
     ['sessions', 'DELETE', undefined],
   ] as const)('refuses a role without %s %s %s', async (table, privilege, column) => {
@@ -619,7 +623,7 @@ describe('the Core writer grant check at the users level', () => {
     ['groups', 'UPDATE', 'group_key'],
     ['group_role_assignments', 'UPDATE', 'role_id'],
     ['resource_permissions', 'INSERT', undefined],
-    ['role_assignment_rules', 'INSERT', undefined],
+    ['role_assignment_rules', 'UPDATE', 'rule_kind'],
   ] as const)('refuses a role that also holds %s %s %s', async (table, privilege, column) => {
     const held = writerGrants(CORE_RUNTIME_PERMISSION_MANIFEST, 'users');
     held.add(key(table, privilege, column));

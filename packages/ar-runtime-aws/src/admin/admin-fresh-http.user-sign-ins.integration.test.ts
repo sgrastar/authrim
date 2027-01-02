@@ -18,11 +18,14 @@ import {
 } from '../__tests__/service-flow-screen-pages';
 import { openSqlite, sqliteAdapter } from '../__tests__/sqlite-adapter';
 import { testRoleAndGroupWrites } from '../__tests__/role-group-writes';
+import { testRoleRuleWrites } from '../__tests__/role-rule-writes';
 import { testUserRoleAssignments, type UserAuditEvent } from '../__tests__/user-role-assignments';
 import { testInactiveUserViews } from '../__tests__/user-inactive-views';
 import { testEndingUserSignIns } from '../__tests__/user-sign-in-ends';
 import { createAuthRuntimePorts, type CreateAuthRuntimePortsInput } from '../auth-runtime';
 import { createAwsSamlRuntime } from '../http-runtime';
+import { emailDomainHashSecretOf, ensureExternalIdpTokenKey } from '../keys/external-idp-token-key';
+import { initializeSigningKeys } from '../keys/signing-key-seed';
 import { createPostgresAuditRuntimePorts } from '../storage/postgres-audit';
 import { generateAwsAdminAuditLogStore } from './admin-audit-store';
 import { createAwsFreshAdminRuntime } from './admin-fresh-env';
@@ -191,6 +194,7 @@ const audit = createPostgresAuditRuntimePorts(
   '*'
 );
 const store = generateAwsAdminAuditLogStore();
+const { port: dataKeys } = memoryKms();
 
 function runtime(profile: 'm0_setup' | 'm5_users' | 'm6_tenants') {
   const users = profile !== 'm0_setup';
@@ -222,7 +226,7 @@ function runtime(profile: 'm0_setup' | 'm5_users' | 'm6_tenants') {
       ? {
           tenantProvisioning: {
             tokenFamilyId: 'TokenFamilyIdFixture00',
-            dataKeys: memoryKms().port,
+            dataKeys,
           },
         }
       : {}),
@@ -338,6 +342,13 @@ describe('what an administrator does to an existing user on a fresh environment'
     const setup = runtime('m0_setup');
     cookie = await enrolAndSignInFirstAdmin({ admin, setup: setup.app, target: served.app });
     await setup.admin.close();
+    // The platform tenant's key state, as maintenance prepares it.
+    await initializeSigningKeys({
+      adapter: core,
+      dataKeys,
+      tenantId: 'default',
+      now: Date.now(),
+    });
   }, 60_000);
   const usersOnly = runtime('m5_users');
   afterAll(async () => {
@@ -349,7 +360,7 @@ describe('what an administrator does to an existing user on a fresh environment'
   describe.each([
     ['m5_users', usersOnly],
     ['m6_tenants', served],
-  ] as const)('roles and groups at %s', (_profile, { admin: composed, app }) => {
+  ] as const)('roles and groups at %s', (profile, { admin: composed, app }) => {
     testUserRoleAssignments(() => ({
       send: (path, init) => sendAdminRequest(app, path, { cookie, ...init }),
       createUser: () => seedUser(composed.env()),
@@ -364,6 +375,20 @@ describe('what an administrator does to an existing user on a fresh environment'
       auditEvents,
       adminEnv: () => composed.env(),
     }));
+    testRoleRuleWrites(
+      () => ({
+        send: (path, init) => sendAdminRequest(app, path, { cookie, ...init }),
+        createUser: () => seedUser(composed.env()),
+        core,
+        auditEvents,
+        adminEnv: () => composed.env(),
+        emailDomainHashSecret: async () =>
+          emailDomainHashSecretOf(
+            await ensureExternalIdpTokenKey({ core, dataKeys, tenantId: 'default' })
+          ),
+      }),
+      { triesRulesOut: profile === 'm6_tenants' }
+    );
     testInactiveUserViews(() => ({
       send: (path, init) => sendAdminRequest(app, path, { cookie, ...init }),
       createUser: () => seedUser(composed.env()),

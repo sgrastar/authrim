@@ -158,6 +158,8 @@ describe('the Admin API Core writer role at the users level', () => {
       `GRANT INSERT, DELETE ON TABLE "group_role_assignments" TO "${CORE_WRITER}"`,
       `GRANT UPDATE ("expires_at", "assigned_by", "metadata_json", "updated_at") ON TABLE "group_role_assignments" TO "${CORE_WRITER}"`,
       `GRANT DELETE ON TABLE "resource_permissions" TO "${CORE_WRITER}"`,
+      `GRANT INSERT, DELETE ON TABLE "role_assignment_rules" TO "${CORE_WRITER}"`,
+      `GRANT UPDATE ("name", "description", "role_id", "scope_type", "scope_target", "conditions_json", "actions_json", "priority", "is_active", "stop_processing", "valid_from", "valid_until", "updated_at") ON TABLE "role_assignment_rules" TO "${CORE_WRITER}"`,
       `GRANT DELETE ON TABLE "group_memberships" TO "${CORE_WRITER}"`,
       `GRANT INSERT ("id", "tenant_id", "group_id", "subject_id", "assignment_source", "source_ref", "starts_at", "expires_at", "stale_after", "created_at", "updated_at") ON TABLE "group_memberships" TO "${CORE_WRITER}"`,
       `GRANT UPDATE ("lifecycle_state", "starts_at", "expires_at", "stale_after", "updated_at") ON TABLE "group_memberships" TO "${CORE_WRITER}"`,
@@ -181,9 +183,9 @@ describe('the Admin API Core writer role at the users level', () => {
     expect(writes).not.toMatch(/password_hash|"external_id"/u);
     expect(writes).not.toMatch(/(INSERT|UPDATE)[^\n]*ON TABLE "sessions"/u);
     expect(writes).not.toMatch(/DELETE[^\n]*"core_audit_events"/u);
-    // A resource permission is only removed, and the role rules are not written.
+    // A resource permission is only removed, and a role rule never becomes a provisioning rule.
     expect(writes).not.toMatch(/(INSERT|UPDATE)[^\n]*"resource_permissions"/u);
-    expect(writes).not.toMatch(/"role_assignment_rules"/u);
+    expect(writes).not.toMatch(/"rule_kind"/u);
     // The enrolment link row is never deleted, and its namespace columns are never rewritten.
     expect(writes).not.toMatch(/DELETE[^\n]*"core_coordination_state"/u);
     expect(writes).not.toMatch(/"(scope_id|namespace|state_key)"/u);

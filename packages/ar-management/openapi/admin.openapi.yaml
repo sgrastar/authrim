@@ -24138,8 +24138,9 @@ paths:
         Deletes a tenant-scoped role assignment rule by id and invalidates the cached rule set when
         cache storage is available. With the expected_updated_at query parameter (the updated_at
         that was read, Unix seconds), only that revision is deleted: 409 (reason version_conflict)
-        when the rule changed since. The identity-mapping provisioning rules kept in the same
-        table are not reachable here (404).
+        when the rule changed since. Without it, the same 409 is answered only when another request
+        changes the rule while it is being deleted. The identity-mapping provisioning rules kept in
+        the same table are not reachable here (404).
       responses:
         '200':
           $ref: '#/components/responses/Success'

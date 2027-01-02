@@ -3,6 +3,7 @@ import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import { openSqlite, sqliteAdapter } from '../__tests__/sqlite-adapter';
+import { createAwsEmailDomainHashSecrets } from '../keys/external-idp-token-key';
 import { createAwsExternalIdpOverlay, pruneExternalSignInStates } from './external-idp';
 
 describe('external sign-in states past their use', () => {
@@ -44,5 +45,34 @@ describe('the Env external sign-in runs with', () => {
     expect(env.EXTERNAL_IDP_HTTP_PORT).toBe(http);
     expect(env.RP_TOKEN_ENCRYPTION_KEY).toBeUndefined();
     expect(env.EMAIL_DOMAIN_HASH_SECRET).toBeUndefined();
+  });
+
+  it('hashes a domain with the secret the Admin API tries role rules out with, one per tenant', async () => {
+    const keys = {
+      getSecret: async ({ tenantId }: { tenantId: string }) =>
+        tenantId === 'none' ? null : { active: { value: tenantId.padEnd(43, 'A') } },
+    } as unknown as NonNullable<Env['KEY_RUNTIME_PORTS']>;
+    const overlay = createAwsExternalIdpOverlay({
+      writerEnv: (env) => env,
+      provisioner: {} as NonNullable<Env['EXTERNAL_IDP_ACCOUNT_PROVISIONER']>,
+      http: {} as ExternalIdpHttpPort,
+    });
+    const atSignIn = async (tenantId: string) =>
+      (
+        await overlay.getExternalIdpEnv({
+          DEFAULT_TENANT_ID: tenantId,
+          KEY_RUNTIME_PORTS: keys,
+        } as Env)
+      ).EMAIL_DOMAIN_HASH_SECRET;
+    const admin = createAwsEmailDomainHashSecrets(keys);
+    const secrets = [];
+    for (const tenantId of ['acme', 'other']) {
+      const secret = await admin.getEmailDomainHashSecret({ tenantId });
+      expect(secret).toMatch(/^[0-9a-f]{64}$/u);
+      expect(secret).toBe(await atSignIn(tenantId));
+      secrets.push(secret);
+    }
+    expect(new Set(secrets).size).toBe(2);
+    expect(await admin.getEmailDomainHashSecret({ tenantId: 'none' })).toBeNull();
   });
 });

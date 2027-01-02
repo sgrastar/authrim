@@ -199,9 +199,9 @@ describe('the AWS Admin API profiles against every registered route', () => {
 
   // `m5_users` is `m4_clients` plus user create/update/lifecycle/delete, creation operation state,
   // passkey enrolment links, ending a user's sign-ins and consents, the roles of a user, the
-  // end-user groups and roles, reading the role rules, and the invitations of administrators and of
-  // a tenant's end users.
-  it('reaches under m5_users the writes of m4_clients plus user lifecycle, enrolment link, session, consent, role, group and invitation writes', () => {
+  // end-user groups, roles and role rules, and the invitations of administrators and of a tenant's
+  // end users.
+  it('reaches under m5_users the writes of m4_clients plus user lifecycle, enrolment link, session, consent, role, role rule, group and invitation writes', () => {
     expect(
       reachable(writes, 'm5_users').filter(
         (entry) => !reachable(writes, 'm4_clients').includes(entry)
@@ -211,6 +211,7 @@ describe('the AWS Admin API profiles against every registered route', () => {
       'DELETE /api/admin/groups/id-1',
       'DELETE /api/admin/groups/id-1/members/subjectId-1',
       'DELETE /api/admin/groups/id-1/roles/roleId-1',
+      'DELETE /api/admin/role-assignment-rules/id-1',
       'DELETE /api/admin/roles/id-1',
       'DELETE /api/admin/tenants/id-1/invitations/inv_id-1',
       'DELETE /api/admin/users/id-1',
@@ -225,6 +226,7 @@ describe('the AWS Admin API profiles against every registered route', () => {
       'POST /api/admin/groups',
       'POST /api/admin/groups/id-1/members',
       'POST /api/admin/groups/id-1/roles',
+      'POST /api/admin/role-assignment-rules',
       'POST /api/admin/roles',
       'POST /api/admin/tenants/id-1/invitations',
       'POST /api/admin/users',
@@ -235,6 +237,7 @@ describe('the AWS Admin API profiles against every registered route', () => {
       'POST /api/admin/users/id-1/suspend',
       'POST /api/admin/users/userId-1/consent-records/statementId-1/withdraw',
       'PUT /api/admin/groups/id-1',
+      'PUT /api/admin/role-assignment-rules/id-1',
       'PUT /api/admin/users/id-1',
     ]);
     expect(reachable(writes, 'm5_users')).toEqual(
@@ -268,8 +271,9 @@ describe('the AWS Admin API profiles against every registered route', () => {
   // `m6_tenants` is `m5_users` plus tenant creation, the service flow and screen pages, consent
   // statements, external identity providers, settings and profiles. Of the attribute mappings it
   // saves the sets, a connection's incoming mapping and the test users, and reaches the POSTs that
-  // try one out. Settings are saved by category name, so the sweep's stand-in category shows none.
-  it('reaches under m6_tenants the writes of m5_users plus tenant creation, service flow, screen, consent statement, external provider, profile and attribute mapping writes, and trying a mapping out', () => {
+  // try one out, as it does those of the role rules. Settings are saved by category name, so the
+  // sweep's stand-in category shows none.
+  it('reaches under m6_tenants the writes of m5_users plus tenant creation, service flow, screen, consent statement, external provider, profile and attribute mapping writes, and trying a mapping or a role rule out', () => {
     expect(
       reachable(writes, 'm6_tenants').filter(
         (entry) => !reachable(writes, 'm5_users').includes(entry)
@@ -302,6 +306,8 @@ describe('the AWS Admin API profiles against every registered route', () => {
       'POST /api/admin/identity-mapping/preview/saml',
       'POST /api/admin/identity-mapping/sets',
       'POST /api/admin/identity-mapping/sets/id-1/preview-change',
+      'POST /api/admin/role-assignment-rules/evaluate',
+      'POST /api/admin/role-assignment-rules/id-1/test',
       'POST /api/admin/screens',
       'POST /api/admin/session-profiles',
       'POST /api/admin/tenants',
